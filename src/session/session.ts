@@ -2,6 +2,7 @@
  * Ending a session, the two ways it happens.
  */
 import { invoke } from '@tauri-apps/api/core';
+import { clearHeldDeletion } from '@/lib/held-deletion';
 import { useAppStore } from '@/store/app-store';
 import { selectTunnelActive } from '@/store/selectors';
 
@@ -9,10 +10,21 @@ import { selectTunnelActive } from '@/store/selectors';
  * Rust ended the session (contract §3.3: it has already torn the tunnel down
  * and cleared the tokens) — drop to Login and say why. Idempotent: the
  * `session-expired` event and the command that tripped it usually both arrive.
+ *
+ * MR-2517: `deleted` is Rust's word for a refresh refused after a deletion
+ * whose answer was lost (the heartbeat's, or any request's): Rust has cleared
+ * what a deletion clears, and Login says the account is deleted, whatever
+ * arrived first (`endDeletedSession`).
  */
-export function endSession(reason: 'expired' | 'revoked'): void {
+export function endSession(reason: 'expired' | 'revoked' | 'deleted'): void {
+  if (reason === 'deleted') {
+    endDeletedSession();
+    return;
+  }
   const s = useAppStore.getState();
   if (!s.isAuthenticated) return;
+  // MR-2335: the next account must not inherit this one's held deletion.
+  clearHeldDeletion();
   s.logout();
   s.setSessionEndedReason(reason);
 }
@@ -31,6 +43,24 @@ export function expireSession(): void {
     /* best effort: the UI is signed out either way */
   });
   endSession('expired');
+}
+
+/**
+ * MR-2483: a retried deletion found the account already gone (the first
+ * try's 2xx could not be read, MR-2370). Rust's `delete_account` has already
+ * ended the session and cleared everything a confirmed deletion clears; drop
+ * to Login and say the account is gone.
+ *
+ * Synchronous, and it wins whatever the order: the refresh that found the
+ * session dead may also have sent `session-expired`. If that arrived first,
+ * `endSession('expired')` signed out and this corrects the reason; if it
+ * arrives after, `endSession` finds nobody signed in and does nothing.
+ */
+export function endDeletedSession(): void {
+  const s = useAppStore.getState();
+  clearHeldDeletion();
+  if (s.isAuthenticated) s.logout();
+  s.setSessionEndedReason('deleted');
 }
 
 /**
@@ -58,5 +88,7 @@ export async function signOut(): Promise<void> {
   } catch {
     /* best effort — local state is cleared regardless */
   }
+  // MR-2335: signing out cancelled any held deletion on the server.
+  clearHeldDeletion();
   useAppStore.getState().logout();
 }

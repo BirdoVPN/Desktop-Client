@@ -56,6 +56,7 @@ const V2_STATUS_SNAKE = {
   kill_switch_blocking: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
   server_id: 'de-fra-1',
+  server_origin: 'user',
   multi_hop: { entry_id: 'ch-1', entry_name: 'Zurich', exit_id: 'de-fra-1', exit_name: 'Frankfurt' },
   seq: 42,
   bytes_sent: 1024,
@@ -77,6 +78,7 @@ const V2_STATUS_CAMEL = {
   killSwitchBlocking: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retryAfterSecs: null },
   serverId: 'de-fra-1',
+  serverOrigin: 'user',
   multiHop: { entryId: 'ch-1', entryName: 'Zurich', exitId: 'de-fra-1', exitName: 'Frankfurt' },
   seq: 42,
   bytesSent: 1024,
@@ -102,6 +104,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       killSwitchBlocking: true,
       error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
       serverId: 'de-fra-1',
+      serverOrigin: 'user',
       multiHop: { entryId: 'ch-1', entryName: 'Zurich', exitId: 'de-fra-1', exitName: 'Frankfurt' },
       seq: 42,
       bytesSent: 1024,
@@ -113,6 +116,16 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
       gaveUp: null,
     });
+  });
+
+  // MR-2569: who chose the live server, as Rust says; only its two words.
+  it("reads Rust's serverOrigin, and only 'user' or 'automatic'", () => {
+    const base = { state: 'connected', server_id: 'de-fra-1' };
+    expect(parseVpnStatus({ ...base, server_origin: 'automatic' })?.serverOrigin).toBe('automatic');
+    expect(parseVpnStatus({ ...base, serverOrigin: 'user' })?.serverOrigin).toBe('user');
+    for (const other of [undefined, null, '', 'Automatic', 'auto', 1]) {
+      expect(parseVpnStatus({ ...base, serverOrigin: other })?.serverOrigin).toBeNull();
+    }
   });
 
   it('reads the give-up mark Rust sets on the final error status, in both casings (REVIEW-WIN-009)', () => {
@@ -204,6 +217,10 @@ describe('session-expired (contract §3.3)', () => {
     expect(parseSessionExpired({ reason: 'revoked' })).toBe('revoked');
     expect(parseSessionExpired({ reason: 'expired' })).toBe('expired');
     expect(parseSessionExpired(null)).toBe('expired');
+    // MR-2517: a refresh refused after a deletion whose answer was lost.
+    expect(parseSessionExpired({ reason: 'deleted' })).toBe('deleted');
+    expect(parseSessionExpired({ reason: 'Deleted' })).toBe('expired');
+    expect(parseSessionExpired({ reason: 42 })).toBe('expired');
   });
 });
 
@@ -226,9 +243,24 @@ const SERVER: Server = {
 const callsTo = (cmd: string) => mockedInvoke.mock.calls.filter(([c]) => c === cmd);
 
 describe('what the real actions send', () => {
-  it('connect_vpn { serverId }', async () => {
+  // MR-2390: every connect says who chose the server, as the store records
+  // it (MR-2492); the user's when the caller does not say.
+  it("connect_vpn { serverId, origin: 'user' }", async () => {
     await connectToServer(SERVER);
-    expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'de-fra-1' }]]);
+    expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'de-fra-1', origin: 'user' }]]);
+  });
+
+  // Rust's command takes `origin`, optional, mapping exactly 'automatic' to
+  // the client's pick (anything else, or nothing, is the user's).
+  it("connect_vpn { serverId, origin: 'automatic' } for the client's own pick", async () => {
+    await connectToServer(SERVER, 'automatic');
+    expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'de-fra-1', origin: 'automatic' }]]);
+    const vpn = readFileSync(findUp('src-tauri/src/commands/vpn.rs'), 'utf8');
+    const command = vpn.slice(vpn.indexOf('pub async fn connect_vpn('));
+    expect(command.slice(0, command.indexOf('-> Result'))).toMatch(/\borigin: Option<String>,/);
+    expect(readFileSync(findUp('src-tauri/src/vpn/relay_retry.rs'), 'utf8')).toContain(
+      'Some("automatic") => Self::Automatic',
+    );
   });
 
   it('connect_multi_hop { entryNodeId, exitNodeId }', async () => {
@@ -377,6 +409,11 @@ const FRONTEND_COMMANDS = [
   'verify_2fa',
   'delete_account',
   'deletion_preflight',
+  'send_deletion_code',
+  // MR-2335: the 24-hour deletion hold, and the pending-change list + cancel
+  'request_deletion_hold',
+  'list_pending_changes',
+  'cancel_pending_change',
   'export_user_data',
   // A command answered session_expired: Rust ends the session too (REVIEW-WIN-012)
   'end_expired_session',

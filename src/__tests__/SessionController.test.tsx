@@ -13,7 +13,8 @@
  *    to Login with a reason;
  *  - tray Disconnect acts in `reconnecting` (it used to act only in
  *    `connected`), tray Quick Connect dials the user's own server;
- *  - Auto-Connect runs once per session, to the user's server;
+ *  - Auto-Connect runs once per session, to the user's server, and never
+ *    takes a server the user chose out of its country (MR-2492);
  *  - and the controller keeps working under the biometric cover (App-level).
  *
  * Run: npx vitest run src/__tests__/SessionController.test.tsx
@@ -33,6 +34,8 @@ import {
 } from '@/session/settings-persist';
 import { CONSENT_VERSION } from '@/lib/consent';
 import {
+  connectToServer,
+  switchToServer,
   RESUME_AFTER_UPDATE_COPY,
   RESUME_ROUTE_GONE_COPY,
   RESUME_SERVER_GONE_COPY,
@@ -170,7 +173,7 @@ describe('status sync: Rust events first, resync as the fallback', () => {
     emit('vpn-status-changed', { state: 'reconnecting', seq: 3, server_id: 'b', error: null });
     await waitFor(() =>
       expect(sendNotification).toHaveBeenCalledWith(
-        expect.objectContaining({ title: 'BirdoVPN — Reconnecting…' }),
+        expect.objectContaining({ title: 'Reconnecting…' }),
       ),
     );
   });
@@ -191,7 +194,7 @@ describe('give-up (REVIEW-WIN-009)', () => {
     await waitFor(() =>
       expect(sendNotification).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: 'BirdoVPN — Connection error',
+          title: 'Connection error',
           body: expect.stringContaining('BirdoVPN stopped reconnecting'),
         }),
       ),
@@ -315,7 +318,7 @@ describe('Auto-Connect (W2-002)', () => {
     rustSettings = { ...rustSettings, auto_connect: true };
     useAppStore.setState({ lastServerId: 'a' });
     const { rerender } = render(<VpnSessionController />);
-    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'a' }]]));
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'a', origin: 'user' }]]));
     expect(callsTo('quick_connect')).toHaveLength(0);
 
     // The tunnel drops back to disconnected and the app re-renders (the old
@@ -329,7 +332,10 @@ describe('Auto-Connect (W2-002)', () => {
   it('without a remembered server, picks the fastest (lowest load), the Rust/iOS rule', async () => {
     rustSettings = { ...rustSettings, auto_connect: true };
     render(<VpnSessionController />);
-    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'b' }]]));
+    // MR-2390: the client's own pick says so; the user's server above does not.
+    await waitFor(() =>
+      expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'b', origin: 'automatic' }]]),
+    );
   });
 
   // Round 7 (N3): a start-up that could not verify the file leaves the
@@ -421,6 +427,342 @@ describe('Auto-Connect (W2-002)', () => {
 });
 
 /**
+ * MR-2492 [RETRY-RULE-PARITY]. The owner's rule for every client (2026-11-19,
+ * MR-2212 Q2 + Q6; iOS: Mobile #645, `RelayRetry.swift`): a server the CLIENT
+ * chose may move to another country, once; a location the USER chose never
+ * leaves its country without a click. Auto-Connect is the one desktop dial
+ * with no click that can land on a server other than the one on record: at
+ * launch, when that server is offline, out of the plan or gone. It used to
+ * fall back to the fastest server in any country.
+ */
+describe("Auto-Connect keeps the user's server in its country (MR-2492)", () => {
+  const HELD_COPY =
+    "Your server isn't available now, and BirdoVPN doesn't move you to another country by itself. " +
+    'Choose a server to connect.';
+
+  /** One server per city, as the fleet is; the United States has two. */
+  const fleet = () => [
+    server('fra', 10, { country: 'Germany', countryCode: 'DE', city: 'Frankfurt' }),
+    server('ams', 30, { country: 'Netherlands', countryCode: 'NL', city: 'Amsterdam' }),
+    server('sto', 20, { country: 'Sweden', countryCode: 'SE', city: 'Stockholm' }),
+    server('nyc', 15, { country: 'United States', countryCode: 'US', city: 'New York' }),
+    server('lax', 40, { country: 'United States', countryCode: 'US', city: 'Los Angeles' }),
+    server('yyz', 55, { country: 'Canada', countryCode: 'CA', city: 'Toronto' }),
+  ];
+  const fleetWith = (id: string, patch: Record<string, unknown>) =>
+    fleet().map((s) => (s.id === id ? { ...s, ...patch } : s));
+
+  /** A new start of the app: what is persisted stays, the rest starts over. */
+  function relaunch() {
+    useAppStore.setState({
+      connectionState: 'disconnected',
+      liveServerId: null,
+      liveServerOrigin: null,
+      liveServerName: null,
+      statusSeq: -1,
+      pendingAction: null,
+      currentServer: null,
+      servers: [],
+      serversStatus: 'idle',
+      settingsHydrated: false,
+      notice: null,
+    });
+    status = { state: 'disconnected', seq: 1, kill_switch_blocking: false, error: null };
+    mockedInvoke.mockClear();
+  }
+
+  beforeEach(() => {
+    rustSettings = { ...rustSettings, auto_connect: true };
+    servers = fleet();
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['is offline', { isOnline: false }],
+    ['is out of the plan', { accessible: false }],
+  ])("the user's server %s and its country has no other: no other country, and the user is told", async (_, patch) => {
+    servers = fleetWith('fra', patch);
+    useAppStore.setState({ lastServerId: 'fra' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().notice?.text).toBe(HELD_COPY));
+    expect(callsTo('connect_vpn')).toHaveLength(0);
+    expect(callsTo('quick_connect')).toHaveLength(0);
+  });
+
+  it('a server gone from the list is not replaced either: its country is unknown', async () => {
+    useAppStore.setState({ lastServerId: 'retired' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().notice?.text).toBe(HELD_COPY));
+    expect(callsTo('connect_vpn')).toHaveLength(0);
+    expect(callsTo('quick_connect')).toHaveLength(0);
+  });
+
+  it('it may move within its country: the same city first', async () => {
+    servers = [
+      server('fra', 10, { countryCode: 'DE', city: 'Frankfurt', isOnline: false }),
+      server('fra2', 80, { countryCode: 'DE', city: 'Frankfurt' }),
+      server('ber', 0, { countryCode: 'DE', city: 'Berlin' }),
+      server('ams', 0, { countryCode: 'NL', city: 'Amsterdam' }),
+    ];
+    useAppStore.setState({ lastServerId: 'fra' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'fra2', origin: 'user' }]]));
+    expect(callsTo('quick_connect')).toHaveLength(0);
+  });
+
+  it('then another server in its country, never an emptier one abroad', async () => {
+    servers = fleetWith('nyc', { isOnline: false }).map((s) => (s.id === 'yyz' ? { ...s, load: 0 } : s));
+    useAppStore.setState({ lastServerId: 'nyc' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'lax', origin: 'user' }]]));
+    expect(callsTo('quick_connect')).toHaveLength(0);
+  });
+
+  it("with no server list (the fetch failed), the user's server is dialled as recorded, never quick_connect", async () => {
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd === 'get_servers') throw { code: 'network_offline', message: 'offline', retryable: true };
+      return scripted?.(cmd, args, options);
+    });
+    useAppStore.setState({ lastServerId: 'fra' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'fra', origin: 'user' }]]));
+    expect(useAppStore.getState().servers).toHaveLength(0);
+    expect(callsTo('quick_connect')).toHaveLength(0);
+  });
+
+  it('with no server list and no server on record, Rust picks (quick_connect), as before', async () => {
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd === 'get_servers') throw { code: 'network_offline', message: 'offline', retryable: true };
+      return scripted?.(cmd, args, options);
+    });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('quick_connect')).toHaveLength(1));
+    expect(callsTo('connect_vpn')).toHaveLength(0);
+  });
+
+  // The other half of the rule: the client's own pick may still move.
+  it("the client's own pick (no server on record) may move to another country at the next launch", async () => {
+    const first = render(<VpnSessionController />);
+    // Nothing on record: Auto-Connect takes the fastest server.
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'fra', origin: 'automatic' }]]));
+    await waitFor(() => expect(useAppStore.getState().lastServerId).toBe('fra'));
+    first.unmount();
+
+    // Frankfurt is offline at the next start, and Germany has no other server.
+    relaunch();
+    servers = fleetWith('fra', { isOnline: false });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'nyc', origin: 'automatic' }]]));
+    expect(useAppStore.getState().notice?.text).not.toBe(HELD_COPY);
+  });
+
+  it("a server the tray's Quick Connect chose by itself counts as the client's pick", async () => {
+    rustSettings = { ...rustSettings, auto_connect: false };
+    useAppStore.setState({ lastServerId: 'fra' });
+    const first = render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+    // Rust's Quick Connect found Frankfurt unusable and took Stockholm.
+    // MR-2569: Rust says who chose the server its tray Quick Connect took.
+    emit('vpn-status-changed', { state: 'connected', seq: 5, server_id: 'sto', server_origin: 'automatic', error: null });
+    await waitFor(() => expect(useAppStore.getState().lastServerId).toBe('sto'));
+    first.unmount();
+
+    relaunch();
+    rustSettings = { ...rustSettings, auto_connect: true };
+    servers = fleetWith('sto', { isOnline: false });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'fra', origin: 'automatic' }]]));
+    expect(useAppStore.getState().notice?.text).not.toBe(HELD_COPY);
+  });
+
+  // MR-2390: Rust is told the same origin this store records, on every dial,
+  // so a later drain moves the session as far as that origin allows.
+  it("a Quick Connect pick that Auto-Connect dials again stays the client's pick in Rust too", async () => {
+    rustSettings = { ...rustSettings, auto_connect: false };
+    useAppStore.setState({ lastServerId: 'fra' });
+    const first = render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+    // MR-2569: Rust says who chose the server its tray Quick Connect took.
+    emit('vpn-status-changed', { state: 'connected', seq: 5, server_id: 'sto', server_origin: 'automatic', error: null });
+    await waitFor(() => expect(useAppStore.getState().lastServerOrigin).toBe('automatic'));
+    first.unmount();
+
+    relaunch();
+    rustSettings = { ...rustSettings, auto_connect: true };
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'sto', origin: 'automatic' }]]));
+    await waitFor(() => expect(useAppStore.getState().lastServerOrigin).toBe('automatic'));
+  });
+
+  it("the user's own server is sent as the user's, the exact word Rust reads", async () => {
+    useAppStore.setState({ lastServerId: 'sto', lastServerOrigin: 'user' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'sto', origin: 'user' }]]));
+  });
+});
+
+/**
+ * MR-2514: a server that never answers its first handshake is retried ONCE by
+ * Rust on another server (`commands::session::retry_on_another_server`): the
+ * client's pick on the best one anywhere, a user's pick only within its own
+ * country (owner, 2026-11-20, "Same country, like iPhone"). The UI says which,
+ * and the card and the record follow where the tunnel really is.
+ */
+describe('the one retry on another server (MR-2514)', () => {
+  const RELAY_RETRY_COPY =
+    "That server didn't answer, so BirdoVPN is trying the best other server, which may be in another country.";
+  const RELAY_RETRY_SAME_COUNTRY_COPY =
+    "That server didn't answer, so BirdoVPN is trying another server in the same country.";
+  const stored = (id: string, countryCode: string, city: string, load: number): Server => ({
+    id,
+    name: `Node ${id}`,
+    country: countryCode,
+    countryCode,
+    city,
+    load,
+    isPremium: false,
+    isHighSpeed: false,
+    isPortForwarding: false,
+    isOnline: true,
+    isAccessible: true,
+  });
+  const fra = stored('fra', 'DE', 'Frankfurt', 10);
+  const ams = stored('ams', 'NL', 'Amsterdam', 30);
+
+  /** `connect_vpn` resolves with the tunnel up on `landedOn`. */
+  function connectLandsOn(landedOn: string) {
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd !== 'connect_vpn') return scripted?.(cmd, args, options);
+      status = { state: 'connected', seq: 7, server_id: landedOn, kill_switch_blocking: false, error: null };
+      return true;
+    });
+  }
+
+  it("Rust's retry is said once, as information", async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    emit('relay-retry');
+    expect(useAppStore.getState().notice).toMatchObject({ text: RELAY_RETRY_COPY, tone: 'info' });
+    emit('relay-retry', { reach: 'other-country' });
+    expect(useAppStore.getState().notice).toMatchObject({ text: RELAY_RETRY_COPY, tone: 'info' });
+  });
+
+  it('a retry within the country says so, never "another country"', async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    for (const payload of [{ reach: 'same-country' }, { reach: 'same-city' }, { origin: 'user', reach: 'same-country' }]) {
+      emit('relay-retry', payload);
+      expect(useAppStore.getState().notice).toMatchObject({ text: RELAY_RETRY_SAME_COUNTRY_COPY, tone: 'info' });
+    }
+  });
+
+  it('the card and the record follow the server the retry connected to, still the client\'s pick', async () => {
+    useAppStore.setState({ servers: [fra, ams] });
+    // Frankfurt never answered; Rust's one retry connected Amsterdam.
+    connectLandsOn('ams');
+    await expect(connectToServer(fra, 'automatic')).resolves.toBe(true);
+    const s = useAppStore.getState();
+    expect(s.currentServer?.id).toBe('ams');
+    expect(s.lastServerId).toBe('ams');
+    expect(s.lastServerOrigin).toBe('automatic');
+  });
+
+  it("a user's pick keeps its card and its record", async () => {
+    useAppStore.setState({ servers: [fra, ams] });
+    connectLandsOn('fra');
+    await expect(connectToServer(fra, 'user')).resolves.toBe(true);
+    const s = useAppStore.getState();
+    expect(s.currentServer?.id).toBe('fra');
+    expect(s.lastServerId).toBe('fra');
+    expect(s.lastServerOrigin).toBe('user');
+  });
+
+  // Review L1: the record names where the tunnel really is, even before the
+  // UI's list has that server; the card follows once the list does.
+  it("the record names the server Rust's retry landed on even when the UI's list lacks it", async () => {
+    useAppStore.setState({ servers: [fra, ams] });
+    connectLandsOn('zrh');
+    await expect(connectToServer(fra, 'automatic')).resolves.toBe(true);
+    const s = useAppStore.getState();
+    expect(s.lastServerId).toBe('zrh');
+    expect(s.lastServerOrigin).toBe('automatic');
+  });
+
+  // Review L1b of #470: a live switch is a user connect, so Rust may retry it
+  // within its country; the record names where the tunnel landed, as on
+  // every other connect path.
+  it("a switch Rust retried in the user's country records where it landed, still the user's", async () => {
+    const ber = stored('ber', 'DE', 'Berlin', 40);
+    useAppStore.setState({ servers: [fra, ams, ber] });
+    connectLandsOn('ber');
+    await expect(switchToServer(fra)).resolves.toBe(true);
+    const s = useAppStore.getState();
+    expect(s.currentServer?.id).toBe('ber');
+    expect(s.lastServerId).toBe('ber');
+    expect(s.lastServerOrigin).toBe('user');
+  });
+
+  it("a user's pick that Rust retried in its own country: the card follows, and it stays the user's", async () => {
+    const ber = stored('ber', 'DE', 'Berlin', 40);
+    useAppStore.setState({ servers: [fra, ams, ber] });
+    // Frankfurt never answered; Rust's one retry connected Berlin.
+    connectLandsOn('ber');
+    await expect(connectToServer(fra, 'user')).resolves.toBe(true);
+    const s = useAppStore.getState();
+    expect(s.currentServer?.id).toBe('ber');
+    expect(s.lastServerId).toBe('ber');
+    // Still the user's: a later move never takes it out of Germany.
+    expect(s.lastServerOrigin).toBe('user');
+  });
+});
+
+/**
+ * MR-2569 (review M1 of #470): when Rust moves a session to another server
+ * (a drain or a deletion, MR-2390; the retry after no handshake, MR-2514),
+ * the card follows the tunnel and the record takes WHO CHOSE from Rust's
+ * status. It used to record any server it had not recorded itself as the
+ * client's pick, so a user's location moved within its country became
+ * "automatic", and the next connect could take it abroad without a click.
+ */
+describe("a server Rust moved to keeps who chose it (MR-2569)", () => {
+  beforeEach(() => {
+    servers = [
+      server('fra', 10, { countryCode: 'DE', city: 'Frankfurt' }),
+      server('ber', 40, { countryCode: 'DE', city: 'Berlin' }),
+      server('ams', 30, { country: 'Netherlands', countryCode: 'NL', city: 'Amsterdam' }),
+    ];
+    useAppStore.setState({ lastServerId: 'fra', lastServerOrigin: 'user' });
+  });
+
+  it("a user's pick Rust moved within its country stays the user's", async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, server_id: 'ber', server_origin: 'user', error: null });
+    await waitFor(() => expect(useAppStore.getState().lastServerId).toBe('ber'));
+    expect(useAppStore.getState().currentServer?.id).toBe('ber');
+    expect(useAppStore.getState().lastServerOrigin).toBe('user');
+  });
+
+  it("a status that does not say who chose never turns the user's record into the client's", async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, server_id: 'ber', error: null });
+    await waitFor(() => expect(useAppStore.getState().lastServerId).toBe('ber'));
+    expect(useAppStore.getState().lastServerOrigin).toBe('user');
+  });
+
+  it("the client's own pick, as Rust says, is recorded as the client's", async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, server_id: 'ams', server_origin: 'automatic', error: null });
+    await waitFor(() => expect(useAppStore.getState().lastServerId).toBe('ams'));
+    expect(useAppStore.getState().lastServerOrigin).toBe('automatic');
+  });
+});
+
+/**
  * MR-1861 (device test 2026-10-07, 1.4.46 on Windows, row 1b): an update
  * closed the app under a protected user and the new version came back
  * disconnected, Auto-Connect being off. Rust now hands out the session the
@@ -440,7 +782,7 @@ describe('Resume after an update (MR-1861)', () => {
     answerResume({ kind: 'singleHop', serverId: 'c' });
     useAppStore.setState({ lastServerId: 'a' });
     const { rerender } = render(<VpnSessionController />);
-    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c' }]]));
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c', origin: 'user' }]]));
     expect(useAppStore.getState().notice?.text).toBe(RESUME_AFTER_UPDATE_COPY);
     expect(callsTo('quick_connect')).toHaveLength(0);
 
@@ -509,7 +851,7 @@ describe('Resume after an update (MR-1861)', () => {
     });
     useAppStore.setState({ lastServerId: 'a' });
     render(<VpnSessionController />);
-    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c' }]]));
+    await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c', origin: 'user' }]]));
     expect(useAppStore.getState().servers).toHaveLength(0);
     expect(callsTo('quick_connect')).toHaveLength(0);
     expect(useAppStore.getState().notice?.text).toBe(RESUME_AFTER_UPDATE_COPY);
@@ -847,7 +1189,7 @@ describe('the Free data allowance', () => {
     expect(notice?.actionLabel).toBe('View plans');
     await waitFor(() =>
       expect(sendNotification).toHaveBeenCalledWith({
-        title: 'BirdoVPN — Free data allowance used',
+        title: 'Free data allowance used',
         body: 'Free data allowance used — your connection ends in 9 min.',
       }),
     );
@@ -871,7 +1213,7 @@ describe('the Free data allowance', () => {
     expect(useAppStore.getState().giveUp).toBeNull();
     await waitFor(() =>
       expect(sendNotification).toHaveBeenCalledWith({
-        title: 'BirdoVPN — Connection error',
+        title: 'Connection error',
         body: "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
       }),
     );

@@ -14,6 +14,7 @@
 
 use serde::Serialize;
 
+use crate::api::error::StepUpKind;
 use crate::api::ApiError;
 
 /// Stable, snake_case error codes. Extend only by ADDING codes: the UI keys
@@ -30,6 +31,12 @@ pub enum IpcErrorCode {
     ServerUnavailable,
     SessionExpired,
     Revoked,
+    /// MR-2333: the heartbeat said `evicted`: a newer connection on the
+    /// account (another device) took this session's slot. Like `revoked` the
+    /// session is over and is NEVER re-dialled automatically (that would evict
+    /// the other device back); its own code so the UI can say what happened
+    /// instead of "Connection has been revoked".
+    Evicted,
     /// The Free plan's monthly allowance is used up and the server ended the
     /// session (heartbeat `reason: "quota_exceeded"`, birdo-web #590).
     QuotaExceeded,
@@ -40,9 +47,45 @@ pub enum IpcErrorCode {
     InvalidCredentials,
     TwoFactorRequired,
     TwoFactorInvalid,
+    /// MR-179: the deletion step-up (owner 2026-11-13). The dialog asks for the
+    /// anonymous account's 24-digit number / the e-mailed code, or says the one
+    /// typed was wrong. Not hard refusals: the next attempt, with the proof,
+    /// can succeed.
+    AccountNumberRequired,
+    AccountNumberInvalid,
+    EmailCodeRequired,
+    EmailCodeInvalid,
+    /// An Apple account with no e-mail address must re-sign in with Apple,
+    /// which only the iOS app does. Not retryable here.
+    AppleReauthRequired,
+    /// MR-2335: the 24-hour deletion hold was refused (409 `hold_unavailable`:
+    /// switched off, or not tied to this session), or one is already waiting
+    /// and the answer did not say which. Nothing was deleted. The UI shows the
+    /// server's sentence, which says which.
+    HoldUnavailable,
+    /// MR-2335: 403 `step_up_no_factor`: this account cannot be verified for an
+    /// in-app deletion; support can delete it. Not retryable.
+    StepUpNoFactor,
+    /// MR-2335: 503 `step_up_unavailable`: the check could not run just now and
+    /// nothing was deleted or put on hold. Retryable.
+    StepUpUnavailable,
     CertPinFailed,
+    /// MR-2548: the server's certificate is not from an authority this app
+    /// trusts (WebPKI's `UnknownIssuer`): something on the network or the
+    /// computer (antivirus HTTPS scanning, an office proxy) is intercepting
+    /// secure connections. Retryable: it can pass on another network.
+    TlsIntercepted,
     StealthFailed,
     PqFailed,
+    /// MR-2417: the server's BirdoPQ key-confirmation tag (`pqKeyConfirmTag`)
+    /// does not match the key this client derived, so client and server do
+    /// not agree on the post-quantum key. No PSK was derived and none is
+    /// used. Its own code so the UI says what happened ("security handshake
+    /// mismatch": update, then contact support) instead of `pq_failed`'s
+    /// "try again" or the "try another location" a handshake that never
+    /// completes used to show. A retry meets the same mismatch, so it is a
+    /// hard refusal and auto-reconnect stops on it.
+    PqKeyMismatch,
     KillswitchFailed,
     AdapterFailed,
     NotElevated,
@@ -72,6 +115,9 @@ pub enum IpcErrorCode {
     /// (403 `details.code: "registration_country_not_allowed"`). The UI shows
     /// the server's sentence; "upgrade your plan" and "try again" cannot help.
     RegistrationNotAllowed,
+    /// Sign-in refused because the e-mail address was never verified (403
+    /// `details.code: "email_not_verified"`, MR-2210). Retrying cannot help.
+    EmailNotVerified,
     Unknown,
 }
 
@@ -84,6 +130,7 @@ impl IpcErrorCode {
             self,
             IpcErrorCode::SessionExpired
                 | IpcErrorCode::Revoked
+                | IpcErrorCode::Evicted
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
@@ -95,6 +142,11 @@ impl IpcErrorCode {
                 | IpcErrorCode::ConsentRequired
                 | IpcErrorCode::AccountRestricted
                 | IpcErrorCode::RegistrationNotAllowed
+                | IpcErrorCode::AppleReauthRequired
+                | IpcErrorCode::HoldUnavailable
+                | IpcErrorCode::StepUpNoFactor
+                | IpcErrorCode::EmailNotVerified
+                | IpcErrorCode::PqKeyMismatch
         )
     }
 
@@ -106,6 +158,7 @@ impl IpcErrorCode {
             self,
             IpcErrorCode::SessionExpired
                 | IpcErrorCode::Revoked
+                | IpcErrorCode::Evicted
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
@@ -113,6 +166,7 @@ impl IpcErrorCode {
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::NotElevated
                 | IpcErrorCode::AccountRestricted
+                | IpcErrorCode::PqKeyMismatch
         )
     }
 }
@@ -144,6 +198,12 @@ pub struct IpcError {
     pub settings_restored: bool,
     #[serde(skip)]
     pub transport: Option<TransportFailure>,
+    /// Internal only: the backend did not grant the stealth transport the
+    /// Adaptive Transport asked for ([`IpcError::stealth_not_granted`]). The
+    /// SERVER did not serve, unlike a failure of the local Stealth helper,
+    /// so the relay retry may move the connect (MR-2514, review L5 of #470).
+    #[serde(skip)]
+    pub stealth_not_granted: bool,
     /// `account_restricted` only: when it ends and where to ask for a review,
     /// both already checked (`Restriction::from_wire`). Absent from the wire
     /// otherwise.
@@ -210,6 +270,7 @@ impl IpcError {
             retry_after_secs: None,
             settings_restored: false,
             transport: None,
+            stealth_not_granted: false,
             restriction: None,
         }
     }
@@ -218,6 +279,33 @@ impl IpcError {
         Self::new(
             IpcErrorCode::Cancelled,
             "The connection attempt was cancelled.",
+        )
+    }
+
+    /// The Adaptive Transport's stealth retry came back without the stealth
+    /// transport: the BACKEND did not grant it for this server (a node with no
+    /// Xray, or a grant it refused). Its own constructor, so the relay retry
+    /// can tell it from a failure of the local Stealth helper (MR-2514,
+    /// review L5 of #470).
+    pub fn stealth_not_granted() -> Self {
+        let mut error = Self::new(
+            IpcErrorCode::StealthFailed,
+            "This network blocks standard VPN traffic, and the server could not provide \
+             Stealth Mode. Please try a different server.",
+        );
+        error.stealth_not_granted = true;
+        error
+    }
+
+    /// MR-2417: the server's BirdoPQ key-confirmation tag did not match
+    /// (`vpn::birdo_pq::KeyMismatch`). The sentence names no key, tag or
+    /// address; the UI shows its own copy for the code.
+    pub fn pq_key_mismatch() -> Self {
+        Self::new(
+            IpcErrorCode::PqKeyMismatch,
+            "Security handshake mismatch: this app and the server derived different \
+             quantum-protection keys, so BirdoVPN did not connect. Update BirdoVPN; if that \
+             does not help, contact support.",
         )
     }
 
@@ -324,9 +412,14 @@ impl IpcError {
                 IpcErrorCode::RegistrationNotAllowed,
                 "BirdoVPN cannot create new accounts from your country right now.",
             ),
+            ApiError::EmailNotVerified => Self::new(
+                IpcErrorCode::EmailNotVerified,
+                "Please verify your email address first. Open birdo.app/verify-email to get a new link.",
+            ),
             ApiError::CertificatePinningFailed(_) => {
                 Self::new(IpcErrorCode::CertPinFailed, error.to_string())
             }
+            ApiError::TlsIntercepted => Self::new(IpcErrorCode::TlsIntercepted, error.to_string()),
             // A sign-up proof of work the server refused twice: its sentence
             // ("The security check expired. Please try again.") is the advice.
             ApiError::PowRefused { message, .. } => Self::new(IpcErrorCode::ServerError, message),
@@ -337,6 +430,35 @@ impl IpcError {
             ApiError::TwoFactorInvalid(message) => {
                 Self::new(IpcErrorCode::TwoFactorInvalid, message)
             }
+            ApiError::StepUp { kind, message } => Self::new(
+                match kind {
+                    StepUpKind::AccountNumberRequired => IpcErrorCode::AccountNumberRequired,
+                    StepUpKind::AccountNumberInvalid => IpcErrorCode::AccountNumberInvalid,
+                    StepUpKind::EmailCodeRequired => IpcErrorCode::EmailCodeRequired,
+                    StepUpKind::EmailCodeInvalid => IpcErrorCode::EmailCodeInvalid,
+                    StepUpKind::AppleReauth => IpcErrorCode::AppleReauthRequired,
+                    StepUpKind::HoldUnavailable => IpcErrorCode::HoldUnavailable,
+                    StepUpKind::NoFactor => IpcErrorCode::StepUpNoFactor,
+                    StepUpKind::Unavailable => IpcErrorCode::StepUpUnavailable,
+                },
+                message,
+            ),
+            // MR-2335: `request_deletion_hold` reads the waiting hold from the
+            // pending-change list; this is only what is left when it cannot.
+            // The server's sentence ("A deletion is already on hold. Cancel it
+            // first ...") is the explanation.
+            ApiError::DeletionAlreadyOnHold(message) if !message.is_empty() => {
+                Self::new(IpcErrorCode::HoldUnavailable, message)
+            }
+            ApiError::DeletionAlreadyOnHold(_) => Self::new(
+                IpcErrorCode::HoldUnavailable,
+                "A deletion is already on hold for this account.",
+            ),
+            // `cancel_pending_change` answers this itself (already gone).
+            ApiError::PendingChangeNotFound => Self::new(
+                IpcErrorCode::Unknown,
+                "That change is no longer pending.",
+            ),
             // Retryable by nature: the check is down, the account was not refused.
             ApiError::QuotaCheckUnavailable { retry_after_secs } => Self::transient(
                 "BirdoVPN couldn't check your plan's data allowance just now. Please try again \
@@ -588,6 +710,7 @@ mod tests {
             (IpcErrorCode::ServerUnavailable, "server_unavailable"),
             (IpcErrorCode::SessionExpired, "session_expired"),
             (IpcErrorCode::Revoked, "revoked"),
+            (IpcErrorCode::Evicted, "evicted"),
             (IpcErrorCode::QuotaExceeded, "quota_exceeded"),
             (IpcErrorCode::DeviceLimit, "device_limit"),
             (IpcErrorCode::SubscriptionRequired, "subscription_required"),
@@ -596,9 +719,22 @@ mod tests {
             (IpcErrorCode::InvalidCredentials, "invalid_credentials"),
             (IpcErrorCode::TwoFactorRequired, "two_factor_required"),
             (IpcErrorCode::TwoFactorInvalid, "two_factor_invalid"),
+            (
+                IpcErrorCode::AccountNumberRequired,
+                "account_number_required",
+            ),
+            (IpcErrorCode::AccountNumberInvalid, "account_number_invalid"),
+            (IpcErrorCode::EmailCodeRequired, "email_code_required"),
+            (IpcErrorCode::EmailCodeInvalid, "email_code_invalid"),
+            (IpcErrorCode::AppleReauthRequired, "apple_reauth_required"),
+            (IpcErrorCode::HoldUnavailable, "hold_unavailable"),
+            (IpcErrorCode::StepUpNoFactor, "step_up_no_factor"),
+            (IpcErrorCode::StepUpUnavailable, "step_up_unavailable"),
             (IpcErrorCode::CertPinFailed, "cert_pin_failed"),
+            (IpcErrorCode::TlsIntercepted, "tls_intercepted"),
             (IpcErrorCode::StealthFailed, "stealth_failed"),
             (IpcErrorCode::PqFailed, "pq_failed"),
+            (IpcErrorCode::PqKeyMismatch, "pq_key_mismatch"),
             (IpcErrorCode::KillswitchFailed, "killswitch_failed"),
             (IpcErrorCode::AdapterFailed, "adapter_failed"),
             (IpcErrorCode::NotElevated, "not_elevated"),
@@ -615,6 +751,7 @@ mod tests {
                 IpcErrorCode::RegistrationNotAllowed,
                 "registration_not_allowed",
             ),
+            (IpcErrorCode::EmailNotVerified, "email_not_verified"),
             (IpcErrorCode::Unknown, "unknown"),
         ];
         for (code, wire) in pairs {
@@ -674,6 +811,7 @@ mod tests {
                 ApiError::CertificatePinningFailed("x".into()),
                 IpcErrorCode::CertPinFailed,
             ),
+            (ApiError::TlsIntercepted, IpcErrorCode::TlsIntercepted),
             (
                 ApiError::UpgradeRequired(crate::api::upgrade_gate::RequiredUpdate {
                     required_version: None,
@@ -691,6 +829,71 @@ mod tests {
                 ApiError::TwoFactorInvalid("x".into()),
                 IpcErrorCode::TwoFactorInvalid,
             ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::AccountNumberRequired,
+                    message: "x".into(),
+                },
+                IpcErrorCode::AccountNumberRequired,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::AccountNumberInvalid,
+                    message: "x".into(),
+                },
+                IpcErrorCode::AccountNumberInvalid,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::EmailCodeRequired,
+                    message: "x".into(),
+                },
+                IpcErrorCode::EmailCodeRequired,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::EmailCodeInvalid,
+                    message: "x".into(),
+                },
+                IpcErrorCode::EmailCodeInvalid,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::AppleReauth,
+                    message: "x".into(),
+                },
+                IpcErrorCode::AppleReauthRequired,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::HoldUnavailable,
+                    message: "x".into(),
+                },
+                IpcErrorCode::HoldUnavailable,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::NoFactor,
+                    message: "x".into(),
+                },
+                IpcErrorCode::StepUpNoFactor,
+            ),
+            (
+                ApiError::StepUp {
+                    kind: StepUpKind::Unavailable,
+                    message: "x".into(),
+                },
+                IpcErrorCode::StepUpUnavailable,
+            ),
+            (
+                ApiError::DeletionAlreadyOnHold("x".into()),
+                IpcErrorCode::HoldUnavailable,
+            ),
+            (
+                ApiError::DeletionAlreadyOnHold(String::new()),
+                IpcErrorCode::HoldUnavailable,
+            ),
+            (ApiError::PendingChangeNotFound, IpcErrorCode::Unknown),
             (
                 ApiError::QuotaCheckUnavailable {
                     retry_after_secs: Some(30),
@@ -715,6 +918,32 @@ mod tests {
         for (i, (api, code)) in cases.iter().enumerate() {
             assert_eq!(IpcError::from_api(api).code, *code, "case {i}");
         }
+    }
+
+    /// MR-2335: a hold that is switched off, or an account the app cannot
+    /// verify, is refused the same way every time; a check that could not run
+    /// is worth asking again. None of them is about a connection.
+    #[test]
+    fn deletion_hold_codes_say_whether_a_retry_can_help() {
+        assert!(!IpcErrorCode::HoldUnavailable.retryable());
+        assert!(!IpcErrorCode::StepUpNoFactor.retryable());
+        assert!(IpcErrorCode::StepUpUnavailable.retryable());
+        for code in [
+            IpcErrorCode::HoldUnavailable,
+            IpcErrorCode::StepUpNoFactor,
+            IpcErrorCode::StepUpUnavailable,
+        ] {
+            assert!(!code.is_hard_refusal(), "{code:?}");
+        }
+        // The server's sentence is what the UI shows for a refused hold.
+        let held = IpcError::from_api(&ApiError::StepUp {
+            kind: StepUpKind::HoldUnavailable,
+            message: "A delayed deletion is not available. Nothing was deleted.".into(),
+        });
+        assert_eq!(
+            held.message,
+            "A delayed deletion is not available. Nothing was deleted."
+        );
     }
 
     #[test]
@@ -814,12 +1043,14 @@ mod tests {
         for code in [
             IpcErrorCode::SessionExpired,
             IpcErrorCode::Revoked,
+            IpcErrorCode::Evicted,
             IpcErrorCode::QuotaExceeded,
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
             IpcErrorCode::UpgradeRequired,
             IpcErrorCode::ClientAttestationRequired,
             IpcErrorCode::NotElevated,
+            IpcErrorCode::PqKeyMismatch,
         ] {
             assert!(code.is_hard_refusal(), "{code:?}");
             assert!(!code.retryable(), "{code:?}");
@@ -831,6 +1062,9 @@ mod tests {
             IpcErrorCode::StealthFailed,
             IpcErrorCode::KillswitchFailed,
             IpcErrorCode::ServerError,
+            // MR-2417: a failed decapsulation may be worth a retry; a key
+            // mismatch (above) is not.
+            IpcErrorCode::PqFailed,
         ] {
             assert!(!code.is_hard_refusal(), "{code:?}");
         }

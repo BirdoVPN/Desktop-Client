@@ -30,6 +30,9 @@ npm run test:run       # vitest
 npm run tauri:build    # produces installers under src-tauri/target/release/bundle/
 ```
 
+To rebuild a release from its tag and compare the result with the published
+artefacts, follow [BUILD-INSTRUCTIONS.md](BUILD-INSTRUCTIONS.md).
+
 ## Install
 Download from the [latest release](https://github.com/BirdoVPN/Desktop-Client/releases/latest)
 ([verify the download](docs/VERIFICATION.md) first):
@@ -55,9 +58,10 @@ Other distributions (Fedora, Arch, ...) have no package for now.
 
 ## Uninstall
 Removing the app keeps its data (keys, tokens, logs, crash reports) unless you
-ask for it to go: the Windows uninstaller's **Delete the application data**
-box, `apt purge` for the .deb, and on macOS (and an AppImage from 1.4.50 or
-earlier) the app's own cleanup flag. See [`docs/UNINSTALL.md`](docs/UNINSTALL.md).
+ask for it to go: the Windows uninstaller's **Delete this user's app data**
+box (that Windows account's data), `apt purge` for the .deb, and on macOS (and
+an AppImage from 1.4.50 or earlier) the app's own cleanup flag. See
+[`docs/UNINSTALL.md`](docs/UNINSTALL.md).
 
 ## Release
 Pushing a `v*` tag triggers the unified Windows/macOS/Linux release build that is
@@ -69,9 +73,15 @@ vault, never in the repo.
 What is signed, today: Windows tag builds are Authenticode-signed (Azure Trusted
 Signing) and every release's artefacts are listed in one `SHA256SUMS.txt` that carries a
 Sigstore (cosign keyless) signature ([verify a download](docs/VERIFICATION.md)).
-The **macOS** Tauri build is **not** Developer-ID signed or notarised — there is no
-Apple Developer account, so `release.yml` always builds it unsigned. No release
+The **macOS** desktop build (the DMG) is **not** Developer-ID signed or notarised:
+`release.yml` always builds it unsigned. (BirdoVPN does have an Apple Developer
+account, used for the iOS app on the App Store and the Mac App Store app, which is
+not yet on sale; neither changes how this DMG is built.) No release
 artefact is PGP-signed.
+
+**Kill switch limit.** The kill switch only protects while the app is running. On
+Windows the block is a dynamic WFP session: Windows removes it if the app is closed
+or crashes, and it does not exist before the app starts.
 
 Crash reporting is **opt-in**: nothing is sent to Sentry unless the user turns it
 on (consent screen or Settings › Privacy); it is off by default, including for

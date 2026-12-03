@@ -64,18 +64,42 @@ pub struct ApiErrorBody {
 /// `twoFactorCode` (Account API contract item 85): the TOTP or backup code an
 /// account with 2FA must add, sent only once the server has asked for it — so
 /// a backend that predates the field never sees it.
-#[derive(Debug, Serialize)]
+// No `Debug`: it carries the password, the 2FA code, the account number and the
+// e-mailed code, and a derived one would print them.
+#[derive(Serialize)]
 pub struct DeleteAccountBody<'a> {
     pub password: &'a str,
     #[serde(rename = "twoFactorCode", skip_serializing_if = "Option::is_none")]
     pub two_factor_code: Option<&'a str>,
+    /// MR-179 (owner 2026-11-13): the 24-digit number an anonymous account
+    /// re-enters. Sent only once the server asked for it, or the preflight said
+    /// to, so a backend that predates it never sees the key.
+    #[serde(rename = "accountNumber", skip_serializing_if = "Option::is_none")]
+    pub account_number: Option<&'a str>,
+    /// MR-179: the 6-digit code `POST /api/v1/gdpr/delete/code` e-mailed to an
+    /// SSO account with no 2FA.
+    #[serde(rename = "emailCode", skip_serializing_if = "Option::is_none")]
+    pub email_code: Option<&'a str>,
+    /// MR-2335 (MR-179 hold fallback): `"hold"` asks the server to delete in 24
+    /// hours instead of now, cancellable, for a user who cannot present the
+    /// number or the e-mailed code. Sent only by `request_deletion_hold`, so the
+    /// immediate deletion's body is unchanged.
+    #[serde(rename = "stepUpMethod", skip_serializing_if = "Option::is_none")]
+    pub step_up_method: Option<&'a str>,
 }
 
-/// Success body of `DELETE /api/v1/gdpr/delete`.
+/// Success body of `DELETE /api/v1/gdpr/delete`: birdo-web
+/// `GdprController.deleteData` answers `{ success: true, message,
+/// deletedItems, anonymizedItems, storeSubscriptionsStillBilling }`, and has
+/// sent `success: true` since the route's first version.
 ///
-/// Every field is optional: a deletion the server confirmed with a 2xx is a
-/// deletion, whatever the body looks like, so a parse failure must never turn
-/// it back into an error the user would retry against an erased account.
+/// MR-2370: only a body that says `success: true` confirms the deletion (see
+/// [`Self::confirmation`]). An empty, cut-off or foreign 2xx body (a proxy's
+/// page, a body the read lost) is not one: the app cannot tell it from a
+/// request that never reached the account, and wiping the sign-in on it
+/// would leave the user signed out of an account that may still exist. The
+/// caller reports it as an error the user can retry; if the account really
+/// is gone, the retry says so the ordinary way (the session has ended).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteAccountResponse {
@@ -89,6 +113,22 @@ pub struct DeleteAccountResponse {
     pub store_subscriptions_still_billing: Option<serde_json::Value>,
 }
 
+impl DeleteAccountResponse {
+    /// MR-2370: the deletion confirmation a 2xx body carries, or `None` when
+    /// the body cannot be read as one. A JSON object whose `success` is the
+    /// boolean `true` confirms; anything else (no body, not JSON, not an
+    /// object, `success` missing, false or not a boolean) does not. The other
+    /// fields stay lenient: `storeSubscriptionsStillBilling` is read whatever
+    /// its shape.
+    pub fn confirmation(body: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        if value.get("success") != Some(&serde_json::Value::Bool(true)) {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+}
+
 /// Body of `GET /api/v1/gdpr/delete/preflight` (second-pass #9): backend
 /// `{ success, storeSubscriptionsStillBilling: [{store, productId, expiresAt}],
 /// webSubscriptionWillBeCancelled }`. Every field optional; the list is read
@@ -100,6 +140,188 @@ pub struct DeletionPreflightResponse {
     pub store_subscriptions_still_billing: Option<serde_json::Value>,
     #[serde(default)]
     pub web_subscription_will_be_cancelled: Option<bool>,
+    /// MR-179: what this account is asked for before a deletion. Absent from a
+    /// backend older than birdo-web #766.
+    #[serde(default)]
+    pub step_up: Option<DeletionStepUp>,
+}
+
+/// `stepUp` of the deletion preflight: the server's factor tokens (`password`,
+/// `account_number`, `email_code`, `apple_reauth`, `two_factor`) and whether it
+/// refuses a deletion that lacks them.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeletionStepUp {
+    #[serde(default)]
+    pub factors: Vec<String>,
+    #[serde(default)]
+    pub enforced: bool,
+    /// MR-2335: the 24-hour hold can be asked for (birdo-web #883, its own
+    /// switch, independent of `enforced`). Kept raw: only a JSON `true` offers
+    /// the hold, and a value of any other type must not fail the preflight.
+    #[serde(default, rename = "holdAvailable")]
+    pub hold_available: Option<serde_json::Value>,
+}
+
+impl DeletionStepUp {
+    /// `holdAvailable === true`, and nothing else.
+    pub fn hold_available(&self) -> bool {
+        matches!(self.hold_available, Some(serde_json::Value::Bool(true)))
+    }
+}
+
+/// MR-2335: a deletion on hold, as a 202 `change_pending` or a 409
+/// `change_already_pending` names it in `stepUp` (an OBJECT there; on every
+/// refusal `stepUp` is the factor ARRAY). Nothing is deleted yet: the server
+/// erases the account at `apply_after` unless the hold is cancelled first.
+///
+/// WHERE `stepUp` IS (birdo-web #883 @ 003e0ce7). The 202 is a handler's
+/// return value and arrives as written, `stepUp` at the top. An ERROR body is
+/// rebuilt by birdo-web's GlobalExceptionFilter, which keeps only
+/// `statusCode`, `message`, `error` and a plain-object `details`, so every
+/// refusal sends `details: { stepUp }`: the hold object on the 409, the factor
+/// array otherwise. The hold is looked for at the top, then under
+/// `details.stepUp`, then as `details` itself; when none of them has it, the
+/// 409's caller asks `GET /auth/pending-changes` instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletionHold {
+    /// The pending change's id, for `POST /auth/pending-changes/:id/cancel`.
+    pub pending_change_id: String,
+    /// ISO-8601 server time the deletion applies at (shown, never computed on).
+    pub apply_after: String,
+    /// The server's sentence, if it sent one.
+    pub message: Option<String>,
+    /// The 409: this hold was filed earlier, not by this request.
+    pub already_pending: bool,
+}
+
+impl DeletionHold {
+    /// The hold a 202 / 409 body names, or `None` when `stepUp` is not the
+    /// object with a usable id and time. `None` is never a success: the caller
+    /// reports a reply it could not read.
+    pub fn from_body(body: &str, already_pending: bool) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let details = value.get("details");
+        let (pending_change_id, apply_after) = [
+            value.get("stepUp"),
+            details.and_then(|d| d.get("stepUp")),
+            details,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(hold_fields)?;
+        let message = value
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        Some(Self {
+            pending_change_id,
+            apply_after,
+            message,
+            already_pending,
+        })
+    }
+}
+
+/// `{ pendingChangeId, applyAfter }` of one candidate `stepUp` object, both
+/// usable, or `None` (an array, a missing or malformed field).
+fn hold_fields(candidate: &serde_json::Value) -> Option<(String, String)> {
+    let step_up = candidate.as_object()?;
+    let pending_change_id = step_up
+        .get("pendingChangeId")?
+        .as_str()
+        .filter(|id| pending_change_id_ok(id))?
+        .to_string();
+    let apply_after = step_up
+        .get("applyAfter")?
+        .as_str()
+        .filter(|at| apply_after_ok(at))?
+        .to_string();
+    Some((pending_change_id, apply_after))
+}
+
+/// A short timestamp-like string (ISO-8601), shown and never parsed here.
+pub fn apply_after_ok(at: &str) -> bool {
+    (10..=40).contains(&at.len())
+        && at
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '+'))
+}
+
+/// Whether a 2xx deletion body says the deletion was put on hold rather than
+/// done (`pending: true` or `code: "change_pending"`). The server answers a hold
+/// with 202 only; any other 2xx that says this is refused as unexpected, so it
+/// is never read as a deletion.
+pub fn deletion_body_says_pending(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    value.get("pending").and_then(|p| p.as_bool()) == Some(true)
+        || value.get("code").and_then(|c| c.as_str()) == Some("change_pending")
+}
+
+/// A pending change's id as the server mints it (a cuid / uuid): goes into a
+/// URL path, so only a short run of letters, digits, `-` and `_` passes.
+pub fn pending_change_id_ok(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// One row of `GET /auth/pending-changes` (`{ pendingChanges: [...] }`): a
+/// sensitive change waiting out its 24 hours. Read leniently: a row without a
+/// usable id or action is dropped, an unknown action is kept (the UI acts on
+/// `account_delete` only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChange {
+    pub id: String,
+    pub action: String,
+    pub description: Option<String>,
+    pub apply_after: Option<String>,
+    pub created_at: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// `{ pendingChanges: [...] }`, row by row (see [`PendingChange`]). A body that
+/// is not an object, or a list that is not an array, is `None`.
+pub fn pending_changes_from(value: &serde_json::Value) -> Option<Vec<PendingChange>> {
+    let rows = value.as_object()?.get("pendingChanges")?.as_array()?;
+    let text = |row: &serde_json::Value, key: &str| {
+        row.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 200)
+            .map(str::to_string)
+    };
+    Some(
+        rows.iter()
+            .filter_map(|row| {
+                let id = text(row, "id").filter(|id| pending_change_id_ok(id))?;
+                let action = text(row, "action")?;
+                Some(PendingChange {
+                    id,
+                    action,
+                    description: text(row, "description"),
+                    apply_after: text(row, "applyAfter").filter(|at| apply_after_ok(at)),
+                    created_at: text(row, "createdAt").filter(|at| apply_after_ok(at)),
+                    detail: text(row, "detail"),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Body of `POST /api/v1/gdpr/delete/code`: the e-mailed deletion code went to
+/// `sentTo`, a masked address ("j***@example.com").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletionCodeResponse {
+    #[serde(default)]
+    pub sent_to: Option<String>,
+    #[serde(default)]
+    pub expires_in_minutes: Option<u64>,
 }
 
 /// Turn `storeSubscriptionsStillBilling` into user-facing store names,
@@ -856,8 +1078,8 @@ where
 ///
 /// Every field is `Option` and defaulted: a payload from an OLDER web deploy —
 /// one that predates the field — must deserialize, not error. `None` means
-/// "the server did not say", which the UI treats as AVAILABLE. See
-/// `dns_filtering_available`.
+/// "the server did not say". For `dns_filtering_available` that is NOT "on"
+/// (owner 2026-11-13; see the field).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientConfigResponse {
@@ -865,12 +1087,17 @@ pub struct ClientConfigResponse {
     /// fleet this account dials? The per-device opt-in is the `dnsFiltering`
     /// connect flag; this says whether that flag can do anything at all.
     ///
-    /// `None` (field absent, older web deploy) is NOT `false`. The UI's default
-    /// is AVAILABLE, so a client that cannot learn the answer keeps offering a
-    /// feature that works, instead of hiding a working one behind a fetch
-    /// failure. The dishonest state this whole field exists to prevent — a
-    /// toggle that reads ON while the server hands out Cloudflare — only
-    /// happens on an explicit `false`.
+    /// Owner 2026-11-13: only an explicit `true` is ON. Rust's gate
+    /// (`api::client::note_dns_filtering_gate`) reads `false` and `None` alike
+    /// as off, and sends no `dnsFiltering` flag then; the UI leaves the answer
+    /// it had for a `None` (an older web deploy) or a failed fetch, and starts
+    /// unknown, which HIDES the BirdoShield row (`useClientConfig.ts`). So a
+    /// client that never learns the answer offers nothing, and the dishonest
+    /// state this field exists to prevent (a toggle that reads ON while the
+    /// server hands out its unfiltered resolver) cannot be shown. This used to
+    /// say the UI's default was AVAILABLE; it has not been since #433.
+    /// MR-2373: Rust's gate starts at the last answer an earlier run's fetch
+    /// gave (`commands::shield_gate`).
     #[serde(default)]
     pub dns_filtering_available: Option<bool>,
     /// The per-plan `features` map, reduced to the flags this client acts
@@ -1404,6 +1631,36 @@ pub struct ConnectResponse {
     pub rosenpass_public_key: Option<String>,
     #[serde(default, rename = "rosenpassEndpoint")]
     pub rosenpass_endpoint: Option<String>,
+    /// MR-2417: the BirdoPQ key-confirmation tag (base64 of 32 bytes) a server
+    /// from contract 1.1.0 on sends with the two fields above.
+    /// `vpn::birdo_pq::try_decapsulate` checks it before the PSK is used; an
+    /// older server sends none, and the derivation is then what it always was.
+    #[serde(default, rename = "pqKeyConfirmTag")]
+    pub pq_key_confirm_tag: ConfirmTagField,
+}
+
+/// MR-2417: `pqKeyConfirmTag` as the server sent it. A missing key and JSON
+/// `null` are the same, `Absent`: an older server, so the derivation is not
+/// checked (review L2 of #476; the Mobile decoders read `null` the same way).
+/// A string is checked by `vpn::birdo_pq`. Any other JSON value is
+/// `NotAString`, a key mismatch there, never a failure to read the whole
+/// response (which would be `server_error`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ConfirmTagField {
+    #[default]
+    Absent,
+    Text(String),
+    NotAString,
+}
+
+impl<'de> Deserialize<'de> for ConfirmTagField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Null => ConfirmTagField::Absent,
+            serde_json::Value::String(text) => ConfirmTagField::Text(text),
+            _ => ConfirmTagField::NotAString,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1554,6 +1811,10 @@ pub struct MultiHopConnectResponse {
     pub rosenpass_public_key: Option<String>,
     #[serde(default, rename = "rosenpassEndpoint")]
     pub rosenpass_endpoint: Option<String>,
+    /// MR-2417: the BirdoPQ key-confirmation tag, as on `ConnectResponse`
+    /// (the multi-hop route returns the entry connect's fields).
+    #[serde(default, rename = "pqKeyConfirmTag")]
+    pub pq_key_confirm_tag: ConfirmTagField,
 }
 
 impl From<MultiHopConnectResponse> for ConnectResponse {
@@ -1592,6 +1853,7 @@ impl From<MultiHopConnectResponse> for ConnectResponse {
             quantum_enabled: response.quantum_enabled,
             rosenpass_public_key: response.rosenpass_public_key,
             rosenpass_endpoint: response.rosenpass_endpoint,
+            pq_key_confirm_tag: response.pq_key_confirm_tag,
         }
     }
 }

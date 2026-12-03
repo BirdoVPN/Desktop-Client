@@ -35,13 +35,43 @@ export type ErrorContext = 'vpn' | 'sign_in' | 'anonymous_sign_in' | 'password_c
 export const PQ_FAILED_COPY =
   'Quantum-protected handshake failed. Not connecting, because continuing would fall back to ' +
   'weaker encryption. Try again, or turn off Quantum Protection in Settings to connect without it.';
+/** MR-2548: an interception of secure connections. Owner-approved wording, 2026-11-20. */
+export const TLS_INTERCEPTED_COPY =
+  'Something on this network or computer is intercepting secure connections (often antivirus ' +
+  'HTTPS scanning or a work network), so BirdoVPN sent nothing. Turn off HTTPS scanning or try a ' +
+  'different network.';
+/**
+ * MR-2417: the server's BirdoPQ key-confirmation tag did not match the key this
+ * app derived, so no tunnel was set up. Before the tag this surfaced as a
+ * handshake that never completed, read as "try another location", which no
+ * other server fixes: an update (or support) does. Never "turn Quantum
+ * Protection off".
+ */
+export const PQ_KEY_MISMATCH_COPY =
+  "Security handshake mismatch: BirdoVPN and the server didn't agree on the quantum-protected " +
+  "key, so BirdoVPN didn't connect. Update BirdoVPN to the latest version. If that doesn't " +
+  'help, contact support.';
 export const STEALTH_FAILED_COPY =
   "Stealth Mode couldn't start. Not connecting, so your traffic isn't sent unprotected. " +
   'Try again, or choose another location.';
 export const REVOKED_COPY = 'Connection has been revoked. Please reconnect.';
+/**
+ * MR-2333: the heartbeat said `evicted`: another device on the account took
+ * this connection's slot. BirdoVPN never re-dials it by itself (that would push
+ * the other device off in turn); Connect is the user's own choice.
+ */
+export const EVICTED_COPY =
+  'Another device on your account took over this connection. Click Connect to use BirdoVPN here instead.';
 export const QUOTA_EXCEEDED_COPY =
   "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.";
 export const SESSION_EXPIRED_COPY = 'Your session has expired. Sign in again.';
+/**
+ * MR-2483: a retried deletion found the account already gone (the first
+ * try's answer was lost on the way back). Not "sign in again": there is no
+ * account to sign in to.
+ */
+export const ACCOUNT_ALREADY_DELETED_COPY =
+  'Your account has already been deleted, so you have been signed out.';
 export const UPDATE_REQUIRED_COPY =
   'This version of BirdoVPN is no longer supported. Update to keep connecting.';
 export const DEVICE_LIMIT_COPY =
@@ -68,8 +98,11 @@ export const SETTINGS_UNVERIFIED_COPY =
 
 export const ACCOUNT_RESTRICTED_COPY =
   'New connections on this account are paused for now. If this is a mistake, ask for a review.';
+export const EMAIL_NOT_VERIFIED_COPY =
+  'Please verify your email address first. Open birdo.app/verify-email to get a new link.';
 export const REGISTRATION_NOT_ALLOWED_COPY =
   "BirdoVPN can't create new accounts from your country right now.";
+export const HOLD_UNAVAILABLE_COPY = 'A delayed deletion is not available right now. Nothing was deleted.';
 
 /**
  * The link for an `account_restricted` refusal's review page, only if the path
@@ -99,6 +132,7 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
   },
   session_expired: { message: SESSION_EXPIRED_COPY, action: 'sign_in' },
   revoked: { message: REVOKED_COPY, action: 'connect' },
+  evicted: { message: EVICTED_COPY, action: 'connect' },
   // The server ended the session over the Free allowance (birdo-web #590):
   // reconnecting cannot help, a plan can.
   quota_exceeded: { message: QUOTA_EXCEEDED_COPY, action: 'view_plans' },
@@ -121,17 +155,73 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
     message: 'That verification code is invalid or has expired. Please try again.',
     action: null,
   },
+  // MR-179 (owner 2026-11-13): the deletion step-up. Same words as the server's
+  // own refusals (birdo-web deletion-step-up.ts), minus the "update the app"
+  // hint an app that cannot ask would need.
+  account_number_required: {
+    message: 'Enter your 24-digit account number to delete your account.',
+    action: null,
+  },
+  account_number_invalid: {
+    message: 'That account number is not the number of this account.',
+    action: null,
+  },
+  email_code_required: {
+    message: 'Enter the code we emailed you to delete your account.',
+    action: null,
+  },
+  // An Apple account with no e-mail address re-signs in with Apple, which only
+  // the iOS app can do; the website refuses it too, so say where to go.
+  apple_reauth_required: {
+    message:
+      'This account signs in with Apple. To delete it, open the BirdoVPN app on your iPhone or iPad and delete it there.',
+    action: null,
+  },
+  email_code_invalid: {
+    message: 'That code is not valid or has expired. Request a new code.',
+    action: null,
+  },
+  // MR-2335: the 24-hour deletion hold. `hold_unavailable` shows the server's
+  // own sentence when it sent one (see `errorCopy`): it says whether the hold
+  // is switched off, not tied to this session, or already waiting.
+  hold_unavailable: { message: HOLD_UNAVAILABLE_COPY, action: null },
+  step_up_no_factor: {
+    message: 'We cannot verify this account for an in-app deletion. Please contact support to delete it.',
+    action: null,
+  },
+  step_up_unavailable: {
+    message: "We couldn't check this request just now. Nothing was deleted. Please try again in a minute.",
+    action: null,
+  },
   // Kept apart from every connectivity message on purpose: a pin failure can
   // mean the connection is being intercepted, and "check your internet" would
   // tell the user to keep trying on exactly that network.
+  // MR-2537: the update comes first. The pin is checked only after the chain
+  // has passed ordinary validation against public roots, so the usual
+  // interception (an antivirus or office proxy with its own root) never gets
+  // this far; what does is mostly the service's certificate moving to a CA
+  // this version does not pin, which a newer version fixes. In-app update
+  // checks are pinned too, hence the website. The handshake failed before
+  // the request went out, so nothing of the user's was sent.
   cert_pin_failed: {
     message:
-      "BirdoVPN couldn't verify it is talking to its own servers. Something on this network " +
-      'may be intercepting secure connections. Try a different network.',
+      "BirdoVPN couldn't verify it is talking to its own servers, so it sent nothing. " +
+      "Get the latest version from birdo.app. If that doesn't help, something on this " +
+      'network may be intercepting secure connections: try a different network.',
     action: null,
   },
+  // MR-2548 (wording owner-approved 2026-11-20): the server's certificate is not
+  // from an authority the app trusts, refused before the pin is asked. The
+  // app trusts its own compiled-in roots, not the computer's, so this is
+  // what an antivirus's HTTPS scanning or an office proxy with its own root
+  // looks like; it used to read "No internet connection", which sent the
+  // user to check a network that works. Nothing was sent. Its own words, kept
+  // apart from cert_pin_failed (whose first advice is the update) and from
+  // every connectivity message.
+  tls_intercepted: { message: TLS_INTERCEPTED_COPY, action: 'retry' },
   stealth_failed: { message: STEALTH_FAILED_COPY, action: 'retry' },
   pq_failed: { message: PQ_FAILED_COPY, action: 'open_settings' },
+  pq_key_mismatch: { message: PQ_KEY_MISMATCH_COPY, action: 'update' },
   killswitch_failed: {
     message: "The kill switch couldn't be armed, so BirdoVPN didn't connect. Try again.",
     action: 'retry',
@@ -162,6 +252,7 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
   // these are the fallbacks for an answer that carried none.
   account_restricted: { message: ACCOUNT_RESTRICTED_COPY, action: null },
   registration_not_allowed: { message: REGISTRATION_NOT_ALLOWED_COPY, action: null },
+  email_not_verified: { message: EMAIL_NOT_VERIFIED_COPY, action: null },
   unknown: { message: 'Something went wrong. Please try again.', action: 'retry' },
 };
 
@@ -197,10 +288,13 @@ export function errorCopy(error: IpcError, context: ErrorContext = 'general'): E
       action: null,
     };
   }
-  // The server's own sentence says why, and for these two nothing else does.
+  // The server's own sentence says why, and for these nothing else does.
   // Keyed on the code, never on the wording; the sentence is shown, not read.
   if (error.code === 'registration_not_allowed') {
     return { message: error.message.trim() || REGISTRATION_NOT_ALLOWED_COPY, action: null };
+  }
+  if (error.code === 'hold_unavailable') {
+    return { message: error.message.trim() || HOLD_UNAVAILABLE_COPY, action: null };
   }
   if (error.code === 'account_restricted') {
     const until = untilText(error.restriction?.until);
@@ -226,15 +320,38 @@ export const KILLSWITCH_HOLDING_COPY =
   'Disconnect to release it.';
 
 /**
+ * MR-2390: the server is unavailable while traffic is held. A drained server
+ * with nowhere to move the session to ends it as `server_unavailable`, and
+ * the always-on kill switch keeps its block (fail-closed, Rust's
+ * `give_up_keeps_block`, kept so on purpose). The plain copy said
+ * only "try another location" over a machine with no internet, which read as
+ * a fault. This one says the block is on purpose and what ends it; the
+ * banner's Choose server opens the picker, and a pick there connects
+ * (Dashboard). Without the block, the plain copy, which claims none.
+ */
+export const SERVER_UNAVAILABLE_BLOCKED_COPY =
+  "This server isn't available right now. Your internet is blocked on purpose by the always-on " +
+  'kill switch until you choose another server.';
+
+/** MR-2390: `server_unavailable` with traffic held: another server is the way out. */
+export function blockedUntilAnotherServer(error: IpcError | null | undefined, blocking: boolean): boolean {
+  return blocking && error?.code === 'server_unavailable';
+}
+
+/**
  * The connection error as the Home banner, the screen-reader announcement and
- * the error notification word it: `errorCopy(error, 'vpn')`, except for a
- * kill-switch failure while traffic is held (`blocking`, the
- * `kill_switch_blocking` bit), which says so and offers Disconnect instead of
- * Try again (MR-2111).
+ * the error notification word it: `errorCopy(error, 'vpn')`, except while
+ * traffic is held (`blocking`, the `kill_switch_blocking` bit): a kill-switch
+ * failure says so and offers Disconnect instead of Try again (MR-2111), and an
+ * unavailable server says the block is on purpose until another server is
+ * chosen (MR-2390).
  */
 export function vpnErrorCopy(error: IpcError, blocking: boolean): ErrorCopy {
   if (blocking && error.code === 'killswitch_failed') {
     return { message: KILLSWITCH_HOLDING_COPY, action: 'disconnect' };
+  }
+  if (blockedUntilAnotherServer(error, blocking)) {
+    return { message: SERVER_UNAVAILABLE_BLOCKED_COPY, action: 'choose_server' };
   }
   return errorCopy(error, 'vpn');
 }
@@ -260,7 +377,7 @@ export function errorText(e: unknown, context: ErrorContext = 'general'): string
 export type GiveUpKind = 'revoked' | 'never_established' | 'died_after_handshake' | 'killswitch_failed';
 
 export function giveUpKind(error: IpcError | null | undefined): GiveUpKind {
-  if (error?.code === 'revoked') return 'revoked';
+  if (error?.code === 'revoked' || error?.code === 'evicted') return 'revoked';
   if (error?.code === 'server_unreachable') return 'never_established';
   if (error?.code === 'killswitch_failed') return 'killswitch_failed';
   return 'died_after_handshake';

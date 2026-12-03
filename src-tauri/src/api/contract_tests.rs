@@ -30,7 +30,7 @@
 //! build does not know is handled as a refusal without one.
 //!
 //! Fixtures come from the REAL producers wherever one exists
-//! (`utils::get_device_id`, `birdo_pq::generate_keypair`,
+//! (`utils::get_device_id`, `birdo_pq::PqSession`,
 //! `commands::vpn::generate_wireguard_keypair`, `attestation::platform` /
 //! `version`, the `FALLBACK_*` constants) so a change in WHAT desktop emits —
 //! not only in how it is named — fails here rather than in production.
@@ -204,9 +204,9 @@ fn attestation_fixture() -> DesktopAttestation {
 }
 
 /// The real BirdoPQ producer: ML-KEM-1024 public key, STANDARD base64, the
-/// exact encoding `birdo_pq::get_client_public_key_b64` uses.
+/// exact encoding `PqSession::public_key_b64` uses.
 fn real_pq_public_key() -> String {
-    STANDARD.encode(&crate::vpn::birdo_pq::generate_keypair().public_key)
+    crate::vpn::birdo_pq::PqSession::begin().public_key_b64()
 }
 
 /// The real WireGuard producer (X25519 public key, STANDARD base64 with its
@@ -1408,6 +1408,39 @@ fn key_gone(reason: &str) -> Value {
     })
 }
 
+/// MR-2334: a deactivated key's reply from the 60-second check-in cache
+/// (`VpnService.heartbeat`'s cached branch, birdo-web origin/main a5a4ad3b).
+/// `serverOnline` is the cached server status, NOT the `false` the database
+/// branch always sends; the revoked sentence is spread first and the offline
+/// one second, so for a server that is not ONLINE the offline sentence is
+/// the one that arrives, beside `reason: "revoked"`. No quota fields: only an
+/// active key is quota-checked.
+fn cached_revoked(server_online: bool) -> Value {
+    let mut reply = json!({
+        "valid": false,
+        "serverOnline": server_online,
+        "message": HB_REVOKED,
+    });
+    if !server_online {
+        reply["message"] = json!(HB_OFFLINE);
+    }
+    reply["reason"] = json!("revoked");
+    reply
+}
+
+/// The reply of the check-in that ended an over-cap Free session
+/// (`VpnService.quotaEndedResult`): `serverOnline` is its server's status at
+/// that moment, ONLINE or not (MR-2334: the not-ONLINE one).
+fn quota_ended(server_online: bool) -> Value {
+    json!({
+        "valid": false,
+        "serverOnline": server_online,
+        "quotaExceeded": true,
+        "reason": "quota_exceeded",
+        "message": HB_ENDED,
+    })
+}
+
 /// A live reply inside an over-cap Free session's grace window
 /// (`VpnService.withQuota`): the reason stays ok / server_offline, and the
 /// three quota fields announce the end.
@@ -1428,15 +1461,25 @@ fn in_grace(mut reply: Value, seconds: u64) -> Value {
 /// Every reason in `$defs/HeartbeatReason`, decided, in each shape the server
 /// sends it.
 fn heartbeat_cases() -> Vec<HeartbeatCase> {
-    use reconnect_policy::{quota_exceeded_error, revoked_error};
+    use reconnect_policy::{evicted_error, quota_exceeded_error, revoked_error};
     let revoked = Some(IpcErrorCode::Revoked);
+    let evicted = Some(IpcErrorCode::Evicted);
     let quota = Some(IpcErrorCode::QuotaExceeded);
-    // On a live session every valid:false ends it, in the server's words.
-    // For reaped and server_offline that answer is rare: the server removes
-    // the node's peer BEFORE it answers and the check-in rides the tunnel, so
-    // it arrives as the teardown probe's, which re-dials as the contract
-    // allows.
+    // On a live session a valid:false ends it, in the server's words, except
+    // reaped: MR-2369 rebuilds it quietly, QUIET_REBUILDS_PER_EPISODE (one)
+    // time per episode, then ends the session with that same revocation
+    // (`rebuilt`). MR-2390: a drained server's server_offline is rebuilt on
+    // the same cap, on a DIFFERENT server, as the contract says
+    // (`moves`), and past the cap ends as unavailable. The answer is rare
+    // live: the server removes the node's peer BEFORE it answers and the
+    // check-in rides the tunnel, so it mostly arrives as the teardown probe's.
+    // That probe re-dials too, also on a different server
+    // (`reconnect_policy::server_left`, checked below for every case).
     let ended = |message: &str| HeartbeatVerdict::End(revoked_error(Some(message)));
+    let rebuilt = |message: &str| HeartbeatVerdict::Rebuild {
+        ending: revoked_error(Some(message)),
+        moves: false,
+    };
     let ok = json!({ "valid": true, "serverOnline": true, "reason": "ok" });
     let offline = json!({
         "valid": true,
@@ -1482,11 +1525,15 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
             probe_alive: None,
             probe_not_alive: None,
         },
-        // valid:false: the key went with a drained or deleted server.
+        // valid:false: the key went with a drained or deleted server. A
+        // quiet rebuild, on another server (MR-2390).
         HeartbeatCase {
             reason: "server_offline",
             body: key_gone("server_offline"),
-            live: ended(HB_NOT_FOUND),
+            live: HeartbeatVerdict::Rebuild {
+                ending: reconnect_policy::server_left_error(),
+                moves: true,
+            },
             probe_alive: None,
             probe_not_alive: None,
         },
@@ -1510,19 +1557,42 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
             probe_alive: revoked,
             probe_not_alive: revoked,
         },
-        // A newer connection took the slot: a re-dial would evict it back.
+        // MR-2334: the deactivated row as the check-in cache answers it.
+        // With its server ONLINE: serverOnline:true, and still the end.
         HeartbeatCase {
-            reason: "evicted",
-            body: key_gone("evicted"),
-            live: ended(HB_NOT_FOUND),
+            reason: "revoked",
+            body: cached_revoked(true),
+            live: ended(HB_REVOKED),
             probe_alive: revoked,
             probe_not_alive: revoked,
         },
-        // Housekeeping released it and nobody holds the slot: one re-dial.
+        // With its server not ONLINE: the offline sentence ("reconnect to a
+        // different server") beside `reason: "revoked"`. A revocation all the
+        // same: never a server going offline, never a re-dial; the UI words
+        // it by its code (`revoked`), not by that sentence.
+        HeartbeatCase {
+            reason: "revoked",
+            body: cached_revoked(false),
+            live: ended(HB_OFFLINE),
+            probe_alive: revoked,
+            probe_not_alive: revoked,
+        },
+        // A newer connection took the slot: a re-dial would evict it back.
+        // MR-2333: its own code and sentence (another device took over), not
+        // the reply's not-found one; it still ends the session on both paths.
+        HeartbeatCase {
+            reason: "evicted",
+            body: key_gone("evicted"),
+            live: HeartbeatVerdict::End(evicted_error()),
+            probe_alive: evicted,
+            probe_not_alive: evicted,
+        },
+        // Housekeeping released it and nobody holds the slot: a quiet
+        // rebuild on both paths (live: once per episode, MR-2369).
         HeartbeatCase {
             reason: "reaped",
             body: key_gone("reaped"),
-            live: ended(HB_NOT_FOUND),
+            live: rebuilt(HB_NOT_FOUND),
             probe_alive: None,
             probe_not_alive: None,
         },
@@ -1530,13 +1600,17 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
         // a later one finds: terminal, and not a revocation.
         HeartbeatCase {
             reason: "quota_exceeded",
-            body: json!({
-                "valid": false,
-                "serverOnline": true,
-                "quotaExceeded": true,
-                "reason": "quota_exceeded",
-                "message": HB_ENDED,
-            }),
+            body: quota_ended(true),
+            live: HeartbeatVerdict::End(quota_exceeded_error()),
+            probe_alive: quota,
+            probe_not_alive: quota,
+        },
+        // MR-2334: the same end while the session's server is not ONLINE
+        // (serverOnline:false): the quota end, never a server going offline
+        // or a drain to re-dial from.
+        HeartbeatCase {
+            reason: "quota_exceeded",
+            body: quota_ended(false),
             live: HeartbeatVerdict::End(quota_exceeded_error()),
             probe_alive: quota,
             probe_not_alive: quota,
@@ -1642,6 +1716,41 @@ fn each_heartbeat_body_is_the_contracts_shape_and_decides_as_listed() {
             (case.live, case.probe_alive, case.probe_not_alive),
             "{body}"
         );
+        // MR-2390: the probe's re-dial goes to a DIFFERENT server exactly
+        // when the server left the pool, whether its key lives or not.
+        assert_eq!(
+            reconnect_policy::server_left(Some(&heartbeat_reply(body))),
+            case.reason == "server_offline",
+            "{body}"
+        );
+    }
+}
+
+/// MR-2334: the three server shapes the list once lacked are in it, and each
+/// ends the session as its reason says on both paths, whatever `serverOnline`
+/// or the sentence beside it: the check-in cache's two revocations (server
+/// ONLINE, and not ONLINE with the offline sentence) and a quota end while
+/// the server is not ONLINE.
+#[test]
+fn the_cache_revocations_and_an_offline_quota_end_are_decided() {
+    let cases = heartbeat_cases();
+    for (body, code) in [
+        (cached_revoked(true), IpcErrorCode::Revoked),
+        (cached_revoked(false), IpcErrorCode::Revoked),
+        (quota_ended(false), IpcErrorCode::QuotaExceeded),
+    ] {
+        assert!(
+            cases.iter().any(|c| c.body == body),
+            "{body} is not in heartbeat_cases"
+        );
+        assert_valid(HEARTBEAT, &body);
+        match heartbeat_decisions(&body) {
+            (HeartbeatVerdict::End(error), alive, not_alive) => {
+                assert_eq!(error.code, code, "{body}");
+                assert_eq!((alive, not_alive), (Some(code), Some(code)), "{body}");
+            }
+            (other, ..) => panic!("{body} decided {other:?} on a live check-in"),
+        }
     }
 }
 
@@ -1803,4 +1912,94 @@ fn heartbeat_mutations_are_refused_by_the_contract_and_decoded_leniently() {
         format!("{:?}", heartbeat_reply(&m)),
         format!("{:?}", heartbeat_reply(&grace))
     );
+}
+
+/// MR-2210: a 403 `details.code: "email_not_verified"` at sign-in is its own
+/// code with a plain sentence, never the plan refusal a bare 403 maps to.
+#[test]
+fn an_unverified_email_refusal_is_its_own_code_and_a_bare_403_is_not() {
+    use crate::api::client::BirdoApi;
+    use reqwest::StatusCode;
+    let body = json!({
+        "statusCode": 403, "message": "Please verify your email address before signing in.",
+        "details": { "code": "email_not_verified" },
+    })
+    .to_string();
+    let err = IpcError::from_api(&BirdoApi::classify_error_response(
+        StatusCode::FORBIDDEN,
+        &body,
+    ));
+    assert_eq!(err.code, IpcErrorCode::EmailNotVerified);
+    assert!(err.message.contains("verify your email"));
+    assert!(!err.retryable);
+    let bare = IpcError::from_api(&BirdoApi::classify_error_response(
+        StatusCode::FORBIDDEN,
+        &json!({ "message": "Forbidden" }).to_string(),
+    ));
+    assert_eq!(bare.code, IpcErrorCode::SubscriptionRequired);
+    let other_status = IpcError::from_api(&BirdoApi::classify_error_response(
+        StatusCode::BAD_REQUEST,
+        &body,
+    ));
+    assert_ne!(other_status.code, IpcErrorCode::EmailNotVerified);
+}
+
+/// MR-2417 (birdo-web connect contract 1.1.0): `pqKeyConfirmTag` is an
+/// optional, additive response key. The copy vendored here predates it and
+/// still accepts a body that carries it (`ConnectResponse` allows unknown
+/// keys), both dial paths read it, and a body without it (an older server)
+/// decodes with no tag, which `vpn::birdo_pq` treats as before. Review L2:
+/// `null` decodes as no tag, and a value that is not a string decodes too
+/// (as not-a-tag, a mismatch later) instead of failing the whole response.
+#[test]
+fn the_pq_key_confirmation_tag_is_optional_and_read_on_both_dial_paths() {
+    use super::types::{ConfirmTagField, ConnectResponse, MultiHopConnectResponse};
+    let tag = STANDARD.encode([0x24u8; 32]);
+    let older = json!({
+        "success": true,
+        "quantumEnabled": true,
+        "rosenpassPublicKey": "Y3Q=",
+        "rosenpassEndpoint": "bm9uY2U=",
+    });
+    let mut newer = older.clone();
+    newer["pqKeyConfirmTag"] = json!(tag);
+    assert_valid(CONNECT_RESPONSE, &older);
+    assert_valid(CONNECT_RESPONSE, &newer);
+    assert_eq!(def(CONNECT_RESPONSE)["additionalProperties"], json!(true));
+    assert!(!def_required(CONNECT_RESPONSE).contains("pqKeyConfirmTag"));
+
+    // What each dial path decodes a body to: single-hop, and Multi-Hop converted.
+    let both = |body: &Value| -> [ConfirmTagField; 2] {
+        let single: ConnectResponse = serde_json::from_value(body.clone())
+            .unwrap_or_else(|e| panic!("single-hop refused {body}: {e}"));
+        let multi: MultiHopConnectResponse = serde_json::from_value(body.clone())
+            .unwrap_or_else(|e| panic!("multi-hop refused {body}: {e}"));
+        [
+            single.pq_key_confirm_tag,
+            ConnectResponse::from(multi).pq_key_confirm_tag,
+        ]
+    };
+    let text = ConfirmTagField::Text(tag.clone());
+    assert_eq!(both(&newer), [text.clone(), text]);
+    assert_eq!(
+        both(&older),
+        [ConfirmTagField::Absent, ConfirmTagField::Absent]
+    );
+
+    let mut null = older.clone();
+    null["pqKeyConfirmTag"] = Value::Null;
+    assert_valid(CONNECT_RESPONSE, &null);
+    assert_eq!(
+        both(&null),
+        [ConfirmTagField::Absent, ConfirmTagField::Absent]
+    );
+    for value in [json!(42), json!(true), json!({}), json!([tag])] {
+        let mut odd = older.clone();
+        odd["pqKeyConfirmTag"] = value;
+        assert_eq!(
+            both(&odd),
+            [ConfirmTagField::NotAString, ConfirmTagField::NotAString],
+            "{odd}"
+        );
+    }
 }

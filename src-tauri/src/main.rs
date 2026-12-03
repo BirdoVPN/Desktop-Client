@@ -132,10 +132,10 @@ const WITH_APP_DATA: &str = "--with-app-data";
 
 /// R2 (#287 follow-up L2): remove the updater's `updates\` and the squatted
 /// folders moved aside as `%ProgramData%\BirdoVPN.untrusted-*` (and, with
-/// [`WITH_APP_DATA`], the accounts' ML-KEM keypairs there, R4/D-23, and the
-/// per-user app-data folders, D6c HIGH), never the settings keys or the
-/// migration markers (a reinstall needs the keys to verify the user's
-/// settings). Done here, not by NSIS: the folders are a user's, and NSIS's
+/// [`WITH_APP_DATA`], the accounts' ML-KEM keypairs there, R4/D-23, the
+/// per-user app-data folders, D6c HIGH, and this account's settings key,
+/// AUD-DESK-19), never another account's settings key or the migration
+/// markers (a reinstall needs the keys to verify the user's settings). Done here, not by NSIS: the folders are a user's, and NSIS's
 /// `RMDir /r` follows the junctions a user can plant in them
 /// (`protected_dir::remove_uninstall_leftovers`). Creates nothing, touches no
 /// other state, and exits before any window, tray or plugin.
@@ -153,11 +153,12 @@ fn remove_leftovers_and_exit() -> ! {
         let done = crate::utils::protected_dir::remove_uninstall_leftovers(with_app_data);
         eprintln!(
             "{}: removed {} updates folder(s), {} set-aside folder(s), {} ML-KEM key(s), \
-             {} app-data entr(ies); {} failed",
+             {} settings key(s), {} app-data entr(ies); {} failed",
             REMOVE_LEFTOVERS_AND_EXIT,
             done.updates,
             done.set_aside,
             done.pq_keys,
+            done.settings_keys,
             done.app_data,
             done.failed
         );
@@ -215,6 +216,10 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::auth::verify_2fa,     // FIX C-2: 2FA TOTP verification
         commands::auth::delete_account, // GDPR account deletion
         commands::auth::deletion_preflight, // what a deletion leaves billing
+        commands::auth::send_deletion_code, // MR-179: e-mail the deletion code (SSO)
+        commands::auth::request_deletion_hold, // MR-2335: delete in 24 h (cancellable)
+        commands::auth::list_pending_changes, // MR-2335: the held deletion, for Profile
+        commands::auth::cancel_pending_change, // MR-2335: cancel a held change
         commands::auth::export_user_data, // GDPR data export
         commands::session::end_expired_session, // a command answered session_expired
         // VPN operations
@@ -568,6 +573,12 @@ fn main() {
                     .unwrap_or(false),
             );
 
+            // MR-2373: the BirdoShield fleet gate the last run's config fetch
+            // left on record, before the window exists: a cold-start
+            // Auto-Connect (the window starts it) then dials with the
+            // last-known gate, not with an in-memory "off".
+            commands::shield_gate::load(app.handle());
+
             // MR-1946: the main window is built here, not by Tauri from
             // tauri.conf.json ("create": false), so that on Windows it runs on
             // a WebView2 environment that keeps WebView2's crash reports on
@@ -605,6 +616,13 @@ fn main() {
             // an installer that is still in use).
             #[cfg(windows)]
             crate::utils::protected_dir::remove_updates_at_start();
+
+            // MR-703 / MR-1742: no ML-KEM key is stored any more (one keypair
+            // per connect, in memory). Delete the file an older build left,
+            // once per start; the first start after the upgrade finds it.
+            // Off the setup path: it is only a few file deletions, but setup
+            // must not wait on a slow disk.
+            std::thread::spawn(crate::vpn::birdo_pq::purge_legacy_keypair_files);
 
             // R1 / D6c LOW: consume the legacy-upgrade marker now — the PRIMARY
             // instance (only it reaches setup; the single-instance plugin turns
@@ -700,10 +718,12 @@ fn main() {
             // session everywhere — tunnel, tokens — and the UI is told.
             {
                 let handle = app.handle().clone();
-                crate::api::session_gate::set_handler(move |stored| {
+                // MR-2552: `ended` names the session the rejection ended, read
+                // when it was reported, not when this task first runs.
+                crate::api::session_gate::set_handler(move |ended| {
                     let app = handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        commands::session::handle_session_expired(&app, stored).await;
+                        commands::session::handle_session_expired(&app, ended).await;
                     });
                 });
             }
@@ -890,6 +910,25 @@ fn main() {
                 // authenticated UI one tray-click away for anyone at the machine.
                 let _ = window.emit("app-hidden", ());
                 api.prevent_close();
+            }
+            // MR-2500 / MR-1771 (lead decision 2026-11-19, as Mobile #653): a
+            // token refresh that a failed answer left held is retried when the
+            // window comes to the foreground, once its hold is over, through
+            // the same single flight a 401's refresh takes. Nothing retries
+            // it on a timer: an app nobody looks at sends nothing.
+            if let WindowEvent::Focused(true) = event {
+                if let Some(birdo) = window.try_state::<BirdoApi>() {
+                    if birdo.refresh_retry_due() {
+                        let birdo = birdo.inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(Err(_)) = birdo.retry_held_refresh().await {
+                                info!(
+                                    "The token refresh retried on focus did not renew the session"
+                                );
+                            }
+                        });
+                    }
+                }
             }
         })
         .invoke_handler(ipc_handler())

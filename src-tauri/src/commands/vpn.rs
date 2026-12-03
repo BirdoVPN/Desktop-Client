@@ -15,10 +15,14 @@ use crate::commands::session::{
     connect_session, connect_session_for, end_session, ensure_signed_in, ConnectPurpose,
     ConnectTarget, EndReason,
 };
-use crate::commands::settings::{load_settings_off_runtime, AppSettings};
+use crate::commands::settings::{
+    load_session_settings_off_runtime, load_settings_off_runtime, load_settings_to_reapply,
+    AppSettings,
+};
 use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::ReconnectInfo;
 use crate::vpn::manager::{ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, VpnManager};
+use crate::vpn::relay_retry::SelectionOrigin;
 use crate::vpn::xray::XrayManager;
 use crate::vpn::AutoReconnectService;
 use crate::vpn::WgPrivateKey;
@@ -99,6 +103,29 @@ fn connect_failure_message(response: &ConnectResponse) -> String {
         .unwrap_or_else(|| "Connection failed".to_string())
 }
 
+/// AUD-DESK-08: refuse a response whose relay the kill switch could not
+/// permit. The relay the permit names is an IPv4 address, which is all the
+/// server sends (the node's address); for a host name the permit stayed on
+/// the previous relay (`session::apply_relay_permit`). The Stealth relay,
+/// which the permit names instead of the local proxy when Stealth is used
+/// (`session::prepare_tunnel`), likewise. Checked before the Stealth helper
+/// starts (`prepare_tunnel`, review of #446) and again by
+/// [`build_vpn_config`]. A port does not matter here; a missing endpoint is
+/// `build_vpn_config`'s to report.
+pub(crate) fn check_permittable_relays(response: &ConnectResponse) -> Result<(), String> {
+    let direct = response.endpoint.as_deref();
+    let stealth = response
+        .xray_endpoint
+        .as_deref()
+        .filter(|_| response.stealth_enabled.unwrap_or(false));
+    for relay in direct.into_iter().chain(stealth) {
+        if parse_endpoint_ip(relay).is_none() {
+            return Err("Invalid endpoint in server response: not an IPv4 address".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// H-2 FIX: Shared helper to extract VPN config from ConnectResponse.
 /// Previously duplicated ~60 lines between connect_vpn and quick_connect.
 /// Any security fix (DNS validation, field extraction) now only needs one change.
@@ -128,6 +155,7 @@ pub fn build_vpn_config(
         tracing::error!("Server rejected connection: {}", msg);
         return Err(msg);
     }
+    check_permittable_relays(&response)?;
 
     // Extract required fields from response
     let key_id = response.key_id.ok_or("Missing key_id in response")?;
@@ -204,7 +232,6 @@ pub fn build_vpn_config(
         },
         None => endpoint,
     };
-
     let persistent_keepalive = response.persistent_keepalive.unwrap_or(25);
 
     // Get server name for display
@@ -344,12 +371,21 @@ const UNREADABLE_SETTINGS_FALLBACK: &str = "Failed to load VPN settings; using t
 /// takes its default (no custom DNS, no LAN sharing, no kill-switch
 /// exceptions, automatic MTU), the restrictive side of each; the next connect
 /// reads the file again.
+///
+/// AUD-DOC-18 (review of #446): `loaded` says whether the settings are the
+/// file's own. The stand-in defaults of a file that cannot be verified right
+/// now are not, so they are no snapshot either: a reapply whose rebuild read
+/// them (the file became unverifiable after the reapply's own check) is then
+/// reported by the MR-1943 check (`reapply_vpn_settings`), never Applied.
 fn settings_in_force(
-    loaded: Result<AppSettings, String>,
+    loaded: Result<(AppSettings, bool), String>,
     live: Option<&ReconnectInfo>,
 ) -> (AppSettings, Option<AppSettings>) {
     match loaded {
-        Ok(settings) => (settings.clone(), Some(settings)),
+        Ok((settings, own)) => {
+            let snapshot = own.then(|| settings.clone());
+            (settings, snapshot)
+        }
         Err(e) => {
             tracing::warn!("{} ({})", UNREADABLE_SETTINGS_FALLBACK, e);
             let mut settings = AppSettings::default();
@@ -369,9 +405,10 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     // gives the defaults this session runs on — post-quantum and, on Windows,
     // lockdown ON — where `get_settings`, the UI's read, refuses it. A file
     // that cannot be read at all gives them too ([`settings_in_force`]).
+    // Neither is a snapshot of the user's settings (AUD-DOC-18).
     let live = app.state::<AutoReconnectService>().current_info().await;
     let (settings, snapshot) =
-        settings_in_force(load_settings_off_runtime(app).await, live.as_ref());
+        settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref());
     let AppSettings {
         custom_dns,
         local_network_sharing,
@@ -389,6 +426,10 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
         lockdown_mode,
         ..
     } = settings;
+    // The PREFERENCE (after the Custom DNS rule). The fleet gate is applied
+    // where the flag goes on the wire (`session::attempt`, the auto-reconnect
+    // re-dial), so the session on record keeps the user's choice and each
+    // request reads the gate as it is then.
     let dns_filtering = effective_dns_filtering(dns_filtering, custom_dns.as_deref());
 
     // Mirror Local Network Sharing to the kill switch on every platform, so an
@@ -630,11 +671,16 @@ pub(crate) async fn start_stealth_tunnel(
 ///
 /// Order of preference:
 ///   1. BirdoPQ v1 ML-KEM-1024 — decapsulate the server-supplied ciphertext
-///      with our persistent client secret key. Post-quantum on the app-to-API
-///      leg only, not a complete "record now, decrypt later" defence: the key
-///      is long-lived, the relay leg is classical TLS and multi-hop's middle
-///      leg has no PQ PSK (`vpn::birdo_pq` module docs).
-///   2. If the server enabled quantum mode but decapsulation fails, abort.
+///      with the secret of THIS connect's `PqSession` (one keypair per
+///      connect request, consumed here, never stored). Post-quantum on the
+///      app-to-API leg only, not a complete "record now, decrypt later"
+///      defence: the relay leg is classical TLS and multi-hop's middle leg
+///      has no PQ PSK (`vpn::birdo_pq` module docs).
+///   2. If the server enabled quantum mode but decapsulation fails, abort
+///      (`pq_failed`). MR-2417: if the server's key-confirmation tag does not
+///      match the derived key, abort with `pq_key_mismatch` instead: an
+///      accurate error, where the mismatch used to surface as a WireGuard
+///      handshake that never completed ("try another location").
 ///   3. Server-provided classical PSK (TLS-delivered random; not HNDL-safe).
 ///   4. None — connection runs without PSK.
 ///
@@ -642,19 +688,28 @@ pub(crate) async fn start_stealth_tunnel(
 /// real protection level instead of a no-op toggle indicator.
 pub(crate) fn derive_quantum_psk(
     response: &ConnectResponse,
-) -> Result<Option<Zeroizing<String>>, String> {
+    pq_session: Option<crate::vpn::birdo_pq::PqSession>,
+) -> Result<Option<Zeroizing<String>>, IpcError> {
     // 1) True bilateral PQ — only succeeds when server returned a ciphertext
-    //    AND we have a local keypair AND decapsulation produced a PSK.
-    if let Some(psk) = crate::vpn::birdo_pq::try_decapsulate(response) {
-        return Ok(Some(psk));
+    //    AND we have a local keypair AND decapsulation produced a PSK (and,
+    //    when the server sent one, its key-confirmation tag matched).
+    match crate::vpn::birdo_pq::try_decapsulate(response, pq_session) {
+        Ok(Some(psk)) => return Ok(Some(psk)),
+        // MR-2417: no PSK was derived, so there is none to use; never the
+        // server's classical PSK either.
+        Err(crate::vpn::birdo_pq::KeyMismatch) => {
+            crate::vpn::birdo_pq::record_disabled();
+            return Err(IpcError::pq_key_mismatch());
+        }
+        Ok(None) => {}
     }
 
     if response.quantum_enabled.unwrap_or(false) {
         crate::vpn::birdo_pq::record_disabled();
-        return Err(
-            "Post-quantum key exchange failed after the server enabled BirdoPQ. Connection aborted to prevent a silent downgrade."
-                .to_string(),
-        );
+        return Err(IpcError::new(
+            IpcErrorCode::PqFailed,
+            "Post-quantum key exchange failed after the server enabled BirdoPQ. Connection aborted to prevent a silent downgrade.",
+        ));
     }
 
     // 2) Fall back to the server's classical preshared_key when present.
@@ -714,15 +769,24 @@ pub fn get_admin_status() -> bool {
 /// ADAPTIVE TRANSPORT, cancellation, the switch guard and the failure states
 /// all live in `session::connect_session`. A `disconnect_vpn` while this is in
 /// flight makes it resolve with `cancelled` (contract §3.1).
+///
+/// `origin` (MR-2390, optional): who chose `serverId`. The UI sends it on
+/// every connect, as it records it (MR-2492): `"automatic"` when the client
+/// chose the server (its fastest-server rule, or a server Rust's quick
+/// connect picked), `"user"` otherwise. Anything but `"automatic"`, or
+/// nothing, is the user's pick (`SelectionOrigin::from_ipc`). It decides how
+/// far the session may move if that server leaves the pool.
 #[tauri::command]
 pub async fn connect_vpn(
     #[allow(non_snake_case)] serverId: String,
+    origin: Option<String>,
     app: AppHandle,
 ) -> Result<bool, IpcError> {
     connect_session(
         &app,
         ConnectTarget::SingleHop {
             server_id: serverId,
+            origin: SelectionOrigin::from_ipc(origin.as_deref()),
         },
     )
     .await
@@ -755,6 +819,11 @@ pub struct VpnStatus {
     pub kill_switch_blocking: bool,
     pub error: Option<IpcError>,
     pub server_id: Option<String>,
+    /// MR-2569: who chose `server_id`, `"user"` or `"automatic"` (the word
+    /// `connect_vpn`'s `origin` takes), null with no server. The UI records a
+    /// server Rust moved the session to under THIS origin, so a location the
+    /// user picked stays the user's and never leaves its country later.
+    pub server_origin: Option<&'static str>,
     pub multi_hop: Option<MultiHopStatus>,
     /// Non-null only on the `error` status that ended an auto-reconnect
     /// recovery (REVIEW-WIN-009); see `manager::GaveUp`.
@@ -828,6 +897,7 @@ pub(crate) async fn build_vpn_status(
         kill_switch_blocking: published.kill_switch_blocking,
         error,
         server_id: published.server_id,
+        server_origin: published.server_origin.map(SelectionOrigin::as_str),
         multi_hop: published.multi_hop,
         gave_up: published.gave_up,
         seq: published.seq,
@@ -956,6 +1026,8 @@ async fn quick_connect_target(
     }
 
     let servers = api.get_servers().await.map_err(IpcError::from)?;
+    // MR-2390: where each server is, for a move off one deleted later.
+    crate::vpn::relay_retry::remember(&servers);
     let best_server = pick_quick_connect_server(servers, settings.preferred_server_id.as_deref())
         .ok_or_else(|| {
         IpcError::new(
@@ -972,9 +1044,22 @@ async fn quick_connect_target(
         best_server.name,
         best_server.id
     );
+    let origin = quick_connect_origin(settings.preferred_server_id.as_deref(), &best_server.id);
     Ok(ConnectTarget::SingleHop {
         server_id: best_server.id,
+        origin,
     })
+}
+
+/// Who chose quick connect's server (MR-2390): the user when it is their own
+/// server (`preferred`, which the best-server rule keeps while it is
+/// usable), the client otherwise.
+pub(crate) fn quick_connect_origin(preferred: Option<&str>, picked: &str) -> SelectionOrigin {
+    if preferred == Some(picked) {
+        SelectionOrigin::User
+    } else {
+        SelectionOrigin::Automatic
+    }
 }
 
 /// Quick-connect node choice (OPEN-WORK K10): the least-loaded node the user
@@ -1071,16 +1156,20 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
     // MR-1943: a file that cannot be read has no change in it to apply. The
     // rebuild would run on `settings_in_force`'s defaults and drop this
     // healthy session's LAN sharing, custom DNS and kill-switch exceptions.
-    // The session stays as it is, and the UI offers Retry.
+    // The session stays as it is, and the UI offers Retry. AUD-DOC-18: so
+    // does a file that cannot be verified right now: its stand-in defaults
+    // are no change either, and the rebuild on them was reported Applied.
     //
     // What it reads is the change being attempted: the rebuild reads the same
     // file, and the UI holds its saves while a reapply runs. A revert puts
     // back only what this moved (WIN3-009 item 3).
-    let attempted = match load_settings_off_runtime(&app).await {
+    let attempted = match load_settings_to_reapply(&app).await {
         Ok(settings) => settings,
         Err(e) => {
-            tracing::warn!("reapply_vpn_settings: the settings could not be read — not rebuilding");
-            return Err(IpcError::unknown(e));
+            tracing::warn!(
+                "reapply_vpn_settings: the settings could not be read or verified — not rebuilding"
+            );
+            return Err(e);
         }
     };
     let previous = ar.connected_settings().await;
@@ -1295,9 +1384,13 @@ pub async fn get_subscription_status(
 /// refuse when signed out.
 ///
 /// Errors are returned as `Err` rather than swallowed into a default here: the
-/// CALLER owns the fallback, and the frontend's fallback is "available". If
-/// this returned a synthesized `dnsFilteringAvailable: false` on a network
-/// blip, every offline client would hide a feature that works.
+/// CALLER owns the fallback. The frontend keeps the answer it had (unknown,
+/// which hides the BirdoShield row, until a fetch first answers; owner
+/// 2026-11-13), and Rust's gate keeps its own last answer too
+/// (`api::client::note_dns_filtering_gate` runs on a success only; MR-2373:
+/// restored at start-up from the last run's, `commands::shield_gate`). A
+/// synthesized `dnsFilteringAvailable: false` on a network blip would turn
+/// both off over a fetch that said nothing.
 #[tauri::command]
 pub async fn get_client_config(
     api: State<'_, BirdoApi>,
@@ -1605,9 +1698,10 @@ mod tests {
         let body = &body[..body.find("\n}").unwrap()];
         let mut last = 0;
         for needle in [
-            // MR-1943: an unreadable file is not rebuilt onto the defaults.
-            // What it reads is the change attempted (WIN3-009 item 3).
-            "let attempted = match load_settings_off_runtime(&app).await {",
+            // MR-1943: an unreadable file is not rebuilt onto the defaults,
+            // nor one that cannot be verified (AUD-DOC-18). What it reads is
+            // the change attempted (WIN3-009 item 3).
+            "let attempted = match load_settings_to_reapply(&app).await {",
             "ar.connected_settings().await",
             "ConnectPurpose::SettingsReapply {",
             "let rebuild = connect_session_for(&app, target.clone(), purpose, None)",
@@ -1722,6 +1816,57 @@ mod tests {
         }
     }
 
+    /// AUD-DESK-08: a relay the kill switch could not permit, a host name or
+    /// an IPv6 literal, is refused here, the Stealth relay too when Stealth is
+    /// used. Before, it was built, and the permit stayed on the previous
+    /// relay (`session::apply_relay_permit`).
+    #[test]
+    fn a_relay_endpoint_that_is_not_an_ipv4_address_is_refused() {
+        let build = |endpoint: &str, stealth: Option<(bool, &str)>| {
+            let mut response = serde_json::json!({
+                "success": true,
+                "keyId": "k1",
+                "publicKey": "cGs=",
+                "assignedIp": "10.8.0.2",
+                "serverPublicKey": "c3BrPQ==",
+                "endpoint": endpoint,
+            });
+            if let Some((enabled, xray)) = stealth {
+                response["stealthEnabled"] = enabled.into();
+                response["xrayEndpoint"] = xray.into();
+            }
+            let response: ConnectResponse = serde_json::from_value(response).unwrap();
+            build_vpn_config(response, "ams-1", None, 0, "auto")
+                .map(|(config, _)| config.endpoint.clone())
+        };
+        for endpoint in ["relay.example.net:51820", "[2001:db8::1]:51820"] {
+            let refused = build(endpoint, None);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("not an IPv4 address")),
+                "{endpoint}: {refused:?}"
+            );
+        }
+        let stealth = build("203.0.113.1:51820", Some((true, "relay.example.net:8443")));
+        assert!(stealth.is_err(), "{stealth:?}");
+
+        // The controls: addresses, and a Stealth relay that is not used.
+        assert_eq!(
+            build("203.0.113.1:51820", None).unwrap(),
+            "203.0.113.1:51820"
+        );
+        for stealth in [
+            (true, "203.0.113.1:8443"),
+            (false, "relay.example.net:8443"),
+        ] {
+            assert!(
+                build("203.0.113.1:51820", Some(stealth)).is_ok(),
+                "{stealth:?}"
+            );
+        }
+    }
+
     /// WIN-FIX-3 P0: `get_vpn_status` answers while every lock the engine has
     /// is held (a connect stuck in a synchronous step, a teardown stopping the
     /// tunnel) and while the stealth helper's slot is busy. In T5 the status
@@ -1762,6 +1907,114 @@ mod tests {
         // A single custom resolver is enough — same threshold as the tunnel builder.
         let one = vec!["1.1.1.1".to_string()];
         assert!(!effective_dns_filtering(true, Some(&one)));
+    }
+
+    /// Owner 2026-11-13: the connect flag needs the fleet gate known to be on,
+    /// whatever the preference says.
+    #[test]
+    fn dns_filtering_is_sent_only_while_the_fleet_gate_is_on() {
+        use crate::api::client::dns_filtering_with_gate as gated;
+        assert!(gated(true, true));
+        assert!(!gated(true, false));
+        assert!(!gated(false, true));
+        assert!(!gated(false, false));
+    }
+
+    /// A successful fetch sets the process-wide gate to
+    /// `dnsFilteringAvailable == Some(true)`: an explicit `false` and an absent
+    /// field both turn it off. The ONLY test that writes the process-wide gate
+    /// (nothing else in the suite reads it), so it cannot race another test.
+    ///
+    /// MR-2373: the gate starts at what the last run left on record (here ON,
+    /// as `commands::shield_gate::load` restores it before the window can
+    /// dial), so a cold-start dial sends the flag before the first fetch; and
+    /// every CHANGE a fetch makes, and only a change, is kept for the next
+    /// launch. At 6ddfdc8 it started off, in memory only.
+    #[test]
+    fn the_fleet_gate_is_on_only_for_an_explicit_true() {
+        use crate::api::client::{
+            dns_filtering_gate_on, dns_filtering_with_gate, note_dns_filtering_gate,
+            restore_dns_filtering_gate,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static KEPT: AtomicUsize = AtomicUsize::new(0);
+        restore_dns_filtering_gate(true, || {
+            KEPT.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(dns_filtering_gate_on(), "the last run's ON");
+        assert!(
+            dns_filtering_with_gate(true, dns_filtering_gate_on()),
+            "a cold-start dial sends the flag"
+        );
+        assert_eq!(KEPT.load(Ordering::SeqCst), 0, "restoring is no change");
+        note_dns_filtering_gate(Some(true));
+        assert!(dns_filtering_gate_on());
+        assert_eq!(
+            KEPT.load(Ordering::SeqCst),
+            0,
+            "an unchanged answer is not rewritten"
+        );
+        note_dns_filtering_gate(None);
+        assert!(!dns_filtering_gate_on(), "absent is not on");
+        assert_eq!(KEPT.load(Ordering::SeqCst), 1, "the change is kept");
+        note_dns_filtering_gate(Some(true));
+        note_dns_filtering_gate(Some(false));
+        assert!(!dns_filtering_gate_on());
+        assert_eq!(KEPT.load(Ordering::SeqCst), 3);
+        note_dns_filtering_gate(None);
+        assert!(!dns_filtering_gate_on());
+        assert_eq!(KEPT.load(Ordering::SeqCst), 3);
+    }
+
+    /// MR-2373 (the reviewer's "no test pins the wiring"): the gate is moved
+    /// by a SUCCESSFUL config fetch and by nothing else: `get_client_config`
+    /// notes the answer only after the response was read as the config (a
+    /// failed fetch returns before it), and nothing else in the client
+    /// writes the gate but `note_dns_filtering_gate` and the start-up
+    /// restore.
+    #[test]
+    fn only_a_successful_config_fetch_moves_the_fleet_gate() {
+        let client = include_str!("../api/client.rs").replace('\r', "");
+        let code = &client[..client
+            .find("mod control_plane_hosts_tests")
+            .expect("the tests")];
+        let fetch = &code[code
+            .find("pub async fn get_client_config(&self)")
+            .expect("get_client_config")..];
+        let fetch = &fetch[..fetch.find("\n    }").expect("end of fn")];
+        let read = fetch
+            .find(".await?;")
+            .expect("the config read, failing first");
+        let noted = fetch
+            .find("note_dns_filtering_gate(config.dns_filtering_available);")
+            .expect("the gate noted");
+        assert!(read < noted, "noted before the fetch succeeded");
+        assert_eq!(
+            code.matches("DNS_FILTERING_GATE_ON.store(").count()
+                + code.matches("DNS_FILTERING_GATE_ON.swap(").count(),
+            2,
+            "another writer of the gate"
+        );
+        assert_eq!(
+            code.matches("note_dns_filtering_gate(").count(),
+            2,
+            "its definition and the one call"
+        );
+    }
+
+    /// The gate is applied at the wire, not folded into the settings the
+    /// session records: `apply_vpn_settings` keeps the preference.
+    #[test]
+    fn apply_vpn_settings_keeps_the_preference_and_leaves_the_gate_to_the_wire() {
+        let source = include_str!("vpn.rs").replace('\r', "");
+        let body = &source[source
+            .find("pub(super) async fn apply_vpn_settings(")
+            .expect("apply_vpn_settings")..];
+        let body = &body[..body.find("\n}").expect("end of apply_vpn_settings")];
+        assert!(body.contains(
+            "let dns_filtering = effective_dns_filtering(dns_filtering, custom_dns.as_deref());"
+        ));
+        assert!(!body.contains("dns_filtering_gate_on("));
     }
 
     #[test]
@@ -1899,6 +2152,7 @@ mod tests {
             kill_switch_blocking: true,
             error: Some(IpcError::new(IpcErrorCode::ServerUnreachable, "x")),
             server_id: Some("exit-1".into()),
+            server_origin: Some(SelectionOrigin::User.as_str()),
             multi_hop: Some(MultiHopStatus {
                 entry_id: "entry-1".into(),
                 entry_name: "Frankfurt".into(),
@@ -1943,11 +2197,13 @@ mod tests {
                 "seq",
                 "serverId",
                 "serverName",
+                "serverOrigin",
                 "state",
                 "stealthActive"
             ]
         );
         assert_eq!(json["phase"], "handshaking");
+        assert_eq!(json["serverOrigin"], "user", "MR-2569");
         assert_eq!(json["gaveUp"], serde_json::json!({ "attempts": 10 }));
         assert_eq!(json["error"]["code"], "server_unreachable");
         assert!(json["error"].get("retry_after_secs").is_some());
@@ -2022,15 +2278,18 @@ mod tests {
             quantum_enabled,
             rosenpass_public_key: Some("AAAA".into()),
             rosenpass_endpoint: Some("bm9uY2U=".into()),
+            pq_key_confirm_tag: crate::api::types::ConfirmTagField::Absent,
         }
     }
 
     #[test]
     fn derive_quantum_psk_fails_closed_when_psk_withheld() {
         let resp = withheld_psk_response(Some(true));
-        let r = derive_quantum_psk(&resp);
+        let r = derive_quantum_psk(&resp, Some(crate::vpn::birdo_pq::PqSession::begin()));
         assert!(r.is_err(), "expected fail-closed Err, got {r:?}");
-        assert!(r.unwrap_err().contains("silent downgrade"));
+        let err = r.unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::PqFailed);
+        assert!(err.message.contains("silent downgrade"));
     }
 
     /// Control: the same response with quantum OFF is the legacy no-PSK path
@@ -2039,12 +2298,26 @@ mod tests {
     #[test]
     fn derive_quantum_psk_allows_no_psk_when_quantum_off() {
         let resp = withheld_psk_response(Some(false));
-        assert_eq!(derive_quantum_psk(&resp), Ok(None));
+        assert_eq!(derive_quantum_psk(&resp, None), Ok(None));
+    }
+
+    /// MR-703: quantum on, but this connect made no keypair (a bug upstream,
+    /// never a user state). It aborts, and does so even though the server
+    /// offers a classical PSK: no session, no decapsulation, no demotion.
+    #[test]
+    fn quantum_on_without_a_session_aborts() {
+        let mut resp = withheld_psk_response(Some(true));
+        resp.preshared_key = Some("c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=".into());
+        let r = derive_quantum_psk(&resp, None);
+        assert!(r.is_err(), "expected fail-closed Err, got {r:?}");
+        let err = r.unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::PqFailed);
+        assert!(err.message.contains("silent downgrade"));
     }
 
     /// The consequence of a BirdoPQ decapsulation that cannot happen — an
-    /// unusable persisted `birdo_pq_v1.bin`, a malformed ciphertext, a missing
-    /// nonce — is an ABORTED connect, never a demotion to the server's
+    /// malformed ciphertext, a missing nonce, a connect with no keypair — is
+    /// an ABORTED connect, never a demotion to the server's
     /// classical PSK. Three comments in `vpn::birdo_pq` once justified
     /// discarding the user's long-lived ML-KEM identity key with the opposite
     /// claim: a permanent, silent demotion for the life of the install. It
@@ -2057,26 +2330,27 @@ mod tests {
     fn undecapsulatable_pq_aborts_even_when_a_server_psk_is_offered() {
         let mut resp = withheld_psk_response(Some(true));
         resp.preshared_key = Some("c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=".into());
-        let r = derive_quantum_psk(&resp);
+        let r = derive_quantum_psk(&resp, Some(crate::vpn::birdo_pq::PqSession::begin()));
         assert!(
             r.is_err(),
             "a failed PQ decapsulation must abort, not take the offered classical PSK; got {r:?}"
         );
-        assert!(r.unwrap_err().contains("silent downgrade"));
+        let err = r.unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::PqFailed);
+        assert!(err.message.contains("silent downgrade"));
     }
 
     /// The other direction of the same correction: with `quantum_enabled` off,
-    /// `try_decapsulate` returns at its first line and the PQ key file is never
-    /// opened, so the state of that file cannot affect the classical path at
-    /// all — there is no install-lifetime fallback for an unusable key to
-    /// cause. The server PSK is taken. (The `PqMode` latch is process-global
+    /// `try_decapsulate` returns at its first line and no keypair is touched,
+    /// so nothing about the PQ engine can affect the classical path at all.
+    /// The server PSK is taken. (The `PqMode` latch is process-global
     /// and other tests move it, so asserting on it here would race.)
     #[test]
-    fn quantum_off_takes_the_server_psk_regardless_of_the_pq_key_file() {
+    fn quantum_off_takes_the_server_psk_regardless_of_the_pq_engine() {
         let mut resp = withheld_psk_response(Some(false));
         resp.preshared_key = Some("c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=".into());
         assert_eq!(
-            derive_quantum_psk(&resp),
+            derive_quantum_psk(&resp, None),
             Ok(Some(Zeroizing::new(
                 "c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=".to_string()
             )))
@@ -2154,6 +2428,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picked.id, "B");
+        // MR-2390: the user's own server is the user's pick, so it never
+        // moves abroad when it leaves the pool. With no server of their own,
+        // the best-server rule's pick is the client's.
+        assert_eq!(
+            quick_connect_origin(Some("B"), &picked.id),
+            SelectionOrigin::User
+        );
+        assert_eq!(quick_connect_origin(None, "A"), SelectionOrigin::Automatic);
     }
 
     /// A preferred node that went offline, lost plan access or vanished falls
@@ -2172,6 +2454,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(picked.id, "B", "preferred {preferred}");
+            // MR-2390: that fallback is the client's pick, not the user's.
+            assert_eq!(
+                quick_connect_origin(Some(preferred), &picked.id),
+                SelectionOrigin::Automatic,
+                "preferred {preferred}"
+            );
         }
     }
 
@@ -2234,6 +2522,7 @@ mod tests {
             dns_filtering,
             fallback_reason: None,
             multi_hop: None,
+            origin: SelectionOrigin::User,
         }
     }
 
@@ -2303,8 +2592,10 @@ mod tests {
             custom_dns: Some(vec!["9.9.9.9".to_string()]),
             ..AppSettings::default()
         };
-        let (settings, snapshot) =
-            settings_in_force(Ok(saved.clone()), Some(&live_session(false, true, true)));
+        let (settings, snapshot) = settings_in_force(
+            Ok((saved.clone(), true)),
+            Some(&live_session(false, true, true)),
+        );
         assert!(!settings.quantum_protection);
         assert!(!settings.lockdown_mode);
         assert!(settings.stealth_mode);
@@ -2312,6 +2603,26 @@ mod tests {
         assert_eq!(settings.custom_dns, saved.custom_dns);
         let snapshot = snapshot.expect("the file's settings are the snapshot");
         assert!(!snapshot.quantum_protection && snapshot.stealth_mode);
+    }
+
+    /// AUD-DOC-18 (review of #446): the stand-in defaults of a file that
+    /// cannot be verified right now are what the session runs on, but no
+    /// snapshot: a reapply whose rebuild read them (the file became
+    /// unverifiable after the reapply's own check) then fails the MR-1943
+    /// check in `reapply_vpn_settings` instead of reporting Applied.
+    #[test]
+    fn an_unverifiable_files_stand_in_defaults_are_no_snapshot() {
+        let (settings, snapshot) = settings_in_force(Ok((AppSettings::default(), false)), None);
+        assert!(snapshot.is_none(), "stand-in defaults as the snapshot");
+        assert!(settings.quantum_protection, "post-quantum stays on");
+        let (_, snapshot) = settings_in_force(Ok((AppSettings::default(), true)), None);
+        assert!(snapshot.is_some(), "a verified file is its own snapshot");
+
+        // The check that a missing snapshot trips, after a rebuild that ran.
+        let source = include_str!("vpn.rs");
+        let reapply = &source[source.find("pub async fn reapply_vpn_settings(").unwrap()..];
+        let reapply = &reapply[..reapply.find("\n}").unwrap()];
+        assert!(reapply.contains("&& ar.connected_settings().await.is_none() =>"));
     }
 
     /// The wiring, and the log line: `apply_vpn_settings` takes every flag
@@ -2326,7 +2637,7 @@ mod tests {
         let apply = &apply[..apply.find("\n}").unwrap()];
         for needle in [
             "app.state::<AutoReconnectService>().current_info().await",
-            "settings_in_force(load_settings_off_runtime(app).await, live.as_ref())",
+            "settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref())",
             "} = settings;",
         ] {
             assert!(apply.contains(needle), "{needle}");

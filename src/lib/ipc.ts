@@ -25,6 +25,7 @@ export type IpcErrorCode =
   | 'server_unavailable'
   | 'session_expired'
   | 'revoked'
+  | 'evicted'
   | 'quota_exceeded'
   | 'device_limit'
   | 'subscription_required'
@@ -33,9 +34,19 @@ export type IpcErrorCode =
   | 'invalid_credentials'
   | 'two_factor_required'
   | 'two_factor_invalid'
+  | 'account_number_required'
+  | 'account_number_invalid'
+  | 'email_code_required'
+  | 'email_code_invalid'
+  | 'apple_reauth_required'
+  | 'hold_unavailable'
+  | 'step_up_no_factor'
+  | 'step_up_unavailable'
   | 'cert_pin_failed'
+  | 'tls_intercepted'
   | 'stealth_failed'
   | 'pq_failed'
+  | 'pq_key_mismatch'
   | 'killswitch_failed'
   | 'adapter_failed'
   | 'not_elevated'
@@ -46,6 +57,7 @@ export type IpcErrorCode =
   | 'consent_required'
   | 'account_restricted'
   | 'registration_not_allowed'
+  | 'email_not_verified'
   | 'unknown';
 
 const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
@@ -54,6 +66,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'server_unavailable',
   'session_expired',
   'revoked',
+  'evicted',
   'quota_exceeded',
   'device_limit',
   'subscription_required',
@@ -62,9 +75,19 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'invalid_credentials',
   'two_factor_required',
   'two_factor_invalid',
+  'account_number_required',
+  'account_number_invalid',
+  'email_code_required',
+  'email_code_invalid',
+  'apple_reauth_required',
+  'hold_unavailable',
+  'step_up_no_factor',
+  'step_up_unavailable',
   'cert_pin_failed',
+  'tls_intercepted',
   'stealth_failed',
   'pq_failed',
+  'pq_key_mismatch',
   'killswitch_failed',
   'adapter_failed',
   'not_elevated',
@@ -75,6 +98,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'consent_required',
   'account_restricted',
   'registration_not_allowed',
+  'email_not_verified',
   'unknown',
 ]);
 
@@ -190,6 +214,12 @@ export interface VpnStatus {
    */
   error: IpcError | null | undefined;
   serverId: string | null;
+  /**
+   * MR-2569: who chose `serverId`, as Rust holds it for the session. A server
+   * Rust moved the session to is recorded under THIS origin, so a location the
+   * user picked stays the user's. `null`: no server, or not said.
+   */
+  serverOrigin: 'user' | 'automatic' | null;
   multiHop: LiveMultiHop | null;
   /**
    * Set only on the `error` status that ENDED an auto-reconnect recovery
@@ -241,6 +271,11 @@ function parseMultiHop(v: unknown): LiveMultiHop | null {
 }
 
 /** Returns null for anything that is not a recognisable status (never throws). */
+/** Exactly Rust's two words (`SelectionOrigin::as_str`); anything else is not said. */
+function parseOrigin(raw: unknown): 'user' | 'automatic' | null {
+  return raw === 'user' || raw === 'automatic' ? raw : null;
+}
+
 export function parseVpnStatus(raw: unknown): VpnStatus | null {
   if (!isObj(raw) || typeof raw.state !== 'string') return null;
   const legacy = LEGACY_STATES[raw.state];
@@ -264,6 +299,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     killSwitchBlocking: bool(blocking, legacy?.blocking ?? false),
     error,
     serverId: str(pick(raw, 'serverId', 'server_id')),
+    serverOrigin: parseOrigin(pick(raw, 'serverOrigin', 'server_origin')),
     multiHop: parseMultiHop(pick(raw, 'multiHop', 'multi_hop')),
     gaveUp: parseGaveUp(pick(raw, 'gaveUp', 'gave_up')),
     seq: num(raw.seq),
@@ -307,9 +343,16 @@ export function parseQuotaWarning(raw: unknown): { secondsRemaining: number | nu
   return { secondsRemaining: secs !== null && secs >= 0 ? secs : null };
 }
 
-/** `session-expired` (contract §3.3). An unrecognised reason is treated as expiry. */
-export function parseSessionExpired(raw: unknown): 'expired' | 'revoked' {
-  return isObj(raw) && raw.reason === 'revoked' ? 'revoked' : 'expired';
+/**
+ * `session-expired` (contract §3.3). An unrecognised reason is treated as expiry.
+ * MR-2517: `deleted` when a refresh was refused after a deletion whose answer
+ * was lost (MR-2370): the session went with the account.
+ */
+export function parseSessionExpired(raw: unknown): 'expired' | 'revoked' | 'deleted' {
+  if (!isObj(raw)) return 'expired';
+  if (raw.reason === 'revoked') return 'revoked';
+  if (raw.reason === 'deleted') return 'deleted';
+  return 'expired';
 }
 
 /**

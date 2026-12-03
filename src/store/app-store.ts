@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 import type { IpcError, LiveMultiHop, VpnPhase, VpnState, VpnStats, VpnStatus } from '@/lib/ipc';
 import { giveUpKind, type GiveUpKind } from '@/lib/errors';
 import type { PlanGates, PlanId, PlanPrice } from '@/lib/plan';
+import type { SelectionOrigin } from '@/lib/server-choice';
 import { CONSENT_VERSION } from '@/lib/consent';
 import { normalizeWireGuardPort } from '@/utils/helpers';
 
@@ -204,13 +205,19 @@ export interface Notice {
   onAction?: () => void;
 }
 
+/** Why the last session ended, for Login's banner. */
+export type SessionEndedReason = 'expired' | 'revoked' | 'deleted';
+
 export interface AppState {
   // Auth
   isAuthenticated: boolean;
   isLoading: boolean;
   userEmail: string | null;
-  /** Set when Rust (or a command) ended the session; Login shows why (W2-006). */
-  sessionEndedReason: 'expired' | 'revoked' | null;
+  /**
+   * Set when Rust (or a command) ended the session; Login shows why (W2-006).
+   * `deleted`: a retried deletion found the account already gone (MR-2483).
+   */
+  sessionEndedReason: SessionEndedReason | null;
 
   // Consent
   /**
@@ -241,6 +248,8 @@ export interface AppState {
   commandError: IpcError | null;
   giveUp: GiveUp | null;
   liveServerId: string | null;
+  /** MR-2569: who chose the live server, as Rust says (`VpnStatus.serverOrigin`). */
+  liveServerOrigin: 'user' | 'automatic' | null;
   /** Fallback for resolving the live server on a backend without `server_id`. */
   liveServerName: string | null;
   liveMultiHop: LiveMultiHop | null;
@@ -272,6 +281,15 @@ export interface AppState {
    * happens to sort first in the list.
    */
   lastServerId: string | null;
+  /**
+   * Who chose `lastServerId` (MR-2492): `automatic` when the client did (the
+   * fastest server, with nothing on record; or the tray's Quick Connect
+   * taking one by itself), `user` otherwise. Persisted with it. It decides
+   * how far Auto-Connect may go when that server cannot be used
+   * (`planUnattendedConnect`): a server the user chose never leaves its
+   * country without a click.
+   */
+  lastServerOrigin: SelectionOrigin;
 
   // Servers
   servers: Server[];
@@ -304,19 +322,23 @@ export interface AppState {
    * backend ignores the connect flag and hands out the normal resolver, so a
    * toggle that read ON would be reassurance from missing data.
    *
-   * DEFAULTS TO TRUE, and is deliberately NOT persisted (see `partialize`) and
-   * NOT cleared on logout — it is a property of the fleet, not of the account.
-   * True is the safe default because the failure mode it guards is asymmetric:
-   * a wrongly-`false` value HIDES a feature that works (and loses the user
-   * filtering they paid attention to), while a wrongly-`true` one costs a
-   * greyed-out row appearing a moment late. Only an explicit `false` from the
-   * server disables the row; an unreachable server, a 500, an older web deploy
-   * that predates the field, or a cold start before the fetch all leave it on.
+   * STARTS UNKNOWN (`undefined`), and is deliberately NOT persisted (see
+   * `partialize`) and NOT cleared on logout — it is a property of the fleet, not
+   * of the account. Owner 2026-11-13: the BirdoShield row exists ONLY while the
+   * gate is known to be on (`=== true`). Off HIDES it, and so does unknown: a
+   * cold start before the first answer, and a fetch that never answers (offline,
+   * a 500, a 429) leaves it unknown. `useClientConfig` writes only an explicit
+   * boolean, so a failed fetch or a payload without the field keeps the last
+   * answer. Hiding is not clearing: `settings.dnsFiltering` is untouched.
+   *
+   * The connect flag follows the same gate on the Rust side, which keeps its own
+   * copy from the same `get_client_config` call (`api::client::
+   * dns_filtering_gate_on`, on only for an explicit `true`) and applies it on
+   * every dial path, the auto-reconnect re-dial included.
    *
    * Typed `boolean | undefined`, not `boolean`, so the type carries the
-   * tri-state the rule is written against: consumers must test `=== false`,
-   * and a `!available` that treats unknown as off is then a type-visible
-   * change of meaning rather than an invisible one.
+   * tri-state: consumers test `=== true`, and a `!== false` that treats unknown
+   * as on is a type-visible change of meaning rather than an invisible one.
    */
   dnsFilteringAvailable: boolean | undefined;
   setDnsFilteringAvailable: (available: boolean) => void;
@@ -385,7 +407,7 @@ export interface AppState {
   setAuthenticated: (auth: boolean) => void;
   setLoading: (loading: boolean) => void;
   setUserEmail: (email: string | null) => void;
-  setSessionEndedReason: (reason: 'expired' | 'revoked' | null) => void;
+  setSessionEndedReason: (reason: SessionEndedReason | null) => void;
   /** Accept the CURRENT consent text. */
   acceptConsent: () => void;
   setAccount: (account: Partial<AccountInfo>) => void;
@@ -403,7 +425,8 @@ export interface AppState {
   setCommandError: (error: IpcError | null) => void;
   setLiveStats: (stats: VpnStats | null) => void;
   setCurrentServer: (server: Server | null) => void;
-  setLastServerId: (id: string | null) => void;
+  /** `origin` defaults to `user`, the safe reading (MR-2492). */
+  setLastServerId: (id: string | null, origin?: SelectionOrigin) => void;
   setServers: (servers: Server[]) => void;
   setServersStatus: (status: LoadStatus) => void;
   mergeServerPings: (pings: Record<string, number>) => void;
@@ -523,6 +546,7 @@ const idleConnection = {
   commandError: null,
   giveUp: null,
   liveServerId: null,
+  liveServerOrigin: null,
   liveServerName: null,
   liveMultiHop: null,
   stealthActive: false,
@@ -563,6 +587,7 @@ export const useAppStore = create<AppState>()(
 
       currentServer: null,
       lastServerId: null,
+      lastServerOrigin: 'user',
       servers: [],
       serversStatus: 'idle',
       serverPings: {},
@@ -574,8 +599,9 @@ export const useAppStore = create<AppState>()(
       settingsHydrated: false,
       reapplying: false,
 
-      // See the AppState doc comment: true until the server says otherwise.
-      dnsFilteringAvailable: true,
+      // See the AppState doc comment: unknown until the server says (owner
+      // 2026-11-13: the BirdoShield row is hidden until the gate is known on).
+      dnsFilteringAvailable: undefined,
       setDnsFilteringAvailable: (dnsFilteringAvailable) => set({ dnsFilteringAvailable }),
       customDnsByPlan: {},
       setCustomDnsByPlan: (customDnsByPlan) => set({ customDnsByPlan }),
@@ -617,6 +643,7 @@ export const useAppStore = create<AppState>()(
         if (st.reconnectMax !== s.reconnectMax) patch.reconnectMax = st.reconnectMax;
         if (st.killSwitchBlocking !== s.killSwitchBlocking) patch.killSwitchBlocking = st.killSwitchBlocking;
         if (st.serverId !== s.liveServerId) patch.liveServerId = st.serverId;
+        if (st.serverOrigin !== s.liveServerOrigin) patch.liveServerOrigin = st.serverOrigin;
         if (st.serverName !== s.liveServerName) patch.liveServerName = st.serverName;
         if (!sameRoute(st.multiHop, s.liveMultiHop)) patch.liveMultiHop = st.multiHop;
         if (st.stealthActive !== s.stealthActive) patch.stealthActive = st.stealthActive;
@@ -655,7 +682,7 @@ export const useAppStore = create<AppState>()(
       setCommandError: (commandError) => set({ commandError }),
       setLiveStats: (liveStats) => set({ liveStats }),
       setCurrentServer: (currentServer) => set({ currentServer }),
-      setLastServerId: (lastServerId) => set({ lastServerId }),
+      setLastServerId: (lastServerId, lastServerOrigin = 'user') => set({ lastServerId, lastServerOrigin }),
 
       setServers: (servers) => set({ servers }),
       setServersStatus: (serversStatus) => set({ serversStatus }),
@@ -727,6 +754,7 @@ export const useAppStore = create<AppState>()(
           // boundaries (sign-out, deletion, an expired session — REVIEW-WIN-007,
           // REVIEW-WIN2-023).
           lastServerId: null,
+          lastServerOrigin: 'user',
           settings: {
             ...state.settings,
             preferredServerId: null,
@@ -759,6 +787,7 @@ export const useAppStore = create<AppState>()(
       partialize: (state) => ({
         favoriteServers: state.favoriteServers,
         lastServerId: state.lastServerId,
+        lastServerOrigin: state.lastServerOrigin,
         settings: state.settings,
         acceptedConsentVersion: state.acceptedConsentVersion,
         windowCorner: state.windowCorner,
@@ -781,7 +810,10 @@ export const useAppStore = create<AppState>()(
           customDnsEnabled:
             saved.customDnsEnabled ?? (Array.isArray(saved.customDns) && saved.customDns.length > 0),
         };
-        return { ...current, ...p, settings };
+        // MR-2492: anything but a recorded `automatic` reads as the user's
+        // choice, including a server saved before the origin was.
+        const lastServerOrigin: SelectionOrigin = p.lastServerOrigin === 'automatic' ? 'automatic' : 'user';
+        return { ...current, ...p, settings, lastServerOrigin };
       },
     },
   ),

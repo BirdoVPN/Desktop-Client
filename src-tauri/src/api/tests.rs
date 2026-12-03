@@ -122,6 +122,9 @@ mod gdpr_request_tests {
                 &DeleteAccountBody {
                     password: "pw",
                     two_factor_code: None,
+                    account_number: None,
+                    email_code: None,
+                    step_up_method: None,
                 },
             )
             .build()
@@ -167,6 +170,9 @@ mod gdpr_request_tests {
                     &DeleteAccountBody {
                         password: "pw",
                         two_factor_code: code,
+                        account_number: None,
+                        email_code: None,
+                        step_up_method: None,
                     },
                 )
                 .build()
@@ -178,6 +184,88 @@ mod gdpr_request_tests {
             body_of(Some("123456")),
             json!({ "password": "pw", "twoFactorCode": "123456" })
         );
+    }
+
+    /// MR-179: the account number and the e-mailed code ride only when there is
+    /// one, so a backend older than the step-up never sees either key.
+    #[test]
+    fn the_step_up_proof_rides_only_when_there_is_one() {
+        let api = BirdoApi::new();
+        let body_of = |number: Option<&str>, mailed: Option<&str>| -> serde_json::Value {
+            let request = api
+                .gdpr_delete_request(
+                    "tok",
+                    &DeleteAccountBody {
+                        password: "pw",
+                        two_factor_code: None,
+                        account_number: number,
+                        email_code: mailed,
+                        step_up_method: None,
+                    },
+                )
+                .build()
+                .unwrap();
+            serde_json::from_slice(request.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
+        };
+        assert_eq!(body_of(None, None), json!({ "password": "pw" }));
+        assert_eq!(
+            body_of(Some("123456789012345678901234"), None),
+            json!({ "password": "pw", "accountNumber": "123456789012345678901234" })
+        );
+        assert_eq!(
+            body_of(None, Some("654321")),
+            json!({ "password": "pw", "emailCode": "654321" })
+        );
+    }
+
+    /// MR-179: the step-up refusals are told apart by `error`, never by the
+    /// sentence, and a 429 `too_many_attempts` stays a rate limit.
+    #[test]
+    fn deletion_step_up_refusals_map_by_error() {
+        use super::super::error::StepUpKind;
+        for (code, want) in [
+            ("account_number_required", StepUpKind::AccountNumberRequired),
+            ("account_number_invalid", StepUpKind::AccountNumberInvalid),
+            ("email_code_required", StepUpKind::EmailCodeRequired),
+            ("email_code_invalid", StepUpKind::EmailCodeInvalid),
+        ] {
+            let body = format!(
+                r#"{{"statusCode":403,"error":"{code}","message":"Anything at all. If your app cannot ask for this, update the app, or delete your account on the website.","stepUp":["account_number"]}}"#
+            );
+            match BirdoApi::classify_gdpr_delete_response(StatusCode::FORBIDDEN, &body) {
+                GdprDeleteOutcome::Refused(ApiError::StepUp { kind, message }) => {
+                    assert_eq!(kind, want, "{code}");
+                    assert!(message.contains("update the app"), "{message}");
+                }
+                _ => panic!("{code} was not a StepUp refusal"),
+            }
+        }
+        let locked = r#"{"statusCode":429,"error":"too_many_attempts","message":"Too many attempts. Please wait 15 minutes and try again."}"#;
+        assert!(matches!(
+            BirdoApi::classify_gdpr_delete_response(StatusCode::TOO_MANY_REQUESTS, locked),
+            GdprDeleteOutcome::Refused(ApiError::RateLimited { .. })
+        ));
+    }
+
+    /// MR-179: the preflight's `stepUp` and the code reply decode, and an older
+    /// backend's preflight (no `stepUp`) still does.
+    #[test]
+    fn the_step_up_preflight_and_code_reply_decode() {
+        use super::super::types::{DeletionCodeResponse, DeletionPreflightResponse};
+        let with: DeletionPreflightResponse = serde_json::from_str(
+            r#"{"success":true,"storeSubscriptionsStillBilling":[],"stepUp":{"factors":["email_code"],"enforced":true}}"#,
+        )
+        .unwrap();
+        let step_up = with.step_up.unwrap();
+        assert_eq!(step_up.factors, vec!["email_code"]);
+        assert!(step_up.enforced);
+        let old: DeletionPreflightResponse = serde_json::from_str(r#"{"success":true}"#).unwrap();
+        assert!(old.step_up.is_none());
+        let sent: DeletionCodeResponse = serde_json::from_str(
+            r#"{"success":true,"sentTo":"o***@example.com","expiresInMinutes":10}"#,
+        )
+        .unwrap();
+        assert_eq!(sent.sent_to.as_deref(), Some("o***@example.com"));
     }
 
     /// Item 85: the server's 403s are told apart by `error`, never by the
@@ -217,18 +305,720 @@ mod gdpr_request_tests {
         );
     }
 
-    /// 2xx is a deletion whatever the body says; a missing or unparsable body
-    /// must not become an error the user would "retry" against an erased
-    /// account.
+    /// birdo-web `GdprController.deleteData`'s 200, word for word (origin/main
+    /// a5a4ad3b): the confirmation of a deletion.
+    const DELETED: &str = r#"{"success":true,"message":"Your data has been deleted. Some records may have been anonymized for legal compliance.","deletedItems":7,"anonymizedItems":2,"storeSubscriptionsStillBilling":[]}"#;
+
+    /// 2xx bodies that cannot be read as that confirmation: none of them is
+    /// what the server sends for a deletion.
+    const UNREADABLE: &[&str] = &[
+        "",
+        "not json",
+        "<html><body>Sign in to this network</body></html>",
+        "null",
+        "true",
+        "[]",
+        r#"[{"success":true}]"#,
+        "{}",
+        r#"{"message":"Your data has been deleted."}"#,
+        r#"{"success":false,"message":"Your data has been deleted."}"#,
+        r#"{"success":"true"}"#,
+        r#"{"success":1}"#,
+        r#"{"success":null}"#,
+        // Cut off mid-body.
+        r#"{"success":true,"message":"Your data has been del"#,
+    ];
+
+    /// MR-2370: a 2xx is a deletion only when its body confirms one
+    /// (`success: true`); the store-subscription list stays as lenient as
+    /// before (`store_subscription_labels_tolerate_every_plausible_shape`).
     #[test]
-    fn a_2xx_is_a_deletion_even_with_an_unexpected_body() {
-        let real = r#"{"success":true,"message":"Your data has been deleted.","deletedItems":7,"anonymizedItems":2}"#;
-        for body in [real, "", "not json"] {
+    fn a_2xx_is_a_deletion_only_when_its_body_confirms_it() {
+        for status in [StatusCode::OK, StatusCode::CREATED] {
+            for body in [
+                DELETED,
+                r#"{"success":true}"#,
+                r#"{"success":true,"storeSubscriptionsStillBilling":"odd"}"#,
+            ] {
+                assert!(
+                    matches!(
+                        BirdoApi::classify_gdpr_delete_response(status, body),
+                        GdprDeleteOutcome::Deleted(_)
+                    ),
+                    "{status} {body}"
+                );
+            }
+        }
+    }
+
+    /// MR-2370: an unreadable non-202 2xx is NOT a deletion. Before, any 2xx
+    /// body (`unwrap_or_default`) was read as one, and `delete_account` wiped
+    /// the sign-in, the device id and the PQ state on it. Now it is an error
+    /// (`ApiError::Parse`), which the dialog words as `server_error` ("Please
+    /// try again") and leaves open for the retry.
+    #[test]
+    fn an_unreadable_2xx_is_an_error_not_a_deletion() {
+        for status in [StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            for body in UNREADABLE {
+                match BirdoApi::classify_gdpr_delete_response(status, body) {
+                    GdprDeleteOutcome::Refused(ApiError::Parse(why)) => {
+                        assert!(why.contains("nothing is assumed deleted"), "{why}")
+                    }
+                    other => panic!("{status} {body:?} was read as {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// MR-2370, by behaviour: a signed-in client handed an unreadable 2xx
+    /// through `finish_gdpr_delete` (the ending `delete_account` uses) keeps
+    /// its session; only the confirmation clears it.
+    #[tokio::test]
+    async fn an_unreadable_2xx_leaves_the_session_signed_in() {
+        let api = BirdoApi::new();
+        api.set_tokens("access-1".into(), "refresh-1".into()).await;
+        for body in UNREADABLE {
+            let outcome = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, body);
+            assert!(
+                matches!(
+                    api.finish_gdpr_delete(outcome).await,
+                    Err(ApiError::Parse(_))
+                ),
+                "{body:?}"
+            );
+            assert!(api.is_authenticated().await, "{body:?} signed the user out");
+            assert_eq!(
+                api.access_token_value().await.as_deref(),
+                Some("access-1"),
+                "{body:?}"
+            );
+        }
+        let outcome = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, DELETED);
+        assert!(api.finish_gdpr_delete(outcome).await.is_ok());
+        assert!(!api.is_authenticated().await);
+    }
+
+    /// birdo-web `GdprController.deleteData`'s 401 when the guard admitted the
+    /// token but no account was there to check (origin/main a5a4ad3b).
+    const IDENTITY_UNVERIFIED: &str =
+        r#"{"statusCode":401,"message":"Unable to verify identity","error":"Unauthorized"}"#;
+
+    /// One deletion attempt's ending, as `delete_account` concludes it.
+    fn after(unconfirmed_before: bool, status: StatusCode, body: &str) -> GdprDeleteOutcome {
+        BirdoApi::after_unconfirmed(
+            unconfirmed_before,
+            BirdoApi::classify_gdpr_delete_response(status, body),
+        )
+    }
+
+    /// MR-2483: only MR-2370's answer (a non-202 2xx whose body does not
+    /// confirm) marks a deletion unconfirmed. A hold, a 2xx that says
+    /// pending, a confirmation and every refusal do not.
+    #[test]
+    fn only_an_unreadable_2xx_leaves_the_deletion_unconfirmed() {
+        for status in [StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            for body in UNREADABLE {
+                assert!(
+                    BirdoApi::classify_gdpr_delete_response(status, body).is_unconfirmed(),
+                    "{status} {body:?}"
+                );
+            }
+        }
+        for (status, body) in [
+            (StatusCode::OK, DELETED),
+            (StatusCode::ACCEPTED, ""),
+            (StatusCode::OK, r#"{"success":true,"pending":true}"#),
+            (StatusCode::OK, r#"{"code":"change_pending"}"#),
+            (StatusCode::NOT_FOUND, ""),
+            (StatusCode::NOT_FOUND, API_NOT_FOUND),
+            (StatusCode::UNAUTHORIZED, IDENTITY_UNVERIFIED),
+            (StatusCode::INTERNAL_SERVER_ERROR, ""),
+            (StatusCode::TOO_MANY_REQUESTS, ""),
+        ] {
+            assert!(
+                !BirdoApi::classify_gdpr_delete_response(status, body).is_unconfirmed(),
+                "{status} {body:?}"
+            );
+        }
+    }
+
+    /// birdo-web's `GlobalExceptionFilter` body for a 404, every field it
+    /// writes (origin/main a5a4ad3b).
+    const API_NOT_FOUND: &str = r#"{"statusCode":404,"message":"User not found","error":"Not Found","timestamp":"2026-11-19T21:00:00.000Z","path":"/api/v1/gdpr/delete"}"#;
+
+    /// 404s that are not the API's own: what a Cloudflare challenge, an HTML
+    /// error page, an empty answer or another responder's JSON looks like
+    /// (MR-2483 review L1). None of them says the account is gone.
+    const FOREIGN_404: &[&str] = &[
+        "",
+        "   ",
+        "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>",
+        "<html><body><h1>404 Not Found</h1></body></html>",
+        "not json",
+        "null",
+        "[]",
+        "{}",
+        r#"{"message":"Not Found"}"#,
+        r#"{"error":"Not Found"}"#,
+        r#"{"statusCode":404}"#,
+        r#"{"statusCode":404,"message":""}"#,
+        r#"{"statusCode":404,"message":"  "}"#,
+        r#"{"statusCode":404,"message":null}"#,
+        r#"{"statusCode":"404","message":"Not Found"}"#,
+        r#"{"statusCode":404.5,"message":"Not Found"}"#,
+        r#"{"statusCode":200,"message":"Not Found"}"#,
+        r#"[{"statusCode":404,"message":"Not Found"}]"#,
+        r#"{"success":false,"errors":[{"code":1000,"message":"Not Found"}]}"#,
+    ];
+
+    /// The 404 a deletion meets, as `ApiError`: the generic mapping's
+    /// `NotFound`, or `Rejected` with the body's sentence.
+    fn is_plain_404(error: &ApiError) -> bool {
+        matches!(
+            error,
+            ApiError::NotFound | ApiError::Rejected { status: 404, .. }
+        )
+    }
+
+    /// The same 404 error: variant, status and sentence.
+    fn same_404(a: &ApiError, b: &ApiError) -> bool {
+        match (a, b) {
+            (ApiError::NotFound, ApiError::NotFound) => true,
+            (
+                ApiError::Rejected {
+                    status: s1,
+                    message: m1,
+                },
+                ApiError::Rejected {
+                    status: s2,
+                    message: m2,
+                },
+            ) => s1 == s2 && m1 == m2,
+            _ => false,
+        }
+    }
+
+    /// MR-2483 review L1: the API's own 404 is the `GlobalExceptionFilter`
+    /// shape, `statusCode` 404 and a `message`; nothing else is.
+    #[test]
+    fn only_the_apis_error_shape_is_its_404() {
+        use super::super::client::is_api_not_found;
+        for body in [
+            API_NOT_FOUND,
+            r#"{"statusCode":404,"message":"User not found","error":"Not Found"}"#,
+            r#"{"statusCode":404,"message":"Cannot DELETE /api/v1/gdpr/delete"}"#,
+            r#" {"message":"Not Found","statusCode":404} "#,
+        ] {
+            assert!(is_api_not_found(body), "{body}");
+        }
+        for body in FOREIGN_404 {
+            assert!(!is_api_not_found(body), "{body:?}");
+        }
+    }
+
+    /// MR-2483: after an unreadable 2xx, a retry that meets an account that
+    /// is gone (the API's own 404, or the handler's "Unable to verify
+    /// identity" 401) is the deletion: `AlreadyDeleted`. On main it was a
+    /// generic 404 error or `Rejected { 401 }`, which the dialog words as a
+    /// WRONG PASSWORD (`invalid_credentials`).
+    #[test]
+    fn after_an_unreadable_2xx_a_gone_account_is_already_deleted() {
+        let not_found = r#"{"statusCode":404,"message":"User not found","error":"Not Found"}"#;
+        for (status, body) in [
+            (StatusCode::NOT_FOUND, API_NOT_FOUND),
+            (StatusCode::NOT_FOUND, not_found),
+            (StatusCode::UNAUTHORIZED, IDENTITY_UNVERIFIED),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"statusCode":401,"message":"  unable to verify identity "}"#,
+            ),
+        ] {
+            assert!(
+                matches!(after(true, status, body), GdprDeleteOutcome::AlreadyDeleted),
+                "{status} {body}"
+            );
+            // Without the unreadable 2xx before: today's mapping, unchanged.
+            assert!(
+                matches!(after(false, status, body), GdprDeleteOutcome::Refused(_)),
+                "{status} {body}"
+            );
+        }
+    }
+
+    /// MR-2483 review L1: the unreadable 2xx is exactly what a Cloudflare
+    /// challenge, an HTML page or a misrouted response produces, and the same
+    /// responder can answer the retry with a 404. A 404 that is not the API's
+    /// own stays the error it always was, which the dialog offers to retry
+    /// (`server_unavailable`): never `AlreadyDeleted`, and it does not mark
+    /// the deletion unconfirmed either.
+    #[test]
+    fn after_an_unreadable_2xx_a_404_that_is_not_the_apis_stays_an_error() {
+        for body in FOREIGN_404 {
+            let outcome = after(true, StatusCode::NOT_FOUND, body);
+            assert!(!outcome.is_unconfirmed(), "{body:?}");
+            match outcome {
+                GdprDeleteOutcome::Refused(error) => {
+                    assert!(is_plain_404(&error), "{body:?} is not a 404 error");
+                    let GdprDeleteOutcome::Refused(before) =
+                        after(false, StatusCode::NOT_FOUND, body)
+                    else {
+                        panic!("{body:?} without an unreadable 2xx is no refusal");
+                    };
+                    assert!(same_404(&error, &before), "{body:?} changed");
+                }
+                GdprDeleteOutcome::AlreadyDeleted => panic!("{body:?} read as deleted"),
+                _ => panic!("{body:?} is no refusal"),
+            }
+        }
+    }
+
+    /// MR-2483 review L1: without an unreadable 2xx before, every 404 (the
+    /// API's own included) is exactly what it was before MR-2483: the generic
+    /// mapping (`classify_error_response`), `Refused`.
+    #[test]
+    fn without_an_unreadable_2xx_a_404_is_what_it_always_was() {
+        for body in FOREIGN_404.iter().copied().chain([API_NOT_FOUND]) {
+            let GdprDeleteOutcome::Refused(now) = after(false, StatusCode::NOT_FOUND, body) else {
+                panic!("{body:?} is no refusal");
+            };
+            let generic = BirdoApi::classify_error_response(StatusCode::NOT_FOUND, body);
+            assert!(same_404(&now, &generic), "{body:?} changed");
+        }
+        match after(false, StatusCode::NOT_FOUND, API_NOT_FOUND) {
+            GdprDeleteOutcome::Refused(ApiError::Rejected { status, message }) => {
+                assert_eq!(status, 404);
+                assert_eq!(message, "User not found");
+            }
+            _ => panic!("the API's 404 is no longer its sentence"),
+        }
+        // A hold request reads it as the error it always was, too.
+        assert!(matches!(
+            BirdoApi::deletion_hold_from(BirdoApi::classify_gdpr_delete_response(
+                StatusCode::NOT_FOUND,
+                API_NOT_FOUND
+            )),
+            Err(ApiError::Rejected { status: 404, .. })
+        ));
+    }
+
+    /// MR-2483: everything else keeps its meaning after an unreadable 2xx.
+    /// The password check's 401s read the account's password, so the account
+    /// exists and the sentence is the answer; the guard's bare 401 still
+    /// refreshes first (the refresh decides, `refresh_says_gone`); a
+    /// confirmation is a deletion; another unreadable 2xx stays one.
+    #[test]
+    fn after_an_unreadable_2xx_the_password_check_is_still_the_answer() {
+        for (body, sentence) in [
+            (
+                r#"{"statusCode":401,"message":"Incorrect password","error":"Unauthorized","details":{"stepUp":["password"]}}"#,
+                "Incorrect password",
+            ),
+            (
+                r#"{"statusCode":401,"message":"Password confirmation is required to delete your account","error":"Unauthorized"}"#,
+                "Password confirmation is required to delete your account",
+            ),
+        ] {
+            match after(true, StatusCode::UNAUTHORIZED, body) {
+                GdprDeleteOutcome::Refused(ApiError::Rejected { status, message }) => {
+                    assert_eq!(status, 401);
+                    assert_eq!(message, sentence);
+                }
+                other => panic!("{body} was read as {other:?}"),
+            }
+        }
+        // MR-2533: the API's own JSON 401 is told apart from any other.
+        for (bare, from_api) in [
+            (
+                r#"{"statusCode":401,"message":"Unauthorized","error":"Unauthorized"}"#,
+                true,
+            ),
+            ("", false),
+        ] {
             assert!(matches!(
-                BirdoApi::classify_gdpr_delete_response(StatusCode::OK, body),
-                GdprDeleteOutcome::Deleted(_)
+                after(true, StatusCode::UNAUTHORIZED, bare),
+                GdprDeleteOutcome::SessionExpired { from_api: f } if f == from_api
             ));
         }
+        assert!(matches!(
+            after(true, StatusCode::TOO_MANY_REQUESTS, ""),
+            GdprDeleteOutcome::Refused(ApiError::RateLimited { .. })
+        ));
+        assert!(matches!(
+            after(true, StatusCode::BAD_GATEWAY, ""),
+            GdprDeleteOutcome::Refused(ApiError::ServerError(502))
+        ));
+        assert!(matches!(
+            after(true, StatusCode::OK, DELETED),
+            GdprDeleteOutcome::Deleted(_)
+        ));
+        assert!(after(true, StatusCode::OK, "").is_unconfirmed());
+    }
+
+    /// MR-2483: on the retry, the guard's bare 401 led to a refresh. Only a
+    /// refresh the server refused with 401 (the token itself is dead) says
+    /// the session went with the account; nothing transient does, and a 403
+    /// says nothing about the account either.
+    ///
+    /// MR-2533: and only the API's own JSON 401, which the refresh's
+    /// classifier makes `Rejected { status: 401 }`. Any other 401 (no body,
+    /// an HTML page, another responder's JSON) is the bare `Unauthorized`:
+    /// the session still ends, but nothing is said about the account. At
+    /// aa224c7 the bare `Unauthorized` said it too.
+    #[test]
+    fn only_a_401_from_the_refresh_says_the_session_went_with_the_account() {
+        assert!(BirdoApi::refresh_says_gone(&ApiError::Rejected {
+            status: 401,
+            message: "Invalid refresh token".into(),
+        }));
+        assert!(
+            !BirdoApi::refresh_says_gone(&ApiError::Unauthorized),
+            "a 401 that is not the API's"
+        );
+        for (body, from_api) in [
+            (
+                r#"{"statusCode":401,"message":"Invalid refresh token","error":"Unauthorized","timestamp":"2026-11-20T00:00:00.000Z","path":"/api/auth/refresh"}"#,
+                true,
+            ),
+            (r#"{"statusCode":401,"message":"Unauthorized"}"#, true),
+            ("", false),
+            (
+                "<html><body>401 Authorization Required</body></html>",
+                false,
+            ),
+            (r#"{"error":"unauthorized"}"#, false),
+            (r#"{"statusCode":"401","message":"Unauthorized"}"#, false),
+            (r#"{"statusCode":401,"message":"  "}"#, false),
+            (r#"{"statusCode":403,"message":"Forbidden"}"#, false),
+            ("[401]", false),
+        ] {
+            let refused =
+                BirdoApi::classify_refresh_error_after(StatusCode::UNAUTHORIZED, body, None);
+            assert_eq!(BirdoApi::refresh_says_gone(&refused), from_api, "{body}");
+            // Either way the server rejected the refresh token: the session
+            // ends, the stored one is discarded, and a caller is told
+            // `Unauthorized`, as before.
+            assert!(
+                super::super::session_gate::refresh_rejected(&refused),
+                "{body}"
+            );
+            assert_eq!(
+                super::super::session_gate::stored_session_after(&refused),
+                super::super::session_gate::StoredSession::Discard,
+                "{body}"
+            );
+            assert!(
+                matches!(
+                    super::super::session_gate::error_after_failed_refresh(refused),
+                    ApiError::Unauthorized
+                ),
+                "{body}"
+            );
+        }
+        // Anything but a 401 is no 401 to it.
+        for status in [403, 429, 500, 503] {
+            let body = r#"{"statusCode":401,"message":"x"}"#;
+            let refused = BirdoApi::classify_refresh_error_after(
+                StatusCode::from_u16(status).unwrap(),
+                body,
+                Some(5),
+            );
+            assert!(!BirdoApi::refresh_says_gone(&refused), "{status}");
+            assert!(
+                !super::super::session_gate::refresh_rejected(&refused),
+                "{status}"
+            );
+        }
+        for kept in [
+            ApiError::Forbidden,
+            ApiError::Rejected {
+                status: 403,
+                message: "Forbidden".into(),
+            },
+            ApiError::RateLimited {
+                retry_after_secs: Some(60),
+            },
+            ApiError::Held {
+                status: 429,
+                retry_after_secs: 30,
+            },
+            ApiError::ServerError(503),
+            ApiError::ServerBusy {
+                status: 503,
+                retry_after_secs: 10,
+            },
+            ApiError::Network("connection reset".into()),
+            ApiError::Parse("eof".into()),
+            ApiError::NotAuthenticated,
+        ] {
+            assert!(!BirdoApi::refresh_says_gone(&kept), "{kept:?}");
+        }
+    }
+
+    /// MR-2483, by behaviour: a signed-in client whose deletion got an
+    /// unreadable 2xx keeps its session and remembers it; the retry's 404
+    /// (the API's own) then signs it out, as a confirmed deletion does, and
+    /// reports `AlreadyDeleted`. On main the retry's 404 left it signed in to
+    /// a deleted account behind a generic error.
+    #[tokio::test]
+    async fn a_retry_that_finds_the_account_gone_signs_out() {
+        use super::super::client::AccountDeletion;
+        let api = BirdoApi::new();
+        api.set_tokens("access-1".into(), "refresh-1".into()).await;
+        assert!(!api.deletion_unconfirmed());
+
+        let first = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, "");
+        assert!(matches!(
+            api.conclude_gdpr_delete(api.deletion_unconfirmed(), first)
+                .await,
+            Err(ApiError::Parse(_))
+        ));
+        assert!(
+            api.is_authenticated().await,
+            "the unreadable 2xx signed out"
+        );
+        assert!(api.deletion_unconfirmed());
+
+        let retry = BirdoApi::classify_gdpr_delete_response(StatusCode::NOT_FOUND, API_NOT_FOUND);
+        assert!(matches!(
+            api.conclude_gdpr_delete(api.deletion_unconfirmed(), retry)
+                .await,
+            Ok(AccountDeletion::AlreadyDeleted)
+        ));
+        assert!(
+            !api.is_authenticated().await,
+            "still signed in to a deleted account"
+        );
+        assert!(!api.deletion_unconfirmed());
+    }
+
+    /// MR-2483 review L1, by behaviour: after an unreadable 2xx (here the
+    /// HTML a Cloudflare challenge answers with), a 404 that is not the API's
+    /// own (HTML, empty, foreign JSON) is the error it always was: the user
+    /// stays signed in, nothing is cleared, and the deletion stays
+    /// unconfirmed, so the user can retry. Only the API's own 404 then ends
+    /// it as `AlreadyDeleted`.
+    #[tokio::test]
+    async fn after_an_unreadable_2xx_only_the_apis_404_signs_out() {
+        use super::super::client::AccountDeletion;
+        let api = BirdoApi::new();
+        api.set_tokens("access-1".into(), "refresh-1".into()).await;
+        let challenge = "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>";
+        let first = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, challenge);
+        assert!(matches!(
+            api.conclude_gdpr_delete(api.deletion_unconfirmed(), first)
+                .await,
+            Err(ApiError::Parse(_))
+        ));
+        assert!(api.deletion_unconfirmed());
+
+        for body in FOREIGN_404 {
+            let retry = BirdoApi::classify_gdpr_delete_response(StatusCode::NOT_FOUND, body);
+            let ended = api
+                .conclude_gdpr_delete(api.deletion_unconfirmed(), retry)
+                .await;
+            match ended {
+                Err(error) => assert!(is_plain_404(&error), "{body:?} is not a 404 error"),
+                Ok(_) => panic!("{body:?} ended the account"),
+            }
+            assert!(api.is_authenticated().await, "{body:?} signed out");
+            assert!(api.deletion_unconfirmed(), "{body:?} forgot the 2xx");
+        }
+
+        let retry = BirdoApi::classify_gdpr_delete_response(StatusCode::NOT_FOUND, API_NOT_FOUND);
+        assert!(matches!(
+            api.conclude_gdpr_delete(api.deletion_unconfirmed(), retry)
+                .await,
+            Ok(AccountDeletion::AlreadyDeleted)
+        ));
+        assert!(!api.is_authenticated().await);
+        assert!(!api.deletion_unconfirmed());
+    }
+
+    /// MR-2483: the memory of an unreadable 2xx is its session's. Without
+    /// it a 404, even the API's own, signs nobody out; a new sign-in and a
+    /// sign-out forget it.
+    #[tokio::test]
+    async fn an_unreadable_2xx_is_remembered_for_its_session_only() {
+        let api = BirdoApi::new();
+        api.set_tokens("access-1".into(), "refresh-1".into()).await;
+        let not_found =
+            || BirdoApi::classify_gdpr_delete_response(StatusCode::NOT_FOUND, API_NOT_FOUND);
+        let unreadable = || BirdoApi::classify_gdpr_delete_response(StatusCode::OK, "{}");
+
+        assert!(matches!(
+            api.conclude_gdpr_delete(api.deletion_unconfirmed(), not_found())
+                .await,
+            Err(ApiError::Rejected { status: 404, .. })
+        ));
+        assert!(api.is_authenticated().await);
+
+        let _ = api
+            .conclude_gdpr_delete(api.deletion_unconfirmed(), unreadable())
+            .await;
+        assert!(api.deletion_unconfirmed());
+        api.set_tokens("access-2".into(), "refresh-2".into()).await;
+        assert!(!api.deletion_unconfirmed(), "a new sign-in inherited it");
+        assert!(matches!(
+            api.conclude_gdpr_delete(api.deletion_unconfirmed(), not_found())
+                .await,
+            Err(ApiError::Rejected { status: 404, .. })
+        ));
+        assert!(api.is_authenticated().await);
+
+        let _ = api
+            .conclude_gdpr_delete(api.deletion_unconfirmed(), unreadable())
+            .await;
+        assert!(api.deletion_unconfirmed());
+        api.clear_tokens().await;
+        assert!(!api.deletion_unconfirmed(), "a sign-out kept it");
+        api.set_tokens("access-3".into(), "refresh-3".into()).await;
+        let _ = api
+            .conclude_gdpr_delete(api.deletion_unconfirmed(), unreadable())
+            .await;
+        let expired = api.access_token_value().await;
+        assert!(api.clear_tokens_if(expired.as_deref()).await);
+        assert!(!api.deletion_unconfirmed(), "an expired session kept it");
+    }
+
+    /// MR-2583 (review D472-L1): the password check's own 401 ("Incorrect
+    /// password", "Password confirmation is required…", birdo-web
+    /// origin/main) is asked only of an account the handler has just read,
+    /// so after an unreadable 2xx it says the account exists: the inference
+    /// ends, on a deletion and on a hold request alike. It is still the
+    /// answer the user sees, and the session stays. On main the inference
+    /// outlived it, and a refresh refused later ended the session as an
+    /// account deleted (MR-2517).
+    #[tokio::test]
+    async fn the_password_checks_401_says_the_account_is_there() {
+        const INCORRECT: &str = r#"{"statusCode":401,"message":"Incorrect password","error":"Unauthorized","details":{"stepUp":["password"]}}"#;
+        const REQUIRED: &str = r#"{"statusCode":401,"message":"Password confirmation is required to delete your account","error":"Unauthorized"}"#;
+        let unreadable = || BirdoApi::classify_gdpr_delete_response(StatusCode::OK, "");
+        for body in [INCORRECT, REQUIRED] {
+            let refusal =
+                || BirdoApi::classify_gdpr_delete_response(StatusCode::UNAUTHORIZED, body);
+            let api = BirdoApi::new();
+            api.set_tokens("access-1".into(), "refresh-1".into()).await;
+
+            let _ = api
+                .conclude_gdpr_delete(api.deletion_unconfirmed(), unreadable())
+                .await;
+            assert!(api.deletion_unconfirmed());
+            assert!(matches!(
+                api.conclude_gdpr_delete(api.deletion_unconfirmed(), refusal())
+                    .await,
+                Err(ApiError::Rejected { status: 401, .. })
+            ));
+            assert!(api.is_authenticated().await, "{body:?} signed out");
+            assert!(!api.deletion_unconfirmed(), "{body:?} kept the inference");
+
+            // A hold request's password check is the same handler's.
+            let _ = api
+                .conclude_gdpr_delete(api.deletion_unconfirmed(), unreadable())
+                .await;
+            assert!(api.deletion_unconfirmed());
+            assert!(matches!(
+                api.finish_deletion_hold(refusal()).await,
+                Err(ApiError::Rejected { status: 401, .. })
+            ));
+            assert!(api.is_authenticated().await, "{body:?} (hold) signed out");
+            assert!(
+                !api.deletion_unconfirmed(),
+                "{body:?} (hold) kept the inference"
+            );
+        }
+
+        // Nothing else says the account exists: the guard's bare 401 (decided
+        // after the refresh), the sentence in another status or in a body
+        // that is not the API's JSON, another 401 sentence, a foreign 404, a
+        // 5xx and a 429 all keep the inference.
+        let api = BirdoApi::new();
+        api.set_tokens("access-1".into(), "refresh-1".into()).await;
+        let _ = api
+            .conclude_gdpr_delete(api.deletion_unconfirmed(), unreadable())
+            .await;
+        for (status, body) in [
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"statusCode":401,"message":"Unauthorized"}"#,
+            ),
+            (StatusCode::UNAUTHORIZED, "<html>Incorrect password</html>"),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"statusCode":401,"message":"Invalid two-factor code","error":"Unauthorized"}"#,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"statusCode":403,"message":"Incorrect password","error":"Forbidden"}"#,
+            ),
+            (StatusCode::NOT_FOUND, ""),
+            (StatusCode::INTERNAL_SERVER_ERROR, ""),
+            (StatusCode::TOO_MANY_REQUESTS, ""),
+        ] {
+            let outcome = BirdoApi::classify_gdpr_delete_response(status, body);
+            let _ = api
+                .conclude_gdpr_delete(api.deletion_unconfirmed(), outcome)
+                .await;
+            assert!(api.is_authenticated().await, "{status} {body:?} signed out");
+            assert!(api.deletion_unconfirmed(), "{status} {body:?} forgot it");
+            let outcome = BirdoApi::classify_gdpr_delete_response(status, body);
+            let _ = api.finish_deletion_hold(outcome).await;
+            assert!(
+                api.deletion_unconfirmed(),
+                "{status} {body:?} (hold) forgot it"
+            );
+        }
+    }
+
+    /// MR-2483, the wiring `delete_account` cannot be driven through without
+    /// a server: the memory is read BEFORE the attempt, a refresh refused
+    /// after it ends as `AlreadyDeleted`, any other refresh failure still
+    /// answers through the session gate, and every answer is concluded
+    /// through `conclude_gdpr_delete`.
+    #[test]
+    fn delete_account_reads_the_unreadable_2xx_before_it_sends() {
+        const SOURCE: &str = include_str!("client.rs");
+        let start = SOURCE.find("pub async fn delete_account(").unwrap();
+        let body = &SOURCE[start..];
+        let body = &body[..body.find("\n    }").unwrap()];
+        let read = body
+            .find("let unconfirmed_before = self.deletion_unconfirmed();")
+            .expect("the memory is read");
+        let sent = body.find("self.send_gdpr_delete(").expect("the request");
+        assert!(read < sent, "read after the attempt that may set it");
+        let squashed: String = body.split_whitespace().collect();
+        // MR-2533: both 401s the API's own.
+        assert!(squashed.contains("GdprDeleteOutcome::SessionExpired{from_api}=>"));
+        assert!(squashed
+            .contains("ifunconfirmed_before&&from_api&&Self::refresh_says_gone(&refused)=>"));
+        assert!(body.contains(".finish_gdpr_delete(GdprDeleteOutcome::AlreadyDeleted)"));
+        assert!(body.contains("session_gate::error_after_failed_refresh(e)"));
+        assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before, outcome)"));
+    }
+
+    /// MR-2533, the wiring: the token refresh's answer, and only it, is read
+    /// by `classify_refresh_error_after` (which keeps whether its 401 is the
+    /// API's own); every other route, and the web origin's config, by the
+    /// classifier they always had.
+    #[test]
+    fn only_the_refresh_is_read_by_its_own_classifier() {
+        const SOURCE: &str = include_str!("client.rs");
+        let fn_body = |signature: &str| {
+            let start = SOURCE.find(signature).expect(signature);
+            let rest = &SOURCE[start..];
+            &rest[..rest.find("\n    }").expect("end of fn")]
+        };
+        let squashed: String = fn_body("async fn do_request<").split_whitespace().collect();
+        assert!(squashed.contains(
+            "letclassify:Classify=ifpath==endpoints::auth::REFRESH{Self::classify_refresh_error_after}else{Self::classify_error_response_after};"
+        ));
+        assert!(squashed.contains("Origin::ControlPlane,classify,)"));
+        let code = &SOURCE[..SOURCE.find("mod control_plane_hosts_tests").unwrap()];
+        let uses = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("Self::classify_refresh_error_after"))
+            .count();
+        assert_eq!(uses, 1, "another route read as the refresh");
     }
 
     /// The password check's 401 is the ANSWER and must reach the user
@@ -247,10 +1037,10 @@ mod gdpr_request_tests {
         }
 
         let expired = r#"{"statusCode":401,"message":"Unauthorized","error":"Unauthorized"}"#;
-        for body in [expired, ""] {
+        for (body, from_api) in [(expired, true), ("", false)] {
             assert!(matches!(
                 BirdoApi::classify_gdpr_delete_response(StatusCode::UNAUTHORIZED, body),
-                GdprDeleteOutcome::SessionExpired
+                GdprDeleteOutcome::SessionExpired { from_api: f } if f == from_api
             ));
         }
     }
@@ -320,6 +1110,457 @@ mod gdpr_request_tests {
         match BirdoApi::classify_gdpr_delete_response(StatusCode::OK, today) {
             GdprDeleteOutcome::Deleted(r) => assert!(r.store_subscriptions_still_billing.is_none()),
             other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// MR-2335 (MR-179 hold fallback, birdo-web #883 @ dd14f5ec): the 24-hour
+/// deletion hold. Every status and `stepUp` shape the server sends is decoded
+/// here, and none of them is ever a deletion.
+#[cfg(test)]
+mod deletion_hold_tests {
+    use super::super::client::{BirdoApi, GdprDeleteOutcome};
+    use super::super::endpoints;
+    use super::super::error::{ApiError, StepUpKind};
+    use super::super::types::{pending_changes_from, DeleteAccountBody, DeletionHold};
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    const APPLY_AFTER: &str = "2026-11-15T12:00:00.000Z";
+    const HOLD_ID: &str = "cmhold0000000000000000001";
+    // birdo-web gdpr.controller.ts holdDeletion, word for word.
+    const FILED: &str = "Your account will be deleted in 24 hours unless the request is \
+                         cancelled first: cancel it in the app or on the website, or sign out \
+                         of this app. Any verified e-mail address on the account was alerted.";
+    const ALREADY: &str =
+        "A deletion is already on hold. Cancel it first to ask for a different one.";
+
+    fn step_up_object() -> serde_json::Value {
+        json!({ "methods": ["hold"], "pendingChangeId": HOLD_ID, "applyAfter": APPLY_AFTER })
+    }
+
+    fn classify(status: StatusCode, body: &serde_json::Value) -> GdprDeleteOutcome {
+        BirdoApi::classify_gdpr_delete_response(status, &body.to_string())
+    }
+
+    fn held(outcome: GdprDeleteOutcome) -> DeletionHold {
+        match outcome {
+            GdprDeleteOutcome::Held(hold) => hold,
+            other => panic!("not a hold: {other:?}"),
+        }
+    }
+
+    /// The hold rides the same DELETE as the deletion, with
+    /// `stepUpMethod: "hold"`, the password and (once asked) the 2FA code, and
+    /// never the number or the e-mailed code it stands in for.
+    #[test]
+    fn the_hold_is_the_deletion_route_with_step_up_method_hold() {
+        let api = BirdoApi::new();
+        let body_of = |code: Option<&str>| -> serde_json::Value {
+            let request = api
+                .gdpr_delete_request(
+                    "tok",
+                    &DeleteAccountBody {
+                        password: "pw",
+                        two_factor_code: code,
+                        account_number: None,
+                        email_code: None,
+                        step_up_method: Some("hold"),
+                    },
+                )
+                .build()
+                .unwrap();
+            assert_eq!(request.method(), reqwest::Method::DELETE);
+            assert!(request.url().path().ends_with("/api/v1/gdpr/delete"));
+            serde_json::from_slice(request.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
+        };
+        assert_eq!(
+            body_of(None),
+            json!({ "password": "pw", "stepUpMethod": "hold" })
+        );
+        assert_eq!(
+            body_of(Some("123456")),
+            json!({ "password": "pw", "twoFactorCode": "123456", "stepUpMethod": "hold" })
+        );
+    }
+
+    /// 202 `change_pending`: the hold, with its id and time. NOT `Deleted`:
+    /// before this, any 2xx was a deletion, and `delete_account` cleared the
+    /// tokens on it.
+    #[test]
+    fn a_202_is_a_hold_never_a_deletion() {
+        let body = json!({
+            "success": true,
+            "pending": true,
+            "code": "change_pending",
+            "message": FILED,
+            "stepUp": step_up_object(),
+        });
+        let hold = held(classify(StatusCode::ACCEPTED, &body));
+        assert_eq!(hold.pending_change_id, HOLD_ID);
+        assert_eq!(hold.apply_after, APPLY_AFTER);
+        assert_eq!(hold.message.as_deref(), Some(FILED));
+        assert!(!hold.already_pending);
+        // Only a 202 is a hold. The same body under any other 2xx is
+        // unexpected: an error, and above all not a deletion (no wipe).
+        let mut by_code = body.clone();
+        by_code.as_object_mut().unwrap().remove("pending");
+        for status in [StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            for unexpected in [&body, &by_code] {
+                assert!(
+                    matches!(
+                        classify(status, unexpected),
+                        GdprDeleteOutcome::Refused(ApiError::Parse(_))
+                    ),
+                    "{status}"
+                );
+            }
+        }
+        // A deletion's own 200 is unchanged.
+        assert!(matches!(
+            classify(
+                StatusCode::OK,
+                &json!({ "success": true, "message": "Your data has been deleted." })
+            ),
+            GdprDeleteOutcome::Deleted(_)
+        ));
+    }
+
+    /// A 202 whose hold cannot be read is an error: never a deletion, never
+    /// a hold with a made-up id. (The pending-change list still shows it.)
+    #[test]
+    fn an_unreadable_202_is_an_error_not_a_success() {
+        for step_up in [
+            json!(["account_number"]),
+            json!(null),
+            json!({ "methods": ["hold"], "applyAfter": APPLY_AFTER }),
+            json!({ "methods": ["hold"], "pendingChangeId": HOLD_ID }),
+            json!({ "pendingChangeId": "../../admin", "applyAfter": APPLY_AFTER }),
+            json!({ "pendingChangeId": "", "applyAfter": APPLY_AFTER }),
+            json!({ "pendingChangeId": HOLD_ID, "applyAfter": "soon <b>" }),
+            json!({ "pendingChangeId": 42, "applyAfter": APPLY_AFTER }),
+        ] {
+            let body = json!({ "success": true, "pending": true, "code": "change_pending", "stepUp": step_up });
+            assert!(
+                matches!(
+                    classify(StatusCode::ACCEPTED, &body),
+                    GdprDeleteOutcome::Refused(ApiError::Parse(_))
+                ),
+                "{step_up}"
+            );
+        }
+        for raw in ["", "not json", "[]", "{}"] {
+            assert!(
+                matches!(
+                    BirdoApi::classify_gdpr_delete_response(StatusCode::ACCEPTED, raw),
+                    GdprDeleteOutcome::Refused(ApiError::Parse(_))
+                ),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// 409 `change_already_pending`: `stepUp` is an OBJECT. birdo-web's
+    /// GlobalExceptionFilter keeps only `details` of a thrown body, so it is
+    /// read at the top (as #883 throws it), under `details.stepUp`, and as
+    /// `details`; with none of them it is a "find it in the list" refusal.
+    #[test]
+    fn a_409_already_pending_names_the_existing_hold_wherever_it_is() {
+        let top = json!({ "statusCode": 409, "error": "change_already_pending", "message": ALREADY, "stepUp": step_up_object() });
+        let nested = json!({ "statusCode": 409, "error": "change_already_pending", "message": ALREADY, "details": { "stepUp": step_up_object() } });
+        let flat = json!({ "statusCode": 409, "error": "change_already_pending", "message": ALREADY, "details": step_up_object() });
+        for body in [top, nested, flat] {
+            let hold = held(classify(StatusCode::CONFLICT, &body));
+            assert_eq!(hold.pending_change_id, HOLD_ID, "{body}");
+            assert_eq!(hold.apply_after, APPLY_AFTER);
+            assert!(hold.already_pending);
+            assert_eq!(hold.message.as_deref(), Some(ALREADY));
+        }
+        // What the filter sends today: no stepUp, no details.
+        let filtered = json!({
+            "statusCode": 409, "message": ALREADY, "error": "change_already_pending",
+            "timestamp": "2026-11-14T12:00:00.000Z", "path": "api/v1/gdpr/delete",
+        });
+        match classify(StatusCode::CONFLICT, &filtered) {
+            GdprDeleteOutcome::Refused(ApiError::DeletionAlreadyOnHold(message)) => {
+                assert_eq!(message, ALREADY)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Every refusal's `stepUp` is the factor ARRAY (when it reaches the wire
+    /// at all); it is never read, and the refusal maps by `error` exactly as
+    /// before. Nothing here is a hold or a deletion.
+    #[test]
+    fn refusals_with_a_factor_array_map_by_error() {
+        let factors = json!(["account_number"]);
+        let refusal = |status: u16, error: &str, message: &str| json!({ "statusCode": status, "error": error, "message": message, "stepUp": factors, "details": { "stepUp": factors } });
+        // 409 hold_unavailable: the switch is off, or no session to tie it to.
+        for message in [
+            "A delayed deletion is not available. Nothing was deleted.",
+            "We could not tie this request to your signed-in session. Sign in to the app again, then try again. Nothing was deleted.",
+        ] {
+            match classify(StatusCode::CONFLICT, &refusal(409, "hold_unavailable", message)) {
+                GdprDeleteOutcome::Refused(ApiError::StepUp { kind, message: got }) => {
+                    assert_eq!(kind, StepUpKind::HoldUnavailable);
+                    assert_eq!(got, message);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // 403 step_up_no_factor.
+        assert!(matches!(
+            classify(StatusCode::FORBIDDEN, &refusal(403, "step_up_no_factor", "We cannot verify this account for an in-app deletion. Please contact support to delete it.")),
+            GdprDeleteOutcome::Refused(ApiError::StepUp { kind: StepUpKind::NoFactor, .. })
+        ));
+        // 503 step_up_unavailable: nothing was filed; not "server unavailable".
+        assert!(matches!(
+            classify(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &refusal(
+                    503,
+                    "step_up_unavailable",
+                    "We could not check your code just now. Please try again in a minute."
+                )
+            ),
+            GdprDeleteOutcome::Refused(ApiError::StepUp {
+                kind: StepUpKind::Unavailable,
+                ..
+            })
+        ));
+        // 403 two_factor_required / 401 wrong password: as #432 handles them.
+        assert!(matches!(
+            classify(
+                StatusCode::FORBIDDEN,
+                &refusal(
+                    403,
+                    "two_factor_required",
+                    "Enter your two-factor code to delete your account."
+                )
+            ),
+            GdprDeleteOutcome::Refused(ApiError::TwoFactorRequired(_))
+        ));
+        match classify(
+            StatusCode::UNAUTHORIZED,
+            &refusal(401, "Unauthorized", "Incorrect password"),
+        ) {
+            GdprDeleteOutcome::Refused(ApiError::Rejected {
+                status: 401,
+                message,
+            }) => {
+                assert_eq!(message, "Incorrect password")
+            }
+            other => panic!("{other:?}"),
+        }
+        // 429 too_many_attempts: a rate limit on the deletion path ...
+        let capped = refusal(
+            429,
+            "too_many_attempts",
+            "You have asked for a delayed deletion too many times today. Please try again tomorrow.",
+        );
+        let limited = classify(StatusCode::TOO_MANY_REQUESTS, &capped);
+        assert!(matches!(
+            limited,
+            GdprDeleteOutcome::Refused(ApiError::RateLimited {
+                retry_after_secs: None
+            })
+        ));
+        // ... and on the hold path it keeps the sentence, which alone says
+        // "tomorrow" (the 2FA lockout has the same `error`).
+        match BirdoApi::hold_refusal_keeps_its_sentence(limited, &capped.to_string()) {
+            GdprDeleteOutcome::Refused(ApiError::Rejected {
+                status: 429,
+                message,
+            }) => {
+                assert!(message.contains("tomorrow"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A 429 without a sentence stays the plain rate limit.
+        assert!(matches!(
+            BirdoApi::hold_refusal_keeps_its_sentence(
+                GdprDeleteOutcome::Refused(ApiError::RateLimited {
+                    retry_after_secs: None
+                }),
+                ""
+            ),
+            GdprDeleteOutcome::Refused(ApiError::RateLimited {
+                retry_after_secs: None
+            })
+        ));
+    }
+
+    /// The hold request's own reading of a classified answer: a hold (a 202)
+    /// is the result; any other 2xx, even a deletion-shaped one, is
+    /// "unexpected, nothing assumed deleted", never a wipe and never a hold;
+    /// refusals pass through.
+    #[test]
+    fn the_hold_request_accepts_only_a_hold() {
+        let hold = DeletionHold {
+            pending_change_id: HOLD_ID.into(),
+            apply_after: APPLY_AFTER.into(),
+            message: None,
+            already_pending: false,
+        };
+        assert_eq!(
+            BirdoApi::deletion_hold_from(GdprDeleteOutcome::Held(hold.clone())).unwrap(),
+            hold
+        );
+        assert!(matches!(
+            BirdoApi::deletion_hold_from(GdprDeleteOutcome::Deleted(Default::default())),
+            Err(ApiError::Parse(_))
+        ));
+        assert!(matches!(
+            BirdoApi::deletion_hold_from(GdprDeleteOutcome::SessionExpired { from_api: true }),
+            Err(ApiError::Unauthorized)
+        ));
+    }
+
+    /// A session in memory, still exactly as `set_tokens` left it.
+    async fn still_signed_in(api: &BirdoApi) -> bool {
+        api.is_authenticated().await
+            && api.access_token_value().await.as_deref() == Some("access-1")
+    }
+
+    /// No sign-out on a hold, by behaviour: with a session in memory, the
+    /// server's real answers are classified and handed to the two methods of
+    /// that signed-in client that end the requests (`finish_deletion_hold` for
+    /// the hold request, `finish_gdpr_delete` for `delete_account`). Every hold
+    /// answer (202, the 409s, an unreadable 202, an unexpected 2xx) leaves the
+    /// access token and the session exactly as they were, through both; only a
+    /// confirmed deletion (a plain 200) clears them. Either method clearing on
+    /// a hold fails this test.
+    #[tokio::test]
+    async fn a_hold_leaves_the_tokens_and_the_session_untouched() {
+        let api = BirdoApi::new();
+        api.set_tokens("access-1".into(), "refresh-1".into()).await;
+        assert!(still_signed_in(&api).await);
+        let filed = json!({ "success": true, "pending": true, "code": "change_pending", "message": FILED, "stepUp": step_up_object() });
+        let already = json!({ "statusCode": 409, "error": "change_already_pending", "message": ALREADY, "details": { "stepUp": step_up_object() } });
+        let unnamed =
+            json!({ "statusCode": 409, "error": "change_already_pending", "message": ALREADY });
+        let unavailable = json!({ "statusCode": 409, "error": "hold_unavailable", "message": "x", "details": { "stepUp": ["account_number"] } });
+        let unreadable = json!({ "success": true, "pending": true, "stepUp": ["account_number"] });
+        for (status, body) in [
+            (StatusCode::ACCEPTED, &filed),
+            (StatusCode::CONFLICT, &already),
+            (StatusCode::CONFLICT, &unnamed),
+            (StatusCode::CONFLICT, &unavailable),
+            (StatusCode::ACCEPTED, &unreadable),
+            // Not the contract's answer to anything: nothing is assumed.
+            (StatusCode::OK, &filed),
+        ] {
+            // The hold request's ending, on the signed-in client.
+            let _ = api.finish_deletion_hold(classify(status, body)).await;
+            assert!(still_signed_in(&api).await, "hold request: {status} {body}");
+            // `delete_account`'s ending, given the same answer.
+            assert!(
+                api.finish_gdpr_delete(classify(status, body))
+                    .await
+                    .is_err(),
+                "{status} {body} was accepted as a deletion"
+            );
+            assert!(
+                still_signed_in(&api).await,
+                "delete_account: {status} {body}"
+            );
+        }
+        // A deletion-shaped 200 to a HOLD request: unexpected, nothing wiped.
+        let deleted = json!({ "success": true, "message": "Your data has been deleted." });
+        assert!(api
+            .finish_deletion_hold(classify(StatusCode::OK, &deleted))
+            .await
+            .is_err());
+        assert!(still_signed_in(&api).await);
+        // The one answer that ends the session: a confirmed deletion.
+        assert!(api
+            .finish_gdpr_delete(classify(StatusCode::OK, &deleted))
+            .await
+            .is_ok());
+        assert!(!api.is_authenticated().await);
+        // And the hold request ends in the method driven above, never in
+        // `delete_account`'s.
+        const SOURCE: &str = include_str!("client.rs");
+        let start = SOURCE.find("pub async fn request_deletion_hold(").unwrap();
+        let hold = &SOURCE[start..];
+        let hold = &hold[..hold.find("\n    }").unwrap()];
+        assert!(hold.contains("self.finish_deletion_hold(outcome).await"));
+        assert!(hold.contains("step_up_method: Some(\"hold\")"));
+        assert!(!hold.contains("finish_gdpr_delete") && !hold.contains("clear_tokens"));
+    }
+
+    /// `GET /auth/pending-changes`, row by row; a row it cannot use is
+    /// dropped, never the whole list.
+    #[test]
+    fn the_pending_change_list_decodes_leniently() {
+        let rows = pending_changes_from(&json!({
+            "pendingChanges": [
+                { "id": HOLD_ID, "action": "account_delete", "description": "delete the account",
+                  "applyAfter": APPLY_AFTER, "createdAt": "2026-11-14T12:00:00.000Z", "extra": 1 },
+                { "id": "cmlink1", "action": "oauth_link", "description": "connect a new sign-in method",
+                  "applyAfter": APPLY_AFTER, "createdAt": "2026-11-14T12:00:00.000Z", "detail": "Google j***@example.com" },
+                { "action": "account_delete", "applyAfter": APPLY_AFTER },
+                { "id": "a/b", "action": "account_delete" },
+                { "id": "cmnoaction" },
+                "not a row",
+            ]
+        }))
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, HOLD_ID);
+        assert_eq!(rows[0].action, "account_delete");
+        assert_eq!(rows[0].apply_after.as_deref(), Some(APPLY_AFTER));
+        assert_eq!(rows[0].detail, None);
+        assert_eq!(rows[1].detail.as_deref(), Some("Google j***@example.com"));
+        assert_eq!(
+            pending_changes_from(&json!({ "pendingChanges": [] })).unwrap(),
+            vec![]
+        );
+        for bad in [
+            json!([]),
+            json!({}),
+            json!({ "pendingChanges": {} }),
+            json!(null),
+        ] {
+            assert!(pending_changes_from(&bad).is_none(), "{bad}");
+        }
+    }
+
+    /// Cancel: the id goes into the path only once checked, and a 404
+    /// `pending_change_not_found` (gone already) is told apart from any other
+    /// 404.
+    #[test]
+    fn the_cancel_route_and_its_404() {
+        assert_eq!(
+            endpoints::pending_change_cancel(HOLD_ID),
+            format!("/auth/pending-changes/{HOLD_ID}/cancel")
+        );
+        let gone = r#"{"statusCode":404,"error":"pending_change_not_found","message":"There is no such pending change on this account."}"#;
+        assert!(matches!(
+            BirdoApi::classify_error_response(StatusCode::NOT_FOUND, gone),
+            ApiError::PendingChangeNotFound
+        ));
+        let route_missing = r#"{"statusCode":404,"message":"Cannot POST /auth/pending-changes/x/cancel","error":"Not Found"}"#;
+        assert!(!matches!(
+            BirdoApi::classify_error_response(StatusCode::NOT_FOUND, route_missing),
+            ApiError::PendingChangeNotFound
+        ));
+    }
+
+    /// An id that could not be the server's never reaches the request.
+    #[tokio::test]
+    async fn a_malformed_id_is_never_sent() {
+        let api = BirdoApi::new();
+        let long = "x".repeat(65);
+        for id in ["", "../x", "a b", "a?b=1", long.as_str()] {
+            assert!(
+                matches!(
+                    api.cancel_pending_change(id).await,
+                    Err(ApiError::Unknown(_))
+                ),
+                "{id:?}"
+            );
         }
     }
 }

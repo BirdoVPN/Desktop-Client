@@ -3,6 +3,46 @@
 use super::upgrade_gate::RequiredUpdate;
 use std::fmt;
 
+/// MR-179: which deletion step-up a refusal is about. The server's `error`
+/// codes, one to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpKind {
+    AccountNumberRequired,
+    AccountNumberInvalid,
+    EmailCodeRequired,
+    EmailCodeInvalid,
+    /// `apple_reauth_required|invalid`: an Apple account with no e-mail address
+    /// re-signs in with Apple, which only the iOS app can do.
+    AppleReauth,
+    /// MR-2335: 409 `hold_unavailable`. The 24-hour hold is switched off, or the
+    /// request could not be tied to this app's signed-in session. Nothing was
+    /// deleted or filed; the server's sentence says which.
+    HoldUnavailable,
+    /// MR-2335: 403 `step_up_no_factor`. The server has nothing it can ask this
+    /// account for in the app; only support can delete it.
+    NoFactor,
+    /// MR-2335: 503 `step_up_unavailable`. The check could not run just now;
+    /// nothing was deleted or filed. Worth trying again shortly.
+    Unavailable,
+}
+
+impl StepUpKind {
+    /// `error` of a deletion refusal, or None for any other code.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "account_number_required" => Some(Self::AccountNumberRequired),
+            "account_number_invalid" => Some(Self::AccountNumberInvalid),
+            "email_code_required" => Some(Self::EmailCodeRequired),
+            "email_code_invalid" => Some(Self::EmailCodeInvalid),
+            "apple_reauth_required" | "apple_reauth_invalid" => Some(Self::AppleReauth),
+            "hold_unavailable" => Some(Self::HoldUnavailable),
+            "step_up_no_factor" => Some(Self::NoFactor),
+            "step_up_unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     /// Network error (no connection, timeout, etc.)
@@ -41,6 +81,13 @@ pub enum ApiError {
     Parse(String),
     /// SEC-C1: TLS certificate pinning verification failed (possible MITM)
     CertificatePinningFailed(String),
+    /// MR-2548: the server's certificate chain does not end at a root this
+    /// app trusts (WebPKI's `UnknownIssuer`, before the pin is asked): most
+    /// often an antivirus's HTTPS scanning or an office proxy with its own
+    /// root, intercepting secure connections. Like a pin failure, the
+    /// handshake failed before any byte of the request was written. Not the
+    /// network, which is how it used to read.
+    TlsIntercepted,
     /// Any other non-2xx answer that carried the backend's own sentence. The
     /// status travels with it so `commands::ipc_error` can pick an error code
     /// by status instead of by wording, and the sentence stays the specific,
@@ -51,12 +98,22 @@ pub enum ApiError {
     /// does not create new accounts from this country. Carries the backend's
     /// own sentence, which is the only explanation there is.
     RegistrationNotAllowed(String),
+    /// 403 with `details.code: "email_not_verified"` (MR-2210): the password was
+    /// right but the e-mail address was never confirmed. A bare 403 would read
+    /// as "your plan does not include this".
+    EmailNotVerified,
     /// The action needs the account's two-factor code (`error:
     /// "two_factor_required"`, Account API contract item 85). Carries the
     /// backend's sentence.
     TwoFactorRequired(String),
     /// The two-factor code sent was wrong (`error: "two_factor_invalid"`).
     TwoFactorInvalid(String),
+    /// MR-179: a deletion step-up refusal (`error: "account_number_required"`,
+    /// `"account_number_invalid"`, `"email_code_required"`,
+    /// `"email_code_invalid"`; MR-2335: `"hold_unavailable"`,
+    /// `"step_up_no_factor"`, `"step_up_unavailable"`). Carries the backend's
+    /// sentence; the dialog words it by `kind`.
+    StepUp { kind: StepUpKind, message: String },
     /// 503 `error: "quota_check_unavailable"` (birdo-web #590): the server
     /// could not check a Free plan's allowance just now. Worth retrying, after
     /// `retry_after_secs` when the server says.
@@ -100,6 +157,15 @@ pub enum ApiError {
     /// `rotation_not_pending` or `rotation_account_changed` (409). The status
     /// alone cannot tell the two 409s apart.
     AnonNumberRefused(String),
+    /// MR-2335: 409 `change_already_pending` to a deletion hold whose body did
+    /// not name the hold (the error filter keeps only `details`). A deletion IS
+    /// on hold; the caller reads which one from `GET /auth/pending-changes`.
+    /// Carries the backend's sentence.
+    DeletionAlreadyOnHold(String),
+    /// MR-2335: 404 `pending_change_not_found` from
+    /// `POST /auth/pending-changes/:id/cancel`. The change is gone already
+    /// (applied, cancelled elsewhere, or dropped by the server).
+    PendingChangeNotFound,
     /// Unknown error
     Unknown(String),
 }
@@ -115,7 +181,21 @@ pub const RETRY_AFTER_MAX_SECS: u64 = 60;
 /// non-negative number: the refusal stays retryable, just without a wait.
 /// A 0 reads as 1 so a retry can never spin.
 pub fn retry_after_secs(details: Option<&serde_json::Value>) -> Option<u64> {
-    let value = details?.get("retryAfterSeconds")?;
+    details_wait(details, "retryAfterSeconds")
+}
+
+/// MR-1771: `details.retryAfter` of a 429, in whole seconds, clamped exactly
+/// like [`retry_after_secs`]. birdo-web's `refusal()` names the wait so
+/// (`{"code": "rate_limited", "retryAfter": N}`, on every refresh 429 since
+/// birdo-web #912); the connect refusals call it `retryAfterSeconds`. Read
+/// only when the response carried no readable `Retry-After`: the header wins.
+pub fn retry_after_detail(details: Option<&serde_json::Value>) -> Option<u64> {
+    details_wait(details, "retryAfter")
+}
+
+/// The wait `details.<field>` names: see [`retry_after_secs`].
+fn details_wait(details: Option<&serde_json::Value>, field: &str) -> Option<u64> {
+    let value = details?.get(field)?;
     let secs = match value.as_u64() {
         Some(secs) => secs,
         // The contract says integer; a `30.0` is read, rounded up.
@@ -156,6 +236,22 @@ pub fn retry_after_header(value: &str, now: std::time::SystemTime) -> Option<u64
         u64::try_from(millis).map_or(0, |ms| ms.div_ceil(1000))
     };
     Some(secs.clamp(1, RETRY_AFTER_MAX_SECS))
+}
+
+/// MR-2500 / MR-1771: the token refresh's `Retry-After`, by the one timing
+/// table both clients keep (lead 2026-11-19 21:39Z): delta-seconds only,
+/// clamped like [`retry_after_header`] (a `0` is 1 s, at most
+/// `RETRY_AFTER_MAX_SECS`). An HTTP-date names no wait here, as on Mobile
+/// #653, so a refresh 429 that sent one holds the body's
+/// `details.retryAfter`, else 60 s (`refresh_policy::RATE_LIMIT_DEFAULT_WAIT`),
+/// and a 5xx backs off. Every other request still reads the date
+/// ([`retry_after_header`], MR-1808).
+pub fn retry_after_delta(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    retry_after_header(value, std::time::SystemTime::UNIX_EPOCH)
 }
 
 /// An HTTP-date in any of its three forms, in UTC.
@@ -213,12 +309,19 @@ impl fmt::Display for ApiError {
             ),
             ApiError::Parse(msg) => write!(f, "Failed to parse response: {}", msg),
             ApiError::CertificatePinningFailed(msg) => write!(f, "Security verification failed. This may mean the app needs updating or your connection is being intercepted. Please update BirdoVPN to the latest version. ({})", msg),
+            ApiError::TlsIntercepted => write!(
+                f,
+                "Secure connection refused: the server's certificate is not from an authority this app trusts (intercepted)"
+            ),
             ApiError::Rejected { message, .. }
             | ApiError::TwoFactorRequired(message)
             | ApiError::TwoFactorInvalid(message)
+            | ApiError::StepUp { message, .. }
+            | ApiError::DeletionAlreadyOnHold(message)
             | ApiError::RegistrationNotAllowed(message)
             | ApiError::PowRefused { message, .. }
             | ApiError::ClientAttestationRequired(message) => write!(f, "{}", message),
+            ApiError::EmailNotVerified => write!(f, "Please verify your email address before signing in"),
             ApiError::QuotaCheckUnavailable { .. } => {
                 write!(f, "The data allowance check is unavailable right now")
             }
@@ -236,6 +339,9 @@ impl fmt::Display for ApiError {
             }
             ApiError::AnonNumberRefused(code) => {
                 write!(f, "The account number replacement was refused ({code})")
+            }
+            ApiError::PendingChangeNotFound => {
+                write!(f, "There is no such pending change on this account")
             }
             ApiError::Unknown(msg) => write!(f, "Unknown error: {}", msg),
         }
@@ -323,5 +429,49 @@ mod tests {
         ] {
             assert_eq!(retry_after_header(junk, now()), None, "{junk:?}");
         }
+    }
+
+    /// MR-2500 / MR-1771, the one timing table (lead 2026-11-19 21:39Z): a
+    /// server-named wait for the refresh is clamped to 60 s and a `0` reads
+    /// as 1 s; junk, a negative, a non-number and (for the header) an
+    /// HTTP-date name no wait, so the refresh 429 falls back to the next
+    /// source, then 60 s (`refresh_policy`). Header and body alike.
+    #[test]
+    fn the_refresh_reads_the_one_table() {
+        for (header, wait) in [
+            ("0", Some(1)),
+            (" 7 ", Some(7)),
+            ("60", Some(60)),
+            ("61", Some(RETRY_AFTER_MAX_SECS)),
+            ("99999999999999999999999", Some(RETRY_AFTER_MAX_SECS)),
+            ("", None),
+            ("-5", None),
+            ("1.5", None),
+            ("NaN", None),
+            ("soon", None),
+            ("Sun, 06 Nov 1994 08:50:22 GMT", None),
+            ("Sunday, 06-Nov-94 08:50:22 GMT", None),
+            ("Sun Nov  6 08:50:22 1994", None),
+        ] {
+            assert_eq!(retry_after_delta(header), wait, "{header}");
+        }
+        for (body, wait) in [
+            (r#"{"retryAfter":0}"#, Some(1)),
+            (r#"{"retryAfter":17}"#, Some(17)),
+            (r#"{"retryAfter":1.2}"#, Some(2)),
+            (r#"{"retryAfter":900}"#, Some(RETRY_AFTER_MAX_SECS)),
+            (r#"{"retryAfter":1e300}"#, Some(RETRY_AFTER_MAX_SECS)),
+            (r#"{"retryAfter":-1}"#, None),
+            (r#"{"retryAfter":-0.5}"#, None),
+            (r#"{"retryAfter":"NaN"}"#, None),
+            (r#"{"retryAfter":"30"}"#, None),
+            (r#"{"retryAfter":null}"#, None),
+            (r#"{"retryAfter":"Sun, 06 Nov 1994 08:50:22 GMT"}"#, None),
+            ("{}", None),
+        ] {
+            let details: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(retry_after_detail(Some(&details)), wait, "{body}");
+        }
+        assert_eq!(RETRY_AFTER_MAX_SECS, 60);
     }
 }
