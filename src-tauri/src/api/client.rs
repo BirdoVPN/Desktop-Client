@@ -129,7 +129,7 @@ const USER_AGENT: &str = concat!("Birdo-Desktop/", env!("CARGO_PKG_VERSION"), " 
 /// behaviour. Bump it in the commit that re-vendors the schema:
 /// `contract_tests::the_contract_version_is_the_schemas` fails when the schema,
 /// the file and this constant disagree.
-pub(crate) const CONTRACT_VERSION: &str = "1.0.0";
+pub(crate) const CONTRACT_VERSION: &str = "1.1.0";
 
 /// The request header that carries [`CONTRACT_VERSION`].
 pub(crate) const CONTRACT_HEADER: &str = "X-Birdo-Contract";
