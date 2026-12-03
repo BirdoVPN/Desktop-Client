@@ -55,7 +55,7 @@ const SCHEMA_SRC: &str = include_str!("../../contract/vpn-protocol.schema.json")
 /// `sha256sum` of birdo-web `backend/contract/vpn-protocol.schema.json` at the
 /// commit vendored (LF bytes, as git stores them). The test normalises `\r\n`
 /// so an autocrlf checkout hashes the same as CI.
-const SCHEMA_SHA256: &str = "068ab0f30144119b9a1135bfb830ff633cd73f03f73365f7026bfabf9334a2dc";
+const SCHEMA_SHA256: &str = "2c7f0e744d01f9ed51acf2d5a71f29c6f383809c2ec0a3173b18381abdc7d69f";
 
 const CONNECT: &str = "ConnectRequest";
 const MULTI_HOP: &str = "MultiHopConnectRequest";
@@ -274,6 +274,37 @@ fn vendored_schema_is_the_birdo_web_blob() {
         "contract/vpn-protocol.schema.json differs from the pinned birdo-web blob; \
          re-vendor verbatim from birdo-web main and update SCHEMA_SHA256 together"
     );
+}
+
+/// MR-197 / MR-1754: the version the app sends is the version of the schema it
+/// vendors. Four places say it (the schema's `x-contractVersion`, its
+/// `_status.contractVersion`, the sibling `CONTRACT_VERSION` file and the
+/// constant `X-Birdo-Contract` carries) and they must agree.
+#[test]
+fn the_contract_version_is_the_schemas() {
+    const FILE: &str = include_str!("../../contract/CONTRACT_VERSION");
+    let s = schema();
+    let version = s["x-contractVersion"]
+        .as_str()
+        .expect("the vendored schema is stamped with x-contractVersion");
+    assert_eq!(s["_status"]["contractVersion"], version);
+    assert_eq!(FILE.trim(), version, "contract/CONTRACT_VERSION");
+    assert_eq!(
+        super::client::CONTRACT_VERSION,
+        version,
+        "client::CONTRACT_VERSION"
+    );
+    // MAJOR.MINOR.PATCH, nothing else: the backend files anything odd as `invalid`.
+    let parts: Vec<&str> = version.split('.').collect();
+    assert_eq!(parts.len(), 3, "{version}");
+    assert!(parts.iter().all(|p| p.parse::<u32>().is_ok()), "{version}");
+}
+
+/// The pin file names the same hash the Rust constant does.
+#[test]
+fn the_sha_pin_file_matches_the_constant() {
+    const PIN: &str = include_str!("../../contract/CONTRACT.sha256");
+    assert_eq!(PIN.split_whitespace().next(), Some(SCHEMA_SHA256));
 }
 
 #[test]
@@ -1914,12 +1945,12 @@ fn an_unverified_email_refusal_is_its_own_code_and_a_bare_403_is_not() {
 }
 
 /// MR-2417 (birdo-web connect contract 1.1.0): `pqKeyConfirmTag` is an
-/// optional, additive response key. The copy vendored here predates it and
-/// still accepts a body that carries it (`ConnectResponse` allows unknown
-/// keys), both dial paths read it, and a body without it (an older server)
-/// decodes with no tag, which `vpn::birdo_pq` treats as before. Review L2:
-/// `null` decodes as no tag, and a value that is not a string decodes too
-/// (as not-a-tag, a mismatch later) instead of failing the whole response.
+/// optional, additive response key. The copy vendored here declares it since
+/// MR-2596 (contract 1.1.0): a string, not required. Both dial paths read it,
+/// and a body without it (an older server) decodes with no tag, which
+/// `vpn::birdo_pq` treats as before. Review L2: `null` decodes as no tag, and
+/// a value that is not a string decodes too (as not-a-tag, a mismatch later)
+/// instead of failing the whole response, although the contract refuses both.
 #[test]
 fn the_pq_key_confirmation_tag_is_optional_and_read_on_both_dial_paths() {
     use super::types::{ConfirmTagField, ConnectResponse, MultiHopConnectResponse};
@@ -1935,6 +1966,10 @@ fn the_pq_key_confirmation_tag_is_optional_and_read_on_both_dial_paths() {
     assert_valid(CONNECT_RESPONSE, &older);
     assert_valid(CONNECT_RESPONSE, &newer);
     assert_eq!(def(CONNECT_RESPONSE)["additionalProperties"], json!(true));
+    assert_eq!(
+        def(CONNECT_RESPONSE)["properties"]["pqKeyConfirmTag"]["type"],
+        json!("string")
+    );
     assert!(!def_required(CONNECT_RESPONSE).contains("pqKeyConfirmTag"));
 
     // What each dial path decodes a body to: single-hop, and Multi-Hop converted.
@@ -1955,9 +1990,15 @@ fn the_pq_key_confirmation_tag_is_optional_and_read_on_both_dial_paths() {
         [ConfirmTagField::Absent, ConfirmTagField::Absent]
     );
 
+    // Refused by the contract (a string when present), still decoded leniently.
+    let refused_as_a_type = |body: &Value| {
+        error_kinds(CONNECT_RESPONSE, body)
+            .iter()
+            .any(|k| matches!(k, ValidationErrorKind::Type { .. }))
+    };
     let mut null = older.clone();
     null["pqKeyConfirmTag"] = Value::Null;
-    assert_valid(CONNECT_RESPONSE, &null);
+    assert!(refused_as_a_type(&null));
     assert_eq!(
         both(&null),
         [ConfirmTagField::Absent, ConfirmTagField::Absent]
@@ -1965,6 +2006,7 @@ fn the_pq_key_confirmation_tag_is_optional_and_read_on_both_dial_paths() {
     for value in [json!(42), json!(true), json!({}), json!([tag])] {
         let mut odd = older.clone();
         odd["pqKeyConfirmTag"] = value;
+        assert!(refused_as_a_type(&odd), "{odd}");
         assert_eq!(
             both(&odd),
             [ConfirmTagField::NotAString, ConfirmTagField::NotAString],
