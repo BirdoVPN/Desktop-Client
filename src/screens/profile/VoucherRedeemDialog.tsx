@@ -8,7 +8,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { CircleCheck, Gift } from 'lucide-react';
 import { BirdoButton, BirdoDialog, BirdoTextField } from '@/components/birdo';
 import { brand, white } from '@/lib/birdo-theme';
-import { errorCopy } from '@/lib/errors';
+import { errorCopy, VOUCHER_REFUSED_COPY } from '@/lib/errors';
 import { toIpcError } from '@/lib/ipc';
 import { planName } from '@/lib/plan';
 
@@ -18,15 +18,21 @@ export function voucherBusyCopy(secs: number): string {
 }
 
 /**
- * The contract has no voucher codes: an unclassified refusal is about the code
- * itself. MR-2014: a busy 5xx that named its wait, or the same answer from
- * Rust's retry gate while that wait runs, arrives as `server_error` with the
- * wait, and says the service is busy and for how long; it used to read as the
+ * MR-2672: the server refusing the code itself (not found, expired, already
+ * redeemed, a plan it cannot apply, or a subscription that changed while it
+ * was applied) arrives as `voucher_refused` with Rust's sentence for which,
+ * and that sentence is shown. By status alone a 404, 409 or 410 arrived as
+ * `server_unavailable` and read "This server isn't available right now. Try
+ * another location." Any other unclassified refusal is about the code too.
+ * MR-2014: a busy 5xx that named its wait, or the same answer from Rust's
+ * retry gate while that wait runs, arrives as `server_error` with the wait,
+ * and says the service is busy and for how long; it used to read as the
  * generic "Something went wrong on our side".
  */
 function voucherErrorText(e: unknown): string {
   const err = toIpcError(e);
-  if (err.code === 'unknown') return "Couldn't redeem that voucher. Check the code and try again.";
+  if (err.code === 'voucher_refused') return err.message.trim() || VOUCHER_REFUSED_COPY;
+  if (err.code === 'unknown') return VOUCHER_REFUSED_COPY;
   if (err.code === 'server_error' && err.retry_after_secs !== null && err.retry_after_secs > 0) {
     return voucherBusyCopy(Math.ceil(err.retry_after_secs));
   }

@@ -419,6 +419,48 @@ describe('Profile', () => {
     expect(document.body.textContent).not.toContain('Something went wrong');
   });
 
+  // MR-2672: the server refusing the code itself (here birdo-web #999's 409
+  // `subscription_changed`, Polar's period unknown, a card subscription that
+  // sets the plan, and a code already redeemed) reaches the dialog as
+  // `voucher_refused` with Rust's sentence for it, and the dialog shows that
+  // sentence. On main every 404, 409 and 410 arrived as `server_unavailable`
+  // and read "This server isn't available right now. Try another location."
+  // Each rejection is exactly what Rust serialises (vouchers.rs,
+  // `the_servers_refusals_reach_the_dialog_in_the_voucher_copy`).
+  it.each([
+    [
+      'Your subscription changed while this code was being applied. Nothing was redeemed. Please try again.',
+      true,
+    ],
+    [
+      "We couldn't check your card subscription just now, so this voucher wasn't applied. Please try again in a few minutes.",
+      true,
+    ],
+    [
+      "Your card subscription sets your plan, so this higher-tier voucher wasn't applied. Redeem it after the card subscription ends.",
+      false,
+    ],
+    [
+      "This code can't be applied — it may already have been redeemed, or it would downgrade your current plan.",
+      false,
+    ],
+  ])('a refused voucher says why: %s', async (message, retryable) => {
+    useAppStore.setState({ account: { ...useAppStore.getState().account, plan: 'RECON' } });
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'redeem_voucher') {
+        throw { code: 'voucher_refused', message, retryable, retry_after_secs: null };
+      }
+      return undefined;
+    });
+    render(<Profile />);
+    await userEvent.click(screen.getByRole('button', { name: /Redeem voucher/ }));
+    await userEvent.type(screen.getByLabelText('Voucher code'), 'BIRD-AAAA-BBBB-CCCC');
+    await userEvent.click(screen.getByRole('button', { name: 'Redeem' }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('another location');
+    expect(document.body.textContent).not.toContain("Couldn't redeem that voucher");
+  });
+
   it('not connected: "Not connected · Click Connect to start"', () => {
     useAppStore.setState({ account: { ...useAppStore.getState().account, plan: 'RECON' } });
     render(<Profile />);

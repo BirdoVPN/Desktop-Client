@@ -103,6 +103,7 @@ export const EMAIL_NOT_VERIFIED_COPY =
 export const REGISTRATION_NOT_ALLOWED_COPY =
   "BirdoVPN can't create new accounts from your country right now.";
 export const HOLD_UNAVAILABLE_COPY = 'A delayed deletion is not available right now. Nothing was deleted.';
+export const VOUCHER_REFUSED_COPY = "Couldn't redeem that voucher. Check the code and try again.";
 
 /**
  * The link for an `account_restricted` refusal's review page, only if the path
@@ -253,6 +254,9 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
   account_restricted: { message: ACCOUNT_RESTRICTED_COPY, action: null },
   registration_not_allowed: { message: REGISTRATION_NOT_ALLOWED_COPY, action: null },
   email_not_verified: { message: EMAIL_NOT_VERIFIED_COPY, action: null },
+  // MR-2672: the voucher dialog shows Rust's sentence for which refusal it
+  // was (`VoucherRedeemDialog`); this is the fallback for one with none.
+  voucher_refused: { message: VOUCHER_REFUSED_COPY, action: null },
   unknown: { message: 'Something went wrong. Please try again.', action: 'retry' },
 };
 

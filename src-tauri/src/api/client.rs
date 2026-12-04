@@ -2858,6 +2858,25 @@ impl BirdoApi {
                     retry_after_secs: retry_after_secs(),
                 };
             }
+            // MR-2672 (birdo-web #999, MR-2588): the subscription changed
+            // under every guarded write and nothing was applied. The voucher
+            // route's other 409s (a code already redeemed, a plan it cannot
+            // apply) share the status, and only this code says a retry can
+            // work. It used to be `Rejected { 409 }` like them.
+            Some("subscription_changed") if status == StatusCode::CONFLICT => {
+                return ApiError::SubscriptionChanged;
+            }
+            // Review of #485, L1: two more of the route's 409s that are not a
+            // code used up, and so not "already redeemed / would downgrade".
+            // Polar could not say when the card subscription's period ends
+            // (MR-2424; worth a retry), or the card subscription sets the
+            // plan and the voucher is above it (MR-1906).
+            Some("polar_period_unknown") if status == StatusCode::CONFLICT => {
+                return ApiError::PolarPeriodUnknown;
+            }
+            Some("card_subscription_upgrade") if status == StatusCode::CONFLICT => {
+                return ApiError::CardSubscriptionUpgrade;
+            }
             // Any other code, known or not, falls through to the status
             // mapping below: `Rejected` with the server's sentence, or the
             // bare status. An unknown code never fails the decode.
