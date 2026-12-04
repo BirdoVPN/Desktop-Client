@@ -174,6 +174,16 @@ pub enum ApiError {
     /// route's other 409s (a voucher already redeemed, a plan it cannot
     /// apply), whose answer is no.
     SubscriptionChanged,
+    /// MR-2672 (review of #485, L1): 409 `error: "polar_period_unknown"`
+    /// from `POST /vouchers/redeem` (MR-2424). The card subscription's
+    /// billing period could not be read from Polar just now, so nothing was
+    /// redeemed. Worth trying again in a few minutes.
+    PolarPeriodUnknown,
+    /// MR-2672 (review of #485, L1): the 409 `card_subscription_upgrade` from
+    /// `POST /vouchers/redeem` (MR-1906). A voucher above the plan a live
+    /// card subscription sets is not applied while that subscription runs.
+    /// The code is not used up, and it is not a downgrade.
+    CardSubscriptionUpgrade,
     /// Unknown error
     Unknown(String),
 }
@@ -353,6 +363,12 @@ impl fmt::Display for ApiError {
             }
             ApiError::SubscriptionChanged => {
                 write!(f, "The subscription changed; nothing was applied")
+            }
+            ApiError::PolarPeriodUnknown => {
+                write!(f, "The card subscription could not be checked; nothing was applied")
+            }
+            ApiError::CardSubscriptionUpgrade => {
+                write!(f, "The card subscription sets the plan; nothing was applied")
             }
             ApiError::Unknown(msg) => write!(f, "Unknown error: {}", msg),
         }

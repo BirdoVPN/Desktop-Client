@@ -476,6 +476,20 @@ impl IpcError {
                  Please try again.",
                 None,
             ),
+            // Review of #485, L1: retryable as well (MR-2424). Polar could
+            // not say just now when the card subscription's period ends, and
+            // nothing was applied.
+            ApiError::PolarPeriodUnknown => Self::transient(
+                "BirdoVPN couldn't check your card subscription just now, so nothing was \
+                 changed. Please try again in a few minutes.",
+                None,
+            ),
+            // Review of #485, L1: refused for as long as the card subscription
+            // sets the plan (MR-1906); only the voucher route says it.
+            ApiError::CardSubscriptionUpgrade => Self::new(
+                IpcErrorCode::VoucherRefused,
+                "Your card subscription sets your plan, so this wasn't applied.",
+            ),
             // Retryable by nature: the check is down, the account was not refused.
             ApiError::QuotaCheckUnavailable { retry_after_secs } => Self::transient(
                 "BirdoVPN couldn't check your plan's data allowance just now. Please try again \
@@ -913,6 +927,11 @@ mod tests {
             ),
             (ApiError::PendingChangeNotFound, IpcErrorCode::Unknown),
             (ApiError::SubscriptionChanged, IpcErrorCode::ServerError),
+            (ApiError::PolarPeriodUnknown, IpcErrorCode::ServerError),
+            (
+                ApiError::CardSubscriptionUpgrade,
+                IpcErrorCode::VoucherRefused,
+            ),
             (
                 ApiError::QuotaCheckUnavailable {
                     retry_after_secs: Some(30),
@@ -1287,6 +1306,35 @@ mod tests {
         let at_503 = r#"{"statusCode":503,"message":"m","error":"subscription_changed"}"#;
         let refused = classify_503(at_503);
         assert!(matches!(refused, ApiError::Rejected { status: 503, .. }));
+    }
+
+    /// Review of #485, L1: two more of the voucher route's 409s are typed, as
+    /// `subscription_changed` is, so the dialog can say what they are: not a
+    /// code used up. Polar could not say when the card subscription's period
+    /// ends (MR-2424): worth a retry. The card subscription sets the plan
+    /// (MR-1906): not while it runs. Each only on a 409; the dialog's own
+    /// sentences are pinned in `commands::vouchers`.
+    #[test]
+    fn a_card_subscription_conflict_is_not_a_code_used_up() {
+        let polar = r#"{"statusCode":409,"message":"m","error":"polar_period_unknown"}"#;
+        let polar = classify_409(polar);
+        assert!(matches!(polar, ApiError::PolarPeriodUnknown));
+        let polar = IpcError::from_api(&polar);
+        assert_eq!(polar.code, IpcErrorCode::ServerError);
+        assert!(polar.retryable);
+        let card = r#"{"statusCode":409,"message":"m","error":"card_subscription_upgrade"}"#;
+        let card = classify_409(card);
+        assert!(matches!(card, ApiError::CardSubscriptionUpgrade));
+        let card = IpcError::from_api(&card);
+        assert_eq!(card.code, IpcErrorCode::VoucherRefused);
+        assert!(!card.retryable);
+        for at_503 in [
+            r#"{"statusCode":503,"message":"m","error":"polar_period_unknown"}"#,
+            r#"{"statusCode":503,"message":"m","error":"card_subscription_upgrade"}"#,
+        ] {
+            let refused = classify_503(at_503);
+            assert!(matches!(refused, ApiError::Rejected { status: 503, .. }));
+        }
     }
 
     /// MR-1639: `retryAfterSeconds` is clamped to 1..=RETRY_AFTER_MAX_SECS, so

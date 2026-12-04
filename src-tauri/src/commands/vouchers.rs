@@ -19,14 +19,25 @@ const FORMAT_COPY: &str =
     "That code doesn't look right. Check the format (BIRD-XXXX-XXXX-XXXX) and try again.";
 const NOT_FOUND_COPY: &str = "We couldn't find that voucher code. Double-check it and try again.";
 const EXPIRED_COPY: &str = "This voucher has expired and can no longer be redeemed.";
-/// Every 409 but one: a code already redeemed, or a plan the code cannot be
-/// applied to (`plan_downgrade`; MR-1906's `card_subscription_upgrade`;
-/// MR-2424's `polar_period_unknown`).
+/// The 409s that say the code is used up or would lower the plan:
+/// `already_redeemed`, `plan_downgrade`, and any 409 the API layer does not
+/// type.
 const CONFLICT_COPY: &str = "This code can't be applied — it may already have been redeemed, or \
                              it would downgrade your current plan.";
 /// MR-2672: the 409 a retry can cure, `subscription_changed` (birdo-web #999).
-const SUBSCRIPTION_CHANGED_COPY: &str =
-    "Your subscription changed while this was applied. Nothing was redeemed. Please try again.";
+const SUBSCRIPTION_CHANGED_COPY: &str = "Your subscription changed while this code was being \
+                                         applied. Nothing was redeemed. Please try again.";
+/// Review of #485, L1: the 409 `polar_period_unknown` (MR-2424), which a
+/// retry in a few minutes can cure. The web dashboard's sentence.
+const POLAR_PERIOD_COPY: &str = "We couldn't check your card subscription just now, so this \
+                                 voucher wasn't applied. Please try again in a few minutes.";
+/// Review of #485, L1: the 409 `card_subscription_upgrade` (MR-1906), a
+/// voucher above the plan a card subscription sets. The web dashboard's
+/// sentence, less its "Change plan above", a control the dialog does not
+/// have. The code is kept for later: it is neither used up nor a downgrade.
+const CARD_SUBSCRIPTION_COPY: &str = "Your card subscription sets your plan, so this higher-tier \
+                                      voucher wasn't applied. Redeem it after the card \
+                                      subscription ends.";
 
 /// Maps a redeem failure to a user-facing message.
 ///
@@ -67,12 +78,16 @@ fn friendly_redeem_error(err: &ApiError) -> String {
 /// or `None`. Worded by the status (400, 404, 409 or 410), however it
 /// arrived: the API's own JSON error is `Rejected`, whose sentence is Nest's
 /// generic "Conflict Exception" and the like, never one about a voucher; a
-/// body-less answer is `NotFound` or `Unknown("HTTP <status>")`. The one 409
-/// a retry can cure is typed by the API layer (`SubscriptionChanged`) and has
-/// a sentence of its own: it is not a code used up.
+/// body-less answer is `NotFound` or `Unknown("HTTP <status>")`. The 409s
+/// that are not a code used up are typed by the API layer and have sentences
+/// of their own: a subscription that changed under the redemption, a card
+/// subscription's period Polar could not give (review of #485, L1), and a
+/// card subscription that sets the plan (L1).
 fn refusal_copy(err: &ApiError) -> Option<&'static str> {
     let status = match err {
         ApiError::SubscriptionChanged => return Some(SUBSCRIPTION_CHANGED_COPY),
+        ApiError::PolarPeriodUnknown => return Some(POLAR_PERIOD_COPY),
+        ApiError::CardSubscriptionUpgrade => return Some(CARD_SUBSCRIPTION_COPY),
         ApiError::NotFound => 404,
         ApiError::Rejected { status, .. } => *status,
         ApiError::Unknown(msg) => msg.strip_prefix("HTTP ")?.parse().ok()?,
@@ -136,9 +151,13 @@ pub async fn redeem_voucher(
 fn redeem_ipc_error(err: &ApiError) -> IpcError {
     if let Some(copy) = refusal_copy(err) {
         let mut refused = IpcError::new(IpcErrorCode::VoucherRefused, copy);
-        // Only a subscription that changed under the redemption is worth the
-        // same code again.
-        refused.retryable = matches!(err, ApiError::SubscriptionChanged);
+        // Only a refusal a moment can cure is worth the same code again: a
+        // subscription that changed under the redemption, or a card
+        // subscription's period Polar could not give just then.
+        refused.retryable = matches!(
+            err,
+            ApiError::SubscriptionChanged | ApiError::PolarPeriodUnknown
+        );
         return refused;
     }
     let mapped = IpcError::from_api(err);
