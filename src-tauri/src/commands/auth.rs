@@ -306,8 +306,23 @@ pub async fn logout(
     // (REVIEW-WIN-007): tray Quick Connect reads it.
     crate::commands::settings::clear_account_choices(&app).await;
 
-    // Try to logout on server (best effort)
-    let _ = api.logout().await;
+    // Try to logout on server (best effort). MR-2532: it never refreshes.
+    let ended = api.logout().await;
+
+    // MR-2673 (review of #475, D7): the session's last deletion was answered
+    // with a 2xx whose body could not be read (MR-2370), and nothing since
+    // said the account is there (MR-2583), not even a 2xx to this Sign Out's
+    // own logout (review of #486, F1), so it most likely went through. A
+    // refresh refused after it would end the session as deleted (MR-2517,
+    // `session::end_expired`), but the Sign Out never refreshes. Its device
+    // id dies with it as a confirmed deletion's does (C-8), before the
+    // keystore clear below can return early; the PQ state goes for every
+    // Sign Out anyway. Login's "deleted" notice stays for the answers that
+    // say so: here there is only the lost one.
+    if ended.deletion_unconfirmed {
+        tracing::info!("Signed out after a deletion whose answer was lost");
+        crate::utils::device_id::rotate();
+    }
 
     // Clear local credentials
     credentials.clear_tokens().map_err(|e| {
@@ -324,13 +339,15 @@ pub async fn logout(
     crate::vpn::birdo_pq::purge_legacy_keypair_files();
     crate::vpn::birdo_pq::record_disabled();
 
-    // The device identifier is deliberately NOT rotated here (second-pass
-    // #14), matching iOS and Android: it rotates on account DELETION only.
-    // Rotating under a live account leaves the old device row behind (the
-    // device list and GET /devices/limit/status count it), re-triggers 2FA on
-    // every sign-in, and resets the per-device anonymous-register cap. The
-    // ML-KEM reset above is what stops the post-quantum key linking the next
-    // account on this machine to this one.
+    // A plain Sign Out keeps the device identifier (second-pass #14), matching
+    // iOS and Android: it rotates on account DELETION only, a confirmed one
+    // (`delete_account`) or, above, one whose answer was lost and that no
+    // answer since, this Sign Out's own 2xx included, contradicted (MR-2673;
+    // review of #486, F1). Rotating under a live account leaves the old device
+    // row behind (the device list and GET /devices/limit/status count it),
+    // re-triggers 2FA on every sign-in, and resets the per-device
+    // anonymous-register cap. The ML-KEM reset above is what stops the
+    // post-quantum key linking the next account on this machine to this one.
 
     Ok(true)
 }
@@ -1800,11 +1817,37 @@ mod account_boundary_tests {
         &rest[..rest.find("\n}").expect("closing brace at column 0")]
     }
 
+    /// Second-pass #14: a Sign Out keeps the device id, the same policy as
+    /// iOS and Android (deletion only). MR-2673 (review of #475, D7): except
+    /// when the session it ended had a deletion whose 2xx could not be read
+    /// (MR-2370) and nothing since said the account is there (MR-2583), the
+    /// Sign Out's own logout included (review of #486, F1; the behaviour is
+    /// pinned in `api::client::sign_out_tests`). That
+    /// deletion most likely went through, and a Sign Out never refreshes
+    /// (MR-2532), so MR-2517's "ended as deleted" cannot fire on its way. The
+    /// command rotates the id as a confirmed deletion does (C-8), before the
+    /// keystore clear, whose failure returns early. On main that Sign Out
+    /// left the deleted account's device id to the next account here.
     #[test]
-    fn sign_out_does_not_rotate_the_device_id() {
-        // Second-pass #14: same policy as iOS and Android (deletion only).
+    fn sign_out_rotates_the_device_id_only_after_a_lost_deletion() {
         let needle = ["device_id", "::rotate()"].concat();
-        assert!(!body("logout").contains(&needle));
+        let logout = body("logout");
+        assert_eq!(logout.matches(&needle).count(), 1, "{logout}");
+        let server = logout
+            .find("let ended = api.logout().await;")
+            .expect("what the Sign Out ended");
+        let guard = logout
+            .find("if ended.deletion_unconfirmed {")
+            .expect("only after a lost deletion");
+        let rotated = logout.find(&needle).expect("the rotation");
+        let keystore = logout
+            .find("credentials.clear_tokens()")
+            .expect("the keystore");
+        assert!(server < guard && guard < rotated && rotated < keystore);
+        assert!(
+            !logout[guard..rotated].contains("\n    }"),
+            "the rotation is outside the guard"
+        );
         assert!(body("delete_account").contains(&needle));
     }
 

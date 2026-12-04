@@ -274,6 +274,19 @@ pub enum AccountDeletion {
     AlreadyDeleted,
 }
 
+/// What a Sign Out ended ([`BirdoApi::logout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignedOut {
+    /// MR-2673 (review of #475, D7): the session's last deletion attempt was
+    /// answered with a 2xx whose body could not be read (MR-2370), and no
+    /// answer since said the account is there (MR-2583), the Sign Out's own
+    /// included: a 2xx to its `POST /auth/logout` ended a session the server
+    /// still had (review of #486, F1). That deletion most likely went through.
+    /// Read under the refresh lock, after the server half and just before the
+    /// clear that forgets it.
+    pub deletion_unconfirmed: bool,
+}
+
 /// What one proof-checked POST response means (MR-1707, the number
 /// replacement; see `BirdoApi::classify_proof_post_response_after`).
 #[derive(Debug)]
@@ -849,9 +862,13 @@ impl BirdoApi {
     /// started a refresh, and while the refresh was held (a 429's wait, a
     /// backoff) that refresh was answered at once with the hold, nothing
     /// reached the server, and the session lived on there until it expired.
-    pub async fn logout(&self) -> Result<(), ApiError> {
-        self.logout_with(|with| self.send_logout(with)).await;
-        Ok(())
+    ///
+    /// MR-2673 (review of #475, D7): says whether the session it ended had a
+    /// deletion whose answer was lost ([`SignedOut`]). With no refresh,
+    /// MR-2517's "ended as deleted" cannot fire on the way, so the command
+    /// acts on this itself (`commands::auth::logout`).
+    pub async fn logout(&self) -> SignedOut {
+        self.logout_with(|with| self.send_logout(with)).await
     }
 
     /// [`Self::logout`] with `send` doing each `POST /auth/logout` (given, so
@@ -862,14 +879,22 @@ impl BirdoApi {
     /// refresh that starts meanwhile (a UI request's 401, the focus retry)
     /// waits, then finds no session; it can no longer consume the token the
     /// Sign Out just read, or rotate a session the server then keeps.
-    async fn logout_with<F, Fut>(&self, send: F)
+    async fn logout_with<F, Fut>(&self, send: F) -> SignedOut
     where
         F: Fn(super::sign_out::LogoutWith) -> Fut,
         Fut: std::future::Future<Output = Result<(), ApiError>>,
     {
         let refreshing = self.end_server_session(send).await;
+        // MR-2673: read here, before the clear forgets it, and after the
+        // server half: a renewal that a refresh on the wire landed during the
+        // wait (MR-2583), or a 2xx to one of the sends (review of #486, F1),
+        // said the account is there and has cleared it already.
+        let ended = SignedOut {
+            deletion_unconfirmed: self.deletion_unconfirmed(),
+        };
         self.clear_tokens().await;
         drop(refreshing);
+        ended
     }
 
     /// MR-2532 (owner decision 2026-11-20, option a): end the session on the
@@ -908,6 +933,16 @@ impl BirdoApi {
     }
 
     /// The sends of [`Self::end_server_session`], by `sign_out::sign_out_plan`.
+    ///
+    /// MR-2673 (review of #486, F1): a send answered with a 2xx ended a
+    /// session the server still had, and the erasure deletes every session,
+    /// so the account is there. An unreadable deletion 2xx (MR-2370) from
+    /// before the sends was not the erasure, and its inference ends here, as
+    /// a renewal ends it (MR-2583). Otherwise the Sign Out would rotate the
+    /// device id under a live account (`commands::auth::logout`): an orphan
+    /// device row against the device limit, 2FA again, the per-device
+    /// anonymous-register cap reset. A 401, any other refusal and no answer
+    /// say nothing of the sort, and keep it.
     async fn send_sign_out<F, Fut>(&self, send: F)
     where
         F: Fn(super::sign_out::LogoutWith) -> Fut,
@@ -919,19 +954,28 @@ impl BirdoApi {
         let held = self
             .retry_gate
             .refresh_held_or_owed(&refresh_hold_key(), std::time::Instant::now());
-        match sign_out_plan(access.as_deref(), refresh.is_some(), held, unix_now()) {
-            SignOutPlan::Nothing => {}
-            SignOutPlan::RefreshToken => {
-                if let Some(refresh) = refresh {
-                    let _ = send(LogoutWith::RefreshToken(refresh)).await;
-                }
-            }
-            SignOutPlan::BearerThenRefreshTokenOn401 => {
-                let bearer = send(LogoutWith::Bearer).await;
-                if let (Err(ApiError::Unauthorized), Some(refresh)) = (bearer, refresh) {
-                    let _ = send(LogoutWith::RefreshToken(refresh)).await;
-                }
-            }
+        // As a refresh flight reads it (MR-2583): a first unreadable 2xx that
+        // comes in while the sends are out is kept, since the server may have
+        // answered them before that erasure.
+        let unconfirmed_at_send = self.deletion_unconfirmed();
+        let plan = sign_out_plan(access.as_deref(), refresh.is_some(), held, unix_now());
+        let answered = match plan {
+            SignOutPlan::Nothing => false,
+            SignOutPlan::RefreshToken => match refresh {
+                Some(refresh) => send(LogoutWith::RefreshToken(refresh)).await.is_ok(),
+                None => false,
+            },
+            SignOutPlan::BearerThenRefreshTokenOn401 => match send(LogoutWith::Bearer).await {
+                Ok(()) => true,
+                Err(ApiError::Unauthorized) => match refresh {
+                    Some(refresh) => send(LogoutWith::RefreshToken(refresh)).await.is_ok(),
+                    None => false,
+                },
+                Err(_) => false,
+            },
+        };
+        if answered && unconfirmed_at_send {
+            self.deletion_unconfirmed.store(false, Ordering::SeqCst);
         }
     }
 
@@ -5397,6 +5441,7 @@ mod retry_after_tests {
 /// refreshes. The server is scripted: `end_server_session` is handed the send.
 #[cfg(test)]
 mod sign_out_tests {
+    use super::super::session_gate::reported;
     use super::super::sign_out::{test_jwt, unix_now, LogoutWith};
     use super::*;
     use std::sync::Mutex as StdMutex;
@@ -5408,7 +5453,12 @@ mod sign_out_tests {
 
     /// The sign-out's server half against a scripted server: what it sent, in
     /// order. `answers` answer the sends in turn; past them, `Ok`.
+    ///
+    /// Review of #475, D9: whatever the server answers, a Sign Out reports no
+    /// rejection to the session gate (`session_gate::reported`). It never
+    /// refreshes, and only a refresh's refusal ends a session that way.
     async fn sent_by(api: &BirdoApi, answers: Vec<Result<(), ApiError>>) -> Vec<LogoutWith> {
+        let _ = reported::take();
         let sent = Arc::new(StdMutex::new(Vec::new()));
         let answers = Arc::new(StdMutex::new(answers.into_iter()));
         let refreshing = api
@@ -5421,6 +5471,7 @@ mod sign_out_tests {
             })
             .await;
         drop(refreshing);
+        assert!(reported::take().is_empty(), "a rejection was reported");
         let sent = sent.lock().unwrap().clone();
         sent
     }
@@ -5449,6 +5500,24 @@ mod sign_out_tests {
             sent_by(&api, vec![Err(ApiError::Unauthorized)]).await,
             vec![LogoutWith::Bearer, by_refresh("r1")]
         );
+    }
+
+    /// Review of #475, D7/D9: an account already gone (a deletion whose 2xx
+    /// was lost) answers both sends 401, the bearer's user and then the
+    /// refresh token's session. That ends the server half: no third send, no
+    /// refresh owed, and no rejection reported (`sent_by`).
+    #[tokio::test]
+    async fn a_gone_account_refusing_both_sends_ends_the_server_half() {
+        let api = BirdoApi::new();
+        api.set_tokens(live(), "r1".into()).await;
+        let refused = vec![Err(ApiError::Unauthorized), Err(ApiError::Unauthorized)];
+        assert_eq!(
+            sent_by(&api, refused).await,
+            vec![LogoutWith::Bearer, by_refresh("r1")]
+        );
+        assert!(!api
+            .retry_gate
+            .refresh_held_or_owed(&refresh_hold_key(), std::time::Instant::now()));
     }
 
     /// Any other answer to the bearer, or none, ends the server half.
@@ -5542,6 +5611,7 @@ mod sign_out_tests {
     /// 401 as long again, after a 15 s wait.
     #[tokio::test(start_paused = true)]
     async fn the_server_half_is_bounded_overall() {
+        let _ = reported::take();
         let api = BirdoApi::new();
         api.set_tokens(expired(), "r1".into()).await;
         let lock = Arc::clone(&api.refresh_lock).lock_owned().await;
@@ -5559,6 +5629,7 @@ mod sign_out_tests {
         assert_eq!(started.elapsed(), SIGN_OUT_SERVER_BOUND);
         assert!(!api.is_authenticated().await, "cleared here all the same");
         stuck.abort();
+        assert!(reported::take().is_empty(), "a rejection was reported");
     }
 
     /// Review of #475, L1: a refresh that starts while the Sign Out is at the
@@ -5568,6 +5639,7 @@ mod sign_out_tests {
     /// alongside and could consume the token the Sign Out had just read.
     #[tokio::test]
     async fn a_refresh_started_during_the_sign_out_finds_no_token() {
+        let _ = reported::take();
         let api = BirdoApi::new();
         api.set_tokens(live(), "r1".into()).await;
         let seen = Arc::new(StdMutex::new(None));
@@ -5593,6 +5665,167 @@ mod sign_out_tests {
         .await;
         let refresh = seen.lock().unwrap().take().expect("sent");
         assert_eq!(refresh.await.unwrap(), None, "the refresh read the token");
+        assert!(reported::take().is_empty(), "a rejection was reported");
+    }
+
+    /// The session's last deletion attempt, answered with a 2xx whose body
+    /// could not be read (MR-2370): the inference MR-2517 reads.
+    async fn lose_a_deletion(api: &BirdoApi) {
+        let lost = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, "");
+        assert!(api.conclude_gdpr_delete(false, lost).await.is_err());
+        assert!(api.deletion_unconfirmed());
+    }
+
+    /// A whole Sign Out ([`BirdoApi::logout_with`]) after a lost deletion,
+    /// with `access` on file and the server scripted: what it said, and what
+    /// it sent. `answers` answer the sends in turn; past them, `Ok`. Whatever
+    /// they are, nothing refreshes, no rejection is reported, and the clear
+    /// forgets the inference, as it always did.
+    async fn signed_out_after_a_lost_deletion(
+        access: String,
+        answers: Vec<Result<(), ApiError>>,
+    ) -> (SignedOut, Vec<LogoutWith>) {
+        let _ = reported::take();
+        let api = BirdoApi::new();
+        api.set_tokens(access, "r1".into()).await;
+        lose_a_deletion(&api).await;
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let answers = Arc::new(StdMutex::new(answers.into_iter()));
+        let ended = api
+            .logout_with(|with| {
+                let (sent, answers) = (Arc::clone(&sent), Arc::clone(&answers));
+                async move {
+                    sent.lock().unwrap().push(with);
+                    answers.lock().unwrap().next().unwrap_or(Ok(()))
+                }
+            })
+            .await;
+        assert!(!api.deletion_unconfirmed(), "it outlived the session");
+        assert!(!api.is_authenticated().await);
+        assert!(reported::take().is_empty(), "a rejection was reported");
+        let sent = sent.lock().unwrap().clone();
+        (ended, sent)
+    }
+
+    /// The API's own JSON 401, as the refresh token's sign-out gets it.
+    fn json_401() -> ApiError {
+        ApiError::Rejected {
+            status: 401,
+            message: "Invalid refresh token".into(),
+        }
+    }
+
+    /// MR-2673 (review of #475, D7): a Sign Out after a deletion whose 2xx
+    /// was lost says so when no send was answered with a 2xx, for the command
+    /// to end it as the deletion would (the device id). An account already
+    /// gone answers 401 to both sends: the bearer's user, then the refresh
+    /// token's session. No answer says nothing either way, and keeps it. The
+    /// server half is unchanged: the bearer, the refresh token on its 401.
+    #[tokio::test]
+    async fn a_sign_out_after_a_lost_deletion_says_so() {
+        let cases = [
+            (
+                live(),
+                vec![Err(ApiError::Unauthorized), Err(json_401())],
+                vec![LogoutWith::Bearer, by_refresh("r1")],
+            ),
+            (
+                live(),
+                vec![Err(ApiError::Unauthorized), Err(ApiError::Unauthorized)],
+                vec![LogoutWith::Bearer, by_refresh("r1")],
+            ),
+            (expired(), vec![Err(json_401())], vec![by_refresh("r1")]),
+            (
+                live(),
+                vec![Err(ApiError::Network("timed out".into()))],
+                vec![LogoutWith::Bearer],
+            ),
+            (
+                expired(),
+                vec![Err(ApiError::ServerError(503))],
+                vec![by_refresh("r1")],
+            ),
+        ];
+        for (access, answers, sends) in cases {
+            let (ended, sent) = signed_out_after_a_lost_deletion(access, answers).await;
+            assert!(ended.deletion_unconfirmed, "{sent:?}");
+            assert_eq!(sent, sends);
+        }
+    }
+
+    /// MR-2673 (review of #486, F1): ...and not when a send was answered with
+    /// a 2xx. That ended a session the server still had, and the erasure
+    /// deletes every session, so the account is there and the lost 2xx was
+    /// not its erasure: a rotation would cost a live account an orphan device
+    /// row, 2FA again and the anonymous-register cap.
+    #[tokio::test]
+    async fn a_sign_out_the_server_answered_says_the_account_is_there() {
+        let cases = [
+            (live(), vec![Ok(())], vec![LogoutWith::Bearer]),
+            (
+                live(),
+                vec![Err(ApiError::Unauthorized), Ok(())],
+                vec![LogoutWith::Bearer, by_refresh("r1")],
+            ),
+            (expired(), vec![Ok(())], vec![by_refresh("r1")]),
+        ];
+        for (access, answers, sends) in cases {
+            let (ended, sent) = signed_out_after_a_lost_deletion(access, answers).await;
+            assert!(!ended.deletion_unconfirmed, "{sent:?}");
+            assert_eq!(sent, sends);
+        }
+    }
+
+    /// As a refresh flight does (MR-2583): a first unreadable deletion 2xx
+    /// that comes in while the sends are out is kept, even when they are
+    /// answered with a 2xx; the server may have answered them first.
+    #[tokio::test]
+    async fn a_deletion_lost_while_the_sends_were_out_is_kept() {
+        let api = BirdoApi::new();
+        api.set_tokens(live(), "r1".into()).await;
+        let ended = api
+            .logout_with(|_| {
+                let flight = api.clone();
+                async move {
+                    lose_a_deletion(&flight).await;
+                    Ok(())
+                }
+            })
+            .await;
+        assert!(ended.deletion_unconfirmed);
+        assert!(!api.deletion_unconfirmed(), "it outlived the session");
+    }
+
+    /// ...and only then: a Sign Out with no lost deletion says none.
+    #[tokio::test]
+    async fn a_plain_sign_out_says_no_deletion() {
+        let api = BirdoApi::new();
+        api.set_tokens(live(), "r1".into()).await;
+        let ended = api.logout_with(|_| async { Ok(()) }).await;
+        assert!(!ended.deletion_unconfirmed);
+        assert!(!api.is_authenticated().await);
+    }
+
+    /// MR-2583: a renewal that a refresh on the wire lands during the Sign
+    /// Out's wait says the account is there, and clears the inference. It is
+    /// read after that wait, so the Sign Out says no deletion, though its own
+    /// send is refused.
+    #[tokio::test]
+    async fn a_renewal_during_the_wait_says_the_account_is_there() {
+        let api = BirdoApi::new();
+        api.set_tokens(expired(), "r1".into()).await;
+        lose_a_deletion(&api).await;
+        let lock = Arc::clone(&api.refresh_lock).lock_owned().await;
+        let flight = api.clone();
+        let landed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // What `refresh_and_adopt` does once it adopts a renewal.
+            flight.deletion_unconfirmed.store(false, Ordering::SeqCst);
+            drop(lock);
+        });
+        let ended = api.logout_with(|_| async { Err(json_401()) }).await;
+        assert!(!ended.deletion_unconfirmed);
+        landed.await.unwrap();
     }
 
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"), the
