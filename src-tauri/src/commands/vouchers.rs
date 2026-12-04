@@ -155,9 +155,10 @@ mod tests {
     use reqwest::StatusCode;
 
     // Locks the user-facing copy for each backend failure mode. The backend
-    // signals failure via HTTP status (+ `{error: slug}` body); the shared API
-    // layer collapses 400/409/410 to `ApiError::Unknown("HTTP <code>")`, which
-    // these branches key off of — so this also guards that contract.
+    // signals failure via HTTP status (+ `{error: slug}` body). An answer
+    // with no readable body reaches here as `ApiError::Unknown("HTTP <code>")`
+    // and is worded by its status; the API's own JSON error is `Rejected`
+    // (or a typed variant), pinned from the real body further down.
     #[test]
     fn maps_known_failures_to_friendly_copy() {
         assert!(friendly_redeem_error(&ApiError::NotFound).contains("couldn't find"));
@@ -283,24 +284,36 @@ mod tests {
                 "retry_after_secs": null,
             })
         };
-        // The one a retry can cure (birdo-web #999, MR-2588): nothing was
-        // redeemed, and the same code can be tried again.
-        let changed = "Your subscription changed while this was applied. Nothing was redeemed. \
-                       Please try again.";
+        // The ones a retry can cure: nothing was redeemed, and the same code
+        // can be tried again. The subscription changed under the redemption
+        // (birdo-web #999, MR-2588), or Polar could not say just now when the
+        // card subscription's period ends (MR-2424).
+        let changed = "Your subscription changed while this code was being applied. Nothing \
+                       was redeemed. Please try again.";
         assert_eq!(
             refused(409, "subscription_changed", "Conflict Exception"),
             dialog(changed, true)
         );
-        // Every other 409 keeps the one sentence it had: a code used up, or a
-        // plan the code cannot be applied to.
+        let unchecked = "We couldn't check your card subscription just now, so this voucher \
+                         wasn't applied. Please try again in a few minutes.";
+        assert_eq!(
+            refused(409, "polar_period_unknown", "Conflict Exception"),
+            dialog(unchecked, true)
+        );
+        // Review of #485, L1: a voucher above the plan a card subscription
+        // sets (MR-1906) is neither used up nor a downgrade; it can be
+        // redeemed once that subscription ends.
+        let card = "Your card subscription sets your plan, so this higher-tier voucher wasn't \
+                    applied. Redeem it after the card subscription ends.";
+        assert_eq!(
+            refused(409, "card_subscription_upgrade", "Conflict Exception"),
+            dialog(card, false)
+        );
+        // The other 409s keep the one sentence they had: a code used up, or a
+        // plan it would downgrade.
         let conflict = "This code can't be applied — it may already have been redeemed, or it \
                         would downgrade your current plan.";
-        for slug in [
-            "already_redeemed",
-            "plan_downgrade",
-            "card_subscription_upgrade",
-            "polar_period_unknown",
-        ] {
+        for slug in ["already_redeemed", "plan_downgrade"] {
             assert_eq!(
                 refused(409, slug, "Conflict Exception"),
                 dialog(conflict, false),

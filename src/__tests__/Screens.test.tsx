@@ -420,7 +420,8 @@ describe('Profile', () => {
   });
 
   // MR-2672: the server refusing the code itself (here birdo-web #999's 409
-  // `subscription_changed`, and a code already redeemed) reaches the dialog as
+  // `subscription_changed`, Polar's period unknown, a card subscription that
+  // sets the plan, and a code already redeemed) reaches the dialog as
   // `voucher_refused` with Rust's sentence for it, and the dialog shows that
   // sentence. On main every 404, 409 and 410 arrived as `server_unavailable`
   // and read "This server isn't available right now. Try another location."
@@ -428,8 +429,16 @@ describe('Profile', () => {
   // `the_servers_refusals_reach_the_dialog_in_the_voucher_copy`).
   it.each([
     [
-      'Your subscription changed while this was applied. Nothing was redeemed. Please try again.',
+      'Your subscription changed while this code was being applied. Nothing was redeemed. Please try again.',
       true,
+    ],
+    [
+      "We couldn't check your card subscription just now, so this voucher wasn't applied. Please try again in a few minutes.",
+      true,
+    ],
+    [
+      "Your card subscription sets your plan, so this higher-tier voucher wasn't applied. Redeem it after the card subscription ends.",
+      false,
     ],
     [
       "This code can't be applied — it may already have been redeemed, or it would downgrade your current plan.",
