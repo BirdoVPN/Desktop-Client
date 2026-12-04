@@ -5378,6 +5378,7 @@ mod retry_after_tests {
 /// refreshes. The server is scripted: `end_server_session` is handed the send.
 #[cfg(test)]
 mod sign_out_tests {
+    use super::super::session_gate::reported;
     use super::super::sign_out::{test_jwt, unix_now, LogoutWith};
     use super::*;
     use std::sync::Mutex as StdMutex;
@@ -5389,7 +5390,12 @@ mod sign_out_tests {
 
     /// The sign-out's server half against a scripted server: what it sent, in
     /// order. `answers` answer the sends in turn; past them, `Ok`.
+    ///
+    /// Review of #475, D9: whatever the server answers, a Sign Out reports no
+    /// rejection to the session gate (`session_gate::reported`). It never
+    /// refreshes, and only a refresh's refusal ends a session that way.
     async fn sent_by(api: &BirdoApi, answers: Vec<Result<(), ApiError>>) -> Vec<LogoutWith> {
+        let _ = reported::take();
         let sent = Arc::new(StdMutex::new(Vec::new()));
         let answers = Arc::new(StdMutex::new(answers.into_iter()));
         let refreshing = api
@@ -5402,6 +5408,7 @@ mod sign_out_tests {
             })
             .await;
         drop(refreshing);
+        assert!(reported::take().is_empty(), "a rejection was reported");
         let sent = sent.lock().unwrap().clone();
         sent
     }
@@ -5430,6 +5437,24 @@ mod sign_out_tests {
             sent_by(&api, vec![Err(ApiError::Unauthorized)]).await,
             vec![LogoutWith::Bearer, by_refresh("r1")]
         );
+    }
+
+    /// Review of #475, D7/D9: an account already gone (a deletion whose 2xx
+    /// was lost) answers both sends 401, the bearer's user and then the
+    /// refresh token's session. That ends the server half: no third send, no
+    /// refresh owed, and no rejection reported (`sent_by`).
+    #[tokio::test]
+    async fn a_gone_account_refusing_both_sends_ends_the_server_half() {
+        let api = BirdoApi::new();
+        api.set_tokens(live(), "r1".into()).await;
+        let refused = vec![Err(ApiError::Unauthorized), Err(ApiError::Unauthorized)];
+        assert_eq!(
+            sent_by(&api, refused).await,
+            vec![LogoutWith::Bearer, by_refresh("r1")]
+        );
+        assert!(!api
+            .retry_gate
+            .refresh_held_or_owed(&refresh_hold_key(), std::time::Instant::now()));
     }
 
     /// Any other answer to the bearer, or none, ends the server half.
@@ -5523,6 +5548,7 @@ mod sign_out_tests {
     /// 401 as long again, after a 15 s wait.
     #[tokio::test(start_paused = true)]
     async fn the_server_half_is_bounded_overall() {
+        let _ = reported::take();
         let api = BirdoApi::new();
         api.set_tokens(expired(), "r1".into()).await;
         let lock = Arc::clone(&api.refresh_lock).lock_owned().await;
@@ -5540,6 +5566,7 @@ mod sign_out_tests {
         assert_eq!(started.elapsed(), SIGN_OUT_SERVER_BOUND);
         assert!(!api.is_authenticated().await, "cleared here all the same");
         stuck.abort();
+        assert!(reported::take().is_empty(), "a rejection was reported");
     }
 
     /// Review of #475, L1: a refresh that starts while the Sign Out is at the
@@ -5549,6 +5576,7 @@ mod sign_out_tests {
     /// alongside and could consume the token the Sign Out had just read.
     #[tokio::test]
     async fn a_refresh_started_during_the_sign_out_finds_no_token() {
+        let _ = reported::take();
         let api = BirdoApi::new();
         api.set_tokens(live(), "r1".into()).await;
         let seen = Arc::new(StdMutex::new(None));
@@ -5574,6 +5602,7 @@ mod sign_out_tests {
         .await;
         let refresh = seen.lock().unwrap().take().expect("sent");
         assert_eq!(refresh.await.unwrap(), None, "the refresh read the token");
+        assert!(reported::take().is_empty(), "a rejection was reported");
     }
 
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"), the

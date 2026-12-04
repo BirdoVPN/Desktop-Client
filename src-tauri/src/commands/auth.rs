@@ -1800,11 +1800,35 @@ mod account_boundary_tests {
         &rest[..rest.find("\n}").expect("closing brace at column 0")]
     }
 
+    /// Second-pass #14: a Sign Out keeps the device id, the same policy as
+    /// iOS and Android (deletion only). MR-2673 (review of #475, D7): except
+    /// when the session it ended had a deletion whose 2xx could not be read
+    /// (MR-2370) and nothing since said the account is there (MR-2583). That
+    /// deletion most likely went through, and a Sign Out never refreshes
+    /// (MR-2532), so MR-2517's "ended as deleted" cannot fire on its way. The
+    /// command rotates the id as a confirmed deletion does (C-8), before the
+    /// keystore clear, whose failure returns early. On main that Sign Out
+    /// left the deleted account's device id to the next account here.
     #[test]
-    fn sign_out_does_not_rotate_the_device_id() {
-        // Second-pass #14: same policy as iOS and Android (deletion only).
+    fn sign_out_rotates_the_device_id_only_after_a_lost_deletion() {
         let needle = ["device_id", "::rotate()"].concat();
-        assert!(!body("logout").contains(&needle));
+        let logout = body("logout");
+        assert_eq!(logout.matches(&needle).count(), 1, "{logout}");
+        let server = logout
+            .find("let ended = api.logout().await;")
+            .expect("what the Sign Out ended");
+        let guard = logout
+            .find("if ended.deletion_unconfirmed {")
+            .expect("only after a lost deletion");
+        let rotated = logout.find(&needle).expect("the rotation");
+        let keystore = logout
+            .find("credentials.clear_tokens()")
+            .expect("the keystore");
+        assert!(server < guard && guard < rotated && rotated < keystore);
+        assert!(
+            !logout[guard..rotated].contains("\n    }"),
+            "the rotation is outside the guard"
+        );
         assert!(body("delete_account").contains(&needle));
     }
 
