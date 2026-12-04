@@ -118,6 +118,14 @@ pub enum IpcErrorCode {
     /// Sign-in refused because the e-mail address was never verified (403
     /// `details.code: "email_not_verified"`, MR-2210). Retrying cannot help.
     EmailNotVerified,
+    /// MR-2672, `redeem_voucher` only: the server refused the code itself
+    /// (birdo-web `VouchersService.redeem`: not found, expired, already
+    /// redeemed, a plan it cannot apply, or a subscription that changed while
+    /// it was applied). `message` is the command's own sentence for which
+    /// one, and the dialog shows it. By status alone a 404, 409 or 410 read
+    /// as `server_unavailable`, "try another location". Not retryable, except
+    /// a subscription that changed (its `retryable` says so).
+    VoucherRefused,
     Unknown,
 }
 
@@ -147,6 +155,7 @@ impl IpcErrorCode {
                 | IpcErrorCode::StepUpNoFactor
                 | IpcErrorCode::EmailNotVerified
                 | IpcErrorCode::PqKeyMismatch
+                | IpcErrorCode::VoucherRefused
         )
     }
 
@@ -459,6 +468,14 @@ impl IpcError {
                 IpcErrorCode::Unknown,
                 "That change is no longer pending.",
             ),
+            // MR-2672: retryable by nature (birdo-web #999): nothing was
+            // applied, and the SAME request runs against the subscription as
+            // it is now. `redeem_voucher` words it for the voucher dialog.
+            ApiError::SubscriptionChanged => Self::transient(
+                "Your subscription changed while this was being applied, so nothing was changed. \
+                 Please try again.",
+                None,
+            ),
             // Retryable by nature: the check is down, the account was not refused.
             ApiError::QuotaCheckUnavailable { retry_after_secs } => Self::transient(
                 "BirdoVPN couldn't check your plan's data allowance just now. Please try again \
@@ -752,6 +769,7 @@ mod tests {
                 "registration_not_allowed",
             ),
             (IpcErrorCode::EmailNotVerified, "email_not_verified"),
+            (IpcErrorCode::VoucherRefused, "voucher_refused"),
             (IpcErrorCode::Unknown, "unknown"),
         ];
         for (code, wire) in pairs {
@@ -894,6 +912,7 @@ mod tests {
                 IpcErrorCode::HoldUnavailable,
             ),
             (ApiError::PendingChangeNotFound, IpcErrorCode::Unknown),
+            (ApiError::SubscriptionChanged, IpcErrorCode::ServerError),
             (
                 ApiError::QuotaCheckUnavailable {
                     retry_after_secs: Some(30),

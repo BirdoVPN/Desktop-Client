@@ -166,6 +166,14 @@ pub enum ApiError {
     /// `POST /auth/pending-changes/:id/cancel`. The change is gone already
     /// (applied, cancelled elsewhere, or dropped by the server).
     PendingChangeNotFound,
+    /// MR-2672: 409 `error: "subscription_changed"` (birdo-web #999,
+    /// MR-2588). The account's subscription changed under every one of the
+    /// server's guarded writes, so it applied nothing (a voucher redemption
+    /// rolls its claim back with them). The SAME request is worth sending
+    /// again. Its own variant because the status cannot tell it from the
+    /// route's other 409s (a voucher already redeemed, a plan it cannot
+    /// apply), whose answer is no.
+    SubscriptionChanged,
     /// Unknown error
     Unknown(String),
 }
@@ -342,6 +350,9 @@ impl fmt::Display for ApiError {
             }
             ApiError::PendingChangeNotFound => {
                 write!(f, "There is no such pending change on this account")
+            }
+            ApiError::SubscriptionChanged => {
+                write!(f, "The subscription changed; nothing was applied")
             }
             ApiError::Unknown(msg) => write!(f, "Unknown error: {}", msg),
         }

@@ -2858,6 +2858,14 @@ impl BirdoApi {
                     retry_after_secs: retry_after_secs(),
                 };
             }
+            // MR-2672 (birdo-web #999, MR-2588): the subscription changed
+            // under every guarded write and nothing was applied. The voucher
+            // route's other 409s (a code already redeemed, a plan it cannot
+            // apply) share the status, and only this code says a retry can
+            // work. It used to be `Rejected { 409 }` like them.
+            Some("subscription_changed") if status == StatusCode::CONFLICT => {
+                return ApiError::SubscriptionChanged;
+            }
             // Any other code, known or not, falls through to the status
             // mapping below: `Rejected` with the server's sentence, or the
             // bare status. An unknown code never fails the decode.

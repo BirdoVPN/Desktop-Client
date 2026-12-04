@@ -78,6 +78,7 @@ const ALL: IpcErrorCode[] = [
   'client_attestation_required',
   'consent_required',
   'email_not_verified',
+  'voucher_refused',
   'unknown',
 ];
 

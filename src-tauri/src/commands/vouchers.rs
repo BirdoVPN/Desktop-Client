@@ -9,32 +9,42 @@ use tauri::State;
 use crate::api::error::ApiError;
 use crate::api::types::RedeemVoucherResponse;
 use crate::api::BirdoApi;
-use crate::commands::ipc_error::IpcError;
+use crate::commands::ipc_error::{IpcError, IpcErrorCode};
 use crate::commands::session::ensure_signed_in;
 use crate::storage::CredentialStore;
+
+// What the dialog says when the server refused the code itself
+// ([`refusal_copy`]).
+const FORMAT_COPY: &str =
+    "That code doesn't look right. Check the format (BIRD-XXXX-XXXX-XXXX) and try again.";
+const NOT_FOUND_COPY: &str = "We couldn't find that voucher code. Double-check it and try again.";
+const EXPIRED_COPY: &str = "This voucher has expired and can no longer be redeemed.";
+/// Every 409 but one: a code already redeemed, or a plan the code cannot be
+/// applied to (`plan_downgrade`; MR-1906's `card_subscription_upgrade`;
+/// MR-2424's `polar_period_unknown`).
+const CONFLICT_COPY: &str = "This code can't be applied — it may already have been redeemed, or \
+                             it would downgrade your current plan.";
+/// MR-2672: the 409 a retry can cure, `subscription_changed` (birdo-web #999).
+const SUBSCRIPTION_CHANGED_COPY: &str =
+    "Your subscription changed while this was applied. Nothing was redeemed. Please try again.";
 
 /// Maps a redeem failure to a user-facing message.
 ///
 /// The backend signals failure with an HTTP status + `{ error: <slug> }` body:
-///   400 invalid_format · 404 not_found · 409 already_redeemed | plan_downgrade ·
-///   410 expired · 429 rate-limited. The shared API layer collapses the body to
-///   an `ApiError`, so we map by variant / status here. 409 can mean either
-///   already-redeemed or a plan downgrade, so its copy covers both.
+///   400 invalid_format · 404 not_found · 409 already_redeemed | plan_downgrade
+///   | card_subscription_upgrade | polar_period_unknown | subscription_changed
+///   · 410 expired · 429 rate-limited. The server refusing the code itself is
+///   worded by [`refusal_copy`]; everything else by its variant.
 fn friendly_redeem_error(err: &ApiError) -> String {
+    if let Some(copy) = refusal_copy(err) {
+        return copy.to_string();
+    }
     match err {
-        ApiError::NotFound => "We couldn't find that voucher code. Double-check it and try again.".to_string(),
-        ApiError::RateLimited { .. } | ApiError::Held { status: 429, .. } => "Too many attempts. Please wait a minute and try again.".to_string(),
+        ApiError::RateLimited { .. } | ApiError::Held { status: 429, .. } => {
+            "Too many attempts. Please wait a minute and try again.".to_string()
+        }
         ApiError::Unauthorized | ApiError::NotAuthenticated => {
             "Your session has expired. Please sign in again to redeem a voucher.".to_string()
-        }
-        ApiError::Unknown(msg) if msg.contains("400") => {
-            "That code doesn't look right. Check the format (BIRD-XXXX-XXXX-XXXX) and try again.".to_string()
-        }
-        ApiError::Unknown(msg) if msg.contains("409") => {
-            "This code can't be applied — it may already have been redeemed, or it would downgrade your current plan.".to_string()
-        }
-        ApiError::Unknown(msg) if msg.contains("410") => {
-            "This voucher has expired and can no longer be redeemed.".to_string()
         }
         // MR-2014: a busy 5xx that named its wait, and the same answer from
         // the API client's retry gate while that wait runs (MR-1808), say the
@@ -50,6 +60,30 @@ fn friendly_redeem_error(err: &ApiError) -> String {
         } => busy_copy(*retry_after_secs),
         // Network / server / parse / pinning errors keep their own descriptive text.
         other => other.to_string(),
+    }
+}
+
+/// MR-2672: the dialog's sentence when the server refused the code itself,
+/// or `None`. Worded by the status (400, 404, 409 or 410), however it
+/// arrived: the API's own JSON error is `Rejected`, whose sentence is Nest's
+/// generic "Conflict Exception" and the like, never one about a voucher; a
+/// body-less answer is `NotFound` or `Unknown("HTTP <status>")`. The one 409
+/// a retry can cure is typed by the API layer (`SubscriptionChanged`) and has
+/// a sentence of its own: it is not a code used up.
+fn refusal_copy(err: &ApiError) -> Option<&'static str> {
+    let status = match err {
+        ApiError::SubscriptionChanged => return Some(SUBSCRIPTION_CHANGED_COPY),
+        ApiError::NotFound => 404,
+        ApiError::Rejected { status, .. } => *status,
+        ApiError::Unknown(msg) => msg.strip_prefix("HTTP ")?.parse().ok()?,
+        _ => return None,
+    };
+    match status {
+        400 => Some(FORMAT_COPY),
+        404 => Some(NOT_FOUND_COPY),
+        409 => Some(CONFLICT_COPY),
+        410 => Some(EXPIRED_COPY),
+        _ => None,
     }
 }
 
@@ -94,7 +128,19 @@ pub async fn redeem_voucher(
 /// 5xx reaches the dialog as `server_error` WITH `retry_after_secs` and reads
 /// "busy … try again in N seconds"; dropped, the dialog fell back to the
 /// generic "Something went wrong on our side".
+///
+/// MR-2672: the server refusing the code itself crosses as `voucher_refused`
+/// with the sentence the dialog shows. By its status alone a 404, 409 or 410
+/// was `server_unavailable`, which the dialog words "This server isn't
+/// available right now. Try another location."
 fn redeem_ipc_error(err: &ApiError) -> IpcError {
+    if let Some(copy) = refusal_copy(err) {
+        let mut refused = IpcError::new(IpcErrorCode::VoucherRefused, copy);
+        // Only a subscription that changed under the redemption is worth the
+        // same code again.
+        refused.retryable = matches!(err, ApiError::SubscriptionChanged);
+        return refused;
+    }
     let mapped = IpcError::from_api(err);
     let out = IpcError::new(mapped.code, friendly_redeem_error(err));
     match mapped.retry_after_secs {
@@ -106,7 +152,6 @@ fn redeem_ipc_error(err: &ApiError) -> IpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::ipc_error::IpcErrorCode;
     use reqwest::StatusCode;
 
     // Locks the user-facing copy for each backend failure mode. The backend
