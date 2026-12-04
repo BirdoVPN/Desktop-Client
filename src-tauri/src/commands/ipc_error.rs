@@ -1235,6 +1235,41 @@ mod tests {
         ));
     }
 
+    fn classify_409(body: &str) -> ApiError {
+        crate::api::BirdoApi::classify_error_response(reqwest::StatusCode::CONFLICT, body)
+    }
+
+    /// MR-2672: birdo-web #999's 409 `subscription_changed`, byte for byte as
+    /// GlobalExceptionFilter writes it. `VouchersService.redeem` throws only
+    /// the code, so Nest's generic `message` goes out. The subscription
+    /// changed under every guarded write and nothing was applied: the SAME
+    /// request is worth sending again. On main it was `Rejected { 409 }`:
+    /// `server_unavailable`, carrying "Conflict Exception".
+    #[test]
+    fn a_subscription_that_changed_is_worth_the_same_request_again() {
+        let body = r#"{"statusCode":409,"message":"Conflict Exception","error":"subscription_changed","timestamp":"2026-12-04T09:00:00.000Z","path":"/api/v1/vouchers/redeem","requestId":"req-1"}"#;
+        let err = IpcError::from_api(&classify_409(body));
+        assert_eq!(err.code, IpcErrorCode::ServerError);
+        assert!(err.retryable);
+        assert_eq!(err.retry_after_secs, None);
+        assert!(err.message.contains("Please try again"), "{}", err.message);
+        assert!(!err.message.contains("Exception"), "{}", err.message);
+        assert!(!err.message.contains("another location"), "{}", err.message);
+
+        // The route's other 409s keep the status mapping (the voucher command
+        // words them), and the code means this only on a 409.
+        for other in [
+            r#"{"statusCode":409,"message":"Conflict Exception","error":"already_redeemed"}"#,
+            r#"{"statusCode":409,"message":"Conflict Exception","error":"plan_downgrade"}"#,
+        ] {
+            let refused = classify_409(other);
+            assert!(matches!(refused, ApiError::Rejected { status: 409, .. }));
+        }
+        let at_503 = r#"{"statusCode":503,"message":"m","error":"subscription_changed"}"#;
+        let refused = classify_503(at_503);
+        assert!(matches!(refused, ApiError::Rejected { status: 503, .. }));
+    }
+
     /// MR-1639: `retryAfterSeconds` is clamped to 1..=RETRY_AFTER_MAX_SECS, so
     /// no single answer can park a connect or a re-dial, nor make one spin.
     /// Anything that is not a non-negative number is no wait at all.

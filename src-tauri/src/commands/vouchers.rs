@@ -107,6 +107,7 @@ fn redeem_ipc_error(err: &ApiError) -> IpcError {
 mod tests {
     use super::*;
     use crate::commands::ipc_error::IpcErrorCode;
+    use reqwest::StatusCode;
 
     // Locks the user-facing copy for each backend failure mode. The backend
     // signals failure via HTTP status (+ `{error: slug}` body); the shared API
@@ -205,6 +206,78 @@ mod tests {
         let gone = redeem_ipc_error(&ApiError::NotFound);
         assert_eq!(gone.retry_after_secs, None);
         assert!(gone.message.contains("couldn't find"));
+    }
+
+    /// MR-2672: what the dialog receives for each of the route's own
+    /// refusals, from the body birdo-web's GlobalExceptionFilter writes for
+    /// them: the code in `error`, and in `message` Nest's generic "Conflict
+    /// Exception" and the like (`VouchersService.redeem` throws only the
+    /// code). On main each one was `Rejected` by its status alone, so a
+    /// 404, 409 or 410 crossed IPC as `server_unavailable` carrying "Conflict
+    /// Exception", and the dialog said "This server isn't available right
+    /// now. Try another location."
+    #[test]
+    fn the_servers_refusals_reach_the_dialog_in_the_voucher_copy() {
+        let refused = |status: u16, slug: &str, generic: &str| {
+            let body = serde_json::json!({
+                "statusCode": status,
+                "message": generic,
+                "error": slug,
+                "timestamp": "2026-12-04T09:00:00.000Z",
+                "path": "/api/v1/vouchers/redeem",
+            });
+            let status = StatusCode::from_u16(status).unwrap();
+            let err = BirdoApi::classify_error_response(status, &body.to_string());
+            serde_json::to_value(redeem_ipc_error(&err)).unwrap()
+        };
+        let dialog = |message: &str, retryable: bool| {
+            serde_json::json!({
+                "code": "voucher_refused",
+                "message": message,
+                "retryable": retryable,
+                "retry_after_secs": null,
+            })
+        };
+        // The one a retry can cure (birdo-web #999, MR-2588): nothing was
+        // redeemed, and the same code can be tried again.
+        let changed = "Your subscription changed while this was applied. Nothing was redeemed. \
+                       Please try again.";
+        assert_eq!(
+            refused(409, "subscription_changed", "Conflict Exception"),
+            dialog(changed, true)
+        );
+        // Every other 409 keeps the one sentence it had: a code used up, or a
+        // plan the code cannot be applied to.
+        let conflict = "This code can't be applied — it may already have been redeemed, or it \
+                        would downgrade your current plan.";
+        for slug in [
+            "already_redeemed",
+            "plan_downgrade",
+            "card_subscription_upgrade",
+            "polar_period_unknown",
+        ] {
+            assert_eq!(
+                refused(409, slug, "Conflict Exception"),
+                dialog(conflict, false),
+                "{slug}"
+            );
+        }
+        let not_found = "We couldn't find that voucher code. Double-check it and try again.";
+        assert_eq!(
+            refused(404, "not_found", "Not Found Exception"),
+            dialog(not_found, false)
+        );
+        let expired = "This voucher has expired and can no longer be redeemed.";
+        assert_eq!(
+            refused(410, "expired", "Gone Exception"),
+            dialog(expired, false)
+        );
+        let format = "That code doesn't look right. Check the format (BIRD-XXXX-XXXX-XXXX) and \
+                      try again.";
+        assert_eq!(
+            refused(400, "invalid_format", "Bad Request Exception"),
+            dialog(format, false)
+        );
     }
 
     #[test]
