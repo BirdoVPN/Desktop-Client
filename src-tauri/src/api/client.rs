@@ -279,9 +279,11 @@ pub enum AccountDeletion {
 pub struct SignedOut {
     /// MR-2673 (review of #475, D7): the session's last deletion attempt was
     /// answered with a 2xx whose body could not be read (MR-2370), and no
-    /// answer since said the account is there (MR-2583). That deletion most
-    /// likely went through. Read under the refresh lock, after the wait for a
-    /// refresh on the wire and just before the clear that forgets it.
+    /// answer since said the account is there (MR-2583), the Sign Out's own
+    /// included: a 2xx to its `POST /auth/logout` ended a session the server
+    /// still had (review of #486, F1). That deletion most likely went through.
+    /// Read under the refresh lock, after the server half and just before the
+    /// clear that forgets it.
     pub deletion_unconfirmed: bool,
 }
 
@@ -883,9 +885,10 @@ impl BirdoApi {
         Fut: std::future::Future<Output = Result<(), ApiError>>,
     {
         let refreshing = self.end_server_session(send).await;
-        // MR-2673: read here, before the clear forgets it, and after the wait
-        // for a refresh on the wire: a renewal that refresh landed said the
-        // account is there and has cleared it already (MR-2583).
+        // MR-2673: read here, before the clear forgets it, and after the
+        // server half: a renewal that a refresh on the wire landed during the
+        // wait (MR-2583), or a 2xx to one of the sends (review of #486, F1),
+        // said the account is there and has cleared it already.
         let ended = SignedOut {
             deletion_unconfirmed: self.deletion_unconfirmed(),
         };
@@ -930,6 +933,16 @@ impl BirdoApi {
     }
 
     /// The sends of [`Self::end_server_session`], by `sign_out::sign_out_plan`.
+    ///
+    /// MR-2673 (review of #486, F1): a send answered with a 2xx ended a
+    /// session the server still had, and the erasure deletes every session,
+    /// so the account is there. An unreadable deletion 2xx (MR-2370) from
+    /// before the sends was not the erasure, and its inference ends here, as
+    /// a renewal ends it (MR-2583). Otherwise the Sign Out would rotate the
+    /// device id under a live account (`commands::auth::logout`): an orphan
+    /// device row against the device limit, 2FA again, the per-device
+    /// anonymous-register cap reset. A 401, any other refusal and no answer
+    /// say nothing of the sort, and keep it.
     async fn send_sign_out<F, Fut>(&self, send: F)
     where
         F: Fn(super::sign_out::LogoutWith) -> Fut,
@@ -941,19 +954,28 @@ impl BirdoApi {
         let held = self
             .retry_gate
             .refresh_held_or_owed(&refresh_hold_key(), std::time::Instant::now());
-        match sign_out_plan(access.as_deref(), refresh.is_some(), held, unix_now()) {
-            SignOutPlan::Nothing => {}
-            SignOutPlan::RefreshToken => {
-                if let Some(refresh) = refresh {
-                    let _ = send(LogoutWith::RefreshToken(refresh)).await;
-                }
-            }
-            SignOutPlan::BearerThenRefreshTokenOn401 => {
-                let bearer = send(LogoutWith::Bearer).await;
-                if let (Err(ApiError::Unauthorized), Some(refresh)) = (bearer, refresh) {
-                    let _ = send(LogoutWith::RefreshToken(refresh)).await;
-                }
-            }
+        // As a refresh flight reads it (MR-2583): a first unreadable 2xx that
+        // comes in while the sends are out is kept, since the server may have
+        // answered them before that erasure.
+        let unconfirmed_at_send = self.deletion_unconfirmed();
+        let plan = sign_out_plan(access.as_deref(), refresh.is_some(), held, unix_now());
+        let answered = match plan {
+            SignOutPlan::Nothing => false,
+            SignOutPlan::RefreshToken => match refresh {
+                Some(refresh) => send(LogoutWith::RefreshToken(refresh)).await.is_ok(),
+                None => false,
+            },
+            SignOutPlan::BearerThenRefreshTokenOn401 => match send(LogoutWith::Bearer).await {
+                Ok(()) => true,
+                Err(ApiError::Unauthorized) => match refresh {
+                    Some(refresh) => send(LogoutWith::RefreshToken(refresh)).await.is_ok(),
+                    None => false,
+                },
+                Err(_) => false,
+            },
+        };
+        if answered && unconfirmed_at_send {
+            self.deletion_unconfirmed.store(false, Ordering::SeqCst);
         }
     }
 

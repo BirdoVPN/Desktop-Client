@@ -28,7 +28,8 @@
 //! A session that ends after a deletion whose 2xx could not be read (MR-2370)
 //! is the deletion's end, not a plain sign-out: the account most likely went.
 //! The id rotates there too, whether a refused refresh ends it (MR-2517) or a
-//! Sign Out does (MR-2673).
+//! Sign Out does (MR-2673). Not when the Sign Out's own logout is answered
+//! with a 2xx: that session, and so the account, were still there.
 //!
 //! # What the backend does with a new ID
 //!
