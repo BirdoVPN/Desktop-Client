@@ -306,8 +306,22 @@ pub async fn logout(
     // (REVIEW-WIN-007): tray Quick Connect reads it.
     crate::commands::settings::clear_account_choices(&app).await;
 
-    // Try to logout on server (best effort)
-    let _ = api.logout().await;
+    // Try to logout on server (best effort). MR-2532: it never refreshes.
+    let ended = api.logout().await;
+
+    // MR-2673 (review of #475, D7): the session's last deletion was answered
+    // with a 2xx whose body could not be read (MR-2370), and nothing since
+    // said the account is there (MR-2583), so it most likely went through. A
+    // refresh refused after it would end the session as deleted (MR-2517,
+    // `session::end_expired`), but the Sign Out never refreshes. Its device
+    // id dies with it as a confirmed deletion's does (C-8), before the
+    // keystore clear below can return early; the PQ state goes for every
+    // Sign Out anyway. Login's "deleted" notice stays for the answers that
+    // say so: here there is only the lost one.
+    if ended.deletion_unconfirmed {
+        tracing::info!("Signed out after a deletion whose answer was lost");
+        crate::utils::device_id::rotate();
+    }
 
     // Clear local credentials
     credentials.clear_tokens().map_err(|e| {
@@ -325,7 +339,8 @@ pub async fn logout(
     crate::vpn::birdo_pq::record_disabled();
 
     // The device identifier is deliberately NOT rotated here (second-pass
-    // #14), matching iOS and Android: it rotates on account DELETION only.
+    // #14), matching iOS and Android: it rotates on account DELETION only
+    // (above, MR-2673: a deletion whose answer was lost).
     // Rotating under a live account leaves the old device row behind (the
     // device list and GET /devices/limit/status count it), re-triggers 2FA on
     // every sign-in, and resets the per-device anonymous-register cap. The

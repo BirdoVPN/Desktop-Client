@@ -25,6 +25,11 @@
 //! keypair is reset instead (`commands::auth::logout`), so the post-quantum key
 //! does not link the next account on the machine to this one.
 //!
+//! A session that ends after a deletion whose 2xx could not be read (MR-2370)
+//! is the deletion's end, not a plain sign-out: the account most likely went.
+//! The id rotates there too, whether a refused refresh ends it (MR-2517) or a
+//! Sign Out does (MR-2673).
+//!
 //! # What the backend does with a new ID
 //!
 //! Identity there is the pair `(userId, deviceId)`. Registration is an upsert
@@ -237,8 +242,9 @@ pub fn get() -> String {
     STORE.get()
 }
 
-/// Rotate the identifier: called after a confirmed account deletion only,
-/// never on sign-out (see the module docs). Never fails; problems are logged.
+/// Rotate the identifier: called after a confirmed account deletion, or at
+/// the end of a session whose deletion's answer was lost, never on a plain
+/// sign-out (see the module docs). Never fails; problems are logged.
 pub fn rotate() {
     STORE.rotate();
     tracing::info!("Device identifier rotated");
