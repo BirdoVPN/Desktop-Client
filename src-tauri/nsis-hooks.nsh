@@ -144,6 +144,10 @@ FunctionEnd
 ; deleted is not running, so the template's check after this hook still finds
 ; nothing, and the template deletes the exe anyway. Bounded: 120 tries 250 ms
 ; apart (30 s). After that the template's own Delete runs as it always did.
+;
+; The progress page would otherwise sit unchanged through the wait, and a
+; folder left after it would be silent: the first retry says what it waits
+; for, and giving up says what is left and that it needs removing by hand.
 Function un.BirdoDeleteWhenFree
   Exch $0
   Push $1
@@ -152,9 +156,14 @@ Function un.BirdoDeleteWhenFree
     Delete $0
     IfFileExists $0 0 birdo_delete_done
     IntOp $1 $1 + 1
-    IntCmp $1 120 birdo_delete_done
+    IntCmp $1 120 birdo_delete_gave_up
+    IntCmp $1 1 0 birdo_delete_wait birdo_delete_wait
+    DetailPrint "Waiting for ${MAINBINARYNAME}.exe to be released..."
+  birdo_delete_wait:
     Sleep 250
     Goto birdo_delete_try
+  birdo_delete_gave_up:
+    DetailPrint "Could not delete $0 (still in use after 30 s). If $INSTDIR is still there after the uninstall, remove it by hand."
   birdo_delete_done:
   Pop $1
   Pop $0

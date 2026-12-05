@@ -447,20 +447,27 @@ try {
     }
     Write-Host ('   the uninstaller finished {0:N1} s after it started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
 } finally {
-    # The lift is the lifter's; this script does it itself if the lifter has
-    # not by $DenyDeleteSec + 30 s.
+    # The lift is the lifter's. This script lifts the ACEs itself if the
+    # lifter has not written its log by $DenyDeleteSec + 30 s, or if any line
+    # of it is not "rc=0" or "gone" (its icacls failed).
     if ($null -ne $lifter) {
         $null = $lifter.WaitForExit([int][Math]::Max(0, ($liftAt.AddSeconds(30) - [DateTime]::UtcNow).TotalMilliseconds))
     }
     $lifted = @(Get-Content -LiteralPath $liftLog -ErrorAction SilentlyContinue)
+    $liftLines = @($lifted | Select-Object -Skip 1)
+    $liftFailed = @($liftLines | Where-Object { $_ -notmatch ' (rc=0|gone)$' })
     if ($lifted.Count -gt 0) {
         $at = [DateTime]::Parse($lifted[0], $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-        Write-Host ('   Deny ACEs lifted by the lifter at {0:HH:mm:ss.fff}Z, {1:N1} s in: {2}' -f $at, ($at - $started).TotalSeconds, (($lifted | Select-Object -Skip 1) -join '; '))
-    } else {
+        Write-Host ('   Deny ACEs lifted by the lifter at {0:HH:mm:ss.fff}Z, {1:N1} s in: {2}' -f $at, ($at - $started).TotalSeconds, ($liftLines -join '; '))
+    }
+    if ($liftLines.Count -eq 0 -or $liftFailed.Count -gt 0) {
         if ($null -ne $lifter -and -not $lifter.HasExited) { try { $lifter.Kill() } catch { Write-Host "   could not stop the lifter: $_" } }
+        $why = if ($lifted.Count -eq 0) { 'the lifter wrote no log' }
+        elseif ($liftLines.Count -eq 0) { "the lifter's log lists nothing lifted" }
+        else { "the lifter's icacls failed: $($liftFailed -join '; ')" }
         $out = Clear-DenyDelete
         $now = [DateTime]::UtcNow
-        Write-Host ('   Deny ACEs lifted by this script at {0:HH:mm:ss.fff}Z, {1:N1} s in (the lifter did not): {2}' -f $now, ($now - $started).TotalSeconds, ($out -join '; '))
+        Write-Host ('   Deny ACEs lifted by this script at {0:HH:mm:ss.fff}Z, {1:N1} s in ({2}): {3}' -f $now, ($now - $started).TotalSeconds, $why, ($out -join '; '))
     }
 }
 
