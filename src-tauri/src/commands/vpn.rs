@@ -1028,13 +1028,16 @@ async fn quick_connect_target(
     let servers = api.get_servers().await.map_err(IpcError::from)?;
     // MR-2390: where each server is, for a move off one deleted later.
     crate::vpn::relay_retry::remember(&servers);
-    let best_server = pick_quick_connect_server(servers, settings.preferred_server_id.as_deref())
-        .ok_or_else(|| {
-        IpcError::new(
-            IpcErrorCode::ServerUnavailable,
-            "No online servers available",
-        )
-    })?;
+    let pick = quick_connect_pick(servers, settings.preferred_server_id.as_deref(), None);
+    let (best_server, origin) = match pick {
+        QuickPick::Dial { server, origin } => (server, origin),
+        QuickPick::NotInCountry | QuickPick::NoServer => {
+            return Err(IpcError::new(
+                IpcErrorCode::ServerUnavailable,
+                "No online servers available",
+            ));
+        }
+    };
 
     // P6-CLI-D-03: the chosen node is connection history. INFO records that a quick
     // connect happened; the node itself only goes to debug.
@@ -1044,7 +1047,6 @@ async fn quick_connect_target(
         best_server.name,
         best_server.id
     );
-    let origin = quick_connect_origin(settings.preferred_server_id.as_deref(), &best_server.id);
     Ok(ConnectTarget::SingleHop {
         server_id: best_server.id,
         origin,
@@ -1059,6 +1061,38 @@ pub(crate) fn quick_connect_origin(preferred: Option<&str>, picked: &str) -> Sel
         SelectionOrigin::User
     } else {
         SelectionOrigin::Automatic
+    }
+}
+
+/// What Quick Connect dials when no Multi-Hop pair is armed (MR-2513).
+#[derive(Debug)]
+pub(crate) enum QuickPick {
+    /// This server; `origin` says who chose it.
+    Dial {
+        server: crate::api::types::VpnServer,
+        origin: SelectionOrigin,
+    },
+    /// The user's server cannot be used and no other server in its country
+    /// can: nothing is dialled, and the tray shows the window.
+    NotInCountry,
+    /// No server this plan can use is online.
+    NoServer,
+}
+
+/// Quick Connect's server (MR-2513). `country` is the country of
+/// `preferred` when the user chose it (`preferred_server_country`).
+pub(crate) fn quick_connect_pick(
+    servers: Vec<crate::api::types::VpnServer>,
+    preferred: Option<&str>,
+    country: Option<&str>,
+) -> QuickPick {
+    let _ = country;
+    match pick_quick_connect_server(servers, preferred) {
+        Some(server) => {
+            let origin = quick_connect_origin(preferred, &server.id);
+            QuickPick::Dial { server, origin }
+        }
+        None => QuickPick::NoServer,
     }
 }
 
@@ -2461,6 +2495,91 @@ mod tests {
                 "preferred {preferred}"
             );
         }
+    }
+
+    /// A server with a country and a city, in the `/vpn/servers` wire shape.
+    fn placed(
+        id: &str,
+        cc: &str,
+        city: &str,
+        online: bool,
+        load: u8,
+    ) -> crate::api::types::VpnServer {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "country": cc,
+            "countryCode": cc,
+            "city": city,
+            "isOnline": online,
+            "accessible": true,
+            "load": load,
+        }))
+        .unwrap()
+    }
+
+    /// The server a pick dials and who chose it, or `None` for no dial.
+    fn dialled(pick: QuickPick) -> Option<(String, SelectionOrigin)> {
+        match pick {
+            QuickPick::Dial { server, origin } => Some((server.id, origin)),
+            QuickPick::NotInCountry | QuickPick::NoServer => None,
+        }
+    }
+
+    /// MR-2513: the user's server cannot be used, so the tray's Quick Connect
+    /// stays in its country: the same city first, then the best server in
+    /// the country, never the emptier one abroad. Still the user's pick.
+    #[test]
+    fn tray_quick_connect_stays_in_the_users_country() {
+        let fleet = vec![
+            placed("de-fra", "DE", "Frankfurt", false, 0),
+            placed("de-ber", "DE", "Berlin", true, 60),
+            placed("de-fra-2", "DE", "Frankfurt", true, 80),
+            placed("nl-ams", "NL", "Amsterdam", true, 1),
+        ];
+        let user = SelectionOrigin::User;
+        // Listed but offline: its own entry says where it is.
+        let pick = quick_connect_pick(fleet.clone(), Some("de-fra"), Some("DE"));
+        assert_eq!(dialled(pick), Some(("de-fra-2".to_string(), user)));
+        // Gone from the list: the saved country is all that is left of it.
+        let gone: Vec<_> = fleet.into_iter().filter(|s| s.id != "de-fra").collect();
+        let pick = quick_connect_pick(gone, Some("de-fra"), Some("DE"));
+        assert_eq!(dialled(pick), Some(("de-ber".to_string(), user)));
+    }
+
+    /// MR-2513: with no other server in the user's country nothing is
+    /// dialled (the tray shows the window), rather than a server abroad.
+    #[test]
+    fn tray_quick_connect_never_leaves_the_users_country() {
+        let abroad = placed("nl-ams", "NL", "Amsterdam", true, 1);
+        let home = placed("de-fra", "DE", "Frankfurt", false, 0);
+        let pick = quick_connect_pick(vec![home, abroad.clone()], Some("de-fra"), Some("DE"));
+        assert!(matches!(pick, QuickPick::NotInCountry), "{pick:?}");
+        let pick = quick_connect_pick(vec![abroad], Some("de-fra"), Some("DE"));
+        assert!(matches!(pick, QuickPick::NotInCountry), "{pick:?}");
+    }
+
+    /// MR-2513: what stays as it was. The user's usable server is dialled.
+    /// With no server of the user's own, or one whose country was never
+    /// recorded as the user's (the client chose it), the best server
+    /// anywhere is the client's pick.
+    #[test]
+    fn tray_quick_connect_without_a_users_country_is_unchanged() {
+        let fleet = vec![
+            placed("de-fra", "DE", "Frankfurt", false, 0),
+            placed("de-ber", "DE", "Berlin", true, 60),
+            placed("nl-ams", "NL", "Amsterdam", true, 1),
+        ];
+        let (user, client) = (SelectionOrigin::User, SelectionOrigin::Automatic);
+        let pick = quick_connect_pick(fleet.clone(), Some("de-ber"), Some("DE"));
+        assert_eq!(dialled(pick), Some(("de-ber".to_string(), user)));
+        let pick = quick_connect_pick(fleet.clone(), None, None);
+        assert_eq!(dialled(pick), Some(("nl-ams".to_string(), client)));
+        let pick = quick_connect_pick(fleet.clone(), Some("de-fra"), None);
+        assert_eq!(dialled(pick), Some(("nl-ams".to_string(), client)));
+        let offline = vec![placed("de-fra", "DE", "Frankfurt", false, 0)];
+        let pick = quick_connect_pick(offline, None, None);
+        assert!(matches!(pick, QuickPick::NoServer), "{pick:?}");
     }
 
     /// REVIEW-WIN-008: the one best-server rule, run against the fixture the

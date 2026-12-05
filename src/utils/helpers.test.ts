@@ -83,6 +83,20 @@ describe('settingsFromRust — v1.3.30/31 default guarantees', () => {
   });
 });
 
+describe("the user's server country (MR-2513) preferred_server_country ↔ preferredServerCountry", () => {
+  it('reads null when the key is absent: Rust omits it while unset, and no earlier file has it', () => {
+    expect('preferred_server_country' in base).toBe(false);
+    expect(settingsFromRust(base).preferredServerCountry).toBeNull();
+  });
+
+  it('maps it both ways, so a full save from the UI cannot drop it', () => {
+    const chosen = settingsFromRust({ ...base, preferred_server_id: 'de-fra', preferred_server_country: 'DE' });
+    expect(chosen.preferredServerCountry).toBe('DE');
+    expect(settingsToRust(chosen).preferred_server_country).toBe('DE');
+    expect(settingsToRust(settingsFromRust(base)).preferred_server_country).toBeNull();
+  });
+});
+
 describe('BirdoShield (D18) dns_filtering ↔ dnsFiltering', () => {
   it('defaults OFF when the key is absent — the Rust struct omits it while false, and pre-D18 files never had it', () => {
     // `base` deliberately has no dns_filtering: that IS the wire shape for OFF.

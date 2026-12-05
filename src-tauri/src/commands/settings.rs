@@ -3143,6 +3143,30 @@ mod tests {
         assert!(repair - gate < 200, "the repair is gated on the setting");
     }
 
+    /// MR-2513: settings.json keeps the country of the server the user chose
+    /// (what tray Quick Connect stays in), and the account boundary forgets
+    /// it with the server. A file without it, which every earlier build
+    /// wrote, re-serializes to the same bytes, so its HMAC still verifies.
+    #[test]
+    fn the_users_server_country_is_kept_and_forgotten_with_the_server() {
+        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+        let before = serde_json::to_string(&json).unwrap();
+        let reread: AppSettings = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_string(&reread).unwrap(), before);
+        assert!(!before.contains("preferred_server_country"));
+
+        json["preferred_server_id"] = serde_json::json!("de-fra");
+        json["preferred_server_country"] = serde_json::json!("DE");
+        let mut settings: AppSettings = serde_json::from_value(json).unwrap();
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["preferred_server_country"], "DE");
+
+        assert!(forget_account_choices(&mut settings));
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved.get("preferred_server_country"), None);
+        assert_eq!(saved["preferred_server_id"], serde_json::Value::Null);
+    }
+
     /// REVIEW-WIN-007 / REVIEW-WIN2-023: an account boundary forgets the
     /// account's server and its Multi-Hop route — what tray Quick Connect
     /// dials — and nothing else on the machine.
