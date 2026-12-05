@@ -125,6 +125,41 @@ FunctionEnd
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 !macroend
 
+; MR-2606: delete the file named on the stack, retrying while it is held.
+; NSIS_HOOK_PREUNINSTALL calls it for the main exe, which it has just run
+; twice and which the template deletes straight after the hook, once, with a
+; Delete that fails on a held file without a word: the exe, and then the whole
+; install folder (RMDir "$INSTDIR"), were left behind. CI's install smoke saw
+; it three times, with nothing running.
+;
+; What held it is not known: something that has the file for a moment after a
+; run (a scanner, the image's teardown), which Restart Manager, as the
+; template's CheckIfAppIsRunning uses it, did not find or could not stop. The
+; retry does not depend on what it is. The install smoke models the symptom
+; (scripts/ci/nsis-install-smoke.ps1: the exe undeletable for the uninstall's
+; first seconds), and fails without this.
+;
+; Deleting it here, not waiting for "free" and leaving the Delete to the
+; template, means the test is the act itself. It is safe: a file that can be
+; deleted is not running, so the template's check after this hook still finds
+; nothing, and the template deletes the exe anyway. Bounded: 120 tries 250 ms
+; apart (30 s). After that the template's own Delete runs as it always did.
+Function un.BirdoDeleteWhenFree
+  Exch $0
+  Push $1
+  StrCpy $1 0
+  birdo_delete_try:
+    Delete $0
+    IfFileExists $0 0 birdo_delete_done
+    IntOp $1 $1 + 1
+    IntCmp $1 120 birdo_delete_done
+    Sleep 250
+    Goto birdo_delete_try
+  birdo_delete_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; ── WIN2-012: the MSI-era install ──────────────────────────────────────────
 ;
 ; From b15aece (2026-04-16, productName "BirdoVPN") to 79fd4ae (2026-07-29),
@@ -548,6 +583,13 @@ FunctionEnd
   ; block also did, under the saved value.
   StrCpy $BirdoDeleteAppData $DeleteAppDataCheckboxState
   StrCpy $DeleteAppDataCheckboxState 0
+
+  ; MR-2606: the template deletes the exe straight after this hook, once, and
+  ; a Delete of a held file fails without a word. The two runs above have just
+  ; ended, and the exe can stay held for a moment after (see
+  ; un.BirdoDeleteWhenFree), so delete it here, retrying while it is held.
+  Push "$INSTDIR\${MAINBINARYNAME}.exe"
+  Call un.BirdoDeleteWhenFree
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
