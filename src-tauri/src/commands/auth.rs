@@ -295,6 +295,13 @@ pub async fn logout(
 ) -> Result<bool, IpcError> {
     tracing::info!("Logging out");
 
+    // MR-2613 (D-2): from here until the next sign-in nothing refreshes and
+    // nothing is restored from the keystore. A heartbeat in flight, a dial's
+    // `/vpn/connect` the teardown waits on, or the focus retry would
+    // otherwise renew the session this Sign Out ends. Nothing below calls the
+    // Sign Out off, so the latch never outlives a session that goes on.
+    api.begin_sign_out();
+
     // W1-009 / contract §3.2: end the VPN session in Rust BEFORE the
     // credentials go. The UI only disconnected first in some states, so a
     // lockdown block after a give-up, or a connect still in flight, survived
@@ -1692,6 +1699,22 @@ mod sign_out_flow_tests {
                 .unwrap_or_else(|| panic!("missing, or out of order: {step}"));
             at += found + step.len();
         }
+    }
+
+    /// MR-2613 (D-2): the Sign Out latches before its first step, so nothing
+    /// the teardown or the server half races (a heartbeat in flight, a dial's
+    /// `/vpn/connect`, the focus retry) refreshes the session it ends.
+    #[test]
+    fn a_sign_out_latches_before_its_first_step() {
+        let logout = between(AUTH, "pub async fn logout(", "\n}");
+        in_order(
+            logout,
+            &[
+                "api.begin_sign_out();",
+                "end_session(&app, EndReason::SignOut).await;",
+                "api.logout().await;",
+            ],
+        );
     }
 
     #[test]
