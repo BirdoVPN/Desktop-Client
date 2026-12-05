@@ -29,6 +29,8 @@
 #   - AUD-DESK-19: --with-app-data ("Delete this user's app data") also
 #     removes the running account's settings key there, and keeps another
 #     account's and the migration markers.
+#   - MR-2606: the uninstall outlasts a moment in which the exe cannot be
+#     deleted, instead of leaving the exe and the install folder behind.
 #
 # Safe on a runner, and checked rather than assumed. No VPN is started: a
 # silent install without /R never launches the app. --reconcile-and-exit
@@ -52,9 +54,9 @@ param(
     # NSIS_HOOK_PREUNINSTALL bounds at 60 s each, then up to 30 s for the exe to
     # be let go), so its wait is longer than the others. It took 1-8 s on CI.
     [int]$UninstallTimeoutSec = 240,
-    # MR-2606: how long the uninstall starts with an exited run of the exe
-    # still open (see there).
-    [int]$HoldExeSec = 5
+    # MR-2606: how long the uninstall starts with the exe undeletable (see
+    # there).
+    [int]$DenyDeleteSec = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,11 +93,10 @@ function Wait-Bounded([string]$file, [string[]]$arguments, [string]$what) {
 }
 # Start a process and wait for it, bounded. Returns its exit code.
 #
-# MR-2606: the process is disposed at once. An open handle to a process that
-# has exited keeps that process, and with it the image of the exe it ran, in
-# memory, and until it is closed the exe cannot be deleted. This used to be
-# left to the garbage collector, so the uninstall below could find the exe
-# held by this very script, or not, depending on when the collector ran.
+# MR-2606: the process is disposed at once, not left to the garbage collector,
+# so this script holds no handle to a process that ran the exe when the
+# uninstall below starts. (Such a handle did not stop the uninstall's Delete
+# on CI, run 47474416043; nothing here relies on that either way.)
 function Invoke-Bounded([string]$file, [string[]]$arguments, [string]$what) {
     $p = Wait-Bounded $file $arguments $what
     try { return $p.ExitCode } finally { $p.Dispose() }
@@ -262,10 +263,7 @@ Step 'R2: plant the leftovers the uninstall removes, and the state it keeps'
 # The admin-only directory, made by the app the way every start makes it (the
 # reconcile is a no-op on a runner, as below). The exe is a GUI-subsystem
 # binary, so it is waited for explicitly.
-# MR-2606: this run's process stays open, exited, until the uninstall below
-# has been going for $HoldExeSec s (see there).
-$exited = Wait-Bounded $exe @('--reconcile-and-exit') 'the exe (--reconcile-and-exit)'
-$code = $exited.ExitCode
+$code = Invoke-Bounded $exe @('--reconcile-and-exit') 'the exe (--reconcile-and-exit)'
 if ($code -ne 0) { Fail "$exe --reconcile-and-exit exited $code" }
 if (-not (Test-Path -LiteralPath $protected -PathType Container)) { Fail "the app did not create $protected" }
 Write-Host "   $protected  $((Get-Acl -LiteralPath $protected).Sddl)"
@@ -319,52 +317,152 @@ Get-ChildItem -LiteralPath $protected -Recurse -Force | ForEach-Object { Write-H
 
 # -- uninstall ----------------------------------------------------------------
 # MR-2606: the template deletes the exe straight after NSIS_HOOK_PREUNINSTALL
-# has run it twice. A Delete that finds the file still held fails without a
-# word, and RMDir then leaves the install folder. Three CI runs failed that way
-# ("still exists after the uninstall", the exe left behind, nothing running).
+# has run it twice, with one Delete, and a Delete that fails says nothing: the
+# exe stays, and RMDir then leaves the install folder. Three CI runs failed
+# that way ("still exists after the uninstall": the uninstaller had finished,
+# its records were gone, nothing was running, the exe was left). Something
+# held the exe for a moment after the hook's runs. What held it (a scanner,
+# the image's teardown after the run) is not known.
 #
-# What holds an exe once nothing runs it is an open handle to a process that
-# ran it and has exited: that keeps the process, and the exe's image, in
-# memory. Restart Manager, which the template's CheckIfAppIsRunning uses,
-# sees nothing running, so nothing is stopped. Anything that watches processes
-# can hold such a handle for a moment after a run (this script did, until
-# Invoke-Bounded disposed its processes). A process that holds the FILE open
-# would not do: Restart Manager finds it and kills it.
+# This models that symptom, not a particular holder. For its first
+# $DenyDeleteSec s the uninstall runs with the exe undeletable: explicit Deny
+# ACEs say Everyone may not delete the exe, nor delete children of the install
+# folder (that right on the folder would otherwise override a deny on the
+# file). Nothing has the file open, so Restart Manager (the template's
+# CheckIfAppIsRunning, and the hook's) finds nothing to stop, as on the failed
+# runs. A separate process lifts the ACEs $DenyDeleteSec s in, whatever this
+# script is doing by then; the finally below lifts them itself if that process
+# did not. The uninstaller must outlast the hold, not leave the exe.
 #
-# So the uninstall starts with the --reconcile-and-exit run above still open
-# for $HoldExeSec s: the uninstaller must wait for the exe, not leave it.
-Step "silent uninstall: $uninstaller /S, an exited run of the exe held open for its first $HoldExeSec s (MR-2606)"
-$started = [DateTime]::UtcNow
-try {
-    $code = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
-    if ($code -ne 0) { Fail "the uninstaller exited $code" }
-    # An NSIS uninstaller copies itself to %TEMP% and runs from there
-    # (Un_A.exe): the process waited for above only started that copy, which
-    # is running now unless it has already finished.
-    $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^Un_[A-Z]$' })
-    $rest = $HoldExeSec * 1000 - ([DateTime]::UtcNow - $started).TotalMilliseconds
-    if ($rest -gt 0) { Start-Sleep -Milliseconds ([int]$rest) }
-} finally {
-    $exited.Dispose()
-}
-# MR-2606: wait for the copy to END, not for the side effects a partial run
-# shows too, within $UninstallTimeoutSec of the start. A copy still running
-# then is a failure in its own right, and the processes and records that are
-# still there say where it stopped.
-$deadline = $started.AddSeconds($UninstallTimeoutSec)
-foreach ($c in $copies) {
-    $left = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-    if (-not $c.WaitForExit($left)) {
-        Get-Process -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessName -match '^(Un_[A-Z]|schtasks)$' -or $_.ProcessName -eq $MainBinaryName } |
-            ForEach-Object { Write-Host ('   still running: {0} (pid {1})' -f $_.ProcessName, $_.Id) }
-        foreach ($k in @($exe, $uninstaller, $uninstKey, $mirrorKey)) {
-            Write-Host ('   {0}: {1}' -f $k, $(if (Test-Path -LiteralPath $k) { 'still there' } else { 'gone' }))
-        }
-        Fail "the uninstaller ($($c.ProcessName).exe) did not finish within $UninstallTimeoutSec s"
+# (The first guess, an open handle to an exited run of the exe, does not stop
+# the Delete: run 47474416043 held one through the uninstall and the exe went.)
+$everyone = '*S-1-1-0'
+function Clear-DenyDelete {
+    foreach ($p in @($exe, $instDir)) {
+        if (Test-Path -LiteralPath $p) {
+            & icacls.exe $p /remove:d $everyone | Out-Null
+            '{0} rc={1}' -f $p, $LASTEXITCODE
+        } else { '{0} gone' -f $p }
     }
 }
-Write-Host ('   the uninstaller finished {0:N1} s after it started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
+
+# The model must hold on this runner before the uninstall relies on it: a file
+# with the ACEs cannot be deleted, and a file beside it still can (the
+# uninstall deletes uninstall.exe and the resources from the same folder).
+Step "MR-2606: Deny ACEs make a file in $instDir undeletable and leave the files beside it deletable"
+$probe = Join-Path $instDir 'mr2606-probe-held.tmp'
+$sibling = Join-Path $instDir 'mr2606-probe-free.tmp'
+foreach ($f in @($probe, $sibling)) { Set-Content -LiteralPath $f -Value 'x' }
+& icacls.exe $probe /deny "${everyone}:(DE)" | Out-Null
+$rcFile = $LASTEXITCODE
+& icacls.exe $instDir /deny "${everyone}:(DC)" | Out-Null
+$rcDir = $LASTEXITCODE
+foreach ($f in @($probe, $sibling)) {
+    try { [System.IO.File]::Delete($f) } catch { Write-Host "   delete $(Split-Path -Leaf $f): $($_.Exception.Message)" }
+}
+$probeHeld = Test-Path -LiteralPath $probe
+$siblingGone = -not (Test-Path -LiteralPath $sibling)
+& icacls.exe $instDir /remove:d $everyone | Out-Null
+if (Test-Path -LiteralPath $probe) {
+    & icacls.exe $probe /remove:d $everyone | Out-Null
+    Remove-Item -LiteralPath $probe -Force
+}
+Remove-Item -LiteralPath $sibling -Force -ErrorAction SilentlyContinue
+if ($rcFile -ne 0 -or $rcDir -ne 0) { Fail "icacls could not set the Deny ACEs (rc $rcFile, $rcDir)" }
+if (-not $probeHeld) { Fail "a Deny ACE did not stop a Delete in ${instDir}: this runner cannot model a held exe" }
+if (-not $siblingGone) { Fail "the folder's Deny ACE also stopped the Delete of a file without one: the uninstall would leave more than the exe" }
+foreach ($f in @($probe, $sibling)) { if (Test-Path -LiteralPath $f) { Fail "could not remove the probe $f" } }
+Write-Host '   the file with the ACEs stayed, the file beside it went; both ACEs lifted, both probes removed'
+
+Step "silent uninstall: $uninstaller /S, the exe undeletable for its first $DenyDeleteSec s (MR-2606)"
+# An NSIS uninstaller copies itself to %TEMP%\~nsuN.tmp and runs that copy;
+# the process Invoke-Bounded waits for only starts it. The copy is Un.exe from
+# NSIS 3.11 on (Tauri's NSIS is 3.13), Un_A.exe before that, Au_.exe in NSIS 2.
+$copyPattern = '^(Un|Un_[A-Z]|Au_)$'
+function Show-UninstallState {
+    Get-Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -match $copyPattern -or $_.ProcessName -eq 'schtasks' -or $_.ProcessName -eq $MainBinaryName } |
+        ForEach-Object { Write-Host ('   still running: {0} (pid {1})' -f $_.ProcessName, $_.Id) }
+    foreach ($k in @($exe, $uninstaller, $uninstKey, $mirrorKey)) {
+        Write-Host ('   {0}: {1}' -f $k, $(if (Test-Path -LiteralPath $k) { 'still there' } else { 'gone' }))
+    }
+}
+$liftLog = Join-Path $env:RUNNER_TEMP 'mr2606-lift.log'
+$liftScript = Join-Path $env:RUNNER_TEMP 'mr2606-lift.ps1'
+Remove-Item -LiteralPath $liftLog -Force -ErrorAction SilentlyContinue
+Set-Content -LiteralPath $liftScript -Value @'
+param([string]$Exe, [string]$Dir, [long]$AtTicks, [string]$Log)
+$wait = ([DateTime]::new($AtTicks, [DateTimeKind]::Utc) - [DateTime]::UtcNow).TotalMilliseconds
+if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
+$out = foreach ($p in @($Exe, $Dir)) {
+    if (Test-Path -LiteralPath $p) {
+        & icacls.exe $p /remove:d '*S-1-1-0' | Out-Null
+        '{0} rc={1}' -f $p, $LASTEXITCODE
+    } else { '{0} gone' -f $p }
+}
+Set-Content -LiteralPath $Log -Value (@([DateTime]::UtcNow.ToString('o')) + $out)
+'@
+$lifter = $null
+$started = [DateTime]::UtcNow
+$liftAt = $started.AddSeconds($DenyDeleteSec)
+try {
+    & icacls.exe $exe /deny "${everyone}:(DE)" | Out-Null
+    $rcFile = $LASTEXITCODE
+    & icacls.exe $instDir /deny "${everyone}:(DC)" | Out-Null
+    $rcDir = $LASTEXITCODE
+    $started = [DateTime]::UtcNow
+    $liftAt = $started.AddSeconds($DenyDeleteSec)
+    if ($rcFile -ne 0 -or $rcDir -ne 0) { Fail "icacls could not set the Deny ACEs on the exe and $instDir (rc $rcFile, $rcDir)" }
+    Write-Host ('   Deny ACEs set at {0:HH:mm:ss.fff}Z; the lifter lifts them at {1:HH:mm:ss.fff}Z' -f $started, $liftAt)
+    # Its own process, so the lift happens on time even if this script is
+    # stopped or still waiting.
+    $lifter = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden -ArgumentList (
+        '-NoProfile -NonInteractive -File "{0}" -Exe "{1}" -Dir "{2}" -AtTicks {3} -Log "{4}"' -f $liftScript, $exe, $instDir, $liftAt.Ticks, $liftLog)
+
+    $code = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
+    if ($code -ne 0) { Fail "the uninstaller exited $code" }
+    $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $copyPattern })
+    Write-Host ('   uninstaller copies running: {0} {1}' -f $copies.Count, (($copies | ForEach-Object { '{0}.exe (pid {1})' -f $_.ProcessName, $_.Id }) -join ', '))
+    # Wait for the copy to END, not for the side effects a partial run shows
+    # too, within $UninstallTimeoutSec of the start. A copy still running then
+    # is a failure in its own right, and what is still there says where it
+    # stopped.
+    $deadline = $started.AddSeconds($UninstallTimeoutSec)
+    foreach ($c in $copies) {
+        $left = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if (-not $c.WaitForExit($left)) {
+            Show-UninstallState
+            Fail "the uninstaller ($($c.ProcessName).exe) did not finish within $UninstallTimeoutSec s"
+        }
+    }
+    # Backstop, for a copy that had already ended or that the pattern missed:
+    # the template drops the Apps & features entry after RMDir "$INSTDIR", and
+    # NSIS_HOOK_POSTUNINSTALL drops the mirror last.
+    while (((Test-Path -LiteralPath $uninstKey) -or (Test-Path -LiteralPath $mirrorKey)) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ((Test-Path -LiteralPath $uninstKey) -or (Test-Path -LiteralPath $mirrorKey)) {
+        Show-UninstallState
+        Fail "the uninstaller did not drop its records within $UninstallTimeoutSec s"
+    }
+    Write-Host ('   the uninstaller finished {0:N1} s after it started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
+} finally {
+    # The lift is the lifter's; this script does it itself if the lifter has
+    # not by $DenyDeleteSec + 30 s.
+    if ($null -ne $lifter) {
+        $null = $lifter.WaitForExit([int][Math]::Max(0, ($liftAt.AddSeconds(30) - [DateTime]::UtcNow).TotalMilliseconds))
+    }
+    $lifted = @(Get-Content -LiteralPath $liftLog -ErrorAction SilentlyContinue)
+    if ($lifted.Count -gt 0) {
+        $at = [DateTime]::Parse($lifted[0], $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        Write-Host ('   Deny ACEs lifted by the lifter at {0:HH:mm:ss.fff}Z, {1:N1} s in: {2}' -f $at, ($at - $started).TotalSeconds, (($lifted | Select-Object -Skip 1) -join '; '))
+    } else {
+        if ($null -ne $lifter -and -not $lifter.HasExited) { try { $lifter.Kill() } catch { Write-Host "   could not stop the lifter: $_" } }
+        $out = Clear-DenyDelete
+        $now = [DateTime]::UtcNow
+        Write-Host ('   Deny ACEs lifted by this script at {0:HH:mm:ss.fff}Z, {1:N1} s in (the lifter did not): {2}' -f $now, ($now - $started).TotalSeconds, ($out -join '; '))
+    }
+}
 
 Step 'NSIS_HOOK_PREUNINSTALL ran the installed exe with --reconcile-and-exit'
 if (-not (Test-Path -LiteralPath $log -PathType Leaf)) {
