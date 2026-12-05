@@ -29,7 +29,7 @@ const lockOf = (packages) => ({
   lockfileVersion: 3,
   packages: { "": { name: "fixture" }, ...packages },
 });
-const ids = (entries) => entries.map((e) => `${e.name}@${e.version}`);
+const ids = (entries) => entries.map((e) => `${e.name}@${e.version ?? "(no version)"}`);
 
 // Publish times the fake registry serves.
 const TIMES = {
@@ -90,6 +90,17 @@ function cli(args, { cwd = ROOT, env = {} } = {}) {
   });
 }
 
+// What the gate may print: its own lock-age lines and one line per entry, with
+// nothing from a lock but the entry's name@version, and nothing from the environment.
+const MARK = "MARKER-4242";
+function onlyNamesAndAges(out) {
+  for (const line of out.split(/\r?\n/).filter(Boolean)) {
+    assert.match(line, /^(lock-age: |  (ok|YOUNG|UNKNOWN) )/, `unexpected output line: ${line}`);
+  }
+  assert.ok(!out.includes(MARK), "the output quotes the lock");
+  assert.ok(!out.includes("example.invalid"), "the output quotes a URL from the lock");
+}
+
 test("only versions the base lock lacks are added; a version that moved is not", () => {
   const base = lockOf({
     "node_modules/minimatch": pkg("minimatch", "11.0.9"),
@@ -113,11 +124,20 @@ test("the root, workspace folders, links and bundled dependencies are not checke
     "packages/app": { name: "app", version: "1.0.0" },
     "node_modules/app": { resolved: "packages/app", link: true },
     "node_modules/parent/node_modules/bundled": { version: "0.0.1", inBundle: true },
-    "node_modules/nameless": { resolved: tgz("nameless", "1.0.0") },
     "node_modules/mm-old": pkg("minimatch", "11.0.9", { name: "minimatch" }),
   });
   assert.deepEqual(ids(addedVersions(null, head)), ["minimatch@11.0.9"]);
   assert.throws(() => addedVersions(null, { lockfileVersion: 1, dependencies: {} }), /packages/);
+});
+
+test("an installed entry with no version cannot be dated: it is added, and it fails", async () => {
+  const head = lockOf({ "node_modules/nameless": { resolved: tgz("nameless", "1.0.0") } });
+  const added = addedVersions(lockOf({}), head);
+  assert.deepEqual(ids(added), ["nameless@(no version)"]);
+  const calls = [];
+  const [r] = await checkAges(added, { now: NOW, fetchImpl: fakeFetch(TIMES, calls) });
+  assert.equal(r.status, "unknown");
+  assert.deepEqual(calls, []);
 });
 
 test("younger than 7 days fails, exactly 7 passes, no publish time is unknown", async () => {
@@ -160,17 +180,23 @@ test("a version not from the npm registry is unknown, and nothing is fetched for
   ];
   const [r] = await checkAges(added, { now: NOW, fetchImpl: fakeFetch(TIMES, calls) });
   assert.equal(r.status, "unknown");
+  assert.ok(!r.why.includes("example.invalid"), "the reason must not quote the lock's URL");
   assert.deepEqual(calls, []);
 });
 
-test("a registry that keeps failing is an error, not a pass", async () => {
+test("a registry that keeps failing is an error, not a pass, and the error names no URL", async () => {
   let n = 0;
   const failing = async () => {
     n++;
     throw new Error("ECONNRESET");
   };
   const added = [{ name: "minimatch", version: "11.0.9", resolved: tgz("minimatch", "11.0.9") }];
-  await assert.rejects(checkAges(added, { now: NOW, fetchImpl: failing }), /could not read/);
+  await assert.rejects(
+    checkAges(added, { now: NOW, fetchImpl: failing, registry: "https://registry-host.invalid" }),
+    (err) =>
+      /could not read the publish times of minimatch/.test(err.message) &&
+      !err.message.includes("registry-host"),
+  );
   assert.equal(n, 3);
 });
 
@@ -197,10 +223,71 @@ test("the CLI fails on a planted young version, and passes the same lock once it
 
     const down = await cli(args, { env: { LOCK_AGE_REGISTRY: "http://127.0.0.1:9" } });
     assert.equal(down.code, 2, down.out);
-    assert.match(down.out, /lock-age: ERROR: could not read/);
+    assert.match(down.out, /lock-age: ERROR: could not read the publish times of minimatch/);
+    assert.ok(!down.out.includes("127.0.0.1:9"), "the error must not quote the environment");
 
     assert.equal((await cli(["--lock", join(dir, "lock.json")])).code, 2);
     assert.equal((await cli([...args, "--bogus", "1"])).code, 2);
+    for (const run of [young, later, down]) onlyNamesAndAges(run.out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lock, base lock or event file it cannot read fails closed, and the error quotes none of it", async () => {
+  const dir = tmp();
+  try {
+    const good = JSON.stringify(lockOf({ "node_modules/minimatch": pkg("minimatch", "11.0.9") }));
+    const broken = `{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0","resolved":"https://u:${MARK}@example.invalid/x.tgz"}`;
+    writeFileSync(join(dir, "good.json"), good);
+    writeFileSync(join(dir, "broken.json"), broken);
+    const runs = [
+      [["--base-file", join(dir, "good.json"), "--lock", join(dir, "broken.json")]],
+      [["--base-file", join(dir, "broken.json"), "--lock", join(dir, "good.json")]],
+      [
+        ["--base", "auto", "--lock", join(dir, "good.json")],
+        { GITHUB_EVENT_NAME: "push", GITHUB_EVENT_PATH: join(dir, "broken.json") },
+      ],
+    ];
+    for (const [args, env] of runs) {
+      const r = await cli(args, { env });
+      assert.equal(r.code, 2, r.out);
+      assert.match(r.out, /^lock-age: ERROR: .* is not valid JSON$/m);
+      onlyNamesAndAges(r.out);
+    }
+    const missing = await cli([
+      "--base-file",
+      join(dir, "good.json"),
+      "--lock",
+      join(dir, "no.json"),
+    ]);
+    assert.equal(missing.code, 2, missing.out);
+    assert.match(missing.out, /^lock-age: ERROR: could not read .*no\.json \(ENOENT\)$/m);
+    onlyNamesAndAges(missing.out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an entry it cannot date fails the CLI, and is shown by its name@version only", async () => {
+  const dir = tmp();
+  try {
+    const head = lockOf({
+      "node_modules/x": { version: "1.0.0", resolved: `https://u:${MARK}@example.invalid/x.tgz` },
+      "node_modules/nameless": { resolved: tgz("nameless", "1.0.0") },
+      "node_modules/odd": { name: "odd\n::error::injected", version: "1.0.0" },
+      "node_modules/minimatch": pkg("minimatch", "11.0.9"),
+    });
+    writeFileSync(join(dir, "base.json"), JSON.stringify(lockOf({})));
+    writeFileSync(join(dir, "lock.json"), JSON.stringify(head));
+    const r = await cli(["--base-file", join(dir, "base.json"), "--lock", join(dir, "lock.json")]);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^ {2}UNKNOWN x@1\.0\.0: /m);
+    assert.match(r.out, /^ {2}UNKNOWN nameless@\(no version\): /m);
+    assert.match(r.out, /^ {2}UNKNOWN odd\?\?\?error\?\?injected@1\.0\.0: /m);
+    assert.match(r.out, /^ {2}ok {6}minimatch@11\.0\.9 /m);
+    assert.match(r.out, /lock-age: FAIL: 0 younger than 7 days, 3 of unknown age/);
+    onlyNamesAndAges(r.out);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
