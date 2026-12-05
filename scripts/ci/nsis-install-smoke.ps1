@@ -52,7 +52,8 @@ param(
     # NSIS_HOOK_PREUNINSTALL bounds at 60 s each, then up to 30 s for the exe to
     # be let go), so its wait is longer than the others. It took 1-8 s on CI.
     [int]$UninstallTimeoutSec = 240,
-    # MR-2606: how long the uninstall starts with the exe held open (see there).
+    # MR-2606: how long the uninstall starts with an exited run of the exe
+    # still open (see there).
     [int]$HoldExeSec = 5
 )
 
@@ -77,15 +78,27 @@ function Get-NetSnapshot {
             Sort-Object)
     return @($routes + '--' + $dns)
 }
-# Start a process and wait for it, bounded. Returns its exit code.
-function Invoke-Bounded([string]$file, [string[]]$arguments, [string]$what) {
+# Start a process and wait for it, bounded. Returns the exited process, still
+# open: the caller disposes it (Invoke-Bounded does at once).
+function Wait-Bounded([string]$file, [string[]]$arguments, [string]$what) {
     $p = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
     $null = $p.Handle # hold the handle, or ExitCode is unreadable once it exits
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
         try { $p.Kill($true) } catch { Write-Host "could not kill $what`: $_" }
         Fail "$what did not finish within $TimeoutSec s"
     }
-    return $p.ExitCode
+    return $p
+}
+# Start a process and wait for it, bounded. Returns its exit code.
+#
+# MR-2606: the process is disposed at once. An open handle to a process that
+# has exited keeps that process, and with it the image of the exe it ran, in
+# memory, and until it is closed the exe cannot be deleted. This used to be
+# left to the garbage collector, so the uninstall below could find the exe
+# held by this very script, or not, depending on when the collector ran.
+function Invoke-Bounded([string]$file, [string[]]$arguments, [string]$what) {
+    $p = Wait-Bounded $file $arguments $what
+    try { return $p.ExitCode } finally { $p.Dispose() }
 }
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
@@ -249,7 +262,10 @@ Step 'R2: plant the leftovers the uninstall removes, and the state it keeps'
 # The admin-only directory, made by the app the way every start makes it (the
 # reconcile is a no-op on a runner, as below). The exe is a GUI-subsystem
 # binary, so it is waited for explicitly.
-$code = Invoke-Bounded $exe @('--reconcile-and-exit') 'the exe (--reconcile-and-exit)'
+# MR-2606: this run's process stays open, exited, until the uninstall below
+# has been going for $HoldExeSec s (see there).
+$exited = Wait-Bounded $exe @('--reconcile-and-exit') 'the exe (--reconcile-and-exit)'
+$code = $exited.ExitCode
 if ($code -ne 0) { Fail "$exe --reconcile-and-exit exited $code" }
 if (-not (Test-Path -LiteralPath $protected -PathType Container)) { Fail "the app did not create $protected" }
 Write-Host "   $protected  $((Get-Acl -LiteralPath $protected).Sddl)"
@@ -305,13 +321,19 @@ Get-ChildItem -LiteralPath $protected -Recurse -Force | ForEach-Object { Write-H
 # MR-2606: the template deletes the exe straight after NSIS_HOOK_PREUNINSTALL
 # has run it twice. A Delete that finds the file still held fails without a
 # word, and RMDir then leaves the install folder. Three CI runs failed that way
-# ("still exists after the uninstall", the exe left behind), and on a user's
-# machine, where a scanner opens a binary that has just run, it is the same.
-# So the uninstall starts with the exe held the way such a scanner holds it
-# (read, no delete sharing) for $HoldExeSec s: the uninstaller must wait for
-# it, not leave it behind.
-Step "silent uninstall: $uninstaller /S, the exe held open (read, no delete sharing) for its first $HoldExeSec s (MR-2606)"
-$hold = [System.IO.File]::Open($exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+# ("still exists after the uninstall", the exe left behind, nothing running).
+#
+# What holds an exe once nothing runs it is an open handle to a process that
+# ran it and has exited: that keeps the process, and the exe's image, in
+# memory. Restart Manager, which the template's CheckIfAppIsRunning uses,
+# sees nothing running, so nothing is stopped. Anything that watches processes
+# can hold such a handle for a moment after a run (this script did, until
+# Invoke-Bounded disposed its processes). A process that holds the FILE open
+# would not do: Restart Manager finds it and kills it.
+#
+# So the uninstall starts with the --reconcile-and-exit run above still open
+# for $HoldExeSec s: the uninstaller must wait for the exe, not leave it.
+Step "silent uninstall: $uninstaller /S, an exited run of the exe held open for its first $HoldExeSec s (MR-2606)"
 $started = [DateTime]::UtcNow
 try {
     $code = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
@@ -323,7 +345,7 @@ try {
     $rest = $HoldExeSec * 1000 - ([DateTime]::UtcNow - $started).TotalMilliseconds
     if ($rest -gt 0) { Start-Sleep -Milliseconds ([int]$rest) }
 } finally {
-    $hold.Dispose()
+    $exited.Dispose()
 }
 # MR-2606: wait for the copy to END, not for the side effects a partial run
 # shows too, within $UninstallTimeoutSec of the start. A copy still running
