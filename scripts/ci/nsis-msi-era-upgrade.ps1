@@ -310,21 +310,75 @@ function Assert-Upgraded([string]$code) {
     Write-Host "   msiexec /x $code -> 1605; $exe still there"
 }
 
+# The uninstaller re-runs itself from a copy, and the wait in
+# Invoke-OurUninstall finds that copy by its process name: Un.exe from NSIS
+# 3.11 on (Tauri's NSIS is 3.13), Un_A.exe before that, Au_.exe in NSIS 2.
+# The same pattern as nsis-install-smoke.ps1's (MR-2606, #491).
+$copyPattern = '^(Un|Un_[A-Z]|Au_)$'
+# The copy is also found by WHERE it runs from, %TEMP%\~nsuN.tmp\, and every
+# copy found that way must have a name $copyPattern matches. A copy the
+# pattern does not match is one the wait cannot see, so a renamed copy fails
+# here instead. Win32_Process, not Get-Process: its ExecutablePath is just
+# empty for a process this script may not open.
+$copyPathPattern = '\\~nsu[^\\]*\.tmp\\[^\\]+$'
+$script:copiesSeen = 0
+function Get-UninstallerCopy {
+    @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, Name, ExecutablePath |
+            Where-Object { $_.ExecutablePath -match $copyPathPattern })
+}
+function Assert-CopyNameMatched {
+    $found = @(Get-UninstallerCopy)
+    foreach ($c in $found) {
+        Write-Host ('   uninstaller copy running: {0} (pid {1}) from {2}' -f $c.Name, $c.ProcessId, (Split-Path -Leaf (Split-Path -Parent $c.ExecutablePath)))
+        if ([IO.Path]::GetFileNameWithoutExtension($c.Name) -notmatch $copyPattern) {
+            Fail "the uninstaller copy $($c.Name) is not matched by $copyPattern`: the wait for the uninstall cannot see it"
+        }
+    }
+    $script:copiesSeen += $found.Count
+}
+
+function Show-UninstallState {
+    Get-Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -match $copyPattern -or $_.ProcessName -eq 'schtasks' -or $_.ProcessName -eq $MainBinaryName } |
+        ForEach-Object { Write-Host ('   still running: {0} (pid {1})' -f $_.ProcessName, $_.Id) }
+    foreach ($k in @($exe, $uninstaller, $nsisKey, $mirrorKey)) {
+        Write-Host ('   {0}: {1}' -f $k, $(if (Test-Path -LiteralPath $k) { 'still there' } else { 'gone' }))
+    }
+}
+
 function Invoke-OurUninstall {
     Step "our silent uninstall: $uninstaller /S"
+    # No copy may be running yet, or the one found below might not be ours.
+    # This is also the run's first CIM query, the slow one, made before the
+    # copy starts rather than while it runs.
+    $already = @(Get-UninstallerCopy)
+    if ($already.Count -ne 0) { Fail "an uninstaller copy is already running: $(($already | ForEach-Object { '{0} (pid {1})' -f $_.Name, $_.ProcessId }) -join ', ')" }
+    $started = [DateTime]::UtcNow
     $rc = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
     if ($rc -ne 0) { Fail "the uninstaller exited $rc" }
-    # It re-runs itself from %TEMP% (Un_A.exe). Wait for that copy, the entry,
-    # the folder, and the uninstall's LAST act: NSIS_HOOK_POSTUNINSTALL drops
-    # the mirror key after the template has removed the entry and the folder
-    # (as nsis-install-smoke.ps1 waits for it too).
+    # That process only started the copy, which does the uninstall.
+    $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $copyPattern })
+    Write-Host ('   uninstaller copies running: {0} {1}' -f $copies.Count, (($copies | ForEach-Object { '{0}.exe (pid {1})' -f $_.ProcessName, $_.Id }) -join ', '))
+    Assert-CopyNameMatched
+    # Wait for the copy to END, as nsis-install-smoke.ps1 does (MR-2606), not
+    # for side effects that a partial run shows too, within $TimeoutSec. A copy
+    # still running then is a failure in its own right, and what is still there
+    # says where it stopped.
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
-    do {
-        $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(Un_[A-Z]|Au_)$' })
-        if ($copies.Count -eq 0 -and -not (Test-Path -LiteralPath $nsisKey) -and -not (Test-Path -LiteralPath $instDir) -and
-            -not (Test-Path -LiteralPath $mirrorKey)) { break }
-        Start-Sleep -Milliseconds 500
-    } while ([DateTime]::UtcNow -lt $deadline)
+    foreach ($c in $copies) {
+        $left = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if (-not $c.WaitForExit($left)) {
+            Show-UninstallState
+            Fail "the uninstaller ($($c.ProcessName).exe) did not finish within $TimeoutSec s"
+        }
+    }
+    # Backstop, for a copy that had already ended before it was looked for:
+    # the template drops the entry after RMDir "$INSTDIR", and
+    # NSIS_HOOK_POSTUNINSTALL drops the mirror key as its last act.
+    while (((Test-Path -LiteralPath $nsisKey) -or (Test-Path -LiteralPath $mirrorKey)) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Host ('   the wait ended {0:N1} s after the uninstaller started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
     if (Test-Path -LiteralPath $nsisKey) { Fail "$nsisKey is still there after our uninstall" }
     if (Test-Path -LiteralPath $mirrorKey) { Fail "$mirrorKey is still there: NSIS_HOOK_POSTUNINSTALL did not finish" }
     if (Test-Path -LiteralPath $instDir) {
@@ -511,6 +565,12 @@ if ((Get-ProductEntries)[0].DisplayVersion -ne $version) { Show-Entries 'after t
 Assert-NoLegacyMarker 'after reinstalling the same post-#287 version (no window re-opened)'
 Invoke-OurUninstall
 Assert-Clean 'after phase D'
+
+# The copy-name check in Invoke-OurUninstall proves something only if it saw a
+# copy: one that runs from somewhere else is not checked at all.
+Step 'the copy-name check saw the uninstaller copy'
+if ($script:copiesSeen -eq 0) { Fail 'no uninstaller copy was seen running from %TEMP%\~nsu*.tmp in any uninstall: the copy-name check checked nothing' }
+Write-Host "   $($script:copiesSeen) uninstaller copies seen by where they ran from, every one matched by $copyPattern"
 
 Write-Host ''
 Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none'
