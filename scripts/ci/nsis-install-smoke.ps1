@@ -47,7 +47,13 @@
 param(
     [Parameter(Mandatory = $true)][string]$Installer,
     [string]$MainBinaryName = 'birdo-vpn-desktop',
-    [int]$TimeoutSec = 120 # per wait; three waits stay inside the step's 10 min
+    [int]$TimeoutSec = 120, # per wait; three waits stay inside the step's 10 min
+    # MR-2606: the uninstaller's own worst case is about 150 s (two exe runs
+    # NSIS_HOOK_PREUNINSTALL bounds at 60 s each, then up to 30 s for the exe to
+    # be let go), so its wait is longer than the others. It took 1-8 s on CI.
+    [int]$UninstallTimeoutSec = 240,
+    # MR-2606: how long the uninstall starts with the exe held open (see there).
+    [int]$HoldExeSec = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -296,19 +302,47 @@ New-Item -ItemType Junction -Path $aside2 -Target $victim | Out-Null
 Get-ChildItem -LiteralPath $protected -Recurse -Force | ForEach-Object { Write-Host "   $($_.FullName)" }
 
 # -- uninstall ----------------------------------------------------------------
-Step "silent uninstall: $uninstaller /S"
-$code = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
-if ($code -ne 0) { Fail "the uninstaller exited $code" }
-# An NSIS uninstaller copies itself to %TEMP% and runs from there (Un_A.exe),
-# so the process waited for above only started the real one. Wait for the
-# copy, and for the uninstall's last act (NSIS_HOOK_POSTUNINSTALL drops the
-# mirror), bounded; the checks below then say what did not happen.
-$deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
-do {
-    $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(Un_[A-Z]|Au_)$' })
-    if ($copies.Count -eq 0 -and -not (Test-Path -LiteralPath $uninstKey) -and -not (Test-Path -LiteralPath $mirrorKey)) { break }
-    Start-Sleep -Milliseconds 500
-} while ([DateTime]::UtcNow -lt $deadline)
+# MR-2606: the template deletes the exe straight after NSIS_HOOK_PREUNINSTALL
+# has run it twice. A Delete that finds the file still held fails without a
+# word, and RMDir then leaves the install folder. Three CI runs failed that way
+# ("still exists after the uninstall", the exe left behind), and on a user's
+# machine, where a scanner opens a binary that has just run, it is the same.
+# So the uninstall starts with the exe held the way such a scanner holds it
+# (read, no delete sharing) for $HoldExeSec s: the uninstaller must wait for
+# it, not leave it behind.
+Step "silent uninstall: $uninstaller /S, the exe held open (read, no delete sharing) for its first $HoldExeSec s (MR-2606)"
+$hold = [System.IO.File]::Open($exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+$started = [DateTime]::UtcNow
+try {
+    $code = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
+    if ($code -ne 0) { Fail "the uninstaller exited $code" }
+    # An NSIS uninstaller copies itself to %TEMP% and runs from there
+    # (Un_A.exe): the process waited for above only started that copy, which
+    # is running now unless it has already finished.
+    $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^Un_[A-Z]$' })
+    $rest = $HoldExeSec * 1000 - ([DateTime]::UtcNow - $started).TotalMilliseconds
+    if ($rest -gt 0) { Start-Sleep -Milliseconds ([int]$rest) }
+} finally {
+    $hold.Dispose()
+}
+# MR-2606: wait for the copy to END, not for the side effects a partial run
+# shows too, within $UninstallTimeoutSec of the start. A copy still running
+# then is a failure in its own right, and the processes and records that are
+# still there say where it stopped.
+$deadline = $started.AddSeconds($UninstallTimeoutSec)
+foreach ($c in $copies) {
+    $left = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+    if (-not $c.WaitForExit($left)) {
+        Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessName -match '^(Un_[A-Z]|schtasks)$' -or $_.ProcessName -eq $MainBinaryName } |
+            ForEach-Object { Write-Host ('   still running: {0} (pid {1})' -f $_.ProcessName, $_.Id) }
+        foreach ($k in @($exe, $uninstaller, $uninstKey, $mirrorKey)) {
+            Write-Host ('   {0}: {1}' -f $k, $(if (Test-Path -LiteralPath $k) { 'still there' } else { 'gone' }))
+        }
+        Fail "the uninstaller ($($c.ProcessName).exe) did not finish within $UninstallTimeoutSec s"
+    }
+}
+Write-Host ('   the uninstaller finished {0:N1} s after it started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
 
 Step 'NSIS_HOOK_PREUNINSTALL ran the installed exe with --reconcile-and-exit'
 if (-not (Test-Path -LiteralPath $log -PathType Leaf)) {
