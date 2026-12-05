@@ -427,6 +427,14 @@ pub struct BirdoApi {
     /// whose body did not confirm it (MR-2370), so the account may already be
     /// gone. Forgotten whenever the session changes or ends.
     deletion_unconfirmed: Arc<AtomicBool>,
+    /// MR-2613 (D-2, D-1): a Sign Out has begun and no sign-in has come
+    /// since. While it is set nothing refreshes: a 401 is answered
+    /// `NotAuthenticated` (`request_with_retry`), no refresh flies
+    /// (`refresh_and_adopt`), no focus retry is due, and the keystore's pair
+    /// is never restored (`restore_tokens_if_absent`). Set by
+    /// [`BirdoApi::begin_sign_out`]; cleared by the next sign-in
+    /// (`begin_session`).
+    signing_out: Arc<AtomicBool>,
 }
 
 /// The ONE builder every control-plane client starts from, so a second client
@@ -596,6 +604,7 @@ impl BirdoApi {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             retry_gate: Arc::default(),
             deletion_unconfirmed: Arc::default(),
+            signing_out: Arc::default(),
         }
     }
 
@@ -625,6 +634,7 @@ impl BirdoApi {
             refresh_lock: Arc::clone(&self.refresh_lock),
             retry_gate: Arc::clone(&self.retry_gate),
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
+            signing_out: Arc::clone(&self.signing_out),
         })
     }
 
@@ -648,15 +658,32 @@ impl BirdoApi {
     /// Out) ends first, so what it records lands BEFORE this clean slate,
     /// never on the new session's. Its pair is not adopted either
     /// (`adopt_refreshed`).
+    ///
+    /// MR-2613: a sign-in ends a Sign Out's latch ([`Self::begin_sign_out`]),
+    /// under the same lock, so a refresh or a restore that waited on it sees
+    /// the new session.
     async fn begin_session(&self, access: String, refresh: String) {
         let _refreshing = self.refresh_lock.lock().await;
+        self.signing_out.store(false, Ordering::SeqCst);
         self.retry_gate.session_started();
         self.set_tokens(access, refresh).await;
     }
 
-    /// MR-2613 (D-2): the Sign Out has begun (`commands::auth::logout`'s
-    /// first step). Spec stub: today's behaviour, nothing latches.
-    pub fn begin_sign_out(&self) {}
+    /// MR-2613 (D-2; review of #475 and Mobile #666, "a process-wide signing
+    /// out latch"): the Sign Out has begun. From here until the next sign-in
+    /// nothing refreshes and nothing is restored from the keystore
+    /// ([`Self::signing_out`]). Set at the Sign Out's first step
+    /// (`commands::auth::logout`, before the teardown), and again by
+    /// [`Self::logout`]. Nothing calls a Sign Out off once it has begun: the
+    /// command has no early return before the tokens are cleared.
+    pub fn begin_sign_out(&self) {
+        self.signing_out.store(true, Ordering::SeqCst);
+    }
+
+    /// MR-2613: a Sign Out has begun and no sign-in has come since.
+    fn signing_out(&self) -> bool {
+        self.signing_out.load(Ordering::SeqCst)
+    }
 
     /// Fill the in-memory session from the keystore — ONLY if there is none.
     ///
@@ -670,9 +697,16 @@ impl BirdoApi {
     /// Returns whether the tokens were taken. A pair restored into an empty
     /// session starts the refresh over, as a sign-in does
     /// ([`Self::begin_session`]).
+    ///
+    /// MR-2613 (D-1; review of #475): never during a Sign Out. The command
+    /// clears the keystore after [`Self::logout`] has let go of this lock, so
+    /// a command that read the keystore before then (`get_servers`,
+    /// `ensure_signed_in`, `get_auth_state`) would put the signed-out pair
+    /// back in memory, and its next 401 would refresh the session the user
+    /// ended. The latch refuses it whatever the order of the two clears.
     pub async fn restore_tokens_if_absent(&self, access: String, refresh: String) -> bool {
         let _guard = self.refresh_lock.lock().await;
-        if self.access_token.read().await.is_some() {
+        if self.signing_out() || self.access_token.read().await.is_some() {
             return false;
         }
         self.retry_gate.session_started();
@@ -888,6 +922,9 @@ impl BirdoApi {
         F: Fn(super::sign_out::LogoutWith) -> Fut,
         Fut: std::future::Future<Output = Result<(), ApiError>>,
     {
+        // MR-2613: latched already by the command; set here too, so a Sign
+        // Out through this alone refreshes nothing either.
+        self.begin_sign_out();
         let refreshing = self.end_server_session(send).await;
         // MR-2673: read here, before the clear forgets it, and after the
         // server half: a renewal that a refresh on the wire landed during the
@@ -2298,6 +2335,16 @@ impl BirdoApi {
 
         // If we got a 401 and we have a refresh token, try refreshing
         if matches!(&result, Err(ApiError::Unauthorized)) && auth {
+            // MR-2613 (D-2): not during a Sign Out. A heartbeat already in
+            // flight, or a dial's `/vpn/connect` the teardown waits on, would
+            // otherwise renew the session the Sign Out is ending. Answered as
+            // a request with no session is (`NotAuthenticated`, as one that
+            // runs after the clear), never as the server's refusal
+            // (`Unauthorized`). A request that got past this before the latch
+            // finds it under the lock (`refresh_and_adopt`).
+            if self.signing_out() {
+                return Err(ApiError::NotAuthenticated);
+            }
             let has_refresh = self.refresh_token.read().await.is_some();
             if has_refresh {
                 // H-1 FIX: Serialize token refresh attempts to prevent concurrent
@@ -2454,12 +2501,18 @@ impl BirdoApi {
         &self,
         fly: F,
         persist: impl FnOnce(&str, Option<&str>),
-        _orphaned: impl FnOnce(Zeroizing<String>),
+        orphaned: impl FnOnce(Zeroizing<String>),
     ) -> Result<(), ApiError>
     where
         F: FnOnce(Zeroizing<String>) -> Fut,
         Fut: std::future::Future<Output = Result<RefreshResponse, ApiError>>,
     {
+        // MR-2613 (D-2): no flight once a Sign Out has begun. Asked here,
+        // under the refresh lock every caller holds: a 401 that waited on the
+        // lock, a deletion's refresh and the focus retry all find it.
+        if self.signing_out() {
+            return Err(ApiError::NotAuthenticated);
+        }
         let refresh = self
             .refresh_token
             .read()
@@ -2510,6 +2563,16 @@ impl BirdoApi {
         // triggered the refresh — the in-memory tokens are still valid for this
         // session — but it is logged loudly because it costs the next one
         // (`refresh_token_internal`'s `persist`).
+        //
+        // MR-2613 (D-6): `landed` is the token the renewed session answers to
+        // now: the rotated one or, when the server did not rotate, the one
+        // presented.
+        let landed = Zeroizing::new(
+            response
+                .refresh_token
+                .clone()
+                .unwrap_or_else(|| refresh.as_str().to_owned()),
+        );
         let adopted = self
             .adopt_refreshed(
                 refresh.as_str(),
@@ -2520,6 +2583,11 @@ impl BirdoApi {
             .await;
         if !adopted {
             tracing::info!("The session ended while a token refresh ran — its tokens are dropped");
+            // MR-2613 (D-6; review of #475, L2): the session this flight
+            // renewed is stored nowhere now, and the Sign Out could present
+            // only the token the flight consumed. It is revoked with the one
+            // it was handed (`revoke_late_rotation`).
+            orphaned(landed);
             return Err(ApiError::NotAuthenticated);
         }
         // MR-2583 (review D472-L1): a renewal says the session, and so the
@@ -2540,7 +2608,8 @@ impl BirdoApi {
 
     /// MR-2613 (D-6): revoke, on a task of its own, the session a refresh
     /// renewed after its session ended here
-    /// ([`Self::revoke_late_rotation_with`]).
+    /// ([`Self::revoke_late_rotation_with`]). Nothing waits for it, and it
+    /// never holds the refresh lock.
     fn revoke_late_rotation(&self, landed: Zeroizing<String>) {
         let api = self.clone();
         tokio::spawn(async move {
@@ -2549,12 +2618,31 @@ impl BirdoApi {
         });
     }
 
-    /// Spec stub (MR-2613, D-6): today's behaviour, nothing is revoked.
-    async fn revoke_late_rotation_with<F, Fut>(&self, _landed: Zeroizing<String>, _send: F)
+    /// MR-2613 (D-6; review of #475, L2, "now safe to add"): the session a
+    /// refresh renewed after a Sign Out cleared it (one the Sign Out's
+    /// bounded wait gave up on) is revoked with `landed`, the refresh token
+    /// that flight was handed: `send` does `POST /auth/logout` with it in the
+    /// body and no bearer, since the access token on file may be a later
+    /// sign-in's. The server ends exactly that session and issues nothing
+    /// (owner decision 2026-11-20; web #960's lineage scoping). Skipped while
+    /// a session is stored (a sign-in since), as Android's
+    /// `revokeLateRotation` is. Best effort and bounded by
+    /// [`SIGN_OUT_SERVER_BOUND`]: a session not revoked ends at its expiry.
+    async fn revoke_late_rotation_with<F, Fut>(&self, landed: Zeroizing<String>, send: F)
     where
         F: FnOnce(super::sign_out::LogoutWith) -> Fut,
         Fut: std::future::Future<Output = Result<(), ApiError>>,
     {
+        if self.refresh_token.read().await.is_some() {
+            return;
+        }
+        let revoke = send(super::sign_out::LogoutWith::RefreshToken(landed));
+        if tokio::time::timeout(SIGN_OUT_SERVER_BOUND, revoke)
+            .await
+            .is_err()
+        {
+            tracing::info!("A late renewal's revoke did not answer in time");
+        }
     }
 
     /// MR-2500 / MR-1771: one refresh flight presenting `presented`, run by
@@ -2622,9 +2710,12 @@ impl BirdoApi {
     /// then fails records a retry owed for a session that is gone; focus
     /// would log a retry and find nothing to send. A token slot being
     /// written this instant is not read as signed out: the gate decides.
+    ///
+    /// MR-2613 (D-2): and never during a Sign Out.
     pub fn refresh_retry_due(&self) -> bool {
         let signed_out = matches!(self.refresh_token.try_read().as_deref(), Ok(None));
         !signed_out
+            && !self.signing_out()
             && self
                 .retry_gate
                 .refresh_retry_due(&refresh_hold_key(), std::time::Instant::now())
@@ -3107,6 +3198,7 @@ impl Clone for BirdoApi {
             refresh_lock: Arc::clone(&self.refresh_lock),
             retry_gate: Arc::clone(&self.retry_gate),
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
+            signing_out: Arc::clone(&self.signing_out),
         }
     }
 }

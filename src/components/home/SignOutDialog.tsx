@@ -20,6 +20,13 @@
  * Sign out while one is known therefore cancels it FIRST; if that cancel
  * fails, nobody is signed out: the dialog says the deletion is still
  * scheduled and offers Try again, or Sign out anyway.
+ *
+ * MR-2613 (D-4, review of #475): Cancel deletion stays offered while a failed
+ * cancel-first blocks the Sign Out. The cancel-first never refreshes (owner
+ * 2026-11-24), so with an expired access token it is never sent and Try again
+ * cannot get through; Cancel deletion is the ordinary request (the user
+ * stays, so it may refresh), and once it has cancelled, Sign out goes on with
+ * nothing to cancel first.
  */
 import { useEffect, useState } from 'react';
 import { TriangleAlert } from 'lucide-react';
@@ -109,6 +116,9 @@ function SignOutConfirm({
     try {
       await cancelHeldDeletion(hold.id);
       setCancelled(true);
+      // MR-2613 (D-4): a Sign Out the cancel-first blocked has nothing left
+      // to cancel first, so Sign out is offered again.
+      setSignOutBlocked(null);
     } catch (e: unknown) {
       setCancelError(cancelErrorText(e));
     } finally {
@@ -176,7 +186,7 @@ function SignOutConfirm({
           The deletion is cancelled. Your account stays as it is.
         </p>
       )}
-      {hold && !signOutBlocked && (
+      {hold && (
         <BirdoButton
           text="Cancel deletion"
           variant="secondary"
