@@ -347,14 +347,20 @@ function Clear-DenyDelete {
 }
 # What the lifter's log (below) says: its time, then one line per path it
 # lifted. Why is $null when the lifter lifted the ACEs, or else why this
-# script must lift them itself.
+# script must lift them itself. Only a whole lift counts: a readable time, and
+# a "rc=0" or "gone" line for each of the lifter's two paths (the exe, the
+# folder). TryParse, not Parse: an unreadable time leads to the re-lift
+# instead of throwing past it.
 function Read-LifterLog([string[]]$lines) {
     $lines = @($lines)
-    $at = if ($lines.Count -gt 0) { [DateTime]::Parse($lines[0], $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
+    $parsed = [DateTime]::MinValue
+    $at = if ($lines.Count -gt 0 -and [DateTime]::TryParse($lines[0], [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) { $parsed.ToUniversalTime() } else { $null }
     $done = @($lines | Select-Object -Skip 1)
     $failed = @($done | Where-Object { $_ -notmatch ' (rc=0|gone)$' })
     $why = if ($lines.Count -eq 0) { 'the lifter wrote no log' }
-    elseif ($done.Count -eq 0) { "the lifter's log lists nothing lifted" }
+    elseif ($null -eq $at) { "the lifter's log has no readable time" }
+    elseif ($done.Count -ne 2) { "the lifter's log lists $($done.Count) of its 2 paths" }
     elseif ($failed.Count -gt 0) { "the lifter's icacls failed: $($failed -join '; ')" }
     else { $null }
     [pscustomobject]@{ At = $at; Lines = $done; Why = $why }
@@ -484,8 +490,9 @@ try {
     Write-Host ('   the uninstaller finished {0:N1} s after it started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
 } finally {
     # The lift is the lifter's. This script lifts the ACEs itself if the
-    # lifter has not written its log by $DenyDeleteSec + 30 s, or if any line
-    # of it is not "rc=0" or "gone" (its icacls failed).
+    # lifter has not written its log by $DenyDeleteSec + 30 s, or if the log
+    # is not a whole lift (Read-LifterLog): its icacls failed, or the log is
+    # cut short or unreadable.
     if ($null -ne $lifter) {
         $null = $lifter.WaitForExit([int][Math]::Max(0, ($liftAt.AddSeconds(30) - [DateTime]::UtcNow).TotalMilliseconds))
     }
