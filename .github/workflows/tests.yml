@@ -371,6 +371,15 @@ jobs:
         if: needs.changes.outputs.code != 'false' && matrix.os == 'linux'
         run: bash scripts/ci/check-pq-features.tests.sh
 
+      # ACVP-EXTRACT-MISSING-FIELD-FAILS: the extractor that cuts the ACVP
+      # fixture (scripts/extract-acvp-ml-kem-1024.py) refuses an upstream test
+      # that lacks a field the fixture keeps, rather than writing the test
+      # without it. Synthetic upstream files only: nothing is downloaded. Linux
+      # only, as the PQ gate: the answer is host-independent.
+      - name: Self-test - the ACVP extractor refuses a vector set with a kept field missing
+        if: needs.changes.outputs.code != 'false' && matrix.os == 'linux'
+        run: python3 -I scripts/test_extract_acvp_ml_kem_1024.py
+
       # Clippy on the Linux/macOS cfg code (tunnel_linux.rs, tunnel_macos.rs,
       # ...), which the Windows rust-lint job never compiles, with the
       # MSRV-gated lints keyed off Cargo.toml's rust-version. Clippy is a
