@@ -1598,6 +1598,17 @@ pub async fn handle_session_expired(app: &AppHandle, ended: EndedSession) {
 /// [`handle_session_expired`] once it is the only one running.
 async fn end_expired(app: &AppHandle, ended: EndedSession) {
     let api = app.state::<BirdoApi>();
+    // MR-2613 (D-2): during a Sign Out, the Sign Out ends the session. A
+    // request the latch answered `NotAuthenticated` reaches the UI as
+    // `session_expired` (`end_expired_session`), and ending the session here
+    // would tear it down and clear it before the Sign Out's server half had
+    // read it, so the server would never be told. A refresh rejected
+    // meanwhile needs nothing from here either: the Sign Out clears memory
+    // and the keystore itself.
+    if api.signing_out() {
+        tracing::info!("A session end reported during a Sign Out — left to the Sign Out");
+        return;
+    }
     // MR-2552 (review P469-I2): the tokens to clear are the ones that
     // expired, named when the rejection was reported (`ended.expired`), never
     // read here: this task can first run after a new sign-in has landed. A

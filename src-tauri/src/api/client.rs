@@ -680,8 +680,10 @@ impl BirdoApi {
         self.signing_out.store(true, Ordering::SeqCst);
     }
 
-    /// MR-2613: a Sign Out has begun and no sign-in has come since.
-    fn signing_out(&self) -> bool {
+    /// MR-2613: a Sign Out has begun and no sign-in has come since. Also read
+    /// by `commands::session::end_expired`, which leaves an expiry reported
+    /// meanwhile to the Sign Out.
+    pub(crate) fn signing_out(&self) -> bool {
         self.signing_out.load(Ordering::SeqCst)
     }
 
