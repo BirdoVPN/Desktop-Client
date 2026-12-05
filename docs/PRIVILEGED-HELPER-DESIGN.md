@@ -97,7 +97,7 @@ One local socket, one request per message (length-prefixed JSON), versioned:
 | `set_killswitch` | `off` \| `on` \| `persistent` |
 | `set_split_tunnel` | a list of CIDRs / app ids (no paths, no commands) |
 | `port_forward` | add/remove, port numbers only |
-| `recover` | runs the existing crash recovery (`emergency_teardown`, DNS journal, route journal) |
+| `recover` | no arguments. Runs the existing crash recovery (`emergency_teardown`, DNS journal, route journal) on leftover state only. **Refused while a tunnel is up**, from every uid, the owner's included: a live tunnel is ended with `disconnect`. With no tunnel up, a caller needs the tunnel action (on Linux `app.birdo.vpn.tunnel`, §5). The helper's own run at start-up (§8) has no caller |
 | `reclaim_config_dir` | one-shot migration (§8). Nothing under HOME is ever written, renamed or chowned by root. The read itself runs in a separate oneshot unit, never in the helper. The helper starts that unit for the CALLER's verified uid (never a value from the request), and returns the bytes of the root-owned `CONFIG_FILES` |
 
 Rules:
@@ -115,11 +115,35 @@ Rules:
   an admin check:
   - the verbs are `connect`, `disconnect`, `set_killswitch`,
     `set_split_tunnel` and `port_forward`;
-  - the check is `app.birdo.vpn.tunnel-other-user` on Linux and
-    Authorization Services on macOS (§5).
+  - on Linux the foreign caller needs BOTH polkit actions (§5):
+    `app.birdo.vpn.tunnel`, the seat check every caller needs, and
+    `app.birdo.vpn.tunnel-other-user`, the admin check. Either one alone is
+    refused;
+  - on macOS it needs the admin right through Authorization Services (§5).
 
   With fast user switching, user B could otherwise drop or re-point user A's
-  system-wide tunnel.
+  system-wide tunnel. `recover` is not on the list: it is refused while any
+  tunnel is up (the table above), so no uid can end a live tunnel with it.
+- **When the owner logs out, the tunnel stays up and its ownership lapses.**
+  - On Linux the helper watches logind on the system bus
+    (`SessionRemoved`). When the owning uid has no session left, ownership
+    lapses. A session in logind's `closing` state (the user logged out, but
+    some processes remain) counts as gone. So does a uid that only has
+    lingering user services (`loginctl enable-linger`).
+  - The next caller that passes `app.birdo.vpn.tunnel` becomes the owner
+    with its first state-changing verb, with no `tunnel-other-user` check.
+    That is no more than the same caller could do on a machine with no tunnel
+    up. If the old owner logs back in first, it is that caller.
+  - Until then nobody holds the tunnel. Full `status` goes to root and to a
+    caller that passes the tunnel action, as in the table above; anyone else
+    gets `busy`.
+  - Not chosen:
+    - disconnecting at logout, which would drop the tunnel and kill switch
+      for whoever uses the machine next;
+    - keeping the owner for good, which would make the next user need admin
+      to manage a tunnel nobody logged in is using.
+  - macOS (phase 2) follows the same rule. Its session source is settled
+    with the rest of §5's macOS checks.
 
 ## 5. Who may talk to the helper
 
@@ -135,12 +159,24 @@ Rules:
   process. The subject is a `unix-process` given by pidfd where polkit is 121
   or newer, and by pid + start time as the fallback. Either way, a reused pid
   cannot pass.
+- Every check passes the `AllowUserInteraction` flag. An `auth_admin` or
+  `auth_admin_keep` result then prompts through the polkit agent of the
+  caller's session; without the flag, polkit returns a challenge and the verb
+  is refused.
+  - The helper runs each check asynchronously, so a caller sitting at a
+    password prompt never blocks other connections, the owner's `disconnect`
+    included.
+  - Each check carries a cancellation id. On a fixed timeout, or when the
+    caller's connection closes, the helper calls `CancelCheckAuthorization`
+    and refuses the verb.
+  - A session with no polkit agent cannot answer a prompt, so its `auth_*`
+    checks fail and the verb is refused.
 
   | polkit action | allow_active | allow_inactive | allow_any |
   |---|---|---|---|
-  | `app.birdo.vpn.tunnel` (connect, disconnect, kill switch on/off, split tunnel, port forward; full `status` for a uid that does not hold the connection) | `yes` | `auth_admin` | `no` |
+  | `app.birdo.vpn.tunnel` (connect, disconnect, kill switch on/off, split tunnel, port forward, `recover` with no tunnel up; full `status` for a uid that does not hold the connection) | `yes` | `auth_admin` | `no` |
   | `app.birdo.vpn.persistent-killswitch` (blocks all traffic, survives reboot) | `auth_admin_keep` | `auth_admin` | `no` |
-  | `app.birdo.vpn.tunnel-other-user` (a state-changing verb from a uid that does not hold the active tunnel, §4) | `auth_admin` | `auth_admin` | `no` |
+  | `app.birdo.vpn.tunnel-other-user` (a state-changing verb from a uid that does not hold the active tunnel, §4; asked in addition to `app.birdo.vpn.tunnel`, never instead of it) | `auth_admin` | `auth_admin` | `no` |
   | `app.birdo.vpn.reclaim` (§8) | `yes` | `no` | `no` |
 
   A user at the local, active session connects without a password, as with
@@ -149,13 +185,26 @@ Rules:
   for admin or refused. `status` needs no authorization from root or from the
   uid that holds the active connection. Anyone else gets `busy` or `idle` only
   (§4), so another local user cannot read the endpoint, address or DNS.
+
+  A caller acting on another uid's tunnel (§4) needs BOTH actions:
+  `app.birdo.vpn.tunnel` (the seat check) and
+  `app.birdo.vpn.tunnel-other-user` (admin). The helper asks for `tunnel`
+  first, and refuses on the first one that fails.
+  - User B at the active seat after a fast user switch passes the seat check
+    without a password, and is asked for admin once.
+  - A caller from an inactive local session is asked twice, once per action.
+    That is accepted.
+  - `allow_any` stays `no` on both: a caller from a remote session (ssh) is
+    refused outright, admin password or not.
 - The deb ships:
   - the units under `/usr/lib/systemd/system/`: the helper's socket and
     service, `birdo-vpn-xray.service` (§6) and `birdo-vpn-reclaim@.service`
     (§8);
   - the policy under `/usr/share/polkit-1/actions/app.birdo.vpn.policy`;
-  - `/usr/lib/tmpfiles.d/birdo-vpn.conf` with the line
-    `f /run/xtables.lock 0600 root root -`;
+  - `/usr/lib/tmpfiles.d/birdo-vpn.conf` with three lines:
+    - `f /run/xtables.lock 0600 root root -`;
+    - `d /run/birdo-vpn 0755 root root -`;
+    - `d /run/birdo-vpn/reclaim 0700 root root -` (§8);
   - the binaries under `/usr/lib/birdo-vpn/`;
   - a `postinst` that runs `systemctl daemon-reload`, applies the tmpfiles
     line (`systemd-tmpfiles --create birdo-vpn.conf`) and enables the socket;
@@ -165,12 +214,20 @@ Rules:
     `ReadWritePaths=` lists exactly what the helper writes:
     - `/var/lib/birdovpn` and `/run/birdovpn` (the root-only state and the
       route journal);
-    - `/run/birdo-vpn`: the socket's directory, made by the socket unit. It
-      also holds the root-only 0600 hand-off files of §6 and §8;
+    - `/run/birdo-vpn`: the socket's directory, made at boot by the tmpfiles
+      file. It also holds the root-only 0600 hand-off files of §6 and §8;
     - `/run/xtables.lock`, with no `-` prefix. The tmpfiles line makes it
       exist at boot. Without it, legacy `iptables -w` opens the lock with
       `O_CREAT`, gets `EROFS`, and the kill switch fails on iptables-legacy
-      hosts;
+      hosts.
+
+      Without the `-`, a missing lock file stops the helper from starting at
+      all, because systemd cannot set up its sandbox. Every verb is then
+      unavailable, `disconnect` and kill switch `off` included. That fails
+      loud: firewall rules already in place stay as they are. The tmpfiles
+      line recreates the file at every boot, so the only way to hit this is
+      deleting it at runtime. `systemd-tmpfiles --create birdo-vpn.conf`, or
+      a reboot, restores it;
     - the resolv.conf targets the client already allows (`tunnel_linux.rs`:
       `/etc/resolv.conf`, `/run/NetworkManager/resolv.conf`,
       `/run/resolvconf/resolv.conf`);
@@ -286,7 +343,9 @@ tunnel code does today. xray's binary integrity checks
 
 - The first helper start adopts the root-only state that already exists
   (`/var/lib|db/birdovpn`, `/run/birdovpn`). It runs `recover` before
-  anything else, as the root GUI does at start today.
+  anything else, as the root GUI does at start today. This is the start-up
+  run of §4: it has no caller, and no tunnel can be up yet, since a tunnel
+  lives in the helper's own process.
 - **The settings folder that root runs left root-owned** (the 11-18 evidence)
   is repaired by `reclaim_config_dir`. **Root never writes, renames, creates
   or chowns anything under HOME.** The user owns that tree, so a root write
@@ -301,13 +360,20 @@ tunnel code does today. xray's binary integrity checks
      reclaim unit has:
      - `CapabilityBoundingSet=CAP_DAC_READ_SEARCH` only (read and search,
        never write; a user's home is often 0700, so root needs it to enter);
-     - `ProtectHome=read-only`, `ProtectSystem=strict` with `ReadWritePaths=`
-       its output folder under `/run/birdo-vpn` only;
+     - `ProtectHome=read-only`, `ProtectSystem=strict` with
+       `ReadWritePaths=/run/birdo-vpn/reclaim` only (no `-`: if the folder is
+       missing, the unit does not start and the reclaim is refused);
      - `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`,
        `NoNewPrivileges=yes`.
 
      It accepts only an instance that is all digits and names a non-system
      uid (at least `UID_MIN`) that exists in passwd. Only root can start it.
+
+     With `PrivateNetwork=yes`, an NSS module that queries a directory server
+     over the network directly (direct LDAP) cannot reach it. The uid then has
+     no passwd entry inside the unit, and the reclaim is refused: it fails
+     closed. A user on such a machine keeps today's workaround, removing the
+     root-owned folder with `sudo`.
   3. The reclaim unit takes that uid's home from passwd. It opens the home
      with `O_DIRECTORY|O_NOFOLLOW`, then each component down to the Tauri
      config folder with `openat(..., O_DIRECTORY|O_NOFOLLOW)`. It checks
@@ -322,10 +388,21 @@ tunnel code does today. xray's binary integrity checks
      `openat(folder_fd, name, O_RDONLY|O_NOFOLLOW)` and `fstat`. It reads a
      file only if it is regular, owned by root, has one link, and is under a
      size cap (1 MiB). Anything else in the folder is never opened.
-  5. It writes the bytes, as name + length + bytes records, to a root-only
-     0600 file under `/run/birdo-vpn`, and exits. It writes nothing anywhere
-     else. The helper reads that file, deletes it, and returns the bytes over
-     the socket.
+  5. It writes the bytes, as name + length + bytes records, to one file with
+     a fixed per-uid name, `/run/birdo-vpn/reclaim/<uid>`, and exits. It
+     writes nothing anywhere else.
+     - The folder is root's, mode 0700, made by the tmpfiles file (§5). No
+       other user can create, replace or link anything in it.
+     - The helper runs one reclaim per uid at a time, and deletes a stale
+       file of that name before it starts the unit. The unit creates the file
+       with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600.
+     - The helper opens the file with `O_NOFOLLOW` and checks it with
+       `fstat`: regular, owned by root, one link, and no larger than N ×
+       1 MiB plus the record headers, where N is the number of
+       `CONFIG_FILES` names. Every record must name a `CONFIG_FILES` entry
+       and hold at most 1 MiB. Anything else: refuse.
+     - The helper then deletes the file and returns the bytes over the
+       socket.
   6. The GUI, as the user, renames the root-owned folder aside within the
      same parent (the user owns the parent, so this works). It writes a new
      folder, 0700, from the returned bytes.
@@ -399,25 +476,45 @@ before any release (MR-681).
 Tests for phase 1:
 - unit tests that every verb refuses a path, a shell string or an
   out-of-range value;
-- a test that a client with no polkit authorization is refused, that a
-  foreign uid's `status` gets `busy` or `idle` only, and that a foreign uid's
-  state-changing verb is refused while another uid holds the tunnel;
+- authorization tests, with polkit and logind stubbed:
+  - a client with no polkit authorization is refused;
+  - a foreign uid's `status` gets `busy` or `idle` only;
+  - while another uid holds the tunnel, a foreign uid's state-changing verb
+    is refused unless it passes BOTH `app.birdo.vpn.tunnel` and
+    `app.birdo.vpn.tunnel-other-user`; each one alone is refused;
+  - while a tunnel is up, `recover` is refused from a foreign uid and from
+    the owner alike;
+  - ownership lapses when the owning uid's last session ends or reaches
+    `closing`, and not while it still has a session;
+  - a pending admin check is cancelled with `CancelCheckAuthorization` when
+    the caller disconnects or the timeout passes, and the helper serves other
+    connections while it waits;
 - reclaim tests on a throwaway tree. The reclaim binary:
-  - refuses an instance that is not a digits-only, non-system, existing uid;
+  - refuses an instance that is not a digits-only, non-system, existing uid,
+    including a uid whose passwd lookup fails;
   - refuses a symlinked component, a parent the uid does not own, a folder
     root does not own, a non-regular or hard-linked file, and a file over the
     cap;
   - returns the bytes, and never writes under the tree (it is byte-identical
     afterwards);
+- hand-off tests: the helper refuses a reclaim file that is a symlink, not
+  owned by root, hard-linked, over the size cap, or holding a name outside
+  `CONFIG_FILES`;
 - a packaging test (`linux-packages.yml`) that the deb installs the units,
-  the socket, the policy file and the tmpfiles line;
-- a device run, because CI containers have no systemd or polkit session.
+  the socket, the policy file and the three tmpfiles lines;
+- a device run, because CI containers have no systemd or polkit session. It
+  also checks that, with `/run/xtables.lock` deleted, the helper fails to
+  start and the firewall rules stay, and that
+  `systemd-tmpfiles --create birdo-vpn.conf` restores the file so the helper
+  starts again.
 
 ## 12. Decisions for the owner
 
 1. Approve the split (§2-§4) and the Linux-first order (§9).
 2. Approve the polkit defaults (§5): no password for the local active
-   session; admin for a persistent kill switch.
+   session; admin for a persistent kill switch; admin, on top of the seat
+   check, to act on another user's tunnel. Approve, too, that a tunnel stays
+   up when its owner logs out, and its ownership lapses (§4).
 3. Confirm the macOS half closes with the App Store app (§9), rather than by
    building a signed DMG helper.
 4. Confirm a one-release overlap where a GUI without a helper still offers the
