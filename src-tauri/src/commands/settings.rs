@@ -63,6 +63,16 @@ pub struct AppSettings {
     pub auto_connect: bool,
     /// Preferred server ID for auto-connect (None = best server)
     pub preferred_server_id: Option<String>,
+    /// The country of `preferred_server_id` when the USER chose it (MR-2513):
+    /// tray Quick Connect never leaves it without a click, even once that
+    /// server is gone from the list. `None` when the client chose the server,
+    /// or before the UI's preferred-server mirror recorded it.
+    ///
+    /// Omitted while `None`, for the HMAC reason given at `dns_filtering`: a
+    /// settings.json from an earlier build (no such key) re-serializes to the
+    /// same bytes, so its signature still verifies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_server_country: Option<String>,
     /// Enable kill-switch exceptions (field keeps the historical
     /// split-tunnel name for settings-file/HMAC compat)
     pub split_tunneling_enabled: bool,
@@ -232,6 +242,7 @@ impl From<LegacyAppSettingsV1> for AppSettings {
             notifications_enabled: l.notifications_enabled,
             auto_connect: l.auto_connect,
             preferred_server_id: l.preferred_server_id,
+            preferred_server_country: None,
             split_tunneling_enabled: l.split_tunneling_enabled,
             split_tunnel_apps: l.split_tunnel_apps,
             custom_dns: l.custom_dns,
@@ -261,6 +272,7 @@ impl Default for AppSettings {
             notifications_enabled: false,
             auto_connect: false,
             preferred_server_id: None,
+            preferred_server_country: None,
             split_tunneling_enabled: false,
             split_tunnel_apps: Vec::new(),
             custom_dns: None,
@@ -1835,10 +1847,11 @@ fn save_settings_blocking(app: &AppHandle, settings: &AppSettings) -> Result<boo
 /// fix left out (REVIEW-WIN2-023). Returns whether anything changed.
 pub(crate) fn forget_account_choices(settings: &mut AppSettings) -> bool {
     let server = settings.preferred_server_id.take().is_some();
+    let country = settings.preferred_server_country.take().is_some();
     let entry = settings.multi_hop_entry_node_id.take().is_some();
     let exit = settings.multi_hop_exit_node_id.take().is_some();
     let armed = std::mem::take(&mut settings.multi_hop_enabled);
-    server || entry || exit || armed
+    server || country || entry || exit || armed
 }
 
 /// [`forget_account_choices`] on the settings file, at every account boundary

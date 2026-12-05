@@ -515,6 +515,7 @@ export const defaultSettings: AppSettings = {
   showIpInNotification: false,
   showLocationInNotification: false,
   preferredServerId: null,
+  preferredServerCountry: null,
   splitTunnelingEnabled: false,
   splitTunnelApps: [],
   customDns: null,
@@ -764,6 +765,7 @@ export const useAppStore = create<AppState>()(
           settings: {
             ...state.settings,
             preferredServerId: null,
+            preferredServerCountry: null,
             multiHopEnabled: false,
             multiHopEntryNodeId: null,
             multiHopExitNodeId: null,

@@ -22,7 +22,7 @@ use crate::commands::settings::{
 use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::ReconnectInfo;
 use crate::vpn::manager::{ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, VpnManager};
-use crate::vpn::relay_retry::SelectionOrigin;
+use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
 use crate::vpn::AutoReconnectService;
 use crate::vpn::WgPrivateKey;
@@ -1027,11 +1027,28 @@ async fn quick_connect_target(
 
     let servers = api.get_servers().await.map_err(IpcError::from)?;
     // MR-2390: where each server is, for a move off one deleted later.
-    crate::vpn::relay_retry::remember(&servers);
-    let pick = quick_connect_pick(servers, settings.preferred_server_id.as_deref(), None);
+    relay_retry::remember(&servers);
+    let pick = quick_connect_pick(
+        servers,
+        settings.preferred_server_id.as_deref(),
+        settings.preferred_server_country.as_deref(),
+    );
     let (best_server, origin) = match pick {
         QuickPick::Dial { server, origin } => (server, origin),
-        QuickPick::NotInCountry | QuickPick::NoServer => {
+        // MR-2513: the tray then brings the window up (main.rs), where the
+        // user can choose. Counts only: never the server or its country.
+        QuickPick::NotInCountry => {
+            tracing::warn!(
+                "Quick connect: the user's server is unavailable and no other server in its \
+                 country is online; not connecting abroad without a click"
+            );
+            return Err(IpcError::new(
+                IpcErrorCode::ServerUnavailable,
+                "Your server is unavailable, and no other server in its country is online. \
+                 Choose a server to connect.",
+            ));
+        }
+        QuickPick::NoServer => {
             return Err(IpcError::new(
                 IpcErrorCode::ServerUnavailable,
                 "No online servers available",
@@ -1081,12 +1098,46 @@ pub(crate) enum QuickPick {
 
 /// Quick Connect's server (MR-2513). `country` is the country of
 /// `preferred` when the user chose it (`preferred_server_country`).
+///
+///   * The user's server, while it is online and open to this plan, is
+///     dialled as theirs (the best-server rule keeps it).
+///   * When it cannot be used and its country is the user's, the session
+///     stays there by the rule a server leaving the pool moves by
+///     (`relay_retry::next`, owner 2026-11-19): the same city first, while the
+///     list still names the server, then the best server in the country.
+///     Still the user's pick, so a later move stays in the country too. With
+///     none, [`QuickPick::NotInCountry`]: nothing abroad without a click.
+///     A server gone from the list moves by the saved country alone.
+///   * With no country of the user's (no server of their own, or one the
+///     client chose), the best server anywhere is the client's pick, as
+///     before.
 pub(crate) fn quick_connect_pick(
     servers: Vec<crate::api::types::VpnServer>,
     preferred: Option<&str>,
     country: Option<&str>,
 ) -> QuickPick {
-    let _ = country;
+    let usable = |id: &str| {
+        servers
+            .iter()
+            .any(|s| s.id == id && s.is_online && s.accessible)
+    };
+    let stranded = preferred
+        .zip(country.filter(|cc| !cc.trim().is_empty()))
+        .filter(|&(id, _)| !usable(id));
+    if let Some((id, cc)) = stranded {
+        let home = relay_retry::Location {
+            country_code: cc.to_string(),
+            city: String::new(),
+        };
+        let user = SelectionOrigin::User;
+        return match relay_retry::next(id, &servers, user, Some(&home)) {
+            Some(choice) => QuickPick::Dial {
+                server: choice.server,
+                origin: user,
+            },
+            None => QuickPick::NotInCountry,
+        };
+    }
     match pick_quick_connect_server(servers, preferred) {
         Some(server) => {
             let origin = quick_connect_origin(preferred, &server.id);
