@@ -345,6 +345,42 @@ function Clear-DenyDelete {
         } else { '{0} gone' -f $p }
     }
 }
+# What the lifter's log (below) says: its time, then one line per path it
+# lifted. Why is $null when the lifter lifted the ACEs, or else why this
+# script must lift them itself.
+function Read-LifterLog([string[]]$lines) {
+    $lines = @($lines)
+    $at = if ($lines.Count -gt 0) { [DateTime]::Parse($lines[0], $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } else { $null }
+    $done = @($lines | Select-Object -Skip 1)
+    $failed = @($done | Where-Object { $_ -notmatch ' (rc=0|gone)$' })
+    $why = if ($lines.Count -eq 0) { 'the lifter wrote no log' }
+    elseif ($done.Count -eq 0) { "the lifter's log lists nothing lifted" }
+    elseif ($failed.Count -gt 0) { "the lifter's icacls failed: $($failed -join '; ')" }
+    else { $null }
+    [pscustomobject]@{ At = $at; Lines = $done; Why = $why }
+}
+
+# The re-lift must happen for every log that is not a whole lift. The finally
+# below reads the lifter's log once, at the end, so its edges are checked here
+# on logs written for the purpose.
+Step "MR-2606: this script lifts the ACEs itself unless the lifter's log shows both lifted"
+$stamp = [DateTime]::UtcNow.ToString('o')
+$cases = @(
+    @{ What = 'no log'; Log = @(); Relift = $true }
+    @{ What = 'the time only'; Log = @($stamp); Relift = $true }
+    @{ What = "the exe's line only (the folder's missing)"; Log = @($stamp, "$exe rc=0"); Relift = $true }
+    @{ What = 'an unreadable time'; Log = @('not a time', "$exe rc=0", "$instDir rc=0"); Relift = $true }
+    @{ What = "the folder's icacls failed"; Log = @($stamp, "$exe rc=0", "$instDir rc=5"); Relift = $true }
+    @{ What = 'both lifted'; Log = @($stamp, "$exe rc=0", "$instDir rc=0"); Relift = $false }
+    @{ What = 'the exe lifted, the folder gone'; Log = @($stamp, "$exe rc=0", "$instDir gone"); Relift = $false }
+)
+foreach ($c in $cases) {
+    try { $v = Read-LifterLog $c.Log } catch { Fail "reading a lifter's log with $($c.What) threw before any re-lift: $($_.Exception.Message)" }
+    if (($null -ne $v.Why) -ne $c.Relift) {
+        Fail ("a lifter's log with {0}: re-lift {1}, expected {2}" -f $c.What, ($null -ne $v.Why), $c.Relift)
+    }
+    Write-Host ('   {0}: {1}' -f $c.What, $(if ($null -ne $v.Why) { "re-lift ($($v.Why))" } else { 'no re-lift' }))
+}
 
 # The model must hold on this runner before the uninstall relies on it: a file
 # with the ACEs cannot be deleted, and a file beside it still can (the
@@ -453,21 +489,15 @@ try {
     if ($null -ne $lifter) {
         $null = $lifter.WaitForExit([int][Math]::Max(0, ($liftAt.AddSeconds(30) - [DateTime]::UtcNow).TotalMilliseconds))
     }
-    $lifted = @(Get-Content -LiteralPath $liftLog -ErrorAction SilentlyContinue)
-    $liftLines = @($lifted | Select-Object -Skip 1)
-    $liftFailed = @($liftLines | Where-Object { $_ -notmatch ' (rc=0|gone)$' })
-    if ($lifted.Count -gt 0) {
-        $at = [DateTime]::Parse($lifted[0], $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-        Write-Host ('   Deny ACEs lifted by the lifter at {0:HH:mm:ss.fff}Z, {1:N1} s in: {2}' -f $at, ($at - $started).TotalSeconds, ($liftLines -join '; '))
+    $lift = Read-LifterLog @(Get-Content -LiteralPath $liftLog -ErrorAction SilentlyContinue)
+    if ($null -ne $lift.At) {
+        Write-Host ('   Deny ACEs lifted by the lifter at {0:HH:mm:ss.fff}Z, {1:N1} s in: {2}' -f $lift.At, ($lift.At - $started).TotalSeconds, ($lift.Lines -join '; '))
     }
-    if ($liftLines.Count -eq 0 -or $liftFailed.Count -gt 0) {
+    if ($null -ne $lift.Why) {
         if ($null -ne $lifter -and -not $lifter.HasExited) { try { $lifter.Kill() } catch { Write-Host "   could not stop the lifter: $_" } }
-        $why = if ($lifted.Count -eq 0) { 'the lifter wrote no log' }
-        elseif ($liftLines.Count -eq 0) { "the lifter's log lists nothing lifted" }
-        else { "the lifter's icacls failed: $($liftFailed -join '; ')" }
         $out = Clear-DenyDelete
         $now = [DateTime]::UtcNow
-        Write-Host ('   Deny ACEs lifted by this script at {0:HH:mm:ss.fff}Z, {1:N1} s in ({2}): {3}' -f $now, ($now - $started).TotalSeconds, $why, ($out -join '; '))
+        Write-Host ('   Deny ACEs lifted by this script at {0:HH:mm:ss.fff}Z, {1:N1} s in ({2}): {3}' -f $now, ($now - $started).TotalSeconds, $lift.Why, ($out -join '; '))
     }
 }
 
