@@ -1034,7 +1034,7 @@ async fn quick_connect_target(
         settings.preferred_server_country.as_deref(),
     );
     let (best_server, origin) = match pick {
-        QuickPick::Dial { server, origin } => (server, origin),
+        QuickPick::Dial { server, origin } => (*server, origin),
         // MR-2513: the tray then brings the window up (main.rs), where the
         // user can choose. Counts only: never the server or its country.
         QuickPick::NotInCountry => {
@@ -1084,9 +1084,10 @@ pub(crate) fn quick_connect_origin(preferred: Option<&str>, picked: &str) -> Sel
 /// What Quick Connect dials when no Multi-Hop pair is armed (MR-2513).
 #[derive(Debug)]
 pub(crate) enum QuickPick {
-    /// This server; `origin` says who chose it.
+    /// This server; `origin` says who chose it. Boxed: a server is over
+    /// 200 bytes, and the other variants carry nothing.
     Dial {
-        server: crate::api::types::VpnServer,
+        server: Box<crate::api::types::VpnServer>,
         origin: SelectionOrigin,
     },
     /// The user's server cannot be used and no other server in its country
@@ -1132,7 +1133,7 @@ pub(crate) fn quick_connect_pick(
         let user = SelectionOrigin::User;
         return match relay_retry::next(id, &servers, user, Some(&home)) {
             Some(choice) => QuickPick::Dial {
-                server: choice.server,
+                server: Box::new(choice.server),
                 origin: user,
             },
             None => QuickPick::NotInCountry,
@@ -1141,7 +1142,10 @@ pub(crate) fn quick_connect_pick(
     match pick_quick_connect_server(servers, preferred) {
         Some(server) => {
             let origin = quick_connect_origin(preferred, &server.id);
-            QuickPick::Dial { server, origin }
+            QuickPick::Dial {
+                server: Box::new(server),
+                origin,
+            }
         }
         None => QuickPick::NoServer,
     }
