@@ -741,6 +741,31 @@ describe('MR-2532: the Sign Out flow never refreshes', () => {
     expect(expireSession).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Sign out anyway' })).toBeEnabled();
   });
+
+  // MR-2613 (D-4, review of #475): with an expired access token the
+  // cancel-first is never sent, so Retry cannot get through. The ordinary
+  // Cancel deletion (the user stays, so it may refresh) used to be hidden
+  // while blocked; it is offered, and once it has cancelled, Sign out goes on
+  // with nothing to cancel first.
+  it('D-4: blocked by a cancel-first Rust did not send, Cancel deletion is still offered and unblocks Sign out', async () => {
+    noteHeldDeletion({ id: HOLD_ID, applyAfter: APPLY_AFTER }, { filedHere: true, generation: heldDeletionGeneration() });
+    listResult = () => Promise.resolve(listed);
+    const answers = [notSent, () => Promise.resolve({ cancelled: true, alreadyGone: false })];
+    cancelResult = () => answers.shift()!();
+    render(<SignOutDialog open stillConnected onClose={() => {}} />);
+    await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
+    await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByText(/The deletion is still scheduled/)).toBeInTheDocument();
+    listResult = () => Promise.resolve([]); // the server no longer lists it
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel deletion' }));
+    expect(await screen.findByText('The deletion is cancelled. Your account stays as it is.')).toBeInTheDocument();
+    expect(calls('cancel_pending_change')[1]).toEqual(['cancel_pending_change', { id: HOLD_ID }]);
+    expect(screen.queryByText(/The deletion is still scheduled/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await waitFor(() => expect(signOut).toHaveBeenCalledTimes(1));
+    expect(calls('cancel_pending_change')).toHaveLength(2);
+    expect(expireSession).not.toHaveBeenCalled();
+  });
 });
 
 describe('the hold as shared state', () => {
