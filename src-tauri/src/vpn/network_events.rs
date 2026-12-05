@@ -30,9 +30,11 @@
 //! Windows 10). There is no per-session loop to start or stop, so nothing can
 //! be duplicated.
 //!
-//! Linux reads `/proc/net/route` (a file read, zero packets) when asked;
-//! macOS reports `Unknown`, which the reconnect engine treats as online (the
-//! handshake decides).
+//! Linux reads `/proc/net/route` (a file read, zero packets) when asked, and
+//! macOS reads the IPv4 routing table with a `NET_RT_DUMP` sysctl (a read of
+//! kernel state: zero packets, no subprocess). Until MR-688 macOS reported
+//! `Unknown`, which the reconnect engine treats as online, so a network change
+//! there waited for the handshake to go stale.
 //!
 //! Events (Linux, macOS; MA-DESK-010): see `os_events`. An rtnetlink (Linux) or
 //! `PF_ROUTE` (macOS) socket reports default-route changes, and a clock-gap
@@ -51,9 +53,7 @@ use tokio::sync::watch;
 
 use super::reconnect_policy::Connectivity;
 
-/// The physical default route a session is built over. (Never built on macOS,
-/// which has no route signal yet.)
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// The physical default route a session is built over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRoute {
     pub gateway: Ipv4Addr,
@@ -123,8 +123,9 @@ pub fn resume_count() -> u64 {
     RESUMES.load(Ordering::SeqCst)
 }
 
-/// Whether this platform provides the default-route signal at all.
-const HAS_ROUTE_SIGNAL: bool = cfg!(any(target_os = "windows", target_os = "linux"));
+/// Whether this platform provides the default-route signal at all (macOS
+/// since MR-688).
+const HAS_ROUTE_SIGNAL: bool = cfg!(any(windows, target_os = "linux", target_os = "macos"));
 
 /// The lowest-metric physical IPv4 default route, read live.
 pub fn default_route() -> Option<PhysicalRoute> {
@@ -142,7 +143,13 @@ pub fn default_route() -> Option<PhysicalRoute> {
         let interface = unsafe { libc::if_nametoindex(name.as_ptr()) };
         Some(PhysicalRoute { gateway, interface })
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let table = os_events::route_table_v4()?;
+        let (gateway, interface) = os_events::default_route_in_dump(&table)?;
+        Some(PhysicalRoute { gateway, interface })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -551,5 +558,58 @@ mod tests {
                 "tunnel_linux.rs writes `{line}` into resolv.conf"
             );
         }
+    }
+}
+
+/// MR-688: macOS reads its default route as Windows and Linux do, instead of
+/// reporting `Unknown`. The route [`default_route`] returns must be the one
+/// `route -n get default` reports (its gateway and interface), and it must
+/// read as online. Run by the macOS leg of the cross-platform job (tests.yml
+/// FILTER). No address is printed, pass or fail.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_route_tests {
+    use super::*;
+
+    /// `route -n get default`: the gateway and the interface name.
+    fn route_get_default() -> Option<(Ipv4Addr, String)> {
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = |name: &str| {
+            text.lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.trim() == name)
+                .map(|(_, v)| v.trim().to_string())
+        };
+        let gateway = field("gateway")?.parse().ok()?;
+        Some((gateway, field("interface")?))
+    }
+
+    #[test]
+    fn the_default_route_is_the_one_route_get_reports() {
+        let Some((gateway, name)) = route_get_default() else {
+            panic!("`route -n get default` names no gateway and interface");
+        };
+        let c_name = std::ffi::CString::new(name.as_str()).expect("no NUL");
+        // SAFETY: `c_name` is a valid NUL-terminated C string for the call.
+        let interface = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        assert_ne!(interface, 0, "{name} has no interface index");
+        assert!(
+            default_route() == Some(PhysicalRoute { gateway, interface }),
+            "default_route() is not the route `route -n get default` reports on {name}"
+        );
+    }
+
+    #[test]
+    fn a_default_route_reads_as_online() {
+        let route = default_route();
+        assert!(
+            route.is_some(),
+            "no default route read from the routing table"
+        );
+        assert_eq!(connectivity_of(route.as_ref()), Connectivity::Online);
+        assert_eq!(connectivity_of(None), Connectivity::Offline);
     }
 }

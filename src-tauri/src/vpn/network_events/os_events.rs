@@ -30,6 +30,7 @@
 // tested) everywhere so the Windows job covers it too.
 #![allow(dead_code)]
 
+use std::net::Ipv4Addr;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -273,19 +274,89 @@ fn route_message_is_default(body: &[u8], ignore_oif: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// macOS: PF_ROUTE message classification
+// macOS: PF_ROUTE messages and the NET_RT_DUMP routing table
 // ---------------------------------------------------------------------------
 
 const RTM_ADD: u8 = 0x1;
 const RTM_DELETE: u8 = 0x2;
 const RTM_CHANGE: u8 = 0x3;
+/// The type of every record a `NET_RT_DUMP` sysctl returns.
+const RTM_GET: u8 = 0x4;
 const RTA_DST: i32 = 0x1;
+const RTA_GATEWAY: i32 = 0x2;
 const RTA_NETMASK: i32 = 0x4;
 /// The sockaddr slots, in the order the kernel lays them out after the
 /// header: DST, GATEWAY, NETMASK, GENMASK, IFP, IFA, AUTHOR, BRD.
 const RTA_SLOTS: i32 = 8;
 /// sizeof(struct rt_msghdr) on Darwin.
 const RT_MSGHDR_LEN: usize = 92;
+/// `rtm_flags` bits (net/route.h).
+const RTF_UP: u32 = 0x1;
+const RTF_GATEWAY: u32 = 0x2;
+const RTF_HOST: u32 = 0x4;
+/// A copy of a route bound to one interface. macOS keeps a scoped default
+/// for each active network service beside the one unscoped default that
+/// traffic takes.
+const RTF_IFSCOPE: u32 = 0x100_0000;
+
+/// What the sockaddrs of one routing message say, as far as this module
+/// reads them.
+#[derive(Debug, Default)]
+struct RouteAddrs {
+    /// DST is the IPv4 address 0.0.0.0.
+    dst_is_zero_v4: bool,
+    /// A NETMASK is present and zero.
+    mask_is_zero: bool,
+    /// GATEWAY, when it is an IPv4 address.
+    gateway_v4: Option<Ipv4Addr>,
+}
+
+impl RouteAddrs {
+    /// 0.0.0.0/0, which the kernel sends with a zero netmask.
+    fn is_default_v4(&self) -> bool {
+        self.dst_is_zero_v4 && self.mask_is_zero
+    }
+}
+
+/// The sockaddrs after the header of one routing message (`msg` starts at
+/// the header). `None` when one of them runs past the message.
+fn route_msg_addrs(msg: &[u8]) -> Option<RouteAddrs> {
+    let addrs = i32::from_ne_bytes(msg.get(12..16)?.try_into().ok()?);
+    let mut found = RouteAddrs::default();
+    let mut at = RT_MSGHDR_LEN;
+    for slot in 0..RTA_SLOTS {
+        let bit = 1 << slot;
+        if addrs & bit == 0 {
+            continue;
+        }
+        let sa_len = usize::from(*msg.get(at)?);
+        // The kernel rounds each sockaddr up to 4 bytes; a zero length still
+        // occupies 4.
+        let stride = if sa_len == 0 { 4 } else { align4(sa_len) };
+        let sa = msg.get(at..at + stride)?;
+        // sockaddr_in: len, family, port(2), addr(4).
+        let v4 = if sa_len >= 8 && sa[1] == AF_INET_FAMILY {
+            Some(Ipv4Addr::new(sa[4], sa[5], sa[6], sa[7]))
+        } else {
+            None
+        };
+        match bit {
+            RTA_DST => found.dst_is_zero_v4 = v4 == Some(Ipv4Addr::UNSPECIFIED),
+            RTA_GATEWAY => found.gateway_v4 = v4,
+            RTA_NETMASK => {
+                // Bytes past `sa_len` are absent, i.e. zero. A mask that
+                // stops before the address bytes is the zero mask.
+                let present = sa_len.min(8).saturating_sub(4);
+                found.mask_is_zero = sa
+                    .get(4..4 + present)
+                    .is_none_or(|a| a.iter().all(|&b| b == 0));
+            }
+            _ => {}
+        }
+        at += stride;
+    }
+    Some(found)
+}
 
 /// Whether one `PF_ROUTE` message is an IPv4 default route (0.0.0.0/0, which
 /// the kernel sends with a zero netmask) being added, deleted or changed.
@@ -298,52 +369,101 @@ pub(super) fn route_msg_is_default_v4(msg: &[u8]) -> bool {
     if kind != RTM_ADD && kind != RTM_DELETE && kind != RTM_CHANGE {
         return false;
     }
-    let addrs = match msg.get(12..16).and_then(|b| b.try_into().ok()) {
-        Some(b) => i32::from_ne_bytes(b),
-        None => return false,
-    };
-    if addrs & RTA_DST == 0 || addrs & RTA_NETMASK == 0 {
-        return false;
-    }
-    let mut at = RT_MSGHDR_LEN;
-    let mut dst_is_zero_v4 = false;
-    let mut mask_is_zero = false;
-    for slot in 0..RTA_SLOTS {
-        let bit = 1 << slot;
-        if addrs & bit == 0 {
-            continue;
+    route_msg_addrs(msg).is_some_and(|a| a.is_default_v4())
+}
+
+/// The default route traffic takes (MR-688), from a `NET_RT_DUMP` sysctl of
+/// the IPv4 routing table, a run of `rt_msghdr` records: its gateway and
+/// interface index. That is the unscoped 0.0.0.0/0, up, via an IPv4 next
+/// hop: the route `route -n get default` reports. A scoped copy
+/// (`RTF_IFSCOPE`, one per active service) is not it, and neither is a
+/// default with no next hop (an interface route such as `-interface utun3`),
+/// which is no physical path. The first match wins; a cut or malformed record
+/// ends the walk.
+pub(super) fn default_route_in_dump(dump: &[u8]) -> Option<(Ipv4Addr, u32)> {
+    let mut at = 0;
+    while let Some(len) = read_u16(dump, at) {
+        let len = usize::from(len);
+        if len < RT_MSGHDR_LEN {
+            return None;
         }
-        let Some(&sa_len) = msg.get(at) else {
-            return false;
+        let msg = dump.get(at..at + len)?;
+        let flags = read_u32(msg, 8)?;
+        let index = read_u16(msg, 4)?;
+        let candidate = msg[3] == RTM_GET
+            && flags & (RTF_UP | RTF_GATEWAY) == RTF_UP | RTF_GATEWAY
+            && flags & (RTF_HOST | RTF_IFSCOPE) == 0
+            && index != 0;
+        if candidate {
+            let addrs = route_msg_addrs(msg)?;
+            let gateway = addrs
+                .gateway_v4
+                .filter(|g| addrs.is_default_v4() && !g.is_unspecified());
+            if let Some(gateway) = gateway {
+                return Some((gateway, u32::from(index)));
+            }
+        }
+        at += len;
+    }
+    None
+}
+
+/// The IPv4 routing table as a `NET_RT_DUMP` sysctl returns it, for
+/// [`default_route_in_dump`]: a read of kernel state, with no packet, no
+/// subprocess and no privilege. `None` if the sysctl fails.
+#[cfg(target_os = "macos")]
+pub(super) fn route_table_v4() -> Option<Vec<u8>> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        libc::AF_INET,
+        libc::NET_RT_DUMP,
+        0,
+    ];
+    let names = mib.len() as libc::c_uint;
+    // A route added between the size query and the read fails the read with
+    // ENOMEM: ask again, a few times.
+    for _ in 0..3 {
+        let mut size: libc::size_t = 0;
+        // SAFETY: `mib` holds `names` ints; a null buffer asks only for the
+        // size, which the kernel writes to `size`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                names,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
-        let sa_len = usize::from(sa_len);
-        // The kernel rounds each sockaddr up to 4 bytes; a zero length still
-        // occupies 4.
-        let stride = if sa_len == 0 { 4 } else { align4(sa_len) };
-        if at + stride > msg.len() {
-            return false;
+        if rc != 0 {
+            return None;
         }
-        let sa = &msg[at..at + stride];
-        match bit {
-            RTA_DST => {
-                // sockaddr_in: len, family, port(2), addr(4).
-                dst_is_zero_v4 = sa_len >= 8
-                    && sa[1] == AF_INET_FAMILY
-                    && sa.get(4..8).is_some_and(|a| a == [0u8; 4]);
-            }
-            RTA_NETMASK => {
-                // Bytes past `sa_len` are absent, i.e. zero. A mask that
-                // stops before the address bytes is the zero mask.
-                let present = sa_len.min(8).saturating_sub(4);
-                mask_is_zero = sa
-                    .get(4..4 + present)
-                    .is_none_or(|a| a.iter().all(|&b| b == 0));
-            }
-            _ => {}
+        let mut table = vec![0u8; size + size / 8 + 1024];
+        let mut len = table.len();
+        // SAFETY: `table` is valid for `len` writable bytes; the kernel
+        // writes at most that many and stores the count in `len`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                names,
+                table.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            table.truncate(len);
+            return Some(table);
         }
-        at += stride;
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return None;
+        }
     }
-    dst_is_zero_v4 && mask_is_zero
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -924,5 +1044,120 @@ mod tests {
         let mut cut = pf_route(RTM_ADD, [0; 4], Some(&[0u8, 0, 0, 0]));
         cut.truncate(RT_MSGHDR_LEN + 20);
         assert!(!route_msg_is_default_v4(&cut));
+    }
+
+    /// A sockaddr_in for `addr`.
+    fn sin(addr: [u8; 4]) -> Vec<u8> {
+        let mut sa = vec![16u8, 2, 0, 0];
+        sa.extend_from_slice(&addr);
+        sa.extend_from_slice(&[0; 8]);
+        sa
+    }
+
+    /// A sockaddr_dl for interface `index`: the gateway of an interface route.
+    fn sdl(index: u8) -> Vec<u8> {
+        let mut sa = vec![20u8, 18, index, 0];
+        sa.extend_from_slice(&[0; 16]);
+        sa
+    }
+
+    /// One `NET_RT_DUMP` record: the header, then DST, GATEWAY and, unless
+    /// `mask` is empty, NETMASK.
+    fn dump_record(index: u16, flags: u32, dst: [u8; 4], gateway: &[u8], mask: &[u8]) -> Vec<u8> {
+        let mut addrs = RTA_DST | RTA_GATEWAY;
+        let mut tail = sin(dst);
+        tail.extend_from_slice(gateway);
+        if !mask.is_empty() {
+            addrs |= RTA_NETMASK;
+            tail.extend_from_slice(mask);
+        }
+        let mut msg = vec![0u8; RT_MSGHDR_LEN];
+        msg[0..2].copy_from_slice(&((RT_MSGHDR_LEN + tail.len()) as u16).to_ne_bytes());
+        msg[2] = 5;
+        msg[3] = RTM_GET;
+        msg[4..6].copy_from_slice(&index.to_ne_bytes());
+        msg[8..12].copy_from_slice(&flags.to_ne_bytes());
+        msg[12..16].copy_from_slice(&addrs.to_ne_bytes());
+        msg.extend_from_slice(&tail);
+        msg
+    }
+
+    const RTF_STATIC: u32 = 0x800;
+    /// A DHCP default: UP, GATEWAY, STATIC ("UGSc" in `netstat -rn`).
+    const UGS: u32 = RTF_UP | RTF_GATEWAY | RTF_STATIC;
+    /// The netmask of a /0, which the kernel sends with length 0.
+    const SLASH0: [u8; 4] = [0; 4];
+    const SLASH1: [u8; 8] = [8, 2, 0, 0, 128, 0, 0, 0];
+    const SLASH24: [u8; 8] = [8, 2, 0, 0, 255, 255, 255, 0];
+
+    /// MR-688: the route `route -n get default` reports, wherever it sits in
+    /// the table and whatever surrounds it.
+    #[test]
+    fn the_route_dump_yields_the_unscoped_default_route() {
+        let lan = sin([192, 168, 1, 1]);
+        let primary = dump_record(4, UGS, [0; 4], &lan, &SLASH0);
+        // Around it: the scoped copy another active service keeps, a host
+        // route, the tunnel's 0.0.0.0/1 on utun and the on-link LAN route.
+        let scoped = dump_record(5, UGS | RTF_IFSCOPE, [0; 4], &sin([10, 0, 0, 1]), &SLASH0);
+        let host = dump_record(4, UGS | RTF_HOST, [192, 0, 2, 7], &lan, &[]);
+        let half = dump_record(9, RTF_UP | RTF_STATIC, [0; 4], &sdl(9), &SLASH1);
+        let link = dump_record(4, RTF_UP, [192, 168, 1, 0], &sdl(4), &SLASH24);
+        let around = [scoped, host, half, link];
+        let want = Some((Ipv4Addr::new(192, 168, 1, 1), 4));
+        for at in 0..=around.len() {
+            let mut table = around.to_vec();
+            table.insert(at, primary.clone());
+            let table = table.concat();
+            assert_eq!(default_route_in_dump(&table), want, "at {at}");
+        }
+    }
+
+    /// MR-688: no route traffic could take off the machine reads as none.
+    #[test]
+    fn a_route_dump_without_a_usable_default_is_none() {
+        let lan = sin([192, 168, 1, 1]);
+        // Only scoped copies: no service is primary.
+        let scoped_only = dump_record(5, UGS | RTF_IFSCOPE, [0; 4], &lan, &SLASH0);
+        assert_eq!(default_route_in_dump(&scoped_only), None);
+        let not_up = dump_record(4, RTF_GATEWAY | RTF_STATIC, [0; 4], &lan, &SLASH0);
+        assert_eq!(default_route_in_dump(&not_up), None);
+        // An interface default with no next hop (`-interface utun3`).
+        let on_link = dump_record(9, RTF_UP | RTF_STATIC, [0; 4], &sdl(9), &SLASH0);
+        assert_eq!(default_route_in_dump(&on_link), None);
+        // A next hop that is not an IPv4 address, or is 0.0.0.0.
+        let link_gateway = dump_record(9, UGS, [0; 4], &sdl(9), &SLASH0);
+        assert_eq!(default_route_in_dump(&link_gateway), None);
+        let zero_gateway = dump_record(4, UGS, [0; 4], &sin([0; 4]), &SLASH0);
+        assert_eq!(default_route_in_dump(&zero_gateway), None);
+        let no_index = dump_record(0, UGS, [0; 4], &lan, &SLASH0);
+        assert_eq!(default_route_in_dump(&no_index), None);
+        // No netmask: a host route to 0.0.0.0, not the default.
+        let no_mask = dump_record(4, UGS, [0; 4], &lan, &[]);
+        assert_eq!(default_route_in_dump(&no_mask), None);
+        assert_eq!(default_route_in_dump(&[]), None);
+    }
+
+    /// MR-688: a cut or lying table reads as none and never loops.
+    #[test]
+    fn a_cut_or_malformed_route_dump_is_safe() {
+        let primary = dump_record(4, UGS, [0; 4], &sin([192, 168, 1, 1]), &SLASH0);
+        let want = Some((Ipv4Addr::new(192, 168, 1, 1), 4));
+        assert_eq!(default_route_in_dump(&primary), want);
+        // Cut inside the length, the header or a sockaddr.
+        for len in [1, 2, 20, RT_MSGHDR_LEN, primary.len() - 1] {
+            assert_eq!(default_route_in_dump(&primary[..len]), None, "{len}");
+        }
+        // A length below the header ends the walk instead of looping on it.
+        let mut short = primary.clone();
+        short[0..2].copy_from_slice(&4u16.to_ne_bytes());
+        assert_eq!(default_route_in_dump(&short), None);
+        // A record of another type is not a table entry.
+        let mut added = primary.clone();
+        added[3] = RTM_ADD;
+        assert_eq!(default_route_in_dump(&added), None);
+        // A sockaddr that claims to run past its record.
+        let mut lying = primary;
+        lying[RT_MSGHDR_LEN] = 200;
+        assert_eq!(default_route_in_dump(&lying), None);
     }
 }

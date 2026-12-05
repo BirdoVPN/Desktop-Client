@@ -236,10 +236,10 @@ pub const HEARTBEAT_MISSES_TO_REPROVE: u32 = 2;
 /// that), and not while a window is already open.
 ///
 /// Never on a platform with no route signal (`Connectivity::Unknown`, macOS
-/// today): there a local outage cannot be told from a dead tunnel, so missed
-/// heartbeats during a Wi-Fi drop would re-prove, fail and re-dial mid-outage
-/// as `PathChanged` — no backoff, no breaker, the retry budget spent before
-/// the network is back. (The wiring is Windows-only as well.)
+/// before MR-688): there a local outage cannot be told from a dead tunnel, so
+/// missed heartbeats during a Wi-Fi drop would re-prove, fail and re-dial
+/// mid-outage as `PathChanged` — no backoff, no breaker, the retry budget spent
+/// before the network is back. (The wiring is Windows-only as well.)
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn heartbeat_reprove(
     misses: u32,
@@ -1839,11 +1839,12 @@ mod tests {
         assert_eq!(HEARTBEAT_MISSES_TO_REPROVE, 2);
     }
 
-    /// Review of #254: with no route signal (macOS reports `Unknown`, which
-    /// `LocalLink` reads as online) a Wi-Fi drop could not be told from a dead
-    /// tunnel. Missed heartbeats there must never open a re-prove window — it
-    /// would fail mid-outage and re-dial as `PathChanged`, with no backoff and
-    /// no breaker, spending the retry budget before the network is back.
+    /// Review of #254: with no route signal (`Unknown`, as macOS reported
+    /// before MR-688, which `LocalLink` reads as online) a Wi-Fi drop could
+    /// not be told from a dead tunnel. Missed heartbeats there must never open
+    /// a re-prove window — it would fail mid-outage and re-dial as
+    /// `PathChanged`, with no backoff and no breaker, spending the retry budget
+    /// before the network is back.
     #[test]
     fn no_route_signal_never_reproves_on_missed_heartbeats() {
         let mut link = LocalLink::default();
