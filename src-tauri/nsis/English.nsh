@@ -1,9 +1,11 @@
 ; English strings for the NSIS installer and uninstaller, wired via
 ; tauri.conf.json bundle.windows.nsis.customLanguageFiles. A custom file
 ; REPLACES the bundler's built-in English.nsh, so this is that file from
-; tauri-bundler 2.10.4 (@tauri-apps/cli 2.12.4), line for line, with ONE
+; tauri-bundler 2.10.6 (@tauri-apps/cli 2.12.6), line for line, with ONE
 ; change: deleteAppData. (2.10.4 renamed the template's misspelt
-; choowHowToInstall to chooseHowToInstall; the wording is unchanged.)
+; choowHowToInstall to chooseHowToInstall; the wording is unchanged. 2.10.5
+; added noPermissionToCloseApp, which CheckIfAppIsRunning now shows instead
+; of offering to kill an app the installer has no permission to close.)
 ;
 ; MR-1606 / REVIEW-WIN2-018: "Delete the application data" does not delete
 ; the DNS-restore journal (%APPDATA%\BirdoVPN\dns-restore.json*) while it
@@ -23,6 +25,7 @@ LangString addOrReinstall ${LANG_ENGLISH} "Add/Reinstall components"
 LangString alreadyInstalled ${LANG_ENGLISH} "Already Installed"
 LangString alreadyInstalledLong ${LANG_ENGLISH} "${PRODUCTNAME} ${VERSION} is already installed. Select the operation you want to perform and click Next to continue."
 LangString appRunning ${LANG_ENGLISH} "{{product_name}} is running! Please close it first then try again."
+LangString noPermissionToCloseApp ${LANG_ENGLISH} "Insufficient permissions to close {{product_name}}, please close it and try again"
 LangString appRunningOkKill ${LANG_ENGLISH} "{{product_name}} is running!$\nClick OK to kill it"
 LangString chooseMaintenanceOption ${LANG_ENGLISH} "Choose the maintenance option to perform."
 LangString chooseHowToInstall ${LANG_ENGLISH} "Choose how you want to install ${PRODUCTNAME}."
