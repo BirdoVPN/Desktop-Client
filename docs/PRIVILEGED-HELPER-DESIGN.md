@@ -1,0 +1,538 @@
+# Privileged helper: a design that keeps the GUI unprivileged on macOS and Linux
+
+> **Status: design for owner approval (MR-2105, AUD-DESK-20), written 2026-12-05.**
+> No code changes with this document. The register closure for MR-2105 is:
+> - the owner approves a helper design (this document);
+> - it is implemented and shipped in a published Desktop release;
+> - the DMG-signing half follows the recorded MR-1127 decision.
+>
+> Facts are cited from Desktop-Client main `800fe9b`.
+
+## 1. The problem
+
+On macOS and Linux the **whole** Tauri app runs as root: webview, IPC, HTTP
+client and credential store. `src-tauri/src/utils/elevation.rs` says so
+plainly: "There is no per-command elevation broker: a renderer/webview
+compromise is therefore an Administrator/root compromise."
+- Every VPN command checks `is_elevated()` first and refuses with
+  `not_elevated` otherwise (`commands/vpn.rs`, `commands/session.rs`,
+  `commands/killswitch.rs`).
+- The README tells Linux users to start the app with `sudo -E birdo-vpn-desktop`.
+- macOS users start the binary inside the app bundle with `sudo`
+  (`docs/UNINSTALL.md`).
+
+Running the GUI as root also breaks things that have nothing to do with the
+tunnel. The 2026-11-18 macOS smoke recorded two of them in the register row
+(Desktop 1.4.55, unsigned arm64 build, run on the Mac build host):
+
+1. **A non-root launch cannot keep its settings.** A root run on 2026-11-10
+   had created the settings folder root-owned, mode 0700. The non-root app
+   logged three "owned by another user" warnings (`utils/root_state.rs`). A
+   process that is not root cannot move a root-made folder, so the user's
+   settings are lost until someone deletes the folder by hand.
+2. **A non-root launch raises a login-keychain prompt.** keyring's macOS
+   backend uses the EFFECTIVE user's keychain:
+   - as root, it addresses root's login keychain, which "is normally absent or
+     locked with no Aqua session to unlock it" (`commands/settings.rs`, above
+     the settings-key fallback);
+   - as the user, it reaches the user's keychain. An unsigned build's code
+     identity changes with every build, so the keychain asks again. The
+     register ties keychain-on-upgrade to Developer ID signing
+     (MR-1116 → MR-2264, MR-2230).
+
+The code has worked around these: a root-only state folder
+(`/var/db/birdovpn` on macOS, `/var/lib/birdovpn` on Linux, in
+`root_state.rs`), a settings-key file beside `settings.json` instead of the
+keychain, and `make_private` to set aside a folder another user made. Each of
+these exists only because the GUI is root. None removes the root webview.
+
+## 2. The design in one paragraph
+
+Split the app in two. A small **privileged helper** runs as root, is started
+by the OS service manager (launchd on macOS, systemd on Linux), and owns
+everything that needs root. The **GUI** (Tauri: webview, API client, sign-in,
+settings, tray) runs as the logged-in user and talks to the helper over a
+local socket. It uses a short list of typed verbs and is checked on every
+connection. The GUI never runs as root again. A compromised webview can then
+ask the helper for those verbs only, not for root.
+
+What the verbs still allow, stated plainly. On Linux, under the polkit default
+in §5 (`allow_active=yes`), ANY process of the user at the active local
+session can call `connect`, not only the Birdo GUI. It can pass any WireGuard
+peer and any DNS, and so send all of that machine's traffic through a server
+of its choosing. Today the same process would need `sudo` for that.
+NetworkManager VPNs follow this same model. Whether the helper should accept
+only peers from a signed Birdo server list is owner decision 5 (§12). On
+macOS (§5) the code-signature check narrows the caller to the Birdo GUI
+itself, provided the GUI meets §5's Hardened Runtime conditions.
+
+## 3. What moves to the helper, what stays in the GUI
+
+| Concern | Today (all as root, in one process) | Helper (root) | GUI (user) |
+|---|---|---|---|
+| TUN device + WireGuard data plane | `vpn/tunnel_macos.rs` (utun), `vpn/tunnel_linux.rs` (`/dev/net/tun`), `vpn/data_plane.rs`, `vpn/wireguard_new.rs` | ✅ owns the device and the packet loop, so **the tunnel survives the GUI exiting** | sends the peer config, shows status |
+| Routes + route journal | `/sbin/route`, `ip`, `vpn/route_journal.rs` (`/run/birdovpn`, `/var/run/birdovpn`) | ✅ | — |
+| Kill switch | pf anchor (`vpn/pf_policy.rs`, `pfctl`), iptables/ip6tables (`vpn/firewall_linux.rs`, `vpn/iptables_policy.rs`) | ✅ | asks for a mode |
+| DNS | macOS `networksetup` + `dscacheutil`; Linux `/etc/resolv.conf` / `resolvectl` (`vpn/tunnel_linux.rs`, `vpn/dns_hold.rs`) | ✅ | asks for "tunnel DNS" or custom servers (validated IPs only) |
+| Crash recovery state | `/var/db/birdovpn`, `/var/lib/birdovpn` (`utils/root_state.rs`), `vpn/emergency_teardown.rs` | ✅ (already root-only paths; the rules in `root_state.rs` carry over unchanged) | — |
+| Stealth (Xray) | `vpn/xray.rs` spawns the bundled xray | ✅ starts it as its own unit or daemon under an unprivileged identity (§6), and installs the bypass route | sends the stealth config |
+| Sign-in, tokens, API calls, BirdoPQ exchange | `storage/credentials.rs` (keyring), `api/`, `vpn/birdo_pq.rs` | — | ✅ in the **user's** keychain / Secret Service, where keyring was always meant to write |
+| `settings.json`, its HMAC key, consent | Tauri's config folder under HOME, written by root (`commands/settings.rs`, `root_state::make_private`) | — | ✅ written by the user who owns the folder; the key can live in the user's keychain again |
+| Updater | Tauri updater (`commands/updater.rs`) | updated in lockstep with the app (§7) | ✅ |
+
+The GUI still does every network call to the Birdo API, holds the session
+tokens and derives the BirdoPQ material. The helper receives a finished
+WireGuard config (keys, PSK, endpoint, allowed IPs, DNS) and applies it.
+
+## 4. The socket API
+
+One local socket, one request per message (length-prefixed JSON), versioned:
+
+| Verb | Arguments (all typed, all validated in the helper) |
+|---|---|
+| `hello` | protocol version. A mismatch is refused with both versions, and the GUI tells the user to update |
+| `connect` | WireGuard config, optional stealth config, kill-switch mode, DNS choice, split-tunnel list, multi-hop pair |
+| `disconnect` | — |
+| `status` | — (a stream of state changes). The full state (endpoint, assigned address, DNS, kill switch) goes only to root and to the uid that holds the active connection; any other caller must pass the tunnel action (§5). Otherwise it gets `busy` or `idle` and nothing more |
+| `set_killswitch` | `off` \| `on` \| `persistent` |
+| `set_split_tunnel` | a list of CIDRs / app ids (no paths, no commands) |
+| `port_forward` | add/remove, port numbers only |
+| `recover` | no arguments. Runs the existing crash recovery (`emergency_teardown`, DNS journal, route journal) on leftover state only. **Refused while a tunnel is up**, from every uid, the owner's included: a live tunnel is ended with `disconnect`. With no tunnel up, a caller needs the tunnel action (on Linux `app.birdo.vpn.tunnel`, §5). The helper's own run at start-up (§8) has no caller |
+| `reclaim_config_dir` | one-shot migration (§8). Nothing under HOME is ever written, renamed or chowned by root. The read itself runs in a separate oneshot unit, never in the helper. The helper starts that unit for the CALLER's verified uid (never a value from the request), and returns the bytes of the root-owned `CONFIG_FILES` |
+
+Rules:
+- **No verb takes a file path, a program name or a shell string.** The only
+  inputs are keys, addresses, ports, CIDRs and enums. They are parsed into
+  Rust types before anything runs, and anything else is refused.
+- The helper keeps today's no-follow, root-only file rules
+  (`root_state.rs`), and its own argv-safe calls to `pfctl`, `ip`,
+  `iptables`, `networksetup` and `resolvectl`.
+- One GUI at a time drives the tunnel. A second connection from the same uid
+  gets read-only `status` until the first one closes. A connection from
+  another uid gets `busy` only, unless it passes the tunnel action.
+- **A tunnel belongs to the uid that brought it up.** While it is up, a
+  state-changing verb from any other uid is refused unless that caller passes
+  an admin check:
+  - the verbs are `connect`, `disconnect`, `set_killswitch`,
+    `set_split_tunnel` and `port_forward`;
+  - on Linux the foreign caller needs BOTH polkit actions (§5):
+    `app.birdo.vpn.tunnel`, the seat check every caller needs, and
+    `app.birdo.vpn.tunnel-other-user`, the admin check. Either one alone is
+    refused;
+  - on macOS it needs the admin right through Authorization Services (§5).
+
+  With fast user switching, user B could otherwise drop or re-point user A's
+  system-wide tunnel. `recover` is not on the list: it is refused while any
+  tunnel is up (the table above), so no uid can end a live tunnel with it.
+- **When the owner logs out, the tunnel stays up and its ownership lapses.**
+  - On Linux the helper watches logind on the system bus
+    (`SessionRemoved`). When the owning uid has no session left, ownership
+    lapses. A session in logind's `closing` state (the user logged out, but
+    some processes remain) counts as gone. So does a uid that only has
+    lingering user services (`loginctl enable-linger`).
+  - The next caller that passes `app.birdo.vpn.tunnel` becomes the owner
+    with its first state-changing verb, with no `tunnel-other-user` check.
+    That is no more than the same caller could do on a machine with no tunnel
+    up. If the old owner logs back in first, it is that caller.
+  - Until then nobody holds the tunnel. Full `status` goes to root and to a
+    caller that passes the tunnel action, as in the table above; anyone else
+    gets `busy`.
+  - Not chosen:
+    - disconnecting at logout, which would drop the tunnel and kill switch
+      for whoever uses the machine next;
+    - keeping the owner for good, which would make the next user need admin
+      to manage a tunnel nobody logged in is using.
+  - macOS (phase 2) follows the same rule. Its session source is settled
+    with the rest of §5's macOS checks.
+
+## 5. Who may talk to the helper
+
+### Linux: systemd + polkit
+
+- `birdo-vpn-helper.socket` listens on `/run/birdo-vpn/helper.sock`,
+  mode 0666. The socket's mode is not the check; polkit is.
+  `birdo-vpn-helper.service` is socket-activated, so no daemon runs until the
+  GUI first connects.
+- Each connection reads the peer's uid and pid with `SO_PEERCRED` (and its
+  pidfd with `SO_PEERPIDFD` where the kernel has it). Each state-changing verb
+  then asks polkit, over the system bus, `CheckAuthorization` for the caller's
+  process. The subject is a `unix-process` given by pidfd where polkit is 121
+  or newer, and by pid + start time as the fallback. Either way, a reused pid
+  cannot pass.
+- Every check passes the `AllowUserInteraction` flag. An `auth_admin` or
+  `auth_admin_keep` result then prompts through the polkit agent of the
+  caller's session; without the flag, polkit returns a challenge and the verb
+  is refused.
+  - The helper runs each check asynchronously, so a caller sitting at a
+    password prompt never blocks other connections, the owner's `disconnect`
+    included.
+  - Each check carries a cancellation id. On a fixed timeout, or when the
+    caller's connection closes, the helper calls `CancelCheckAuthorization`
+    and refuses the verb.
+  - A session with no polkit agent cannot answer a prompt, so its `auth_*`
+    checks fail and the verb is refused.
+
+  | polkit action | allow_active | allow_inactive | allow_any |
+  |---|---|---|---|
+  | `app.birdo.vpn.tunnel` (connect, disconnect, kill switch on/off, split tunnel, port forward, `recover` with no tunnel up; full `status` for a uid that does not hold the connection) | `yes` | `auth_admin` | `no` |
+  | `app.birdo.vpn.persistent-killswitch` (blocks all traffic, survives reboot) | `auth_admin_keep` | `auth_admin` | `no` |
+  | `app.birdo.vpn.tunnel-other-user` (a state-changing verb from a uid that does not hold the active tunnel, §4; asked in addition to `app.birdo.vpn.tunnel`, never instead of it) | `auth_admin` | `auth_admin` | `no` |
+  | `app.birdo.vpn.reclaim` (§8) | `yes` | `no` | `no` |
+
+  A user at the local, active session connects without a password, as with
+  NetworkManager VPNs. §2 states what that lets any of that user's processes
+  do. A remote or inactive session, or a process of another user, is asked
+  for admin or refused. `status` needs no authorization from root or from the
+  uid that holds the active connection. Anyone else gets `busy` or `idle` only
+  (§4), so another local user cannot read the endpoint, address or DNS.
+
+  A caller acting on another uid's tunnel (§4) needs BOTH actions:
+  `app.birdo.vpn.tunnel` (the seat check) and
+  `app.birdo.vpn.tunnel-other-user` (admin). The helper asks for `tunnel`
+  first, and refuses on the first one that fails.
+  - User B at the active seat after a fast user switch passes the seat check
+    without a password, and is asked for admin once.
+  - A caller from an inactive local session is asked twice, once per action.
+    That is accepted.
+  - `allow_any` stays `no` on both: a caller from a remote session (ssh) is
+    refused outright, admin password or not.
+- The deb ships:
+  - the units under `/usr/lib/systemd/system/`: the helper's socket and
+    service, `birdo-vpn-xray.service` (§6) and `birdo-vpn-reclaim@.service`
+    (§8);
+  - the policy under `/usr/share/polkit-1/actions/app.birdo.vpn.policy`;
+  - `/usr/lib/tmpfiles.d/birdo-vpn.conf` with three lines:
+    - `f /run/xtables.lock 0600 root root -`;
+    - `d /run/birdo-vpn 0755 root root -`;
+    - `d /run/birdo-vpn/reclaim 0700 root root -` (§8);
+  - the binaries under `/usr/lib/birdo-vpn/`;
+  - a `postinst` that runs `systemctl daemon-reload`, applies the tmpfiles
+    line (`systemd-tmpfiles --create birdo-vpn.conf`) and enables the socket;
+  - an extended `postrm.sh` (it already exists) that disables the units.
+- The service is sandboxed:
+  - `ProtectSystem=strict`, which makes `/run` read-only too. So
+    `ReadWritePaths=` lists exactly what the helper writes:
+    - `/var/lib/birdovpn` and `/run/birdovpn` (the root-only state and the
+      route journal);
+    - `/run/birdo-vpn`: the socket's directory, made at boot by the tmpfiles
+      file. It also holds the root-only 0600 hand-off files of §6 and §8;
+    - `/run/xtables.lock`, with no `-` prefix. The tmpfiles line makes it
+      exist at boot. Without it, legacy `iptables -w` opens the lock with
+      `O_CREAT`, gets `EROFS`, and the kill switch fails on iptables-legacy
+      hosts.
+
+      Without the `-`, a missing lock file stops the helper from starting at
+      all, because systemd cannot set up its sandbox. Every verb is then
+      unavailable, `disconnect` and kill switch `off` included. That fails
+      loud: firewall rules already in place stay as they are. The tmpfiles
+      line recreates the file at every boot, so the only way to hit this is
+      deleting it at runtime. `systemd-tmpfiles --create birdo-vpn.conf`, or
+      a reboot, restores it;
+    - the resolv.conf targets the client already allows (`tunnel_linux.rs`:
+      `/etc/resolv.conf`, `/run/NetworkManager/resolv.conf`,
+      `/run/resolvconf/resolv.conf`);
+  - `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW`, and nothing else:
+    - no `CAP_DAC_OVERRIDE`: root owns every `ReadWritePaths` target;
+    - no `CAP_SETUID` or `CAP_SETGID`: xray runs in its own unit (§6);
+    - no `CAP_DAC_READ_SEARCH`: the one read that needs it (a user's 0700
+      home, §8) runs in its own oneshot unit. A compromised helper therefore
+      cannot read any user's home (`~/.ssh`, keyrings, browser cookies);
+  - `NoNewPrivileges=yes`, `ProtectHome=yes`, `PrivateTmp=yes`;
+  - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`.
+
+  A full-root helper without these is no better than today's root GUI by
+  much. The bounding set is the point.
+- Not chosen: `CAP_NET_ADMIN` on the GUI binary (`setcap`), which `main.rs`
+  mentions. It would give the webview process the network admin capability.
+  It also does not cover `/etc/resolv.conf` or the iptables state files, so it
+  does not remove root.
+
+### macOS: launchd (SMAppService)
+
+- The helper is a LaunchDaemon inside the app bundle
+  (`Contents/Library/LaunchDaemons/app.birdo.vpn.helper.plist`, with
+  `BundleProgram` pointing at `Contents/MacOS/birdo-vpn-helper`). The GUI
+  registers it with `SMAppService.daemon(plistName:)`. The user approves it
+  once in System Settings → General → Login Items, and the GUI shows that
+  state.
+- The transport is a launchd-vended XPC Mach service (`MachServices` in the
+  daemon plist), not a file socket:
+  - a root:admin 0660 socket would lock out standard (non-admin) users;
+  - a world-writable socket would leave every check to the helper.
+  - The GUI connects with `NSXPCConnection(machServiceName:options: .privileged)`.
+  - Any local user, admin or standard, can reach the service.
+- **The gate is the code signature.** The helper's `NSXPCListener` sets
+  `setConnectionCodeSigningRequirement` (macOS 13+, the same floor as
+  `SMAppService`) to the app's designated requirement: its bundle identifier
+  and the team's Developer ID. The system checks it against the caller's
+  audit token, so a reused pid cannot pass. The GUI sets the matching
+  `NSXPCConnection.setCodeSigningRequirement` for the helper, so it cannot be
+  served by an impostor. The uid alone (`getpeereid`) is not enough: any
+  process of that user would pass.
+- The signature narrows the caller to the GUI only if both of these hold:
+  1. **The GUI cannot be injected into.**
+     - It is built with Hardened Runtime.
+     - Its entitlements include NONE of
+       `com.apple.security.cs.disable-library-validation`,
+       `com.apple.security.cs.allow-dyld-environment-variables` or
+       `com.apple.security.get-task-allow`.
+     - The helper also reads the caller's code-signing flags from its audit
+       token and refuses a caller without the hardened-runtime flag.
+     - Today the app ships no entitlements file, and `tauri.conf.json` has
+       `signingIdentity: null`. A signed build has to meet all of this
+       first.
+  2. **The version floor comes from the signature.** The helper takes it from
+     the `CFBundleVersion` in the caller's signed `Info.plist`, never from
+     `hello`. A downgraded but validly signed old GUI is then refused below the
+     floor.
+- Full `status` (§4) goes to the uid that holds the active connection; other
+  users get `busy` or `idle`.
+- Two users on one Mac (fast user switching). While user A holds the tunnel,
+  a state-changing verb from user B is refused, unless B passes an admin
+  right through Authorization Services. That right is defined with
+  `authenticate-admin`. So B can neither drop nor re-point A's system-wide
+  tunnel (§4).
+- The unsigned DMG blocks this design, for three reasons:
+  1. there is no Developer ID, so there is no team identity for the helper to
+     check the GUI against, and no stable identity for launchd and Login Items
+     to tie the daemon to (an unsigned build's identity changes with every
+     build);
+  2. `SMAppService` needs macOS 13, while `tauri.conf.json` sets
+     `minimumSystemVersion` to 12.0. The deprecated `SMJobBless` would cover
+     12, but it needs signing too;
+  3. a checkpoint before implementing anything: verify on the Mac build host
+     how `SMAppService.register()` behaves for an ad-hoc-signed bundle. This
+     document assumes it is refused or unusable; that is not yet proven here.
+
+## 6. Xray under the helper
+
+xray needs no root: it listens on loopback and dials out. It runs under its
+own identity, never the helper's:
+- Linux: a separate unit, `birdo-vpn-xray.service`, with `DynamicUser=yes`
+  and its own sandbox. The helper:
+  - writes the stealth config to a root-only 0600 file under `/run/birdo-vpn`;
+  - starts and stops the unit over systemd's D-Bus API.
+
+  The unit reads the config through `LoadCredential=`, so only the dynamic
+  user sees it. The helper therefore needs no `CAP_SETUID` or `CAP_SETGID`
+  (§5).
+- macOS: a separate LaunchDaemon run as a `_birdovpn` role account
+  (`UserName` in its plist), started by the helper. The helper writes its
+  config as a 0600 file owned by `_birdovpn` under `/var/run/birdo-vpn`.
+- On both, the helper deletes the config file at disconnect. On Linux,
+  systemd also removes the unit's credential copy when the unit stops. The
+  config holds the stealth credential, so no copy outlives the tunnel.
+
+The helper installs only the bypass route for the xray server address, as the
+tunnel code does today. xray's binary integrity checks
+(`XRAY_BINARY_SHA256`, `vpn/xray.rs`) move to the helper unchanged.
+
+## 7. Updates and versioning
+
+- The GUI and the helper ship in the same package (deb, or app bundle) and
+  carry the same version. The `hello` verb compares protocol versions; a
+  mismatch never half-works.
+- Linux: `apt` replaces both. `postinst` restarts the helper only while no
+  tunnel is up, otherwise at the next disconnect, so an upgrade does not
+  drop a running tunnel.
+- macOS: the helper is inside the bundle, and launchd runs the bundle's copy.
+  An update replaces the bundle; the GUI re-registers on first launch after
+  an update if the registered version differs.
+
+## 8. Migration from the root GUI
+
+- The first helper start adopts the root-only state that already exists
+  (`/var/lib|db/birdovpn`, `/run/birdovpn`). It runs `recover` before
+  anything else, as the root GUI does at start today. This is the start-up
+  run of §4: it has no caller, and no tunnel can be up yet, since a tunnel
+  lives in the helper's own process.
+- **The settings folder that root runs left root-owned** (the 11-18 evidence)
+  is repaired by `reclaim_config_dir`. **Root never writes, renames, creates
+  or chowns anything under HOME.** The user owns that tree, so a root write
+  there would race the user's own symlinks and renames. The helper only
+  reads, and the GUI, as the user, does every write:
+  1. The GUI sees that its config folder is owned by root, and calls
+     `reclaim_config_dir` (no arguments).
+  2. The helper takes the caller's uid from the connection (§5), never from
+     the request, and starts the oneshot `birdo-vpn-reclaim@<uid>.service`
+     over systemd's D-Bus API. The helper itself cannot read any home: it has
+     no `CAP_DAC_READ_SEARCH` and runs with `ProtectHome=yes` (§5). The
+     reclaim unit has:
+     - `CapabilityBoundingSet=CAP_DAC_READ_SEARCH` only (read and search,
+       never write; a user's home is often 0700, so root needs it to enter);
+     - `ProtectHome=read-only`, `ProtectSystem=strict` with
+       `ReadWritePaths=/run/birdo-vpn/reclaim` only (no `-`: if the folder is
+       missing, the unit does not start and the reclaim is refused);
+     - `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`,
+       `NoNewPrivileges=yes`.
+
+     It accepts only an instance that is all digits and names a non-system
+     uid (at least `UID_MIN`) that exists in passwd. Only root can start it.
+
+     With `PrivateNetwork=yes`, an NSS module that queries a directory server
+     over the network directly (direct LDAP) cannot reach it. The uid then has
+     no passwd entry inside the unit, and the reclaim is refused: it fails
+     closed. A user on such a machine keeps today's workaround, removing the
+     root-owned folder with `sudo`.
+  3. The reclaim unit takes that uid's home from passwd. It opens the home
+     with `O_DIRECTORY|O_NOFOLLOW`, then each component down to the Tauri
+     config folder with `openat(..., O_DIRECTORY|O_NOFOLLOW)`. It checks
+     every open fd with `fstat`:
+     - every parent must be owned by that uid;
+     - the config folder itself must be owned by root (anything else: refuse,
+       there is nothing to reclaim).
+
+     A path string is never re-resolved, so a symlink or a rename mid-way
+     makes it fail, not follow.
+  4. For each `CONFIG_FILES` name, and only those, it does
+     `openat(folder_fd, name, O_RDONLY|O_NOFOLLOW)` and `fstat`. It reads a
+     file only if it is regular, owned by root, has one link, and is under a
+     size cap (1 MiB). Anything else in the folder is never opened.
+  5. It writes the bytes, as name + length + bytes records, to one file with
+     a fixed per-uid name, `/run/birdo-vpn/reclaim/<uid>`, and exits. It
+     writes nothing anywhere else.
+     - The folder is root's, mode 0700, made by the tmpfiles file (§5). No
+       other user can create, replace or link anything in it.
+     - The helper runs one reclaim per uid at a time, and deletes a stale
+       file of that name before it starts the unit. The unit creates the file
+       with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600.
+     - The helper opens the file with `O_NOFOLLOW` and checks it with
+       `fstat`: regular, owned by root, one link, and no larger than N ×
+       1 MiB plus the record headers, where N is the number of
+       `CONFIG_FILES` names. Every record must name a `CONFIG_FILES` entry
+       and hold at most 1 MiB. Anything else: refuse.
+     - The helper then deletes the file and returns the bytes over the
+       socket.
+  6. The GUI, as the user, renames the root-owned folder aside within the
+     same parent (the user owns the parent, so this works). It writes a new
+     folder, 0700, from the returned bytes.
+
+     The set-aside folder holds only the old settings. The user cannot empty
+     it (it is root's), so the GUI tells them it can be removed with `sudo`.
+     `postrm.sh` does not reach it: by design, it never touches a home other
+     than root's.
+  7. After a successful reclaim, the GUI moves the settings HMAC key from the
+     0600 file into the user's keychain.
+- The reclaim unit and its binary exist only for this migration. They go in
+  the release that drops the "start as root" path (below), once no
+  root-owned folders remain to reclaim.
+- On macOS (phase 2) the same split applies. The helper runs no read under a
+  home itself; the read is done by a separate one-shot job of the same
+  shape, and the GUI does every write.
+- Sign-in tokens that a root run stored in root's keychain or keyring cannot
+  be read by the user's GUI. **The user signs in once after the switch.**
+  That is simpler and safer than copying credentials across users.
+- A GUI that finds no helper (an old package, a refused approval on macOS)
+  keeps today's behaviour for one release: it shows the existing
+  `not_elevated` message and the "start as root" instructions. The release
+  after that drops the root path.
+
+## 9. The DMG-signing half (MR-1127)
+
+The recorded owner decision (2026-10-01, MR-1127; `release.yml`
+`mac-app-store` and `build-macos` jobs):
+- the Tauri DMG ships **unsigned and un-notarised** while the Mac App Store
+  app is not live (there is no Apple Developer account for Developer ID);
+- the release workflow stops building the DMG automatically as soon as
+  Apple's lookup shows the App Store app is live.
+
+What follows for MR-2105:
+- **Build the Linux helper first** (§5, systemd + polkit). It needs no signing
+  decision, and the deb is the long-term Linux channel (the AppImage is gone,
+  owner decision 2026-10-28).
+- **Do not build the macOS helper for the unsigned DMG.** §5 explains why it
+  cannot authenticate the GUI or register reliably without Developer ID.
+- **The DMG retires itself when the App Store app goes live.** The macOS half
+  of MR-2105 is then closed by that event, not by code. The App Store app
+  (Mobile-Client `iosApp`, with a sandboxed macOS `PacketTunnel` extension)
+  is a NetworkExtension app whose UI is unprivileged by construction.
+- If the owner ever decides to keep a **signed** DMG alongside the store app
+  (a new decision, which needs Developer ID), §5's macOS design is the plan,
+  with `minimumSystemVersion` raised to 13.
+- Until one of those happens, macOS DMG users keep starting the app with
+  `sudo`, as today. The two symptoms in §1 stay known issues.
+
+## 10. Windows (for completeness)
+
+MR-681 (a LocalSystem service with an unelevated UI) was folded into MR-2105
+on 2026-11-17. The same split applies:
+- a Windows service owns the tunnel, WFP and DNS (`vpn/wfp*.rs`,
+  `vpn/win_machine_state.rs`);
+- the UI runs as the user and talks over a named pipe, whose DACL plus a
+  check of the client's signed image take polkit's place.
+
+It is not part of this design's first phase. Windows needs a device test
+before any release (MR-681).
+
+## 11. Phases and what each one proves
+
+| Phase | Scope | Done when |
+|---|---|---|
+| 0 | This design | the owner approves it (the MR-2105 closure's first clause) |
+| 1 | Linux helper: socket API, polkit actions, systemd sandbox, deb packaging, `reclaim_config_dir`, GUI as the user | a published Desktop release where, on a real Linux machine: the GUI runs unprivileged; connect, disconnect and the kill switch work; the tunnel survives closing the GUI; a second user's process is refused; the MR-1116 Linux run passes |
+| 2 | macOS | closed by the App Store app going live (DMG retired), OR, only after a new owner decision for a signed DMG: §5's launchd design |
+| 3 | Windows service split (MR-681) | its own design and device test |
+
+Tests for phase 1:
+- unit tests that every verb refuses a path, a shell string or an
+  out-of-range value;
+- authorization tests, with polkit and logind stubbed:
+  - a client with no polkit authorization is refused;
+  - a foreign uid's `status` gets `busy` or `idle` only;
+  - while another uid holds the tunnel, a foreign uid's state-changing verb
+    is refused unless it passes BOTH `app.birdo.vpn.tunnel` and
+    `app.birdo.vpn.tunnel-other-user`; each one alone is refused;
+  - while a tunnel is up, `recover` is refused from a foreign uid and from
+    the owner alike;
+  - ownership lapses when the owning uid's last session ends or reaches
+    `closing`, and not while it still has a session;
+  - a pending admin check is cancelled with `CancelCheckAuthorization` when
+    the caller disconnects or the timeout passes, and the helper serves other
+    connections while it waits;
+- reclaim tests on a throwaway tree. The reclaim binary:
+  - refuses an instance that is not a digits-only, non-system, existing uid,
+    including a uid whose passwd lookup fails;
+  - refuses a symlinked component, a parent the uid does not own, a folder
+    root does not own, a non-regular or hard-linked file, and a file over the
+    cap;
+  - returns the bytes, and never writes under the tree (it is byte-identical
+    afterwards);
+- hand-off tests: the helper refuses a reclaim file that is a symlink, not
+  owned by root, hard-linked, over the size cap, or holding a name outside
+  `CONFIG_FILES`;
+- a packaging test (`linux-packages.yml`) that the deb installs the units,
+  the socket, the policy file and the three tmpfiles lines;
+- a device run, because CI containers have no systemd or polkit session. It
+  also checks that, with `/run/xtables.lock` deleted, the helper fails to
+  start and the firewall rules stay, and that
+  `systemd-tmpfiles --create birdo-vpn.conf` restores the file so the helper
+  starts again.
+
+## 12. Decisions for the owner
+
+1. Approve the split (§2-§4) and the Linux-first order (§9).
+2. Approve the polkit defaults (§5): no password for the local active
+   session; admin for a persistent kill switch; admin, on top of the seat
+   check, to act on another user's tunnel. Approve, too, that a tunnel stays
+   up when its owner logs out, and its ownership lapses (§4).
+3. Confirm the macOS half closes with the App Store app (§9), rather than by
+   building a signed DMG helper.
+4. Confirm a one-release overlap where a GUI without a helper still offers the
+   "start as root" path (§8).
+5. Which peers `connect` may use (§2). Under the polkit default, any process
+   of the active user can point the tunnel at any WireGuard peer and DNS.
+   - **(a) Accept any peer**, as NetworkManager does. Simplest; this is the
+     behaviour §2 describes.
+   - **(b) Accept only peer keys from a signed Birdo server list.** The helper
+     checks each peer's public key and endpoint against a list signed by a
+     Birdo key built into the helper. A local process can then only choose
+     among Birdo servers. This is new work: a signing key and a signed list
+     from the API, plus a rule for the list's expiry. Custom DNS stays
+     possible either way.
+
+   On macOS the code-signature gate already limits callers to the Birdo GUI
+   (given §5's Hardened Runtime conditions), so this choice matters for
+   Linux.
+
+   Reviewer input, not a decision: vpn-88 suggests (a) for phase 1, with (b)
+   as a follow-up register row. The choice stays the owner's.
