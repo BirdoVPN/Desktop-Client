@@ -2223,6 +2223,25 @@ mod lifecycle_tests {
         );
     }
 
+    /// MR-2613 (D-2): an expiry reported during a Sign Out is left to the
+    /// Sign Out. The latch answers a 401 `NotAuthenticated`, which reaches
+    /// the UI as `session_expired`, and `end_expired_session` would then tear
+    /// down and clear the session in memory before the Sign Out's server half
+    /// had read it, so the server was never told. `end_expired` stands down
+    /// first while the latch is set.
+    #[test]
+    fn an_expiry_during_a_sign_out_is_left_to_the_sign_out() {
+        order(
+            body("async fn end_expired("),
+            &[
+                "if api.signing_out() {",
+                "return;",
+                "let expired = ended.expired.as_ref().map(|t| t.as_str());",
+                "end_session(",
+            ],
+        );
+    }
+
     /// MR-2517: a refresh rejected after a deletion whose answer was lost
     /// (the heartbeat's, or any request's) ends the session as the deletion
     /// does: the deletion's teardown, the keystore, the account's choices,
