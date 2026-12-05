@@ -66,6 +66,7 @@
         "@isaacs/nonrecursive-glob-match": "1.0.3"
       }
     },
+    "cross-spawn": "7.1.1",
     "eslint-plugin-react-hooks": {
       "zod": "^4.6.6"
     }
