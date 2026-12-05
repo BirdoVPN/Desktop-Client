@@ -3162,12 +3162,13 @@ mod tests {
     /// wrote, re-serializes to the same bytes, so its HMAC still verifies.
     #[test]
     fn the_users_server_country_is_kept_and_forgotten_with_the_server() {
-        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
-        let before = serde_json::to_string(&json).unwrap();
-        let reread: AppSettings = serde_json::from_value(json.clone()).unwrap();
+        // The struct's own bytes, field order and all: a `Value` sorts its keys.
+        let before = serde_json::to_string(&AppSettings::default()).unwrap();
+        let reread: AppSettings = serde_json::from_str(&before).unwrap();
         assert_eq!(serde_json::to_string(&reread).unwrap(), before);
         assert!(!before.contains("preferred_server_country"));
 
+        let mut json: serde_json::Value = serde_json::from_str(&before).unwrap();
         json["preferred_server_id"] = serde_json::json!("de-fra");
         json["preferred_server_country"] = serde_json::json!("DE");
         let mut settings: AppSettings = serde_json::from_value(json).unwrap();
