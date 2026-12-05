@@ -553,3 +553,56 @@ mod tests {
         }
     }
 }
+
+/// MR-688: macOS reads its default route as Windows and Linux do, instead of
+/// reporting `Unknown`. The route [`default_route`] returns must be the one
+/// `route -n get default` reports (its gateway and interface), and it must
+/// read as online. Run by the macOS leg of the cross-platform job (tests.yml
+/// FILTER). No address is printed, pass or fail.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_route_tests {
+    use super::*;
+
+    /// `route -n get default`: the gateway and the interface name.
+    fn route_get_default() -> Option<(Ipv4Addr, String)> {
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = |name: &str| {
+            text.lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.trim() == name)
+                .map(|(_, v)| v.trim().to_string())
+        };
+        let gateway = field("gateway")?.parse().ok()?;
+        Some((gateway, field("interface")?))
+    }
+
+    #[test]
+    fn the_default_route_is_the_one_route_get_reports() {
+        let Some((gateway, name)) = route_get_default() else {
+            panic!("`route -n get default` names no gateway and interface");
+        };
+        let c_name = std::ffi::CString::new(name.as_str()).expect("no NUL");
+        // SAFETY: `c_name` is a valid NUL-terminated C string for the call.
+        let interface = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        assert_ne!(interface, 0, "{name} has no interface index");
+        assert!(
+            default_route() == Some(PhysicalRoute { gateway, interface }),
+            "default_route() is not the route `route -n get default` reports on {name}"
+        );
+    }
+
+    #[test]
+    fn a_default_route_reads_as_online() {
+        let route = default_route();
+        assert!(
+            route.is_some(),
+            "no default route read from the routing table"
+        );
+        assert_eq!(connectivity_of(route.as_ref()), Connectivity::Online);
+        assert_eq!(connectivity_of(None), Connectivity::Offline);
+    }
+}
