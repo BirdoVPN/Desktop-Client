@@ -102,6 +102,38 @@ jobs:
           echo "code=$code" >>"$GITHUB_OUTPUT"
           echo "code=$code"
 
+  # MR-2828: every package version a change adds to package-lock.json must be at
+  # least 7 days old, the rule .npmrc's min-release-age=7 states. npm ci does not
+  # check it (it installs the lock as written), and Node 22's npm 10 does not know
+  # the key, so this job checks the lock against the registry. Every job below
+  # that runs npm ci needs this one, so a younger package's install scripts never
+  # run on their runners. Skipped on a docs-only PR, like the rest.
+  lock-age:
+    name: Lock age - every added npm version is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's lockfile
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate.
+      - name: Lock age (every added version is at least 7 days old)
+        run: |
+          node --test scripts/ci/lock-age.node-test.mjs
+          node scripts/ci/lock-age.mjs --base auto
+
   # rustfmt + clippy, split from the test job so the two run in parallel.
   rust-lint:
     name: Rust lint (Windows) - rustfmt + clippy
@@ -855,7 +887,7 @@ jobs:
 
   frontend-tests:
     name: Frontend unit tests
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -961,7 +993,7 @@ jobs:
   # command line before a release, so this does, in about a minute.
   release-cli-contract:
     name: Release build command passes --locked to cargo (Windows, pwsh)
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-2025
     timeout-minutes: 10
@@ -1087,7 +1119,7 @@ jobs:
   # publishes.
   updater-signature-gate-selftest:
     name: Updater signature gate self-test (throwaway keys)
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1124,7 +1156,7 @@ jobs:
   # release day.
   third-party-notices:
     name: Third-party notices + corresponding-source asset for every release target
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1419,6 +1451,7 @@ jobs:
     if: always()
     needs:
       - changes
+      - lock-age
       - rust-lint
       - rust-tests
       - cross-check
