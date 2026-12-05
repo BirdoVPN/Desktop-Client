@@ -288,6 +288,8 @@ export interface RustSettings {
   start_minimized: boolean;
   notifications_enabled: boolean;
   preferred_server_id: string | null;
+  /** MR-2513: absent while unset (Rust omits it), so older files lack it. */
+  preferred_server_country?: string | null;
   split_tunneling_enabled: boolean;
   split_tunnel_apps: string[];
   custom_dns: string[] | null;
@@ -342,6 +344,7 @@ export function settingsFromRust(rs: RustSettings): AppSettings {
     showIpInNotification: false,
     showLocationInNotification: false,
     preferredServerId: rs.preferred_server_id ?? null,
+    preferredServerCountry: rs.preferred_server_country ?? null,
     splitTunnelingEnabled: rs.split_tunneling_enabled ?? false,
     splitTunnelApps: rs.split_tunnel_apps ?? [],
     customDns: rs.custom_dns ?? null,
@@ -380,6 +383,7 @@ export function settingsToRust(s: AppSettings): RustSettings {
     start_minimized: s.startMinimized,
     notifications_enabled: s.notifications,
     preferred_server_id: s.preferredServerId,
+    preferred_server_country: s.preferredServerCountry ?? null,
     split_tunneling_enabled: s.splitTunnelingEnabled,
     split_tunnel_apps: s.splitTunnelApps,
     // Switched off = null on the wire, whatever addresses are kept locally.

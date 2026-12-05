@@ -121,6 +121,12 @@ export interface AppSettings {
   showIpInNotification: boolean;
   showLocationInNotification: boolean;
   preferredServerId: string | null;
+  /**
+   * The country of `preferredServerId` when the USER chose it (MR-2513), so
+   * the tray's Quick Connect stays in it when that server cannot be used.
+   * Null when the client chose the server, or before it was recorded.
+   */
+  preferredServerCountry?: string | null;
   splitTunnelingEnabled: boolean;
   splitTunnelApps: string[];
   /**
@@ -509,6 +515,7 @@ export const defaultSettings: AppSettings = {
   showIpInNotification: false,
   showLocationInNotification: false,
   preferredServerId: null,
+  preferredServerCountry: null,
   splitTunnelingEnabled: false,
   splitTunnelApps: [],
   customDns: null,
@@ -758,6 +765,7 @@ export const useAppStore = create<AppState>()(
           settings: {
             ...state.settings,
             preferredServerId: null,
+            preferredServerCountry: null,
             multiHopEnabled: false,
             multiHopEntryNodeId: null,
             multiHopExitNodeId: null,

@@ -303,8 +303,42 @@ describe('tray actions run in Rust (W1-023, W2-003)', () => {
     );
   });
 
-  it('does not rewrite settings when Rust already has the same server', async () => {
+  // MR-2513: the tray's Quick Connect stays in the country of a server the
+  // user chose, so its country is mirrored with it; a server the client chose
+  // may go anywhere, so it carries none.
+  const savedWith = (id: string, country: string | null) =>
+    callsTo('save_settings').some(([, a]) => {
+      const s = (a as { settings: { preferred_server_id: string | null; preferred_server_country?: string | null } })
+        .settings;
+      return s.preferred_server_id === id && s.preferred_server_country === country;
+    });
+
+  it("mirrors the country of the user's server with it (MR-2513)", async () => {
+    useAppStore.setState({ lastServerId: 'c' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(savedWith('c', 'DE')).toBe(true));
+  });
+
+  it('mirrors no country for a server the client chose (MR-2513)', async () => {
+    useAppStore.setState({ lastServerId: 'c', lastServerOrigin: 'automatic' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(savedWith('c', null)).toBe(true));
+    expect(callsTo('save_settings').some(([, a]) =>
+      (a as { settings: { preferred_server_country?: string | null } }).settings.preferred_server_country === 'DE'))
+      .toBe(false);
+  });
+
+  it('adds the country to a server saved before it was recorded, once (MR-2513 migration)', async () => {
     rustSettings = { ...rustSettings, preferred_server_id: 'c' };
+    useAppStore.setState({ lastServerId: 'c' });
+    render(<VpnSessionController />);
+    await waitFor(() => expect(savedWith('c', 'DE')).toBe(true));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(callsTo('save_settings')).toHaveLength(1);
+  });
+
+  it('does not rewrite settings when Rust already has the same server', async () => {
+    rustSettings = { ...rustSettings, preferred_server_id: 'c', preferred_server_country: 'DE' };
     useAppStore.setState({ lastServerId: 'c' });
     render(<VpnSessionController />);
     await waitFor(() => expect(useAppStore.getState().settingsHydrated).toBe(true));

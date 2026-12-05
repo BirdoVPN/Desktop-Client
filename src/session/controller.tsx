@@ -166,15 +166,29 @@ function useStatsPoll(): void {
  * least-loaded one. Waits for hydration because `persistSettings` writes the
  * whole settings object, and writing it before Rust's copy has loaded would
  * replace the user's settings with defaults.
+ *
+ * MR-2513: the server's country goes with it (`preferredServerCountry`) when
+ * the USER chose it, so the tray's Quick Connect stays in that country when the
+ * server cannot be used, even once it is gone from the list. A server the
+ * client chose (`lastServerOrigin` 'automatic') carries none and may be left
+ * for the best server anywhere. A server saved before the country was recorded
+ * gets it once the list names it. Until then, and for a server the list no
+ * longer names, the saved country is kept.
  */
 function usePreferredServerMirror(): void {
   const lastServerId = useAppStore((s) => s.lastServerId);
+  const origin = useAppStore((s) => s.lastServerOrigin);
+  const servers = useAppStore((s) => s.servers);
   const hydrated = useAppStore((s) => s.settingsHydrated);
   useEffect(() => {
     if (!hydrated || !lastServerId) return;
-    if (useAppStore.getState().settings.preferredServerId === lastServerId) return;
-    void persistSettings({ preferredServerId: lastServerId }, { quiet: true });
-  }, [hydrated, lastServerId]);
+    const saved = useAppStore.getState().settings;
+    const savedCountry = saved.preferredServerId === lastServerId ? (saved.preferredServerCountry ?? null) : null;
+    const listed = servers.find((s) => s.id === lastServerId)?.countryCode || null;
+    const country = origin === 'automatic' ? null : (listed ?? savedCountry);
+    if (saved.preferredServerId === lastServerId && (saved.preferredServerCountry ?? null) === country) return;
+    void persistSettings({ preferredServerId: lastServerId, preferredServerCountry: country }, { quiet: true });
+  }, [hydrated, lastServerId, origin, servers]);
 }
 
 /** Contract §3.3: Rust already tore down and cleared tokens; route to Login. */
