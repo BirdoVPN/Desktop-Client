@@ -311,8 +311,10 @@ function Assert-Upgraded([string]$code) {
 }
 
 # The uninstaller re-runs itself from a copy, and the wait in
-# Invoke-OurUninstall finds that copy by its process name.
-$copyPattern = '^(Un_[A-Z]|Au_)$'
+# Invoke-OurUninstall finds that copy by its process name: Un.exe from NSIS
+# 3.11 on (Tauri's NSIS is 3.13), Un_A.exe before that, Au_.exe in NSIS 2.
+# The same pattern as nsis-install-smoke.ps1's (MR-2606, #491).
+$copyPattern = '^(Un|Un_[A-Z]|Au_)$'
 # The copy is also found by WHERE it runs from, %TEMP%\~nsuN.tmp\, and every
 # copy found that way must have a name $copyPattern matches. A copy the
 # pattern does not match is one the wait cannot see, so a renamed copy fails
@@ -335,6 +337,15 @@ function Assert-CopyNameMatched {
     $script:copiesSeen += $found.Count
 }
 
+function Show-UninstallState {
+    Get-Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -match $copyPattern -or $_.ProcessName -eq 'schtasks' -or $_.ProcessName -eq $MainBinaryName } |
+        ForEach-Object { Write-Host ('   still running: {0} (pid {1})' -f $_.ProcessName, $_.Id) }
+    foreach ($k in @($exe, $uninstaller, $nsisKey, $mirrorKey)) {
+        Write-Host ('   {0}: {1}' -f $k, $(if (Test-Path -LiteralPath $k) { 'still there' } else { 'gone' }))
+    }
+}
+
 function Invoke-OurUninstall {
     Step "our silent uninstall: $uninstaller /S"
     # No copy may be running yet, or the one found below might not be ours.
@@ -342,20 +353,32 @@ function Invoke-OurUninstall {
     # copy starts rather than while it runs.
     $already = @(Get-UninstallerCopy)
     if ($already.Count -ne 0) { Fail "an uninstaller copy is already running: $(($already | ForEach-Object { '{0} (pid {1})' -f $_.Name, $_.ProcessId }) -join ', ')" }
+    $started = [DateTime]::UtcNow
     $rc = Invoke-Bounded $uninstaller @('/S') 'the uninstaller'
     if ($rc -ne 0) { Fail "the uninstaller exited $rc" }
+    # That process only started the copy, which does the uninstall.
+    $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $copyPattern })
+    Write-Host ('   uninstaller copies running: {0} {1}' -f $copies.Count, (($copies | ForEach-Object { '{0}.exe (pid {1})' -f $_.ProcessName, $_.Id }) -join ', '))
     Assert-CopyNameMatched
-    # It re-runs itself from %TEMP% (Un_A.exe). Wait for that copy, the entry,
-    # the folder, and the uninstall's LAST act: NSIS_HOOK_POSTUNINSTALL drops
-    # the mirror key after the template has removed the entry and the folder
-    # (as nsis-install-smoke.ps1 waits for it too).
+    # Wait for the copy to END, as nsis-install-smoke.ps1 does (MR-2606), not
+    # for side effects that a partial run shows too, within $TimeoutSec. A copy
+    # still running then is a failure in its own right, and what is still there
+    # says where it stopped.
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
-    do {
-        $copies = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $copyPattern })
-        if ($copies.Count -eq 0 -and -not (Test-Path -LiteralPath $nsisKey) -and -not (Test-Path -LiteralPath $instDir) -and
-            -not (Test-Path -LiteralPath $mirrorKey)) { break }
-        Start-Sleep -Milliseconds 500
-    } while ([DateTime]::UtcNow -lt $deadline)
+    foreach ($c in $copies) {
+        $left = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if (-not $c.WaitForExit($left)) {
+            Show-UninstallState
+            Fail "the uninstaller ($($c.ProcessName).exe) did not finish within $TimeoutSec s"
+        }
+    }
+    # Backstop, for a copy that had already ended before it was looked for:
+    # the template drops the entry after RMDir "$INSTDIR", and
+    # NSIS_HOOK_POSTUNINSTALL drops the mirror key as its last act.
+    while (((Test-Path -LiteralPath $nsisKey) -or (Test-Path -LiteralPath $mirrorKey)) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Host ('   the wait ended {0:N1} s after the uninstaller started ({1} copy waited for)' -f ([DateTime]::UtcNow - $started).TotalSeconds, $copies.Count)
     if (Test-Path -LiteralPath $nsisKey) { Fail "$nsisKey is still there after our uninstall" }
     if (Test-Path -LiteralPath $mirrorKey) { Fail "$mirrorKey is still there: NSIS_HOOK_POSTUNINSTALL did not finish" }
     if (Test-Path -LiteralPath $instDir) {
