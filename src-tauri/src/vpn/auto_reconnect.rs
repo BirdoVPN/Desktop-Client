@@ -834,8 +834,7 @@ struct SessionWatch {
     #[cfg(target_os = "windows")]
     stall: super::wireguard_new::StallWatch,
     /// Heartbeats that failed on the network in a row (interface loss).
-    /// Windows only: elsewhere there is no rebuild-and-re-prove path, and
-    /// macOS has no route signal to tell a local outage from a dead tunnel.
+    /// Windows only: elsewhere there is no rebuild-and-re-prove path.
     #[cfg(target_os = "windows")]
     heartbeat_misses: u32,
     /// The send-path rule's one rebuild per episode (interface loss).
@@ -2869,9 +2868,10 @@ mod tests {
     }
 
     /// Review of #254: the heartbeat re-prove is Windows-only and asks the
-    /// route signal, so macOS (no signal: `Unknown`, read as online) never
-    /// re-dials mid-outage as `PathChanged` over missed heartbeats. The pure
-    /// half is `reconnect_policy::no_route_signal_never_reproves_on_missed_heartbeats`.
+    /// route signal, so a platform without one (`Unknown`, read as online:
+    /// macOS before MR-688) never re-dials mid-outage as `PathChanged` over
+    /// missed heartbeats. The pure half is
+    /// `reconnect_policy::no_route_signal_never_reproves_on_missed_heartbeats`.
     #[test]
     fn the_heartbeat_reprove_is_windows_only_and_asks_the_route_signal() {
         let source = include_str!("auto_reconnect.rs").replace('\r', "");
