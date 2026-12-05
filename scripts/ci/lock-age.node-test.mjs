@@ -95,7 +95,7 @@ function cli(args, { cwd = ROOT, env = {} } = {}) {
 const MARK = "MARKER-4242";
 function onlyNamesAndAges(out) {
   for (const line of out.split(/\r?\n/).filter(Boolean)) {
-    assert.match(line, /^(lock-age: |  (ok|YOUNG|UNKNOWN) )/, `unexpected output line: ${line}`);
+    assert.match(line, /^(lock-age: | {2}(ok|YOUNG|UNKNOWN) )/, `unexpected output line: ${line}`);
   }
   assert.ok(!out.includes(MARK), "the output quotes the lock");
   assert.ok(!out.includes("example.invalid"), "the output quotes a URL from the lock");
@@ -238,7 +238,7 @@ test("a lock, base lock or event file it cannot read fails closed, and the error
   const dir = tmp();
   try {
     const good = JSON.stringify(lockOf({ "node_modules/minimatch": pkg("minimatch", "11.0.9") }));
-    const broken = `{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0","resolved":"https://u:${MARK}@example.invalid/x.tgz"}`;
+    const broken = `{"lockfileVersion":3,"packages":{"node_modules/x":{"version":"1.0.0","resolved":"https://example.invalid/${MARK}/x.tgz"}`;
     writeFileSync(join(dir, "good.json"), good);
     writeFileSync(join(dir, "broken.json"), broken);
     const runs = [
@@ -273,7 +273,7 @@ test("an entry it cannot date fails the CLI, and is shown by its name@version on
   const dir = tmp();
   try {
     const head = lockOf({
-      "node_modules/x": { version: "1.0.0", resolved: `https://u:${MARK}@example.invalid/x.tgz` },
+      "node_modules/x": { version: "1.0.0", resolved: `https://example.invalid/${MARK}/x.tgz` },
       "node_modules/nameless": { resolved: tgz("nameless", "1.0.0") },
       "node_modules/odd": { name: "odd\n::error::injected", version: "1.0.0" },
       "node_modules/minimatch": pkg("minimatch", "11.0.9"),
