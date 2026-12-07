@@ -12,8 +12,9 @@ inputs:
       Ubuntu archive snapshot SNAPSHOT below as well as the live archive, and
       fail unless each package ends up at its pinned version. ubuntu-22.04 only.
       Writes what the install added or changed to
-      $RUNNER_TEMP/linux-deps-installed.txt and sets LINUX_DEPS_RECORD to it
-      (scripts/ci/reproducible.sh buildinfo reads it).
+      $RUNNER_TEMP/linux-deps-installed.txt, where scripts/ci/reproducible.sh
+      buildinfo reads it. (A fixed path, not a GITHUB_ENV variable: a
+      composite action that writes GITHUB_ENV is zizmor's github-env finding.)
     required: false
     default: "false"
 
@@ -100,6 +101,5 @@ runs:
         # Every package the install added or changed, as name=version.
         LC_ALL=C comm -13 "$RUNNER_TEMP/linux-deps-before.txt" "$RUNNER_TEMP/linux-deps-after.txt" \
           >"$RUNNER_TEMP/linux-deps-installed.txt"
-        echo "LINUX_DEPS_RECORD=$RUNNER_TEMP/linux-deps-installed.txt" >>"$GITHUB_ENV"
         echo "linux-deps added or changed $(wc -l <"$RUNNER_TEMP/linux-deps-installed.txt") packages:"
         cat "$RUNNER_TEMP/linux-deps-installed.txt"

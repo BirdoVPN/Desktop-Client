@@ -227,8 +227,11 @@ cmd_buildinfo() {
     else
       field glibc sh -c "dpkg-query -W -f '\${Version}' libc6"
       field ld sh -c "ld --version | head -1"
-      if [ -n "${LINUX_DEPS_RECORD:-}" ] && [ -s "$LINUX_DEPS_RECORD" ]; then
-        printf 'apt_installed=%s\n' "$(tr '\n' ' ' <"$LINUX_DEPS_RECORD" | sed 's/[[:space:]]*$//')"
+      # Written by .github/actions/linux-deps (pinned: "true"); override with
+      # LINUX_DEPS_RECORD.
+      local record="${LINUX_DEPS_RECORD:-${RUNNER_TEMP:+$RUNNER_TEMP/linux-deps-installed.txt}}"
+      if [ -n "$record" ] && [ -s "$record" ]; then
+        printf 'apt_installed=%s\n' "$(tr '\n' ' ' <"$record" | sed 's/[[:space:]]*$//')"
       else
         printf 'apt_installed=unknown\n'
       fi
