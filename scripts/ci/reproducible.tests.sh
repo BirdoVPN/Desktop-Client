@@ -12,7 +12,10 @@
 #   sums .deb  (where dpkg-deb exists) every installed file and control file
 #              is listed, the .deb container is not; a symlink in the package
 #              fails
-#   buildinfo  writes the [label] header and the epoch; a bad label fails
+#   buildinfo  writes the [label] header and the epoch; a bad label fails;
+#              on Windows the makensis.exe hash is the top-level one the
+#              bundler runs; on Linux the dpkg versions of gcc, binutils,
+#              libc6-dev and pkg-config and the cc version line are recorded
 # ============================================================================
 set -euo pipefail
 
@@ -141,6 +144,35 @@ else
   bad "buildinfo: $(head -5 "$work/bi.txt" | tr '\n' '|')"
 fi
 expect_fail "buildinfo: bad label" bash "$tool" buildinfo "a b" "$work/bi2.txt"
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    # The makensis.exe tauri-bundler 2.10.6 runs is the top-level one, not Bin\.
+    lad="$work/lad"
+    mkdir -p "$lad/tauri/NSIS/Bin"
+    printf 'top-level' >"$lad/tauri/NSIS/makensis.exe"
+    printf 'bin' >"$lad/tauri/NSIS/Bin/makensis.exe"
+    (cd "$repo" && LOCALAPPDATA="$(cygpath -w "$lad")" bash "$tool" buildinfo windows-x64 "$work/biw.txt" >/dev/null)
+    if grep -qxF "nsis_makensis_sha256=$(sha256_of "$lad/tauri/NSIS/makensis.exe")" "$work/biw.txt"; then
+      ok "buildinfo (Windows): nsis_makensis_sha256 is the top-level makensis.exe the bundler runs"
+    else
+      bad "buildinfo (Windows): $(grep '^nsis_makensis' "$work/biw.txt" || echo 'no nsis_makensis_sha256 line')"
+    fi
+    ;;
+  Darwin) ;;
+  *)
+    # The C toolchain the cc crate builds ring and the vendored libdbus with
+    # (rustc's path remapping does not reach it): its Debian versions.
+    for p in gcc binutils libc6-dev pkg-config; do
+      want=$(dpkg-query -W -f '${Version}' "$p" 2>/dev/null) || want=unknown
+      if grep -qxF "dpkg_$p=${want:-unknown}" "$work/bi.txt"; then
+        ok "buildinfo (Linux): dpkg_$p=${want:-unknown}"
+      else
+        bad "buildinfo (Linux): $(grep "^dpkg_$p=" "$work/bi.txt" || echo "no dpkg_$p line")"
+      fi
+    done
+    if grep -q '^cc=.' "$work/bi.txt"; then ok "buildinfo (Linux): cc --version recorded"; else bad "buildinfo (Linux): no cc line"; fi
+    ;;
+esac
 
 echo "reproducible.sh self-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
