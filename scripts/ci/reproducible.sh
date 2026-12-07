@@ -194,8 +194,10 @@ msvc() {
     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property catalog_productDisplayVersion
 }
 
+# The makensis.exe tauri-bundler 2.10.6 runs: the top-level one
+# (Command::new(nsis_toolset_path.join("makensis.exe"))), not Bin/makensis.exe.
 nsis_makensis() {
-  sha "$(cygpath -u "$LOCALAPPDATA")/tauri/NSIS/Bin/makensis.exe"
+  sha "$(cygpath -u "$LOCALAPPDATA")/tauri/NSIS/makensis.exe"
 }
 
 cmd_buildinfo() {
@@ -227,6 +229,13 @@ cmd_buildinfo() {
     else
       field glibc sh -c "dpkg-query -W -f '\${Version}' libc6"
       field ld sh -c "ld --version | head -1"
+      # The C toolchain the cc crate builds ring and the vendored libdbus
+      # with; rustc's --remap-path-prefix does not reach it.
+      field cc sh -c "cc --version | head -1"
+      local p
+      for p in gcc binutils libc6-dev pkg-config; do
+        field "dpkg_$p" sh -c "dpkg-query -W -f '\${Version}' $p"
+      done
       # Written by .github/actions/linux-deps (pinned: "true"); override with
       # LINUX_DEPS_RECORD.
       local record="${LINUX_DEPS_RECORD:-${RUNNER_TEMP:+$RUNNER_TEMP/linux-deps-installed.txt}}"

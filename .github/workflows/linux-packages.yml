@@ -27,8 +27,10 @@ name: Linux packages
 # remapping, and uploads the unsigned-payload checksums of what it built
 # (artifact unsigned-sums-reference-linux-amd64). release.yml calls this
 # workflow (workflow_call, job reference-linux) and publishes those lines in
-# the release's UNSIGNED-SHA256SUMS.txt; a pull request's run is the same
-# build of the pull request's head.
+# the release's UNSIGNED-SHA256SUMS.txt. A pull request's run is the same
+# build of the pull request's MERGE commit (refs/pull/<n>/merge), not of its
+# head: SOURCE_DATE_EPOCH is the merge commit's time, and BUILDINFO's commit=
+# names it.
 
 # The two path lists are the same; keep them so. (Not a YAML anchor: zizmor
 # warns that anchors can make its results wrong.)

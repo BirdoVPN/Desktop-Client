@@ -28,6 +28,9 @@ runs:
         # The Ubuntu archive as it was at this moment (snapshot.ubuntu.com,
         # signed with the same archive keys as the live archive). jammy.pref's
         # versions are this snapshot's; move both together (see jammy.pref).
+        # Service down or snapshot gone at release time, who may bypass the
+        # pin and how, and the review of a move: BUILD-INSTRUCTIONS.md, "The
+        # Linux package snapshot".
         SNAPSHOT: 20261130T000000Z
         PREF: ${{ github.action_path }}/jammy.pref
       run: |

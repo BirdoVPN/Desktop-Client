@@ -85,8 +85,14 @@ are listed in `SHA256SUMS.txt`, so the steps above verify them like any download
 are not for checking a download: `UNSIGNED-SHA256SUMS.txt` holds the SHA-256 of the
 **unsigned** build outputs (the app binary before signing, every file in the `.deb`), and
 of a reference build without secrets, for comparing a rebuild of your own;
-`BUILDINFO.txt` records the runner image and toolchain each build used. How to rebuild
-and compare: [`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md).
+`BUILDINFO.txt` records the runner image and toolchain each build used.
+
+A rebuild can match only two kinds of line:
+- the reference build's (`reference-linux-amd64/...`);
+- the shipped `.deb`'s `deb/data/` lines other than the binary.
+
+The shipped binaries compile in secrets, so their lines only identify our build. How
+to rebuild and compare: [`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md).
 
 ## What does this prove?
 
