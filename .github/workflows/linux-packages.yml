@@ -19,6 +19,16 @@ name: Linux packages
 #
 # Not a required check: path-filtered. No caches: nothing release-shaped
 # restores what a PR wrote (as nsis-installer.yml).
+#
+# MR-2359: also the REFERENCE BUILD. Because it has no secrets, this .deb is
+# the one a third party can rebuild bit for bit (BUILD-INSTRUCTIONS.md): the
+# release's own binary carries the Sentry DSN and the attestation key. So it
+# builds with release.yml's pinned packages, SOURCE_DATE_EPOCH and path
+# remapping, and uploads the unsigned-payload checksums of what it built
+# (artifact unsigned-sums-reference-linux-amd64). release.yml calls this
+# workflow (workflow_call, job reference-linux) and publishes those lines in
+# the release's UNSIGNED-SHA256SUMS.txt; a pull request's run is the same
+# build of the pull request's head.
 
 # The two path lists are the same; keep them so. (Not a YAML anchor: zizmor
 # warns that anchors can make its results wrong.)
@@ -34,6 +44,8 @@ on:
       - ".github/workflows/linux-packages.yml"
       - ".github/workflows/release.yml" # the Xray pins are read from it
       - "scripts/ci/verify-bundled-xray.sh"
+      - "scripts/ci/reproducible.sh"
+      - "scripts/ci/reproducible.tests.sh"
       - "scripts/generate-third-party-notices.mjs"
       - "scripts/lib/**"
       - "third_party/licenses/**"
@@ -49,6 +61,8 @@ on:
       - ".github/workflows/linux-packages.yml"
       - ".github/workflows/release.yml"
       - "scripts/ci/verify-bundled-xray.sh"
+      - "scripts/ci/reproducible.sh"
+      - "scripts/ci/reproducible.tests.sh"
       - "scripts/generate-third-party-notices.mjs"
       - "scripts/lib/**"
       - "third_party/licenses/**"
@@ -58,6 +72,8 @@ on:
   schedule:
     - cron: "37 5 * * 1"
   workflow_dispatch:
+  # release.yml's reference-linux job (MR-2359, see the header).
+  workflow_call:
 
 permissions: {}
 
@@ -92,8 +108,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # the lock-age gate compares with the base's lockfile
 
-      - name: Install system dependencies
+      # Pinned as release.yml's build-linux is (MR-2359).
+      - name: Install system dependencies (pinned)
         uses: ./.github/actions/linux-deps
+        with:
+          pinned: "true"
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -155,6 +174,12 @@ jobs:
             echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD="
           } >> "$GITHUB_ENV"
 
+      - name: Self-test - reproducible.sh (env, unsigned-payload sums, build info)
+        run: bash scripts/ci/reproducible.tests.sh
+
+      - name: Reproducible build environment (SOURCE_DATE_EPOCH, path remapping)
+        run: bash scripts/ci/reproducible.sh env | tee -a "$GITHUB_ENV"
+
       - name: Build the .deb
         timeout-minutes: 25
         env:
@@ -185,6 +210,30 @@ jobs:
             exit 1
           fi
           bash scripts/ci/verify-bundled-xray.sh "${XRAY_BINARY_SHA256:-}" "${debs[0]}"
+
+      # MR-2359: the reference lines. The binary cargo left in target/ (the
+      # bundler restores it unpatched after packaging) and every file the
+      # .deb installs; label reference-linux-amd64 in the release's
+      # UNSIGNED-SHA256SUMS.txt.
+      - name: Unsigned-payload checksums and build info (reference build)
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/unsigned-sums"
+          mkdir -p "$out"
+          shopt -s nullglob
+          debs=("src-tauri/target/$ARCH/release/bundle/deb"/*.deb)
+          bash scripts/ci/reproducible.sh sums reference-linux-amd64 "$out/UNSIGNED-SHA256SUMS-reference-linux-amd64.txt" \
+            "src-tauri/target/$ARCH/release/birdo-vpn-desktop" "${debs[@]}"
+          bash scripts/ci/reproducible.sh buildinfo reference-linux-amd64 "$out/BUILDINFO-reference-linux-amd64.txt"
+          cat "$out/UNSIGNED-SHA256SUMS-reference-linux-amd64.txt" "$out/BUILDINFO-reference-linux-amd64.txt"
+
+      - name: Upload the unsigned-payload checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-sums-reference-linux-amd64
+          path: ${{ runner.temp }}/unsigned-sums/
+          retention-days: 30
+          if-no-files-found: error
 
       # MR-654: `apt purge` removes the app data BirdoVPN kept for root (the
       # .deb's postrm, src-tauri/linux/postrm.sh); `apt remove` keeps it. On

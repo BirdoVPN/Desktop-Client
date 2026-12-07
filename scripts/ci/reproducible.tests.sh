@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Self-test for scripts/ci/reproducible.sh (MR-2359). Every refusal is proven
+# to still refuse, because a checksum list with a silent gap reads as a pass:
+#
+#   env        SOURCE_DATE_EPOCH is HEAD's committer time; both remaps are
+#              there, the checkout one last; --shell output evals to the same
+#              values; outside a checkout it fails; an unknown option fails
+#   sums       exact sha256sum lines, sorted, named <label>/<file>; the lines
+#              verify with sha256sum -c; a missing file, a directory, a bad
+#              label, no inputs and two inputs with one name all fail
+#   sums .deb  (where dpkg-deb exists) every installed file and control file
+#              is listed, the .deb container is not; a symlink in the package
+#              fails
+#   buildinfo  writes the [label] header and the epoch; a bad label fails
+# ============================================================================
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+tool="$here/reproducible.sh"
+[ -f "$tool" ] || { echo "::error::script missing: $tool"; exit 1; }
+
+work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/reproducible-selftest.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); echo "ok   $*"; }
+bad() { fail=$((fail + 1)); echo "FAIL $*"; }
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+expect_fail() { # expect_fail <description> <command...>
+  local desc="$1"
+  shift
+  if "$@" >"$work/out.txt" 2>&1; then bad "$desc (exit 0)"; else ok "$desc"; fi
+}
+
+# ── env ─────────────────────────────────────────────────────────────────────
+repo="$work/repo with space"
+mkdir -p "$repo"
+git -C "$repo" init -q
+git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+GIT_COMMITTER_DATE='@1700000000 +0000' git -C "$repo" -c user.name=t -c user.email=t@example.invalid \
+  commit -q --allow-empty -m two
+root=$(git -C "$repo" rev-parse --show-toplevel)
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) root=$(cygpath -w "$root") ;; esac
+fake_home="$work/cargo home"
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) fake_home_native=$(cygpath -w "$fake_home") ;; *) fake_home_native="$fake_home" ;; esac
+
+out=$(cd "$repo" && CARGO_HOME="$fake_home" RUSTFLAGS= bash "$tool" env)
+epoch=$(sed -n 's/^SOURCE_DATE_EPOCH=//p' <<<"$out")
+flags=$(sed -n 's/^CARGO_ENCODED_RUSTFLAGS=//p' <<<"$out")
+if [ "$epoch" = 1700000000 ]; then ok "env: SOURCE_DATE_EPOCH is HEAD's committer time"; else bad "env: SOURCE_DATE_EPOCH '$epoch'"; fi
+IFS=$'\037' read -r -a parts <<<"$flags"
+if [ "${parts[0]:-}" = "--remap-path-prefix=$fake_home_native=/cargo" ]; then ok "env: CARGO_HOME remapped to /cargo"; else bad "env: first flag '${parts[0]:-}'"; fi
+if [ "${parts[1]:-}" = "--remap-path-prefix=$root=/birdo" ]; then ok "env: checkout remapped to /birdo, after CARGO_HOME"; else bad "env: second flag '${parts[1]:-}'"; fi
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) want=3 ;;
+  *) want=2 ;;
+esac
+if [ "${#parts[@]}" -eq "$want" ]; then ok "env: $want flag(s) on $(uname -s)"; else bad "env: ${#parts[@]} flags, want $want"; fi
+if [ "$(wc -l <<<"$out" | tr -d ' ')" -eq 2 ]; then ok "env: exactly two GITHUB_ENV lines"; else bad "env: $(wc -l <<<"$out") lines"; fi
+
+shell_out=$(cd "$repo" && CARGO_HOME="$fake_home" RUSTFLAGS= bash "$tool" env --shell)
+(
+  unset SOURCE_DATE_EPOCH CARGO_ENCODED_RUSTFLAGS
+  eval "$shell_out"
+  [ "$SOURCE_DATE_EPOCH" = "$epoch" ] && [ "$CARGO_ENCODED_RUSTFLAGS" = "$flags" ]
+) && ok "env --shell: evals to the same values" || bad "env --shell: differs from env"
+
+warn=$(cd "$repo" && CARGO_HOME="$fake_home" RUSTFLAGS="-Copt-level=0" bash "$tool" env 2>&1 >/dev/null)
+case "$warn" in *"RUSTFLAGS is set"*) ok "env: a set RUSTFLAGS is reported" ;; *) bad "env: no RUSTFLAGS warning" ;; esac
+
+mkdir -p "$work/not-a-repo"
+expect_fail "env: outside a git checkout" bash -c "cd '$work/not-a-repo' && GIT_CEILING_DIRECTORIES='$work' bash '$tool' env"
+expect_fail "env: unknown option" bash -c "cd '$repo' && bash '$tool' env --bogus"
+
+# ── sums ────────────────────────────────────────────────────────────────────
+mkdir -p "$work/a" "$work/b"
+printf 'binary one\n' >"$work/a/birdo-vpn-desktop"
+printf 'xray bytes\n' >"$work/b/xray"
+bash "$tool" sums linux-amd64 "$work/sums.txt" "$work/b/xray" "$work/a/birdo-vpn-desktop" >/dev/null
+{
+  printf '%s  %s\n' "$(sha256_of "$work/a/birdo-vpn-desktop")" "linux-amd64/birdo-vpn-desktop"
+  printf '%s  %s\n' "$(sha256_of "$work/b/xray")" "linux-amd64/xray"
+} >"$work/want.txt"
+if cmp -s "$work/sums.txt" "$work/want.txt"; then ok "sums: exact lines, sorted by name"; else bad "sums: got $(cat "$work/sums.txt")"; fi
+mkdir -p "$work/check/linux-amd64"
+cp "$work/a/birdo-vpn-desktop" "$work/b/xray" "$work/check/linux-amd64/"
+if (cd "$work/check" && { sha256sum -c "$work/sums.txt" 2>/dev/null || shasum -a 256 -c "$work/sums.txt"; } >/dev/null); then
+  ok "sums: the file verifies with sha256sum -c"
+else
+  bad "sums: sha256sum -c rejects it"
+fi
+
+expect_fail "sums: missing file" bash "$tool" sums linux-amd64 "$work/x.txt" "$work/nope"
+expect_fail "sums: a directory" bash "$tool" sums linux-amd64 "$work/x.txt" "$work/a"
+expect_fail "sums: label with a slash" bash "$tool" sums "linux/amd64" "$work/x.txt" "$work/b/xray"
+expect_fail "sums: label with a space" bash "$tool" sums "linux amd64" "$work/x.txt" "$work/b/xray"
+expect_fail "sums: no inputs" bash "$tool" sums linux-amd64 "$work/x.txt"
+mkdir -p "$work/c"
+printf 'other\n' >"$work/c/xray"
+expect_fail "sums: two inputs with one name" bash "$tool" sums linux-amd64 "$work/x.txt" "$work/b/xray" "$work/c/xray"
+expect_fail "usage: unknown subcommand" bash "$tool" frobnicate
+
+# ── sums over a .deb ────────────────────────────────────────────────────────
+if command -v dpkg-deb >/dev/null 2>&1; then
+  pkg="$work/pkg"
+  mkdir -p "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/lib/BirdoVPN/resources"
+  printf 'Package: birdo-test\nVersion: 1.0\nArchitecture: amd64\nMaintainer: t <t@example.invalid>\nDescription: t\n' >"$pkg/DEBIAN/control"
+  printf '#!/bin/sh\nexit 0\n' >"$pkg/DEBIAN/postrm"
+  chmod 0755 "$pkg/DEBIAN/postrm"
+  printf 'app\n' >"$pkg/usr/bin/birdo-vpn-desktop"
+  printf 'xray\n' >"$pkg/usr/lib/BirdoVPN/resources/xray"
+  dpkg-deb --root-owner-group --build "$pkg" "$work/birdo.deb" >/dev/null
+  bash "$tool" sums linux-amd64 "$work/deb-sums.txt" "$work/birdo.deb" >/dev/null
+  names=$(cut -c67- "$work/deb-sums.txt" | tr '\n' ' ')
+  want_names="linux-amd64/deb/control/control linux-amd64/deb/control/postrm linux-amd64/deb/data/usr/bin/birdo-vpn-desktop linux-amd64/deb/data/usr/lib/BirdoVPN/resources/xray "
+  if [ "$names" = "$want_names" ]; then ok ".deb: every payload and control file, not the container"; else bad ".deb: names '$names'"; fi
+  if grep -qxF "$(sha256_of "$pkg/usr/bin/birdo-vpn-desktop")  linux-amd64/deb/data/usr/bin/birdo-vpn-desktop" "$work/deb-sums.txt"; then
+    ok ".deb: a payload line hashes the installed bytes"
+  else
+    bad ".deb: payload hash wrong"
+  fi
+  ln -s birdo-vpn-desktop "$pkg/usr/bin/birdo"
+  dpkg-deb --root-owner-group --build "$pkg" "$work/birdo-link.deb" >/dev/null
+  expect_fail ".deb: a symlink in the package" bash "$tool" sums linux-amd64 "$work/x.txt" "$work/birdo-link.deb"
+else
+  echo "skip .deb cases: no dpkg-deb on this machine (linux-packages.yml runs them)"
+fi
+
+# ── buildinfo ───────────────────────────────────────────────────────────────
+(cd "$repo" && SOURCE_DATE_EPOCH=1700000000 CARGO_ENCODED_RUSTFLAGS="a"$'\037'"b" bash "$tool" buildinfo linux-amd64 "$work/bi.txt" >/dev/null)
+if [ "$(head -1 "$work/bi.txt")" = "[linux-amd64]" ] && grep -qxF 'source_date_epoch=1700000000' "$work/bi.txt" &&
+  grep -qxF 'cargo_encoded_rustflags=a b' "$work/bi.txt"; then
+  ok "buildinfo: header, epoch and flags"
+else
+  bad "buildinfo: $(head -5 "$work/bi.txt" | tr '\n' '|')"
+fi
+expect_fail "buildinfo: bad label" bash "$tool" buildinfo "a b" "$work/bi2.txt"
+
+echo "reproducible.sh self-test: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

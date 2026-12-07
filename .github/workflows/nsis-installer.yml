@@ -48,6 +48,8 @@ on:
       - "scripts/ci/check-nsis-language*.sh"
       - "scripts/ci/nsis-install-smoke.ps1"
       - "scripts/ci/nsis-msi-era-upgrade.ps1"
+      - "scripts/ci/pin-nsis.ps1"
+      - "scripts/ci/reproducible.sh"
       - "scripts/ci/verify-bundled-xray-hash.ps1"
       - "scripts/generate-third-party-notices.mjs"
       - "scripts/lib/**"
@@ -66,6 +68,8 @@ on:
       - "scripts/ci/check-nsis-language*.sh"
       - "scripts/ci/nsis-install-smoke.ps1"
       - "scripts/ci/nsis-msi-era-upgrade.ps1"
+      - "scripts/ci/pin-nsis.ps1"
+      - "scripts/ci/reproducible.sh"
       - "scripts/ci/verify-bundled-xray-hash.ps1"
       - "scripts/generate-third-party-notices.mjs"
       - "scripts/lib/**"
@@ -200,6 +204,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the notices generator exited $LASTEXITCODE" }
           Get-ChildItem -LiteralPath src-tauri/resources -File -Force | ForEach-Object { Write-Host "resources/$($_.Name)" }
 
+      # MR-2359: release.yml's build-windows sets these before its build, so
+      # this build is that one: the bundler's NSIS from the SHA-256 pins in
+      # scripts/ci/pin-nsis.ps1, SOURCE_DATE_EPOCH and the path remapping
+      # from scripts/ci/reproducible.sh.
+      - name: Pin the bundler's NSIS toolset (SHA-256)
+        run: ./scripts/ci/pin-nsis.ps1
+
+      - name: Reproducible build environment (SOURCE_DATE_EPOCH, path remapping)
+        shell: bash
+        run: bash scripts/ci/reproducible.sh env | tee -a "$GITHUB_ENV"
+
       - name: Build the NSIS installer (unsigned)
         timeout-minutes: 25 # cargo + makensis took 8-11 min
         env:
@@ -215,6 +230,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tauri build exited $LASTEXITCODE" }
           Get-ChildItem src-tauri/target/release/bundle/nsis, src-tauri/target/release/nsis/x64 |
             ForEach-Object { '{0,12}  {1}' -f $_.Length, $_.FullName }
+
+      - name: The build used the pinned NSIS toolset
+        run: ./scripts/ci/pin-nsis.ps1 -Verify
+
+      # release.yml publishes this line (for its own build) in
+      # UNSIGNED-SHA256SUMS.txt; here it proves the binary the bundler leaves
+      # in target/ is the unsigned, unpatched one the step expects.
+      - name: Unsigned-payload checksum of the app binary
+        shell: bash
+        run: |
+          bash scripts/ci/reproducible.sh sums windows-x64 "$RUNNER_TEMP/UNSIGNED-SHA256SUMS-windows-x64.txt" \
+            src-tauri/target/release/birdo-vpn-desktop.exe
+          cat "$RUNNER_TEMP/UNSIGNED-SHA256SUMS-windows-x64.txt"
 
       - name: The generated NSIS script includes the hooks, with the full-path CheckIfAppIsRunning
         shell: bash

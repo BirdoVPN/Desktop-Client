@@ -2,15 +2,60 @@ name: Install the Linux build dependencies
 description: >-
   The GTK/WebKit system packages Tauri's -sys crates need to compile (and the
   bundler needs to package). ONE list for every Linux job - tests, MSRV and the
-  release build - so they cannot drift apart.
+  release build - so they cannot drift apart. With pinned "true" (the release
+  build and linux-packages.yml, ubuntu-22.04 only) the versions are pinned too.
+
+inputs:
+  pinned:
+    description: >-
+      "true": install the versions in jammy.pref (next to this file), from the
+      Ubuntu archive snapshot SNAPSHOT below as well as the live archive, and
+      fail unless each package ends up at its pinned version. ubuntu-22.04 only.
+      Writes what the install added or changed to
+      $RUNNER_TEMP/linux-deps-installed.txt and sets LINUX_DEPS_RECORD to it
+      (scripts/ci/reproducible.sh buildinfo reads it).
+    required: false
+    default: "false"
 
 runs:
   using: composite
   steps:
-    - name: apt-get install (WebKitGTK 4.1, GTK 3, rsvg, appindicator, patchelf)
+    - name: Pin the package versions (MR-2359; release builds only)
+      if: inputs.pinned == 'true'
       shell: bash
+      env:
+        # The Ubuntu archive as it was at this moment (snapshot.ubuntu.com,
+        # signed with the same archive keys as the live archive). jammy.pref's
+        # versions are this snapshot's; move both together (see jammy.pref).
+        SNAPSHOT: 20261130T000000Z
+        PREF: ${{ github.action_path }}/jammy.pref
       run: |
         set -euo pipefail
+        . /etc/os-release
+        if [ "${VERSION_CODENAME:-}" != jammy ]; then
+          echo "::error::pinned linux-deps is for ubuntu-22.04 (jammy); this runner is ${PRETTY_NAME:-unknown}"
+          exit 1
+        fi
+        [[ $SNAPSHOT =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "::error::SNAPSHOT '$SNAPSHOT' is not YYYYMMDDTHHMMSSZ"; exit 1; }
+        for suite in jammy jammy-updates jammy-security; do
+          echo "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT $suite main universe"
+        done | sudo tee /etc/apt/sources.list.d/birdo-snapshot.list >/dev/null
+        # apt gets the stanzas; the comments stay in the repository.
+        sed '/^#/d' "$PREF" | cat -s | sudo tee /etc/apt/preferences.d/birdo-linux-deps >/dev/null
+        cat /etc/apt/sources.list.d/birdo-snapshot.list /etc/apt/preferences.d/birdo-linux-deps
+        dpkg-query -W -f '${binary:Package}=${Version}\n' | LC_ALL=C sort >"$RUNNER_TEMP/linux-deps-before.txt"
+
+    - name: apt-get install (WebKitGTK 4.1, GTK 3, rsvg, appindicator, patchelf)
+      shell: bash
+      env:
+        PINNED: ${{ inputs.pinned }}
+      run: |
+        set -euo pipefail
+        opts=()
+        # A pin at priority 1001 may need to take a newer copy the runner
+        # image already has back to the pinned version; apt refuses that
+        # without --allow-downgrades.
+        if [ "$PINNED" = true ]; then opts+=(--allow-downgrades); fi
         # Mirror hiccups are the one flaky part of this step: let apt retry
         # each download (bounded) instead of failing the job.
         sudo apt-get -o Acquire::Retries=3 update
@@ -18,9 +63,43 @@ runs:
         # out: the release .deb is built against what is installed here.
         # (The AppImage, which bundled these libraries, was dropped: owner
         # decision 2026-10-28.)
-        sudo apt-get -o Acquire::Retries=3 install -y \
+        sudo apt-get -o Acquire::Retries=3 "${opts[@]}" install -y \
           libwebkit2gtk-4.1-dev \
           librsvg2-dev \
           patchelf \
           libgtk-3-dev \
           libayatana-appindicator3-dev
+
+    - name: Check the pinned versions and record the install (MR-2359)
+      if: inputs.pinned == 'true'
+      shell: bash
+      env:
+        PREF: ${{ github.action_path }}/jammy.pref
+      run: |
+        set -euo pipefail
+        fail=0
+        for pkg in libwebkit2gtk-4.1-dev librsvg2-dev patchelf libgtk-3-dev libayatana-appindicator3-dev; do
+          # The "Pin: version" of the stanza whose Package: line names $pkg.
+          want=$(awk -v p="$pkg" '
+            /^Package:/ { hit = 0; for (i = 2; i <= NF; i++) if ($i == p) hit = 1 }
+            hit && /^Pin: version / { print $3; exit }
+          ' "$PREF")
+          have=$(dpkg-query -W -f '${Version}' "$pkg" 2>/dev/null || true)
+          if [ -z "$want" ]; then
+            echo "::error::jammy.pref has no pin for $pkg"
+            fail=1
+          elif [ "$have" != "$want" ]; then
+            echo "::error::$pkg is ${have:-not installed}, pinned $want (jammy.pref): the pin did not take"
+            fail=1
+          else
+            echo "ok: $pkg=$have"
+          fi
+        done
+        [ "$fail" -eq 0 ] || exit 1
+        dpkg-query -W -f '${binary:Package}=${Version}\n' | LC_ALL=C sort >"$RUNNER_TEMP/linux-deps-after.txt"
+        # Every package the install added or changed, as name=version.
+        LC_ALL=C comm -13 "$RUNNER_TEMP/linux-deps-before.txt" "$RUNNER_TEMP/linux-deps-after.txt" \
+          >"$RUNNER_TEMP/linux-deps-installed.txt"
+        echo "LINUX_DEPS_RECORD=$RUNNER_TEMP/linux-deps-installed.txt" >>"$GITHUB_ENV"
+        echo "linux-deps added or changed $(wc -l <"$RUNNER_TEMP/linux-deps-installed.txt") packages:"
+        cat "$RUNNER_TEMP/linux-deps-installed.txt"
