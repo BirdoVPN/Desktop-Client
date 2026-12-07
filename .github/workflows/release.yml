@@ -107,7 +107,9 @@ jobs:
   tag-on-main:
     name: Tag must point at a commit on main
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # The lock-age gate reads the registry: a week of lock changes is seconds,
+    # a large batch can take a minute or two.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -120,6 +122,21 @@ jobs:
       - name: Require the tagged commit to be an ancestor of origin/main
         if: startsWith(github.ref, 'refs/tags/')
         run: bash .github/scripts/require-tag-on-main.sh "$GITHUB_SHA"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false # no caches in this workflow (header)
+
+      # MR-2828: every job that runs npm ci needs this one, directly or through
+      # test, so the gate is here, ahead of all of them. For a tag or a dispatch it
+      # checks every lock entry the first-parent history took in over the last 7
+      # days (.npmrc's min-release-age=7; npm ci does not check it).
+      - name: Lock age (every added version is at least 7 days old)
+        run: |
+          node --test scripts/ci/lock-age.node-test.mjs
+          node scripts/ci/lock-age.mjs --base auto
 
   # ══════════════════════════════════════════════════════════════════════
   # RELEASE APPROVAL GATE (register A-H09 / MR-2264 part a) - a v* tag used to

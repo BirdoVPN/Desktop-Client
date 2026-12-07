@@ -90,6 +90,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # the lock-age gate compares with the base's lockfile
 
       - name: Install system dependencies
         uses: ./.github/actions/linux-deps
@@ -100,6 +101,14 @@ jobs:
           node-version: "22"
           # No caches in this workflow (see the header).
           package-manager-cache: false
+
+      # MR-2828: every package version a change adds to package-lock.json must
+      # be at least 7 days old (.npmrc's min-release-age=7, which npm ci does not
+      # check). tests.yml's lock-age job, here ahead of this job's own npm ci.
+      - name: Lock age (every added version is at least 7 days old)
+        run: |
+          node --test scripts/ci/lock-age.node-test.mjs
+          node scripts/ci/lock-age.mjs --base auto
 
       - name: Set up the pinned Rust toolchain (rust-toolchain.toml)
         uses: ./.github/actions/setup-rust
