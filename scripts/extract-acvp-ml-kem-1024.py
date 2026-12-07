@@ -11,7 +11,7 @@ its expected results, at a pinned commit:
 
 To regenerate (any machine; nothing here runs the downloaded data):
 
-    C=ad33b3d9504491767f1aa76382464f3b3fa2359e
+    C=c719d09ba78c58c8a2083f0967c23fafb2e088bc
     for p in ML-KEM-keyGen-FIPS203 ML-KEM-encapDecap-FIPS203; do
       curl -fsSL -o "$p.json" \
         "https://raw.githubusercontent.com/usnistgov/ACVP-Server/$C/gen-val/json-files/$p/internalProjection.json"
@@ -22,16 +22,18 @@ To regenerate (any machine; nothing here runs the downloaded data):
 The script refuses input whose sha256 is not the one pinned below, so a
 regenerated fixture is byte-identical to the committed one (the Rust test pins
 the fixture's own sha256 as well). Moving to a newer ACVP-Server commit means
-changing COMMIT, both UPSTREAM_SHA256 values and the test's pin together.
+changing COMMIT, both UPSTREAM_SHA256 values and the test's pin together, and
+doing the same in birdo-web (its extractor of the same name and
+backend/src/vpn/birdo-pq.acvp.spec.ts) so both repos run the same vectors.
 """
 import hashlib
 import json
 import sys
 
-COMMIT = "ad33b3d9504491767f1aa76382464f3b3fa2359e"
+COMMIT = "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
 UPSTREAM_SHA256 = {
-    "keyGen": "d7a62a2c3476957f56dd8d24f9004ea6776ccfe995ffe71a65bb9506dc9c7b1b",
-    "encapDecap": "a556952ce869bb89c3a3196a701dad89647c193a34c86eafb61a9d710d5b810f",
+    "keyGen": "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
+    "encapDecap": "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
 }
 PARAMETER_SET = "ML-KEM-1024"
 # The fields each function's tests keep: inputs and expected results only.

@@ -33,7 +33,7 @@ use sha2::Digest;
 const ACVP_JSON: &str = include_str!("fixtures/acvp-ml-kem-1024.json");
 /// sha256 of the fixture's LF bytes (CRs are dropped first, so a CRLF
 /// checkout hashes the same as the blob git stores).
-const ACVP_SHA256: &str = "519d9eaf9095c38b57be034be2002990014504abf677abc6a4282bce8e1c042f";
+const ACVP_SHA256: &str = "3aa6401e63eb2f56023fe7ddb0f3e865b3259274f21e01841d957fb7570769a0";
 
 fn unhex(s: &str) -> Vec<u8> {
     assert_eq!(s.len() % 2, 0, "odd-length hex in the ACVP fixture");
