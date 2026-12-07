@@ -14,19 +14,49 @@
 # This script puts exactly those files in place first, checked against the
 # SHA-256 below as well as the bundler's SHA-1, so the bundler finds a valid
 # toolset and uses it instead of downloading one. -Verify then proves the
-# bundler did not replace it: a CLI bump that moves NSIS fails here, in CI,
-# until these pins move with it.
+# bundler did not replace it.
 #
-#   pin-nsis.ps1            provision <LOCALAPPDATA>\tauri\NSIS, write the
-#                           toolset manifest to $env:RUNNER_TEMP\nsis-toolset.sha256
-#   pin-nsis.ps1 -Verify    every file the manifest lists still hashes the same,
-#                           and the toolset holds no file it does not list
+# These pins hold for @tauri-apps/cli 2.12.6 ONLY. Another CLI may download
+# another NSIS, or look for it somewhere else and never touch this one, so
+# both modes refuse to run unless node_modules/@tauri-apps/cli/package.json
+# says exactly 2.12.6 (vpn-1b R1 on #501). A CLI bump (#496) must re-pin here
+# in the same PR.
+#
+#   pin-nsis.ps1            check the CLI, provision <LOCALAPPDATA>\tauri\NSIS,
+#                           write the toolset manifest to
+#                           $env:RUNNER_TEMP\nsis-toolset.sha256
+#   pin-nsis.ps1 -Verify    check the CLI; every file the manifest lists still
+#                           hashes the same, the toolset holds no file it does
+#                           not list, and <LOCALAPPDATA>\tauri holds nothing but
+#                           NSIS (no WiX, no WebView2 installer, no second NSIS)
+#   -CliPackageJson <path>  the CLI's package.json (default: the repository's
+#                           node_modules, which npm ci fills before this runs)
+# Self-test: scripts/ci/pin-nsis.tests.ps1 (nsis-installer.yml runs it).
 # ============================================================================
 param(
-  [switch]$Verify
+  [switch]$Verify,
+  [string]$CliPackageJson = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# The CLI these pins are for: tauri-cli-v2.12.6 builds tauri-bundler 2.10.6.
+$PinnedCli = '2.12.6'
+if (-not $CliPackageJson) {
+  $CliPackageJson = Join-Path $PSScriptRoot '..\..\node_modules\@tauri-apps\cli\package.json'
+}
+$rePin = "Re-pin for the new CLI in the same PR (#496): read NSIS_URL, NSIS_SHA1, NSIS_TAURI_UTILS_URL, " +
+  "NSIS_TAURI_UTILS_SHA1, NSIS_REQUIRED_FILES and the makensis.exe it runs from " +
+  "crates/tauri-bundler/src/bundle/windows/nsis/mod.rs at the new tauri-cli tag, then update every pin " +
+  "in scripts/ci/pin-nsis.ps1, `$PinnedCli and BUILD-INSTRUCTIONS.md together."
+if (-not (Test-Path -LiteralPath $CliPackageJson -PathType Leaf)) {
+  throw "no @tauri-apps/cli package.json at ${CliPackageJson}: run npm ci first. The NSIS pins are for CLI $PinnedCli."
+}
+$cliPackage = Get-Content -LiteralPath $CliPackageJson -Raw | ConvertFrom-Json
+$cliVersion = if ($cliPackage.PSObject.Properties.Name -contains 'version') { [string]$cliPackage.version } else { '(no version)' }
+if ($cliVersion -ne $PinnedCli) {
+  throw "@tauri-apps/cli is $cliVersion, but the NSIS pins in scripts/ci/pin-nsis.ps1 are for $PinnedCli (tauri-bundler 2.10.6). $rePin"
+}
 
 $NsisZipUrl = 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip'
 $NsisZipSha256 = 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8'
@@ -77,7 +107,13 @@ if ($Verify) {
     $diff | ForEach-Object { Write-Host ("{0} {1}" -f $_.SideIndicator, $_.InputObject) }
     throw "the bundler changed the pinned NSIS toolset in $nsis (<= pinned, => now): it downloaded its own. Update the pins in scripts/ci/pin-nsis.ps1 for the new CLI."
   }
-  Write-Host "NSIS toolset unchanged by the build: $($have.Count) files match the pinned manifest"
+  # Anything else under the tools directory is a tool the bundler fetched that
+  # no pin covers (WiX, a WebView2 bootstrapper or installer, another NSIS).
+  $others = @(Get-ChildItem -LiteralPath $tools -Force | Where-Object { $_.Name -ne 'NSIS' } | ForEach-Object { $_.Name })
+  if ($others.Count -gt 0) {
+    throw "$tools holds more than the pinned NSIS after the build: $($others -join ', '). The bundler fetched a tool no pin covers; pin it in scripts/ci/pin-nsis.ps1 or stop the build fetching it."
+  }
+  Write-Host "NSIS toolset unchanged by the build: $($have.Count) files match the pinned manifest, and $tools holds nothing else"
   exit 0
 }
 
@@ -107,5 +143,7 @@ foreach ($f in @('makensis.exe', 'Bin/makensis.exe', 'NSIS.exe', 'Stubs/lzma-x86
 
 Get-Toolset | Set-Content -LiteralPath $manifest -Encoding ascii
 Write-Host "Pinned NSIS 3.13 ($NsisZipSha256) + nsis_tauri_utils 0.5.3 ($UtilsSha256) in $nsis"
-Write-Host "makensis.exe (Bin): $(Get-Sha (Join-Path $nsis 'Bin\makensis.exe'))"
+# tauri-bundler 2.10.6 runs the top-level makensis.exe (nsis/mod.rs:
+# Command::new(nsis_toolset_path.join("makensis.exe"))), not Bin\makensis.exe.
+Write-Host "makensis.exe (the one the bundler runs): $(Get-Sha (Join-Path $nsis 'makensis.exe'))"
 Write-Host "Toolset manifest: $((Get-Content -LiteralPath $manifest).Count) files -> $manifest"
