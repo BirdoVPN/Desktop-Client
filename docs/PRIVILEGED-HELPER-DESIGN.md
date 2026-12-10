@@ -558,5 +558,5 @@ Tests for phase 1:
    (given §5's Hardened Runtime conditions), so this choice matters for
    Linux.
 
-   Reviewer input, not a decision: vpn-88 suggests (a) for phase 1, with (b)
-   as a follow-up register row. The choice stays the owner's.
+   Reviewer input, not a decision: The review suggests (a) for phase 1, with
+   (b) as a follow-up. The choice stays the owner's.
