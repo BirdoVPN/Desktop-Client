@@ -19,7 +19,7 @@
 # These pins hold for @tauri-apps/cli 2.12.6 ONLY. Another CLI may download
 # another NSIS, or look for it somewhere else and never touch this one, so
 # both modes refuse to run unless node_modules/@tauri-apps/cli/package.json
-# says exactly 2.12.6 (vpn-1b R1 on #501). A CLI bump (#496) must re-pin here
+# says exactly 2.12.6 (review round 1 on #501). A CLI bump (#496) must re-pin here
 # in the same PR.
 #
 #   pin-nsis.ps1            check the CLI, provision <LOCALAPPDATA>\tauri\NSIS,

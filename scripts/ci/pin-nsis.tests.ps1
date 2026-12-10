@@ -1,6 +1,6 @@
 #!/usr/bin/env pwsh
 # ============================================================================
-# Self-test for pin-nsis.ps1 (MR-2359; vpn-1b R1 on #501). No network: every
+# Self-test for pin-nsis.ps1 (MR-2359; review round 1 on #501). No network: every
 # case either stops before a download or runs -Verify against a fake toolset.
 #
 # The pins in pin-nsis.ps1 are what tauri-bundler 2.10.6, i.e. the locked
