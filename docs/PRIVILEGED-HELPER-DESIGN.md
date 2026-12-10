@@ -304,8 +304,9 @@ Rules:
      the `CFBundleVersion` in the caller's signed `Info.plist`, never from
      `hello`. A downgraded but validly signed old GUI is then refused below the
      floor.
-- Full `status` (§4) goes to the uid that holds the active connection; other
-  users get `busy` or `idle`.
+- Full `status` (§4) goes to the uid that holds the active connection. Other
+  users get `busy` or `idle` plus the kill-switch mode, and the full status
+  only with the admin right (Authorization Services, next point).
 - Two users on one Mac (fast user switching). While user A holds the tunnel,
   a state-changing verb from user B is refused, unless B passes an admin
   right through Authorization Services. That right is defined with
