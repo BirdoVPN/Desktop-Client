@@ -6,8 +6,9 @@
 ; key. The uninstaller must remove that task, or it lingers pointing at a
 ; missing exe and fires a silent failure at every logon.
 ;
-; This file is !included near the top of Tauri's installer.nsi (tauri-bundler
-; 2.10.0, from @tauri-apps/cli 2.12.0), BEFORE the template defines MANUFACTURER,
+; This file is !included near the top of Tauri's installer.nsi (line 36 in
+; tauri-bundler 2.10.0 and 2.10.6, from @tauri-apps/cli 2.12.0 and 2.12.6),
+; BEFORE the template defines MANUFACTURER,
 ; PRODUCTNAME and MANUPRODUCTKEY. Code outside the NSIS_HOOK_* macros is
 ; parsed right here, so it uses its own literals; NSIS_HOOK_PREINSTALL, which
 ; expands later, checks at compile time that they match the template's.
