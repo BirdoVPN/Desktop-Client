@@ -93,7 +93,7 @@ One local socket, one request per message (length-prefixed JSON), versioned:
 | `hello` | protocol version. A mismatch is refused with both versions, and the GUI tells the user to update |
 | `connect` | WireGuard config, optional stealth config, kill-switch mode, DNS choice, split-tunnel list, multi-hop pair |
 | `disconnect` | — |
-| `status` | — (a stream of state changes). The full state (endpoint, assigned address, DNS, kill switch) goes only to root and to the uid that holds the active connection; any other caller must pass the tunnel action (§5), and on a lapsed tunnel the admin action as well (the ownership rules below). Otherwise it gets `busy` or `idle` and nothing more |
+| `status` | — (a stream of state changes). The full state (endpoint, assigned address, DNS, kill switch) goes to root and to the uid that holds the active connection. Any other caller, on a live or a lapsed tunnel, needs both the tunnel action and the admin action for it (§5, the ownership rules below). With the tunnel action alone it gets `busy` and the kill-switch mode (`off`, `on` or `persistent`), and nothing more: the endpoint, address and DNS stay hidden. With neither it gets `busy` or `idle` and nothing more |
 | `set_killswitch` | `off` \| `on` \| `persistent` |
 | `set_split_tunnel` | a list of CIDRs / app ids (no paths, no commands) |
 | `port_forward` | add/remove, port numbers only |
@@ -109,7 +109,8 @@ Rules:
   `iptables`, `networksetup` and `resolvectl`.
 - One GUI at a time drives the tunnel. A second connection from the same uid
   gets read-only `status` until the first one closes. A connection from
-  another uid gets `busy` only, unless it passes the tunnel action.
+  another uid gets `busy` only, plus the kill-switch mode if it passes the
+  tunnel action. It sees the full state only with the admin action as well.
 - **A tunnel belongs to the uid that brought it up.** While it is up, a
   state-changing verb from any other uid is refused unless that caller passes
   an admin check:
@@ -139,18 +140,20 @@ Rules:
     - a fresh `connect` under the caller's own login, on the seat check
       alone. It replaces the old owner's tunnel, and the caller owns the new
       one;
-    - nothing else on the seat check alone. Every other state-changing verb
+    - nothing else on the seat check alone: its `status` gets `busy` and the
+      kill-switch mode only. Every other state-changing verb
       (`set_killswitch on` or `persistent`, `set_split_tunnel`,
       `port_forward`), and full `status`, needs
-      `app.birdo.vpn.tunnel-other-user` (admin) as well, as for a tunnel
-      whose owner is still logged in. Passing it does not make the caller
-      the owner.
+      `app.birdo.vpn.tunnel-other-user` (admin) as well, the same as for a
+      tunnel whose owner is still logged in. Passing it does not make the
+      caller the owner.
   - Why: otherwise the next caller at the seat could drive the old owner's
     still-live tunnel with no admin check: the old owner's account and exit
     IP, its port forwards and split tunnel, and its full status.
   - If the old owner logs back in, the tunnel is its own again.
   - Until one of those happens, full `status` goes to root and to a caller
-    that passes both actions; anyone else gets `busy`.
+    that passes both actions. A caller with the seat check alone gets `busy`
+    and the kill-switch mode; anyone else gets `busy`.
   - Not chosen:
     - disconnecting at logout, which would drop the tunnel and kill switch
       for whoever uses the machine next;
@@ -188,17 +191,19 @@ Rules:
 
   | polkit action | allow_active | allow_inactive | allow_any |
   |---|---|---|---|
-  | `app.birdo.vpn.tunnel` (connect, disconnect, kill switch on/off, split tunnel, port forward, `recover` with no tunnel up; full `status` for a uid that does not hold the connection) | `yes` | `auth_admin` | `no` |
+  | `app.birdo.vpn.tunnel` (connect, disconnect, kill switch on/off, split tunnel, port forward, `recover` with no tunnel up; `busy` and the kill-switch mode from `status` for a uid that does not hold the connection) | `yes` | `auth_admin` | `no` |
   | `app.birdo.vpn.persistent-killswitch` (blocks all traffic, survives reboot) | `auth_admin_keep` | `auth_admin` | `no` |
-  | `app.birdo.vpn.tunnel-other-user` (a state-changing verb from a uid that does not hold the active tunnel; on a lapsed tunnel, every such verb except `disconnect`, kill switch `off` and a replacing `connect`, plus full `status`, §4; asked in addition to `app.birdo.vpn.tunnel`, never instead of it) | `auth_admin` | `auth_admin` | `no` |
+  | `app.birdo.vpn.tunnel-other-user` (a state-changing verb from a uid that does not hold the active tunnel; on a lapsed tunnel, every such verb except `disconnect`, kill switch `off` and a replacing `connect`; full `status` for a uid that does not hold the connection, on a live or a lapsed tunnel, §4; asked in addition to `app.birdo.vpn.tunnel`, never instead of it) | `auth_admin` | `auth_admin` | `no` |
   | `app.birdo.vpn.reclaim` (§8) | `yes` | `no` | `no` |
 
   A user at the local, active session connects without a password, as with
   NetworkManager VPNs. §2 states what that lets any of that user's processes
   do. A remote or inactive session, or a process of another user, is asked
   for admin or refused. `status` needs no authorization from root or from the
-  uid that holds the active connection. Anyone else gets `busy` or `idle` only
-  (§4), so another local user cannot read the endpoint, address or DNS.
+  uid that holds the active connection. Anyone else gets `busy` or `idle`,
+  plus the kill-switch mode with the seat check, and the full state only with
+  both actions (§4). So another local user cannot read the endpoint, address
+  or DNS without admin.
 
   A caller acting on another uid's tunnel (§4) needs BOTH actions:
   `app.birdo.vpn.tunnel` (the seat check) and
@@ -492,10 +497,13 @@ Tests for phase 1:
   out-of-range value;
 - authorization tests, with polkit and logind stubbed:
   - a client with no polkit authorization is refused;
-  - a foreign uid's `status` gets `busy` or `idle` only;
+  - a foreign uid's `status` with neither action gets `busy` or `idle` only;
   - while another uid holds the tunnel, a foreign uid's state-changing verb
     is refused unless it passes BOTH `app.birdo.vpn.tunnel` and
     `app.birdo.vpn.tunnel-other-user`; each one alone is refused;
+  - on a live tunnel, a foreign uid's `status` with the seat check alone gets
+    `busy` and the kill-switch mode, with no endpoint, address or DNS. With
+    BOTH actions it gets the full status;
   - while a tunnel is up, `recover` is refused from a foreign uid and from
     the owner alike;
   - ownership lapses when the owning uid's last session ends or reaches
@@ -505,8 +513,9 @@ Tests for phase 1:
     the tunnel and makes it the owner of the new one;
   - on a lapsed tunnel, a non-owner with the seat check alone is refused
     `set_killswitch on` and `persistent`, `set_split_tunnel` and
-    `port_forward`, and its `status` gets `busy`. With BOTH actions each one
-    is allowed, and the caller does not become the owner;
+    `port_forward`, and its `status` gets `busy` and the kill-switch mode
+    only. With BOTH actions each one is allowed, and the caller does not
+    become the owner;
   - a pending admin check is cancelled with `CancelCheckAuthorization` when
     the caller disconnects or the timeout passes, and the helper serves other
     connections while it waits;
@@ -534,11 +543,12 @@ Tests for phase 1:
 1. Approve the split (§2-§4) and the Linux-first order (§9).
 2. Approve the polkit defaults (§5): no password for the local active
    session; admin for a persistent kill switch; admin, on top of the seat
-   check, to act on another user's tunnel. Approve, too, that a tunnel stays
-   up when its owner logs out and its ownership lapses: the next user at the
-   seat can then end it (`disconnect`, kill switch `off`) or replace it with
-   its own `connect`, but needs admin to drive it or read its full status
-   (§4).
+   check, to act on another user's tunnel or read its full status (the seat
+   check alone shows only `busy` and the kill-switch mode). Approve, too,
+   that a tunnel stays up when its owner logs out and its ownership lapses:
+   the next user at the seat can then end it (`disconnect`, kill switch
+   `off`) or replace it with its own `connect`, but needs admin to drive it
+   or read its full status, the same as on a live tunnel (§4).
 3. Confirm the macOS half closes with the App Store app (§9), rather than by
    building a signed DMG helper.
 4. Confirm a one-release overlap where a GUI without a helper still offers the
