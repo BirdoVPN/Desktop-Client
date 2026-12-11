@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
@@ -438,16 +439,13 @@ fn doh_rustls_config() -> ClientConfig {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-
-    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .expect("doh-pin: failed to build WebPKI verifier from Mozilla roots");
+    let verifier = doh_verifier(roots, &provider);
 
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("doh-pin: ring provider must support default TLS versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(DohSpkiPinningVerifier { inner }))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     // Advertise ALPN http/1.1 — exactly what reqwest's own rustls setup sends
     // for this crate (our reqwest has no `http2` feature). A preconfigured
@@ -455,6 +453,17 @@ fn doh_rustls_config() -> ClientConfig {
     // with HTTP 505 (seen live 2026-08-12): the provider would silently degrade.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
+}
+
+/// The verifier [`doh_rustls_config`] installs: WebPKI over `roots` with
+/// `provider`'s signature algorithms, then the provider's pins. The tests
+/// call it directly, on real and TEST-ONLY chains, with no handshake and at
+/// a fixed time.
+fn doh_verifier(roots: RootCertStore, provider: &Arc<CryptoProvider>) -> DohSpkiPinningVerifier {
+    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .expect("doh-pin: failed to build WebPKI verifier from Mozilla roots");
+    DohSpkiPinningVerifier { inner }
 }
 
 /// Resolve a hostname to IPv4 address using DNS-over-HTTPS
@@ -1091,6 +1100,82 @@ mod tests {
                 .iter()
                 .any(|r| r == SSL_COM_ROOT_ECC),
             "SSL.com Root Certification Authority ECC is no longer a webpki-roots trust anchor"
+        );
+    }
+
+    // TEST-ONLY verified-path fixtures, shared with api/cert_pin.rs (see
+    // there): its root and intermediate, and a leaf the intermediate signed
+    // for cloudflare-dns.com. Nothing in the app trusts or pins them.
+    const TEST_ROOT: &[u8] = include_bytes!("../api/testdata/TEST-ONLY-path-root.der");
+    const TEST_INTERMEDIATE: &[u8] =
+        include_bytes!("../api/testdata/TEST-ONLY-path-intermediate.der");
+    const TEST_LEAF_DOH: &[u8] = include_bytes!("../api/testdata/TEST-ONLY-path-leaf-doh.der");
+    // The real cloudflare-dns.com chain as it was sent on 2026-12-11, leaf
+    // first (public certificates).
+    const CLOUDFLARE_LEAF: &[u8] =
+        include_bytes!("../api/testdata/real-cloudflare-dns-com-leaf-20261211.der");
+    const SSL_COM_ECC_R2: &[u8] = include_bytes!("../api/testdata/real-sslcom-ecc-r2.der");
+
+    /// The DoH verifier, all its steps, for cloudflare-dns.com over `roots`,
+    /// for the chain `leaf` then `sent`, at 2026-12-01T00:00:00Z (every
+    /// certificate above was valid then). The refusal comes back as text,
+    /// the only form the DoH client reads it in.
+    fn verify_cloudflare(
+        roots: RootCertStore,
+        leaf: &'static [u8],
+        sent: &[&'static [u8]],
+    ) -> Result<(), String> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let sent: Vec<CertificateDer<'static>> =
+            sent.iter().copied().map(CertificateDer::from).collect();
+        let host = ServerName::try_from("cloudflare-dns.com").expect("a DNS name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_796_083_200));
+        doh_verifier(roots, &provider)
+            .verify_server_cert(&CertificateDer::from(leaf), &sent, &host, &[], now)
+            .map(|_| ())
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    /// NEGATIVE, as in api/cert_pin.rs: the server chooses what it sends
+    /// after its leaf, and WebPKI ignores whatever no path needs. A chain
+    /// WebPKI accepts through a CA nothing pins, with the pinned SSL.com
+    /// intermediate appended (public, and on no path from this leaf), must
+    /// be refused by the pin. Checked over the chain as SENT, it was
+    /// accepted.
+    #[test]
+    fn an_appended_pinned_certificate_off_the_verified_path_is_refused() {
+        let pins = pins_for_host("cloudflare-dns.com").expect("cloudflare pins");
+        let r2 = crate::api::cert_pin::spki_sha256_b64(&CertificateDer::from(SSL_COM_ECC_R2));
+        assert!(pins.contains(&r2.expect("a real certificate parses").as_str()));
+        let mut roots = RootCertStore::empty();
+        assert!(
+            roots.add(CertificateDer::from(TEST_ROOT)).is_ok(),
+            "the TEST-ONLY root"
+        );
+        // Without it: refused by the pin, so WebPKI passed.
+        let alone = verify_cloudflare(roots.clone(), TEST_LEAF_DOH, &[TEST_INTERMEDIATE]);
+        assert!(
+            matches!(&alone, Err(refusal) if refusal.contains(PIN_MISMATCH_MARKER)),
+            "{alone:?}"
+        );
+        let appended =
+            verify_cloudflare(roots, TEST_LEAF_DOH, &[TEST_INTERMEDIATE, SSL_COM_ECC_R2]);
+        assert!(
+            matches!(&appended, Err(refusal) if refusal.contains(PIN_MISMATCH_MARKER)),
+            "a pinned certificate on no verified path satisfied the pin: {appended:?}"
+        );
+    }
+
+    /// POSITIVE: the live chain, leaf -> SSL.com SSL Intermediate CA ECC R2,
+    /// verifies to SSL.com Root Certification Authority ECC with the pinned
+    /// intermediate on the path.
+    #[test]
+    fn the_live_cloudflare_chain_is_accepted() {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        assert_eq!(
+            verify_cloudflare(roots, CLOUDFLARE_LEAF, &[SSL_COM_ECC_R2]),
+            Ok(())
         );
     }
 
