@@ -32,10 +32,14 @@
 //! 2026-09-06 and again 2026-09-08 from a UK consumer ISP and from the
 //! production hub, over every published IPv4 address and, from the hub,
 //! IPv6) — whose path ends at SSL.com Root Certification Authority ECC: of
-//! its 3 pins, the intermediate and that root match, and they are ONE
-//! lineage. A re-issue under that root still matches; a move to any other
-//! root takes this provider dark, and that is stated here because it is
-//! true, not fixed: no second lineage is served to pin.
+//! its 8 pins, the intermediate and that root match today, and they are ONE
+//! lineage. A re-issue under that root still matches. Since 2026-12-11 the
+//! set also pins the issuers Certificate Transparency shows Cloudflare
+//! holding certificates from for this name (GTS WE1 + GTS Root R4, GTS WR1,
+//! SSL.com RSA SSL subCA + its root), none of them in today's chain, so a
+//! switch to one of those still matches; a move to any other root takes
+//! this provider dark, and that is stated here because it is true, not
+//! fixed: no second lineage is served to pin.
 //!
 //! The real per-host position is machine-checked, not asserted in prose:
 //! `scripts/check-cert-pins.sh` check 2b counts the LINEAGES each host is
@@ -135,7 +139,7 @@ struct DoHProvider {
     /// Measured 2026-09-06 and again 2026-09-08 from two networks (a UK
     /// consumer ISP and the production hub in Hetzner DE):
     ///
-    ///   cloudflare-dns.com   1 live lineage, 1 of 3 pins presented (2 match:
+    ///   cloudflare-dns.com   1 live lineage, 1 of 8 pins presented (2 match:
     ///                        the root through the verified path) — SINGLE
     ///                        POINT OF FAILURE, waived in the SSOT with a date
     ///
@@ -170,6 +174,9 @@ struct DoHProvider {
 /// finds one):
 /// 1. When a provider is MEASURED serving a new lineage, add its
 ///    intermediate+root pins alongside the old ones — in birdo-shared first.
+///    One recorded exception: cloudflare-dns.com's CT-logged issuers, pinned
+///    on 2026-12-11 before any was seen served for that name (birdo-shared
+///    `_selection_rule`).
 /// 2. After the migration is confirmed fleet-wide, remove the old pins in a
 ///    subsequent release.
 /// 3. Never remove all pins for a provider without adding new ones first.
@@ -202,20 +209,29 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     // behind this name. The hostname itself is what a hostile resolver
     // hijacks, hence dialling by address.
     //
-    // SINGLE POINT OF FAILURE — ONE lineage. The intermediate matches, and
-    // so does the SSL.com root: it is not sent, but the pins are checked
+    // SINGLE POINT OF FAILURE — ONE live lineage. The intermediate matches,
+    // and so does the SSL.com root: it is not sent, but the pins are checked
     // over the verified path, which ends at it. The two are one lineage. A
     // re-issue of the intermediate under the same SSL.com root still
-    // matches; a move to any other root takes this provider dark with no
-    // warning: the exact shape that took dns.google dark in 2026-09, and the
-    // reason `>= 2 pins` was never the right test. The legacy DigiCert
-    // anchor is dormant (webpki-roots 1.0.9 dropped that root, so no path
-    // can end there). There is NO genuine second lineage to pin today —
-    // none was observed serving this host from either vantage — and a
-    // speculative pin is permanent under the SSOT's _rotation_rule. So
-    // this is carried as an explicit, dated `_overlap_risk` waiver in
-    // birdo-shared, which scripts/check-cert-pins.sh check 2b fails on the
-    // day it lapses, is dropped, or stops matching reality.
+    // matches. The legacy DigiCert anchor is dormant (webpki-roots 1.0.9
+    // dropped that root, so no path can end there).
+    //
+    // From 2026-12-11 the set also pins the issuing CAs of the other
+    // certificates Certificate Transparency shows Cloudflare holding for this
+    // exact name: GTS WE1 + GTS Root R4, GTS WR1 (its root, GTS Root R1, is
+    // retired and not pinned) and SSL.com RSA SSL subCA + SSL.com Root
+    // Certification Authority RSA. None of them is in today's chain. A switch
+    // to one of those lineages still matches (each root pin matches any
+    // verified path that ends at its root, through any intermediate); a move
+    // to any other root takes this provider dark with no warning: the exact
+    // shape that took dns.google dark in 2026-09, and the reason `>= 2 pins`
+    // was never the right test. Those five were pinned before any was seen
+    // served for this host, the one recorded exception to the SSOT's
+    // _selection_rule; each cites its CT entry and the published CA
+    // certificate whose key it hashes. None is a MEASURED second lineage for
+    // this host, so the explicit, dated `_overlap_risk` waiver in
+    // birdo-shared stays, and scripts/check-cert-pins.sh check 2b fails on
+    // the day it lapses, is dropped, or stops matching reality.
     pins: &[
         // SSL.com SSL Intermediate CA ECC R2 (presented intermediate)
         "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=",
@@ -226,6 +242,22 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
         // kept as migration overlap and to match the Android pin set.
         // Dormant: Cloudflare serves SSL.com today.
         "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        // --- CT-logged issuers for this name (2026-12-11), not in today's
+        // chain ---
+        // GTS WE1 — Google Trust Services ECDSA issuing intermediate. Same
+        // key as the live birdo.app pin.
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        // GTS Root R4 — anchor of the WE1 chain. A root pin: it matches any
+        // verified path that ends at this root, through any intermediate.
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        // GTS WR1 — Google Trust Services RSA issuing intermediate. Its
+        // root, GTS Root R1, is retired and not pinned.
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+        // SSL.com RSA SSL subCA.
+        "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+        // SSL.com Root Certification Authority RSA — anchor of the subCA. A
+        // root pin: it matches any verified path that ends at this root.
+        "0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=",
     ],
 }];
 
@@ -900,10 +932,11 @@ mod tests {
                 "Cloudflare sends leaf + SSL.com intermediate and NO root from \
                  every address and vantage measured. The SSL.com root pin \
                  matches only as the anchor of the verified path, the same \
-                 lineage, and the legacy DigiCert anchor is dormant, so there \
-                 is no second lineage to pin. A move off the SSL.com ECC root \
-                 takes this provider dark. Waived, dated, in \
-                 birdo-shared/cert-pins.json.",
+                 lineage, and the legacy DigiCert anchor is dormant. The \
+                 CT-logged GTS and SSL.com RSA issuers are pinned but not in \
+                 any measured chain, so no second lineage has been measured. \
+                 A move to a root outside the pin set takes this provider \
+                 dark. Waived, dated, in birdo-shared/cert-pins.json.",
             ),
         )];
 
