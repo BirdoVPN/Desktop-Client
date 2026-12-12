@@ -61,13 +61,26 @@ mistake would still agree.
 - `scripts/extract-acvp-ml-kem-1024.py` keeps the ML-KEM-1024 groups' inputs
   and expected results from
   `gen-val/json-files/ML-KEM-{keyGen,encapDecap}-FIPS203/internalProjection.json`
-  at usnistgov/ACVP-Server `ad33b3d9504491767f1aa76382464f3b3fa2359e`.
+  at usnistgov/ACVP-Server `c719d09ba78c58c8a2083f0967c23fafb2e088bc`
+  (2026-12-01, tag `v1.1.0.44`; "RELEASE/v1.1.0.44" is its commit message).
 - The script refuses upstream files whose sha256 is not the one it pins.
+- It also refuses an upstream test that lacks a field it keeps, and names the
+  field and the tcId. It never writes the test without the field. CI runs its
+  self-test, `scripts/test_extract_acvp_ml_kem_1024.py`.
 - The test pins the fixture's own sha256 (of its LF bytes), every group's
   size, and each key check's valid/invalid split. An edited or emptied fixture
   fails.
 - Regenerate it; never hand-edit it. The commands are in the script's
   docstring.
+- birdo-web's `backend/src/vpn/__fixtures__/acvp-ml-kem-1024-encap-decap.json`
+  is the encapsulation, decapsulation and encapsulationKeyCheck groups of the
+  same cut, line for line, at the same commit. Move both repos together.
+- MR-2792 moved this fixture and birdo-web's from `ad33b3d9` (2026-07-28) to
+  `c719d09b` together. NIST regenerated both files there with new sample
+  values: every vector is new, and the group sizes, tcIds and valid/invalid
+  splits are unchanged. At `c719d09b` NIST's decapsulation tests also carry a
+  `testPassed` field (true exactly for "valid decapsulation"); the cut does
+  not keep it, so the test lines keep their format.
 
 The keys in it are NIST's published test keys, not anyone's.
 
