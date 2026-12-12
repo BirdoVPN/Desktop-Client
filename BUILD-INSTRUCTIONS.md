@@ -14,8 +14,15 @@ direction: building it yourself.
 We do **not** claim bit-for-bit reproducible installers today. What you can do:
 
 - Rebuild every payload with the exact toolchain and inputs CI uses (pinned below).
-- Compare the **unsigned** build outputs, and the pieces that are deterministic
-  (the Rust binary, the vendored Xray binary), with ours.
+- Match two kinds of line in a release's `UNSIGNED-SHA256SUMS.txt` bit for bit (see
+  [Expected outputs](#expected-outputs)), and only these two:
+  - every `reference-linux-amd64` line: the release's **reference build**, the Linux
+    `.deb` built with no secrets compiled in
+    (see [Rebuild the reference build](#rebuild-the-reference-build-and-compare));
+  - the shipped `linux-amd64` package's `deb/data/` lines, except the binary's.
+
+  Every other line identifies our build, but no rebuild can match it: the shipped
+  binaries compile in secrets.
 - Check the Xray engine against the hash this repository pins.
 
 What you cannot expect to match byte for byte, and why, is in
@@ -30,21 +37,23 @@ report a mismatch as a bug.
 | Cargo dependencies | exactly `src-tauri/Cargo.lock`, built with `--locked` | `src-tauri/Cargo.lock`, `release.yml` (`tauri build -- --locked`) |
 | Release profile | `panic=abort`, `codegen-units=1`, `lto=true`, `opt-level="s"`, `strip=true` | `src-tauri/Cargo.toml` `[profile.release]` |
 | Node.js | `22` (no `.nvmrc`, no `engines` field: the workflows are the pin) | `actions/setup-node` in `.github/workflows/release.yml` |
-| npm packages | exactly `package-lock.json` via `npm ci` (Tauri CLI `@tauri-apps/cli` 2.12.4 at the time of writing) | `package-lock.json` |
+| npm packages | exactly `package-lock.json` via `npm ci` (Tauri CLI `@tauri-apps/cli` 2.12.6 at the time of writing, built from tauri-bundler 2.10.6) | `package-lock.json` |
+| Build environment | `SOURCE_DATE_EPOCH` = the tagged commit's committer time; `CARGO_ENCODED_RUSTFLAGS` = `--remap-path-prefix=<CARGO_HOME>=/cargo` and `--remap-path-prefix=<checkout>=/birdo`, plus `-Clink-arg=/Brepro` on Windows (no link-time PE timestamp) | `scripts/ci/reproducible.sh env`, run by every release build job |
 | Xray-core (Reality engine) | `v26.3.27`, source commit `d2758a023cd7f4174a5a5fa4ff66e487d4342ba0`, tree `dbcb1d31713edfcf5860cf35feee0632e9117893` | `XRAY_*` in `release.yml` `env:` |
 | Xray zip, Windows x64 | SHA-256 `d004c39288ce9ada487c6f398c7c545f7d749e44bdfdd59dbc9f865afba4e1ad` | `XRAY_WINDOWS_SHA256` |
 | Xray zip, Linux x64 | SHA-256 `23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae` | `XRAY_LINUX_SHA256` |
 | Xray zip, macOS arm64 | SHA-256 `2e93a67e8aa1936ecefb307e120830fcbd4c643ab9b1c46a2d0838d5f8409eaf` | `XRAY_MACOS_ARM64_SHA256` |
 | Xray zip, macOS x64 | SHA-256 `f5b0471d3459eff1b82e48af0aeac186abcc3298210070afbbbd8437a4e8b203` | `XRAY_MACOS_AMD64_SHA256` |
 | Wintun (Windows) | `wintun-0.14.1.zip`, SHA-256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51` | "Download Wintun" step in `release.yml` |
-| CI runners | Windows `windows-2025`, Linux `ubuntu-22.04`, macOS `macos-15` | `runs-on` / `matrix.runner` in `release.yml` |
-| Linux system packages | `libwebkit2gtk-4.1-dev librsvg2-dev patchelf libgtk-3-dev libayatana-appindicator3-dev` (unversioned: whatever the runner's Ubuntu 22.04 archive has that day) | `.github/actions/linux-deps/action.yml` |
+| CI runners | Windows `windows-2025`, Linux `ubuntu-22.04`, macOS `macos-15`. A GitHub-hosted image cannot be pinned to a version; each build's image version, MSVC, Windows SDK, Xcode and SDK versions are recorded in the release's `BUILDINFO.txt` | `runs-on` / `matrix.runner` in `release.yml`; `scripts/ci/reproducible.sh buildinfo` |
+| Linux system packages | `libwebkit2gtk-4.1-dev` 2.50.4-0ubuntu0.22.04.1, `libgtk-3-dev` 3.24.33-1ubuntu2.2, `librsvg2-dev` 2.52.5+dfsg-3ubuntu0.2, `libayatana-appindicator3-dev` 0.5.90-7ubuntu2, `patchelf` 0.14.3-1 (and every binary of their source packages), from the Ubuntu archive snapshot `20261130T000000Z`; the build fails if any ends up at another version. Everything the install added or changed is in `BUILDINFO.txt` (`apt_installed=`). Outages and moving the snapshot: [The Linux package snapshot](#the-linux-package-snapshot-outages-moving-the-pin-re-checking) | `.github/actions/linux-deps/jammy.pref`, `SNAPSHOT` in `.github/actions/linux-deps/action.yml` (`pinned: "true"`) |
+| NSIS (Windows installer) | NSIS 3.13, `nsis-3.13.zip` SHA-256 `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`; `nsis_tauri_utils.dll` 0.5.3 SHA-256 `5ba143b5db4a87d32d6e7802e033330aae56cbceabe0d1e3ba41948385ad4709` (the files and SHA-1 values tauri-bundler 2.10.6 downloads); put in place before the build and checked unchanged after it. Valid for `@tauri-apps/cli` 2.12.6 only: `pin-nsis.ps1` refuses any other CLI version, so a CLI bump re-pins in the same PR | `scripts/ci/pin-nsis.ps1` |
 | Third-party GitHub Actions | each pinned by commit SHA | `uses:` lines in the workflows |
 
-Not pinned (see gaps): the Linux system packages, the macOS/Windows runner image
-contents (Xcode, MSVC, Windows SDK), the NSIS and WiX tools that the Tauri
-bundler downloads, and Docker images (CI builds Desktop on bare runners, not in
-containers, so there is no image digest to give).
+Not pinned (see gaps): the runner images themselves and so their contents
+(Xcode, MSVC, Windows SDK, the linker), which `BUILDINFO.txt` records per build
+instead. No shipped artefact uses WiX (`wix` is `null`). There are no Docker images
+to pin: CI builds Desktop on bare runners, not in containers.
 
 The Xray version bump procedure and the Go modules inside the Xray binaries are
 described by `scripts/build-corresponding-source.mjs`, which builds the
@@ -59,6 +68,19 @@ described by `scripts/build-corresponding-source.mjs`, which builds the
 - Node.js 22 and npm.
 - Per platform, the Tauri 2 system prerequisites: MSVC build tools and the Windows SDK
   (Windows), Xcode command line tools (macOS), the GTK/WebKit packages above (Linux).
+  To match CI's Linux packages exactly, on Ubuntu 22.04 do what `linux-deps` does with
+  `pinned: "true"`:
+
+  ```bash
+  SNAPSHOT=20261130T000000Z     # SNAPSHOT in .github/actions/linux-deps/action.yml
+  for s in jammy jammy-updates jammy-security; do
+    echo "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT $s main universe"
+  done | sudo tee /etc/apt/sources.list.d/birdo-snapshot.list
+  sed '/^#/d' .github/actions/linux-deps/jammy.pref | cat -s | sudo tee /etc/apt/preferences.d/birdo-linux-deps
+  sudo apt-get update
+  sudo apt-get install -y --allow-downgrades libwebkit2gtk-4.1-dev librsvg2-dev patchelf \
+    libgtk-3-dev libayatana-appindicator3-dev
+  ```
 
 ## Common steps
 
@@ -68,7 +90,18 @@ git checkout vX.Y.Z
 rustup toolchain install          # reads rust-toolchain.toml -> 1.96.0
 npm ci
 mkdir -p src-tauri/resources && rm -f src-tauri/resources/.gitkeep
+# CI's build environment: SOURCE_DATE_EPOCH and rustc's path remapping (bash; on
+# Windows use Git Bash). Run it from inside the checkout; it exports into this shell.
+eval "$(bash scripts/ci/reproducible.sh env --shell)"
 ```
+
+On Windows, also put the pinned NSIS in place before building, as `release.yml` does:
+`pwsh scripts/ci/pin-nsis.ps1` (it writes into `%LOCALAPPDATA%\tauri\NSIS`, where the
+bundler looks). It refuses to run unless `npm ci` installed `@tauri-apps/cli` 2.12.6,
+the version its pins are for. After the build, `pwsh scripts/ci/pin-nsis.ps1 -Verify`
+checks two things:
+- the toolset is unchanged;
+- `%LOCALAPPDATA%\tauri` holds nothing but `NSIS`.
 
 ### Fetch and verify the Xray engine
 
@@ -151,8 +184,176 @@ CI records two build-time hash gates you can read and rerun:
 Each release publishes `SHA256SUMS.txt` (SHA-256 of every installer, package and the
 corresponding-source archive), signed with Sigstore. Those are the hashes of the
 **signed** artefacts, so they are the right thing to check a download against, but not
-a target an unsigned rebuild will hit. Per-artefact hashes of the unsigned payloads
-are **not yet published**. That is the gap that blocks a true bit-for-bit comparison.
+a target an unsigned rebuild will hit.
+
+From MR-2359 each release also publishes, both listed in that `SHA256SUMS.txt` and so
+covered by its Sigstore bundle (check them with `docs/VERIFICATION.md` first):
+
+- `UNSIGNED-SHA256SUMS.txt`: the SHA-256 of the **unsigned** build outputs, in
+  `sha256sum` format, one line per file, named `<label>/<file>`
+  (`scripts/ci/reproducible.sh sums` writes them):
+
+  | Label | Lines | Can a third-party rebuild match it? |
+  |---|---|---|
+  | `windows-x64` | `birdo-vpn-desktop.exe` as cargo left it in `target/release` (unsigned, before the bundler's per-bundle patch) | **No.** The binary compiles in the Sentry DSN and the attestation key (below), and a SHA-256 covers every byte, so a build without them cannot match it. The line identifies our build. |
+  | `linux-amd64` | `birdo-vpn-desktop` from `target/x86_64-unknown-linux-gnu/release`, and every file the shipped `.deb` installs (`deb/data/...`) and its control files (`deb/control/...`) | **Only the `deb/data/` lines other than the binary's.** Not the binary (as `windows-x64`). Not `deb/control/md5sums` (it holds the binary's MD5) or `deb/control/control` (its `Installed-Size` depends on the binary). |
+  | `macos-arm64`, `macos-x64` | `birdo-vpn-desktop` from `target/<target>/release` | **No** (as `windows-x64`). |
+  | `reference-linux-amd64` | the same lines as `linux-amd64`, for the **reference build** | **Yes, every line, bit for bit.** The only full rebuild target. |
+
+  The `.deb` container itself is not listed: its ar and tar headers are the bundler's.
+  Compare payloads.
+- `BUILDINFO.txt`, per build:
+  - the runner image version, `SOURCE_DATE_EPOCH` and the rustc flags;
+  - the rustc, LLVM, cargo, Node, npm and Tauri CLI versions;
+  - per platform:
+    - **Windows:** the MSVC and Windows SDK versions, and the SHA-256 of the top-level
+      NSIS `makensis.exe` (the one tauri-bundler 2.10.6 runs, not `Bin\makensis.exe`);
+    - **macOS:** the macOS, Xcode and SDK versions;
+    - **Linux:** glibc, the linker, every apt package the build installed
+      (`apt_installed=`), and the C toolchain that the `cc` crate uses (`cc=` plus the
+      Debian versions `dpkg_gcc=`, `dpkg_binutils=`, `dpkg_libc6-dev=` and
+      `dpkg_pkg-config=`; see [Embedded paths](#known-non-determinism)).
+
+## Rebuild the reference build and compare
+
+The shipped binaries carry the Sentry DSN and the attestation key, which no one outside
+can supply, so their lines match a rebuild only outside those bytes. The **reference
+build** is `.github/workflows/linux-packages.yml`, which `release.yml` runs for every
+release (job `reference-linux`) and every pull request that can change it runs too: the
+Linux `.deb` built with no secrets at all (no DSN, no attestation key, a throwaway
+updater key), the pinned packages and the build environment above. Its lines
+(`reference-linux-amd64`) are the target a third-party rebuild hits exactly.
+
+On Ubuntu 22.04 x86-64, in a fresh clone at the release tag, after the common steps above
+(pinned packages, `npm ci`, `reproducible.sh env`, Xray in `src-tauri/resources/xray` with
+`XRAY_BINARY_SHA256` exported, the notices generated for `x86_64-unknown-linux-gnu`):
+
+```bash
+key="$PWD/../throwaway-updater.key"            # never the release key
+npx tauri signer generate --ci -w "$key" -p ""
+export TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+export BIRDO_ALLOW_MISSING_SENTRY_DSN=1        # and NO SENTRY_DSN, NO BIRDO_DESKTOP_ATTEST_*
+npx tauri build --target x86_64-unknown-linux-gnu -- --locked
+bash scripts/ci/reproducible.sh sums reference-linux-amd64 mine.txt \
+  src-tauri/target/x86_64-unknown-linux-gnu/release/birdo-vpn-desktop \
+  src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+grep '  reference-linux-amd64/' UNSIGNED-SHA256SUMS.txt | diff - mine.txt && echo MATCH
+```
+
+`SENTRY_DSN` and `BIRDO_DESKTOP_ATTEST_SK`/`_KID` must be **unset**, not empty: the build
+reads them with `option_env!`, and an empty value is a different binary.
+
+A pull request's run uploads the same lines as the artifact
+`unsigned-sums-reference-linux-amd64`. They are built from the pull request's **merge
+commit** (`refs/pull/<n>/merge`, GitHub's merge of its head into the base), not from
+its head commit:
+- `SOURCE_DATE_EPOCH` is that merge commit's committer time;
+- the artifact's `BUILDINFO-reference-linux-amd64.txt` names the merge commit in
+  `commit=`.
+
+To rebuild a pull request's lines, fetch and check out that commit
+(`git fetch origin <commit>`).
+
+## The Linux package snapshot: outages, moving the pin, re-checking
+
+`build-linux` and the reference build install the five build packages at the versions
+in `.github/actions/linux-deps/jammy.pref`. They come from the Ubuntu archive snapshot
+`SNAPSHOT` (in `.github/actions/linux-deps/action.yml`) as well as the live archive,
+and the step fails unless each package ends up at its pinned version.
+
+Linux is a required platform. So **no release publishes while both of these hold**:
+- `snapshot.ubuntu.com` cannot serve that snapshot;
+- the live archive no longer carries a pinned version.
+
+That is on purpose. An unpinned build would publish Linux lines that nobody can
+rebuild.
+
+### At release time: the snapshot service is down, or the snapshot is gone
+
+1. **Find out which.** From any machine, request the pinned snapshot and a recent one
+   (any day in the last week, as `YYYYMMDDT000000Z`):
+   ```bash
+   curl -fsSI https://snapshot.ubuntu.com/ubuntu/<SNAPSHOT>/dists/jammy-updates/InRelease
+   curl -fsSI https://snapshot.ubuntu.com/ubuntu/<recent>/dists/jammy-updates/InRelease
+   ```
+   - Both fail: the service is down. Canonical's status page is
+     <https://status.canonical.com>.
+   - Only the pinned one fails, while the recent one answers: our snapshot is gone.
+2. **The service is down: wait.** Nothing publishes until every required build has
+   passed (the `release` job refuses otherwise), so waiting costs only time. When the
+   service answers again, the owner re-runs the failed jobs of the same release run.
+3. **The snapshot is gone: move the pin** (next section). Merge the move, then tag a
+   new patch release from it. Never move or re-use a tag.
+4. **Break-glass.** Only when a release cannot wait (a security fix) and the service
+   stays down:
+   - **Who:** the repository owner, and nobody else. No other maintainer, bot or agent
+     may make or approve this change.
+   - **How:**
+     - Land one commit on `main`, through a pull request the owner approves. It sets
+       `pinned: "false"` on the `linux-deps` step of `release.yml`'s `build-linux` job,
+       and changes nothing else.
+     - Leave `linux-packages.yml` (the reference build) pinned. If it fails, the
+       release only loses its `reference-linux-amd64` lines: `release.yml` warns and
+       publishes without them.
+     - Never unpin the reference build.
+   - **What it costs, stated in the release notes:**
+     - that release's Linux package came from the live archive;
+     - its `BUILDINFO.txt` says `apt_installed=unknown`;
+     - its `linux-amd64` lines are not a rebuild target.
+   - **Undo:** revert the commit in the next pull request, before any other release.
+
+### Moving the snapshot pin
+
+- **When:**
+  - the pinned snapshot is gone;
+  - a security update to one of the five packages (or to a binary of their source
+    packages) must reach the build;
+  - otherwise at most once a month.
+- **What changes, in one commit, and nothing else:**
+  - `SNAPSHOT` in `.github/actions/linux-deps/action.yml`;
+  - every `Pin: version` in `jammy.pref`;
+  - the two places this page names them: the "Linux system packages" row, and the
+    `SNAPSHOT=` line under Prerequisites.
+- **How:** follow the header of `jammy.pref`.
+  - The new snapshot must be at least 7 days old, the same rule as for npm packages.
+  - Each version is the newest one in the snapshot's `jammy`, `jammy-updates` and
+    `jammy-security` pockets for that source package.
+- **Who reviews:**
+  - A reviewer who is not the author re-derives every version from the snapshot's
+    `Packages.gz` files and checks the snapshot's age.
+  - The owner merges.
+  - Without both, the move does not merge.
+- **What CI proves:** the pull request runs `linux-packages.yml`, whose paths filter
+  takes `.github/actions/linux-deps/**`. That run:
+  - installs from the new snapshot;
+  - checks each pinned version;
+  - records `apt_installed=` in `BUILDINFO-reference-linux-amd64.txt`, inside the
+    artifact `unsigned-sums-reference-linux-amd64`.
+
+### Re-checking the bytes after a move
+
+A move changes the build environment, so the reference lines change with it. Each
+release's lines belong to the snapshot at **that release's tag**.
+
+1. **In the pull request:** compare `apt_installed=` in its
+   `BUILDINFO-reference-linux-amd64.txt` with the last `main` run's. Every package that
+   changed must be explained by the move: the five, the other binaries of their source
+   packages, or their dependencies.
+2. **After the merge:** the push to `main` runs `linux-packages.yml` again.
+   - Rebuild that commit as in
+     [Rebuild the reference build](#rebuild-the-reference-build-and-compare), with the
+     new `SNAPSHOT` and `jammy.pref`.
+   - `diff` your lines against that run's artifact: it must print nothing.
+   - The smallest acceptable check is to re-run the workflow and diff the two
+     artifacts. That only shows that CI matches CI; a rebuild of your own is the real
+     test.
+   - Do this before the next release.
+3. **Checking any release:** use the `SNAPSHOT` and `jammy.pref` at that release's tag,
+   not `main`'s.
+   - First compare the versions you installed (`dpkg-query -W`) with that release's
+     `BUILDINFO.txt` `apt_installed=`.
+   - If they differ, your environment differs, and a byte mismatch tells you nothing
+     about the build.
 
 ## Known non-determinism
 
@@ -165,17 +366,39 @@ are **not yet published**. That is the gap that blocks a true bit-for-bit compar
   paths. Building from a different directory or with a different `CARGO_HOME` can change
   the binary. In our one test a copy of the tree in a different directory produced an identical
   binary (below), so paths did not leak into the executable there; that was one OS and
-  not a bundle. `--remap-path-prefix` can be passed
-  through `RUSTFLAGS` to neutralise it, and CI does not set it today.
+  not a bundle. Since MR-2359 every release build remaps both to fixed names
+  (`/birdo`, `/cargo`) with `--remap-path-prefix`; run `reproducible.sh env` and yours
+  does too.
+
+  **The remap covers rustc only.** Build scripts compile C code through the `cc`
+  crate:
+  - ring's C and assembly;
+  - libdbus, which `libdbus-sys` builds from source because `keyring` asks for
+    `vendored`.
+
+  The system C compiler gets no `-ffile-prefix-map`. So any path that code embeds
+  (a `__FILE__` in an assertion, for example) follows the checkout and `CARGO_HOME`
+  paths. The reference lines were made at CI's paths. Whether a build at other paths
+  matches them has not been measured yet; MR-2359's rebuild runs a second build at
+  other paths to find out. `BUILDINFO.txt` records that C toolchain.
+
+  **A side effect in Sentry.** From the first release built with the remap, panic
+  locations read `/cargo/registry/...` and `/birdo/...` instead of the runner's paths.
+  Sentry groups issues partly by those locations, so panics in dependency crates
+  open as new issues once, after that release.
 - **Tauri bundling.** The bundler builds NSIS/DMG/deb containers; file modification
-  times, compression and (for NSIS) the downloaded NSIS toolchain can all vary. Since
-  Tauri 2.10 the bundler also patches and signs a copy of the binary per bundle.
-  Compare payloads, not containers.
+  times and compression can vary (the NSIS toolchain itself is pinned since MR-2359).
+  Since Tauri 2.10 the bundler also patches (and on Windows signs) a copy of the binary
+  per bundle and then restores the unpatched binary in `target/`, which is the one
+  `UNSIGNED-SHA256SUMS.txt` lists. Compare payloads, not containers.
 - **macOS.** `sips` and `iconutil` generate `icon.icns`; the DMG is built with `hdiutil`
   (timestamps, volume UUID); notarisation staples a ticket. There is no Apple bitcode
   in this build (bitcode is gone since Xcode 14).
-- **Runner image drift.** MSVC, Windows SDK, Xcode, the Linux libraries and the
-  linker are those of the day's hosted runner image. We do not pin them.
+- **Runner image drift.** MSVC, Windows SDK, Xcode and the linker are those of the
+  day's hosted runner image, which cannot be pinned; `BUILDINFO.txt` records them per
+  build. The Linux build packages are pinned (above).
+- **Windows linker timestamp.** MSVC's linker writes the link time into the PE header
+  unless `/Brepro` is given; CI gives it (`reproducible.sh env`).
 - **Xray.** The engine is **vendored** as an upstream release binary, not compiled by us.
   It reproduces as far as XTLS's own release does. Its hash is pinned and checked, and
   the corresponding-source asset names the Go toolchain and every Go module it links.
@@ -210,9 +433,17 @@ mismatch and build twice. This was one machine and one OS; it says nothing about
 
 ## Gaps we know about
 
-- No published hash for unsigned payloads (proposal in the pull request: add them to
-  the release's checksum file).
-- No `SOURCE_DATE_EPOCH` or `--remap-path-prefix` in CI.
-- Linux system libraries and runner images are not pinned; no container images are used.
-- NSIS and the Tauri bundler's downloaded tools are not pinned by hash in this repository.
+- The shipped binaries compile in the Sentry DSN and the attestation key, so only the
+  reference build (Linux) is a bit-for-bit target; there is no Windows or macOS
+  reference build.
+- Runner images cannot be pinned on GitHub-hosted runners; `BUILDINFO.txt` records them.
+- Containers (`.deb`, NSIS, DMG) are not claimed reproducible; payloads are.
+- A third-party rebuild against a release's `reference-linux-amd64` lines has not been
+  recorded on this page yet (MR-2359 closes when it is).
+- C code built through the `cc` crate (ring, the vendored libdbus) is not
+  path-remapped, and whether that matters at other paths is not measured yet
+  ([Known non-determinism](#known-non-determinism)).
+- While `snapshot.ubuntu.com` cannot serve the pinned snapshot, no release can publish,
+  unless the owner uses the break-glass in
+  [The Linux package snapshot](#the-linux-package-snapshot-outages-moving-the-pin-re-checking).
 - `release.yml` is the authoritative build recipe; where this page and it differ, follow it.

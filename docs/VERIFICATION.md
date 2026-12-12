@@ -78,6 +78,22 @@ is built unsigned, although BirdoVPN has an Apple Developer account for its iOS 
 its Mac App Store app, not yet on sale), so Gatekeeper warns on first launch; the checksum above is
 how to confirm a DMG is genuine.
 
+## Unsigned-payload checksums and build info
+
+Releases from MR-2359 on also carry `UNSIGNED-SHA256SUMS.txt` and `BUILDINFO.txt`. Both
+are listed in `SHA256SUMS.txt`, so the steps above verify them like any download. They
+are not for checking a download: `UNSIGNED-SHA256SUMS.txt` holds the SHA-256 of the
+**unsigned** build outputs (the app binary before signing, every file in the `.deb`), and
+of a reference build without secrets, for comparing a rebuild of your own;
+`BUILDINFO.txt` records the runner image and toolchain each build used.
+
+A rebuild can match only two kinds of line:
+- the reference build's (`reference-linux-amd64/...`);
+- the shipped `.deb`'s `deb/data/` lines other than the binary.
+
+The shipped binaries compile in secrets, so their lines only identify our build. How
+to rebuild and compare: [`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md).
+
 ## What does this prove?
 
 | Guarantee | How |
