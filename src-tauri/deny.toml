@@ -27,6 +27,13 @@ ignore = [
     # Review-by: 2027-03-01 - remove when x25519-dalek moves to
     # curve25519-dalek >=5.1.
     "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0649 / -0650 / -0659: serde_json 1.0.154. The fixed release
+    # (1.0.157) is inside the 7-day dependency cooldown until 2026-12-14T03:08Z,
+    # so these three are accepted until then and no longer (MR-2964). Remove
+    # all three with the serde_json bump; none of them may outlive that time.
+    { id = "RUSTSEC-2026-0649", reason = "Expires 2026-12-14T03:08Z (MR-2964). Not reachable: neither this app nor any dependency deserializes a RawValue from a serde_json Map or Value; tauri and serialize-to-javascript only build RawValue for output." },
+    { id = "RUSTSEC-2026-0650", reason = "Expires 2026-12-14T03:08Z (MR-2964). Reachable, crash only: a stack overflow aborts the process, with no memory corruption. Value parses with raw_value on take our API's responses and the update manifest (both over TLS) and the bundled webview's IPC, which may already exit the app." },
+    { id = "RUSTSEC-2026-0659", reason = "Expires 2026-12-14T03:08Z (MR-2964). Not reachable: neither this app nor any dependency deserializes JSON text into a map with a bool key; tauri parses IPC into a Value first, which the advisory says is not affected." },
 ]
 # v2: `unmaintained` is a scope enum, not a severity. We gate on vulnerabilities
 # (always denied) and yanked crates; unmaintained advisories are not enforced
