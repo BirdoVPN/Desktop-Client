@@ -1462,11 +1462,19 @@ mod tests {
         assert!(udp_port_held(port), "a bound UDP socket must read as held");
         // and the probe itself must not have stolen or kept the port
         assert!(udp_port_held(port), "second probe still sees it held");
-        drop(held);
+        // Absence: where no socket holds the port, the probe reads it free.
+        // Not `port` after `drop(held)`: from then on that port is the host's,
+        // not this test's. Any other socket may take it, and nothing obliges
+        // the OS to make a just-closed port bindable at once. Probing it there
+        // failed on macOS runners twice (runs 39518488935 and 48904522545)
+        // with nothing wrong in the probe. Port 0 has the kernel choose, inside
+        // the probe's own bind, a port that no socket holds, so no other
+        // socket, and no socket still closing, can make it read held.
         assert!(
-            !udp_port_held(port),
-            "after the listener is gone the port is free"
+            !udp_port_held(0),
+            "where no socket holds the port, the probe reads it free"
         );
+        drop(held);
         // a TCP listener on the same port is NOT the proxy: UDP stays free.
         // The port must be usable by BOTH protocols, which one bind cannot
         // promise: Hyper-V reserves separate TCP and UDP blocks (~100 ports
