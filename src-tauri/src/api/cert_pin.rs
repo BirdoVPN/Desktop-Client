@@ -4,8 +4,9 @@
 //! Android client (OkHttp `CertificatePinner` in `NetworkModule.kt`). Because we
 //! pin the stable intermediate/root public keys — not the volatile leaf — the
 //! edge cert can rotate every ~90 days WITHOUT a new desktop release. A release
-//! IS needed the moment the presented chain stops matching these pins, and a
-//! CA can do that without notice: on 2026-09-06 Google Trust Services was
+//! IS needed the moment no path WebPKI verifies - leaf to the trust anchor it
+//! ends at, anchor included - holds one of these pins any more, and a CA can
+//! do that without notice: on 2026-09-06 Google Trust Services was
 //! serving `dns.google` from a second hierarchy on some anycast edges and the
 //! DoH pin set `vpn/doh.rs` then carried for it went dark there. Do not read
 //! "years" into it.
@@ -66,8 +67,12 @@ use sha2::{Digest, Sha256};
 /// `api.birdo.app` chain 2026-08-22: leaf CN=birdo.app -> WE1 -> GTS Root R4,
 /// so the first two pins below are live and the rest are dormant backups.
 ///
-/// A pinned ROOT therefore accepts EVERY chain that verifies to it for a
-/// `birdo.app` name, through any intermediate, pinned or not. GTS Root R4,
+/// A pinned ROOT therefore accepts EVERY chain that verifies to it, through
+/// any intermediate, pinned or not, for EVERY host the API client dials - not
+/// only `birdo.app` names. `rustls_config()` is `PinScope::AllHosts`, so the
+/// pin never looks at the name (WebPKI has already matched it to the leaf),
+/// and the API client follows reqwest's default redirect policy, so that
+/// includes any HTTPS host a response redirects it to. GTS Root R4,
 /// GlobalSign ECC Root CA - R4 and ISRG Root X1 below are all three
 /// webpki-roots trust anchors.
 const PINNED_SPKI_SHA256: &[&str] = &[

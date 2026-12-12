@@ -16,7 +16,7 @@
 //! certificate DER via reqwest's `TlsInfo` — which exposes only the leaf — so
 //! every ~90-day provider cert rotation silently expired the pins and the
 //! hardening self-disabled. SPKI pins on the stable intermediate/root survive
-//! leaf rotation. Unlike the API pinning, an unparseable chain fails CLOSED
+//! leaf rotation. As in the API pinning, an unparseable chain fails CLOSED
 //! here: the control-plane resolver (`api::doh_resolver`) then falls back to
 //! the system resolver, whose answer the API's own pinning still checks.
 //!
@@ -255,9 +255,11 @@ pub(crate) const ALL_PROVIDERS_PINNING_FAILED: &str =
 
 /// Marker embedded in every pin-rejection `TlsError` so `resolve_single_provider`
 /// can classify a reqwest connect failure as a PIN failure (vs plain network
-/// trouble) by walking the error source chain. rustls carries a custom
-/// verifier's rejection only as `Error::General(String)`, so a distinctive
-/// substring is the only channel that survives reqwest's error wrapping.
+/// trouble) by walking the error source chain. This verifier rejects with
+/// `Error::General(String)`, so the distinctive substring is its channel
+/// through reqwest's error wrapping. It is not the only possible one: the API
+/// verifier rejects with a typed `CertificateError::Other(OtherError)` and
+/// finds it again by type (`api::cert_pin::PinRejection::in_chain`).
 const PIN_MISMATCH_MARKER: &str = "DoH-SPKI-pin-rejected";
 
 /// One bit per `DOH_PROVIDERS` entry: has this provider's pin failure already
@@ -345,11 +347,10 @@ fn is_pin_rejection(e: &reqwest::Error) -> bool {
 /// anchor, must hold a certificate whose SPKI hash is pinned for the SNI
 /// hostname's provider (`VerifiedPathPins`, the API verifier's own check).
 ///
-/// Unlike the API verifier, this one fails CLOSED when the chain cannot be
-/// parsed: the API has a single host and availability wins there, while a
-/// refused DoH handshake costs only a fall back to the system resolver (whose
-/// answer the API's own pinning still checks), so refusing an unparseable
-/// chain keeps the pinning guarantee honest.
+/// Like the API verifier, this one fails CLOSED when a certificate on the
+/// verified path cannot be parsed. Here that costs little: a refused DoH
+/// handshake only falls back to the system resolver, whose answer the API's
+/// own pinning still checks.
 #[derive(Debug)]
 struct DohSpkiPinningVerifier {
     inner: Arc<WebPkiServerVerifier>,
