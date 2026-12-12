@@ -4,8 +4,9 @@
 //! Android client (OkHttp `CertificatePinner` in `NetworkModule.kt`). Because we
 //! pin the stable intermediate/root public keys — not the volatile leaf — the
 //! edge cert can rotate every ~90 days WITHOUT a new desktop release. A release
-//! IS needed the moment the presented chain stops matching these pins, and a
-//! CA can do that without notice: on 2026-09-06 Google Trust Services was
+//! IS needed the moment no path WebPKI verifies - leaf to the trust anchor it
+//! ends at, anchor included - holds one of these pins any more, and a CA can
+//! do that without notice: on 2026-09-06 Google Trust Services was
 //! serving `dns.google` from a second hierarchy on some anycast edges and the
 //! DoH pin set `vpn/doh.rs` then carried for it went dark there. Do not read
 //! "years" into it.
@@ -19,10 +20,14 @@
 //!
 //! Implemented as a custom rustls `ServerCertVerifier` that WRAPS the default
 //! WebPKI verifier: standard validation (chain-to-trusted-root, hostname,
-//! validity period) runs first and unchanged; the SPKI pin is layered on top.
+//! validity period) runs first and unchanged; the SPKI pin is layered on top,
+//! over the path that validation VERIFIED, from the leaf to the trust anchor
+//! it ends at, never over whatever else the server sent ([`VerifiedPathPins`],
+//! which the DoH verifier in `vpn/doh.rs` shares).
 //! reqwest only exposes the leaf via `TlsInfo`, so chain pinning must happen
 //! here, inside the TLS handshake.
 
+use std::cell::Cell;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -30,7 +35,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, OtherError,
     RootCertStore, SignatureScheme,
@@ -53,10 +59,22 @@ use sha2::{Digest, Sha256};
 /// with no mechanism behind the claim, and they had in fact diverged: this file
 /// carried 8 pins while the Android and iOS clients carried 3.
 ///
-/// A connection is accepted if ANY certificate in the presented chain
-/// (intermediate OR root) matches one of these. Re-measured against the live
+/// A connection is accepted if a path WebPKI verifies, from the leaf to a
+/// trusted root, holds one of these: an intermediate on that path, or the
+/// root it ends at, whether or not the server sends that root (the meaning
+/// Android's OkHttp gives a pin). A certificate the server sends that is on
+/// no verified path does not count. Re-measured against the live
 /// `api.birdo.app` chain 2026-08-22: leaf CN=birdo.app -> WE1 -> GTS Root R4,
 /// so the first two pins below are live and the rest are dormant backups.
+///
+/// A pinned ROOT therefore accepts EVERY chain that verifies to it, through
+/// any intermediate, pinned or not, for EVERY host the API client dials - not
+/// only `birdo.app` names. `rustls_config()` is `PinScope::AllHosts`, so the
+/// pin never looks at the name (WebPKI has already matched it to the leaf),
+/// and the API client follows reqwest's default redirect policy, so that
+/// includes any HTTPS host a response redirects it to. GTS Root R4,
+/// GlobalSign ECC Root CA - R4 and ISRG Root X1 below are all three
+/// webpki-roots trust anchors.
 const PINNED_SPKI_SHA256: &[&str] = &[
     // Google Trust Services "WE1" intermediate — the cert api.birdo.app chained
     // through when it was last measured (2026-09-08, both vantages). PRIMARY
@@ -83,11 +101,16 @@ const PINNED_SPKI_SHA256: &[&str] = &[
     // fails this host if the waiver is dropped, expires, or stops matching).
     //
     // NOTE: a standard Let's Encrypt server chain presents the LEAF + one
-    // ISSUING INTERMEDIATE (R10/R11/E5/E6) — NOT ISRG Root X1 itself. Since we
-    // pin against the PRESENTED chain, the root pin alone can never match a
-    // default LE deployment, so the four current issuing intermediates are
-    // pinned below to make this backup real (computed 2026-08-18 from
-    // https://letsencrypt.org/certs/2024/{r10,r11,e5,e6}.pem).
+    // ISSUING INTERMEDIATE (R10/R11/E5/E6) — NOT ISRG Root X1 itself. The pin
+    // was then checked against the PRESENTED chain, where the root pin alone
+    // could never match a default LE deployment, so the four current issuing
+    // intermediates are pinned below to make this backup real (computed
+    // 2026-08-18 from https://letsencrypt.org/certs/2024/{r10,r11,e5,e6}.pem).
+    // The pin is now checked over the VERIFIED path, which ends at the trust
+    // anchor, so this root pin on its own accepts every chain that verifies
+    // to ISRG Root X1, through any intermediate. (E5 and E6 are signed by
+    // ISRG Root X2, itself a trust anchor, so their paths normally end there:
+    // for those, only the E5/E6 pins match.)
     "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
     // Let's Encrypt R10 (RSA issuing intermediate)
     "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
@@ -165,10 +188,11 @@ fn is_birdo_host(server_name: &ServerName<'_>) -> bool {
 /// connection." `CertificatePinningFailed` was built only in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinRejection {
-    /// Not one certificate in the chain could be parsed, so the pin could not
-    /// be checked: refused (fail closed).
+    /// No verified path carries a pinned SPKI, and a certificate on one of
+    /// them could not be read to hash it, so the pin could not be fully
+    /// checked: refused (fail closed).
     Unparseable,
-    /// The chain parsed, and no certificate in it carries a pinned SPKI.
+    /// No path WebPKI verifies, leaf to trust anchor, carries a pinned SPKI.
     Mismatch,
 }
 
@@ -268,17 +292,21 @@ fn find_tls<T>(
     find_tls(error.source()?, depth, found)
 }
 
-/// Step 3 of the verifier, on the chain's SPKI pins in order (`None` for a
-/// certificate x509-parser cannot read): accepted when any one is pinned.
+/// The pin on ONE chain, given as its SPKI pins in order (`None` for a
+/// certificate x509-parser cannot read): accepted when any one is in `pins`.
 /// Otherwise refused: [`PinRejection::Mismatch`] when the chain could be
 /// read, and [`PinRejection::Unparseable`] when not one certificate could
 /// (FAIL CLOSED, see the verifier). Lazy: nothing after the first pinned
-/// certificate is parsed.
-fn pin_verdict(chain: impl IntoIterator<Item = Option<String>>) -> Result<(), PinRejection> {
+/// certificate is parsed. [`VerifiedPathPins`] asks it of each path WebPKI
+/// verifies.
+fn pin_verdict(
+    pins: &[&str],
+    chain: impl IntoIterator<Item = Option<String>>,
+) -> Result<(), PinRejection> {
     let mut parsed_any = false;
     for spki in chain.into_iter().flatten() {
         parsed_any = true;
-        if PINNED_SPKI_SHA256.contains(&spki.as_str()) {
+        if pins.contains(&spki.as_str()) {
             return Ok(());
         }
     }
@@ -289,9 +317,122 @@ fn pin_verdict(chain: impl IntoIterator<Item = Option<String>>) -> Result<(), Pi
     })
 }
 
+/// Step 3 of both pinning verifiers, this one and the DoH one in
+/// `vpn/doh.rs`: the pin, checked over the path WebPKI VERIFIED, from the
+/// leaf through the intermediates it used to the trust anchor it ended at.
+///
+/// Never over the certificates the server merely SENT. The server chooses
+/// what follows its leaf, and WebPKI ignores whatever no path needs, so a pin
+/// over the sent chain accepted a chain that WebPKI had validated through a
+/// CA nothing pins as soon as a pinned public certificate (ISRG Root X1, say)
+/// was appended to it. Here a certificate counts only on a path that
+/// verifies: WebPKI tries every path it can build from the sent certificates
+/// to a trusted root, within its usual limits, and the chain is accepted if
+/// one of them carries a pinned SPKI.
+///
+/// The trust anchor counts, whether or not the server sends it. That is the
+/// meaning Android's OkHttp gives a pin (it pins the chain it has cleaned,
+/// which ends at the root of the platform's store), and it means a pinned
+/// ROOT accepts every chain that verifies to it.
+///
+/// The roots and the signature algorithms are the wrapped WebPKI verifier's
+/// own, so the paths are the ones step 1 accepts.
+#[derive(Debug)]
+pub(crate) struct VerifiedPathPins {
+    roots: Arc<RootCertStore>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl VerifiedPathPins {
+    pub(crate) fn new(roots: Arc<RootCertStore>, provider: &CryptoProvider) -> Self {
+        Self {
+            roots,
+            algs: provider.signature_verification_algorithms,
+        }
+    }
+
+    /// Accepted when a path that verifies from `end_entity` through
+    /// `intermediates` to one of the roots, at `now`, for server
+    /// authentication, holds one of `pins` (the leaf, an intermediate or the
+    /// trust anchor). Otherwise refused, FAIL CLOSED:
+    /// [`PinRejection::Unparseable`] when a certificate on a verified path
+    /// could not be read to hash it, else [`PinRejection::Mismatch`], which
+    /// is also the answer when no path verifies at all (step 1 has ruled that
+    /// out before this runs).
+    pub(crate) fn check(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+        pins: &[&str],
+    ) -> Result<(), PinRejection> {
+        let Ok(leaf) = webpki::EndEntityCert::try_from(end_entity) else {
+            return Err(PinRejection::Unparseable);
+        };
+        let leaf_spki = spki_sha256_b64(end_entity);
+        let unreadable = Cell::new(false);
+        let pinned: &dyn Fn(&webpki::VerifiedPath<'_>) -> Result<(), webpki::Error> =
+            &|path: &webpki::VerifiedPath<'_>| {
+                let spkis: Vec<Option<String>> = std::iter::once(leaf_spki.clone())
+                    .chain(
+                        path.intermediate_certificates()
+                            .map(|ca| spki_sha256_b64(&ca.der())),
+                    )
+                    .chain(std::iter::once(Some(anchor_spki_sha256_b64(path.anchor()))))
+                    .collect();
+                if spkis.iter().any(Option::is_none) {
+                    unreadable.set(true);
+                }
+                // An error here is not the end: WebPKI goes on to the next
+                // path it can build, and fails only when none is left.
+                pin_verdict(pins, spkis).map_err(|_| webpki::Error::UnknownIssuer)
+            };
+        let verified = leaf.verify_for_usage(
+            self.algs.all,
+            &self.roots.roots,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            Some(pinned),
+        );
+        match verified {
+            Ok(_) => Ok(()),
+            Err(_) if unreadable.get() => Err(PinRejection::Unparseable),
+            Err(_) => Err(PinRejection::Mismatch),
+        }
+    }
+}
+
+/// [`spki_sha256_b64`] for a trust anchor. A `TrustAnchor` carries the
+/// SubjectPublicKeyInfo with its outer SEQUENCE stripped; wrapped back in
+/// one, it is exactly the bytes `spki_sha256_b64` hashes for the root's
+/// certificate (tested below on a P-256 root and an RSA 4096 one).
+fn anchor_spki_sha256_b64(anchor: &TrustAnchor<'_>) -> String {
+    let body: &[u8] = anchor.subject_public_key_info.as_ref();
+    let mut der = vec![0x30];
+    // DER definite length: the short form below 128, else 0x80 | the number
+    // of big-endian length bytes that follow.
+    let len = body.len();
+    if len < 0x80 {
+        der.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|b| **b == 0).count();
+        der.push(0x80 | (bytes.len() - skip) as u8);
+        der.extend_from_slice(&bytes[skip..]);
+    }
+    der.extend_from_slice(body);
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&der))
+}
+
 #[derive(Debug)]
 struct SpkiPinningVerifier {
     inner: Arc<WebPkiServerVerifier>,
+    /// Step 3: the pin over the paths `inner` verifies, on the same roots.
+    path: VerifiedPathPins,
+    /// [`PINNED_SPKI_SHA256`] in the app; other sets only in tests.
+    pins: &'static [&'static str],
     scope: PinScope,
 }
 
@@ -321,22 +462,26 @@ impl ServerCertVerifier for SpkiPinningVerifier {
             return Ok(ServerCertVerified::assertion());
         }
 
-        // 3) SPKI pin check across the presented chain (leaf + intermediates).
-        let chain = std::iter::once(end_entity).chain(intermediates.iter());
-        let Err(rejection) = pin_verdict(chain.map(spki_sha256_b64)) else {
+        // 3) SPKI pin check over the path WebPKI verified, leaf to trust
+        //    anchor, never over what the server merely sent: a certificate
+        //    appended to a chain that verifies through an unpinned CA is on no
+        //    verified path, and does not count (`VerifiedPathPins`).
+        let verdict = self.path.check(end_entity, intermediates, now, self.pins);
+        let Err(rejection) = verdict else {
             return Ok(ServerCertVerified::assertion());
         };
         match rejection {
-            // No certificate in the chain could be parsed by x509-parser. FAIL
-            // CLOSED: WebPKI just parsed and validated this same chain, so a
-            // chain our SPKI extractor cannot read at all is either a crafted
-            // chain or a parser bug — and treating it as "pinned OK" would turn
-            // the pin from a hard gate into advisory exactly when it matters.
+            // A certificate on a verified path could not be read by
+            // x509-parser, and no path matched. FAIL CLOSED: WebPKI just
+            // parsed and validated it, so a certificate our SPKI extractor
+            // cannot read is either crafted or a parser bug — and treating it
+            // as "pinned OK" would turn the pin from a hard gate into advisory
+            // exactly when it matters.
             PinRejection::Unparseable => tracing::error!(
-                "cert-pin: could not parse any certificate SPKI in the chain — refusing connection (fail closed)"
+                "cert-pin: could not parse a certificate SPKI on the verified path — refusing connection (fail closed)"
             ),
             PinRejection::Mismatch => tracing::error!(
-                "cert-pin: no pinned SPKI matched the presented chain — refusing connection (possible MITM or un-pinned CA change)"
+                "cert-pin: no pinned SPKI on any verified path of the chain — refusing connection (possible MITM or un-pinned CA change)"
             ),
         }
         // Refused either way. The API client tells it from a network failure
@@ -444,43 +589,49 @@ fn config_trusting(roots: RootCertStore, scope: PinScope) -> ClientConfig {
     // Other dependencies (e.g. sentry's transport) may enable the aws-lc-rs
     // feature too, and with both features enabled rustls refuses to guess.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-
-    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .expect("cert-pin: failed to build WebPKI verifier from Mozilla roots");
+    let verifier = pinning_verifier(roots, scope, PINNED_SPKI_SHA256, &provider);
 
     ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("cert-pin: ring provider must support default TLS versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SpkiPinningVerifier { inner, scope }))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth()
+}
+
+/// The verifier [`config_trusting`] installs: WebPKI over `roots` with
+/// `provider`'s signature algorithms, then `pins` on the hosts in `scope`,
+/// over the path WebPKI verified.
+/// The tests call it directly, on real and TEST-ONLY chains, with no
+/// handshake and at a fixed time.
+fn pinning_verifier(
+    roots: RootCertStore,
+    scope: PinScope,
+    pins: &'static [&'static str],
+    provider: &Arc<CryptoProvider>,
+) -> SpkiPinningVerifier {
+    let roots = Arc::new(roots);
+    let inner = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider.clone())
+        .build()
+        .expect("cert-pin: failed to build WebPKI verifier from Mozilla roots");
+    SpkiPinningVerifier {
+        inner,
+        path: VerifiedPathPins::new(roots, provider),
+        pins,
+        scope,
+    }
 }
 
 /// SPKI SHA-256 pins (base64, same form as [`PINNED_SPKI_SHA256`]) of every
 /// trust anchor in the compiled-in webpki-roots store.
 ///
-/// A `TrustAnchor` carries the SubjectPublicKeyInfo with its outer SEQUENCE
-/// stripped; re-wrapping it gives exactly the bytes [`spki_sha256_b64`]
-/// hashes (proved by ISRG Root X1 matching below).
+/// The same hash [`VerifiedPathPins`] takes of a path's trust anchor
+/// ([`anchor_spki_sha256_b64`]; proved by ISRG Root X1 matching below).
 #[cfg(test)]
 pub(crate) fn webpki_root_spki_pins() -> Vec<String> {
     webpki_roots::TLS_SERVER_ROOTS
         .iter()
-        .map(|anchor| {
-            let body: &[u8] = anchor.subject_public_key_info.as_ref();
-            let len = body.len();
-            let mut der = vec![0x30];
-            if len < 0x80 {
-                der.push(len as u8);
-            } else if len <= 0xff {
-                der.extend([0x81, len as u8]);
-            } else {
-                der.extend([0x82, (len >> 8) as u8, len as u8]);
-            }
-            der.extend_from_slice(body);
-            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&der))
-        })
+        .map(anchor_spki_sha256_b64)
         .collect()
 }
 
@@ -656,8 +807,9 @@ mod tests {
     /// chains to: a real SPKI pin, and not one of ours.
     const UNPINNED_SPKI: &str = "sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=";
 
-    /// MR-2537, step 3 of the verifier, unchanged by the refusal getting a
-    /// type: accepted when any certificate in the chain is pinned; refused
+    /// MR-2537, the pin on one chain (step 3 asks it of each verified path),
+    /// unchanged by the refusal getting a type: accepted when any
+    /// certificate in the chain is pinned; refused
     /// when none is; refused (fail closed) when not one could be read.
     #[test]
     fn the_pin_accepts_a_pinned_chain_and_refuses_every_other() {
@@ -686,14 +838,17 @@ mod tests {
             ("empty", vec![], Err(PinRejection::Unparseable)),
         ];
         for (case, chain, verdict) in cases {
-            assert_eq!(pin_verdict(chain), verdict, "{case}");
+            assert_eq!(pin_verdict(PINNED_SPKI_SHA256, chain), verdict, "{case}");
         }
         // Through the real extraction.
         let isrg = CertificateDer::from(ISRG_X1_DER.to_vec());
         let junk = CertificateDer::from(vec![0u8, 1, 2, 3, 4]);
-        assert_eq!(pin_verdict([&junk, &isrg].map(spki_sha256_b64)), Ok(()));
         assert_eq!(
-            pin_verdict([&junk].map(spki_sha256_b64)),
+            pin_verdict(PINNED_SPKI_SHA256, [&junk, &isrg].map(spki_sha256_b64)),
+            Ok(())
+        );
+        assert_eq!(
+            pin_verdict(PINNED_SPKI_SHA256, [&junk].map(spki_sha256_b64)),
             Err(PinRejection::Unparseable)
         );
     }
@@ -819,9 +974,231 @@ mod tests {
         const SOURCE: &str = include_str!("cert_pin.rs");
         let verifier = &SOURCE[SOURCE.find("fn verify_server_cert(").unwrap()..];
         let verifier = &verifier[..verifier.find("\n    }").unwrap()];
-        assert!(verifier.contains("pin_verdict(chain.map(spki_sha256_b64))"));
+        // Step 3 is the verified-path check, and nothing in the verifier
+        // hashes the certificates as sent.
+        assert!(verifier.contains("self.path.check("));
+        assert!(!verifier.contains("spki_sha256_b64"));
         assert!(verifier.contains("Err(rejection.into_tls_error())"));
         assert!(!verifier.contains("General"));
+    }
+
+    // TEST-ONLY fixtures for the verified-path tests below, made once with
+    // OpenSSL 3.5, P-256, valid 2026-01-01 to 2126-01-01, with every private
+    // key discarded: a root; an intermediate it signed (pathlen 0); and a
+    // leaf the intermediate signed for api.birdo.app (serverAuth). vpn/doh.rs
+    // uses the same root and intermediate with a leaf for cloudflare-dns.com.
+    // Nothing in the app trusts or pins any of them.
+    const TEST_ROOT: &[u8] = include_bytes!("testdata/TEST-ONLY-path-root.der");
+    const TEST_INTERMEDIATE: &[u8] = include_bytes!("testdata/TEST-ONLY-path-intermediate.der");
+    const TEST_LEAF_API: &[u8] = include_bytes!("testdata/TEST-ONLY-path-leaf-api.der");
+    const TEST_ROOT_SPKI: &str = "cWZLmNdvPUCYIBvkkKouubWG+xXvUhwo6QULURt4BC0=";
+    const TEST_INTERMEDIATE_SPKI: &str = "M/0inGfLS1lSrLiby0pX+aNUDwwMdeTelx6QnGV9Nks=";
+
+    // Real, public certificates as their servers sent them on 2026-12-11,
+    // leaf first. api.birdo.app: its leaf and WE1 (it also sends GTS Root R4
+    // cross-signed by GlobalSign, which no path below needs). dns.google:
+    // its leaf and WE2.
+    const BIRDO_APP_LEAF: &[u8] = include_bytes!("testdata/real-birdo-app-leaf-20261211.der");
+    const GTS_WE1: &[u8] = include_bytes!("testdata/real-gts-we1.der");
+    const DNS_GOOGLE_LEAF: &[u8] = include_bytes!("testdata/real-dns-google-leaf-20261211.der");
+    const GTS_WE2: &[u8] = include_bytes!("testdata/real-gts-we2.der");
+    const WE1_SPKI: &str = "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=";
+    const GTS_ROOT_R4_SPKI: &str = "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=";
+
+    fn der(bytes: &'static [u8]) -> CertificateDer<'static> {
+        CertificateDer::from(bytes)
+    }
+
+    fn test_only_roots() -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        assert!(roots.add(der(TEST_ROOT)).is_ok(), "the TEST-ONLY root");
+        roots
+    }
+
+    fn mozilla_roots() -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots
+    }
+
+    /// The API verifier, all three steps, pinning `pins` on every host, over
+    /// `roots`, for the chain `leaf` then `sent`, at 2026-12-01T00:00:00Z
+    /// (every certificate above was valid then, so these tests do not age
+    /// out with them). `Err(Some(_))` is the pin's refusal; `Err(None)` is
+    /// any other, such as WebPKI's.
+    fn verify_api(
+        roots: RootCertStore,
+        pins: &'static [&'static str],
+        host: &str,
+        leaf: &'static [u8],
+        sent: &[&'static [u8]],
+    ) -> Result<(), Option<PinRejection>> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = pinning_verifier(roots, PinScope::AllHosts, pins, &provider);
+        let sent: Vec<CertificateDer<'static>> = sent.iter().copied().map(der).collect();
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_796_083_200));
+        verifier
+            .verify_server_cert(&der(leaf), &sent, &name(host), &[], now)
+            .map(|_| ())
+            .map_err(|refusal| PinRejection::of(&refusal))
+    }
+
+    /// NEGATIVE. The server chooses what it sends after its leaf, and WebPKI
+    /// ignores whatever no path needs. So a chain WebPKI accepts through a CA
+    /// nothing pins, with a pinned certificate appended that is on no path
+    /// from the leaf (ISRG Root X1: public, and pinned), must be refused by
+    /// the pin. Checked over the chain as SENT, it was accepted.
+    #[test]
+    fn an_appended_pinned_certificate_off_the_verified_path_is_refused() {
+        assert!(PINNED_SPKI_SHA256.contains(&ISRG_X1_SPKI));
+        let verify = |sent: &[&'static [u8]]| {
+            verify_api(
+                test_only_roots(),
+                PINNED_SPKI_SHA256,
+                "api.birdo.app",
+                TEST_LEAF_API,
+                sent,
+            )
+        };
+        // Without it: refused by the pin (step 3), so WebPKI (step 1) passed.
+        assert_eq!(
+            verify(&[TEST_INTERMEDIATE]),
+            Err(Some(PinRejection::Mismatch))
+        );
+        assert_eq!(
+            verify(&[TEST_INTERMEDIATE, ISRG_X1_DER]),
+            Err(Some(PinRejection::Mismatch)),
+            "a pinned certificate on no verified path satisfied the pin"
+        );
+    }
+
+    /// POSITIVE. A chain whose verified path holds a pinned intermediate is
+    /// accepted: the TEST-ONLY chain with only its intermediate pinned, and
+    /// the live api.birdo.app chain (leaf -> WE1 -> GTS Root R4), whose WE1
+    /// is pinned.
+    #[test]
+    fn a_pinned_intermediate_on_the_verified_path_is_accepted() {
+        assert_eq!(
+            spki_sha256_b64(&der(TEST_INTERMEDIATE)).as_deref(),
+            Some(TEST_INTERMEDIATE_SPKI)
+        );
+        assert_eq!(
+            verify_api(
+                test_only_roots(),
+                &[TEST_INTERMEDIATE_SPKI],
+                "api.birdo.app",
+                TEST_LEAF_API,
+                &[TEST_INTERMEDIATE],
+            ),
+            Ok(())
+        );
+        assert_eq!(spki_sha256_b64(&der(GTS_WE1)).as_deref(), Some(WE1_SPKI));
+        assert!(PINNED_SPKI_SHA256.contains(&WE1_SPKI));
+        assert_eq!(
+            verify_api(
+                mozilla_roots(),
+                PINNED_SPKI_SHA256,
+                "api.birdo.app",
+                BIRDO_APP_LEAF,
+                &[GTS_WE1],
+            ),
+            Ok(())
+        );
+    }
+
+    /// POSITIVE, and what a pin means, made explicit: a chain whose ONLY
+    /// pinned SPKI is its trust anchor is accepted, though the server does
+    /// not send the anchor. That is what a pin on a root means to Android's
+    /// OkHttp, which pins the chain it has cleaned, ending at the root. On
+    /// the real pin set it means a pinned ROOT accepts every chain that
+    /// verifies to it: dns.google's (leaf -> WE2, neither pinned) verifies to
+    /// the pinned GTS Root R4.
+    #[test]
+    fn a_pinned_trust_anchor_alone_is_accepted() {
+        assert_eq!(
+            spki_sha256_b64(&der(TEST_ROOT)).as_deref(),
+            Some(TEST_ROOT_SPKI)
+        );
+        assert_eq!(
+            verify_api(
+                test_only_roots(),
+                &[TEST_ROOT_SPKI],
+                "api.birdo.app",
+                TEST_LEAF_API,
+                &[TEST_INTERMEDIATE],
+            ),
+            Ok(()),
+            "a pinned trust anchor did not count"
+        );
+        for unpinned in [DNS_GOOGLE_LEAF, GTS_WE2] {
+            let spki = spki_sha256_b64(&der(unpinned)).expect("a real certificate parses");
+            assert!(!PINNED_SPKI_SHA256.contains(&spki.as_str()));
+        }
+        assert!(PINNED_SPKI_SHA256.contains(&GTS_ROOT_R4_SPKI));
+        assert_eq!(
+            verify_api(
+                mozilla_roots(),
+                PINNED_SPKI_SHA256,
+                "dns.google",
+                DNS_GOOGLE_LEAF,
+                &[GTS_WE2],
+            ),
+            Ok(()),
+            "a pinned trust anchor did not count"
+        );
+    }
+
+    /// The anchor's hash is its certificate's: a `TrustAnchor` carries the
+    /// SubjectPublicKeyInfo with its outer SEQUENCE stripped, and
+    /// `anchor_spki_sha256_b64` wraps it back (a P-256 root, short DER
+    /// length; an RSA 4096 root, two length bytes).
+    #[test]
+    fn a_trust_anchor_hashes_like_its_certificate() {
+        for root in [TEST_ROOT, ISRG_X1_DER] {
+            let cert = der(root);
+            let anchor = webpki::anchor_from_trusted_cert(&cert).expect("a root parses");
+            assert_eq!(
+                Some(anchor_spki_sha256_b64(&anchor)),
+                spki_sha256_b64(&cert)
+            );
+        }
+    }
+
+    /// The shared check, with the pins chosen per case, over the TEST-ONLY
+    /// chain leaf -> intermediate -> root, sent with ISRG Root X1 appended:
+    /// a certificate ON the verified path matches (the leaf, the
+    /// intermediate, the root that was never sent); the appended one does
+    /// not. A chain with no verified path is refused whatever is pinned.
+    #[test]
+    fn the_verified_path_pins_match_on_the_path_and_only_there() {
+        let provider = rustls::crypto::ring::default_provider();
+        let path = VerifiedPathPins::new(Arc::new(test_only_roots()), &provider);
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_796_083_200));
+        let leaf = spki_sha256_b64(&der(TEST_LEAF_API)).expect("the TEST-ONLY leaf parses");
+        let sent = [der(TEST_INTERMEDIATE), der(ISRG_X1_DER)];
+        let cases: [(&str, &[&str], Result<(), PinRejection>); 5] = [
+            ("the root, never sent", &[TEST_ROOT_SPKI], Ok(())),
+            ("the intermediate", &[TEST_INTERMEDIATE_SPKI], Ok(())),
+            ("the leaf", &[leaf.as_str()], Ok(())),
+            (
+                "appended, on no path",
+                &[ISRG_X1_SPKI],
+                Err(PinRejection::Mismatch),
+            ),
+            ("nothing", &[], Err(PinRejection::Mismatch)),
+        ];
+        for (case, pins, want) in cases {
+            assert_eq!(
+                path.check(&der(TEST_LEAF_API), &sent, now, pins),
+                want,
+                "{case}"
+            );
+        }
+        // The intermediate pinned but not sent: no path verifies.
+        assert_eq!(
+            path.check(&der(TEST_LEAF_API), &[], now, &[TEST_INTERMEDIATE_SPKI]),
+            Err(PinRejection::Mismatch)
+        );
     }
 
     #[test]

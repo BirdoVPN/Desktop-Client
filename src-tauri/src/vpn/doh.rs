@@ -16,21 +16,26 @@
 //! certificate DER via reqwest's `TlsInfo` — which exposes only the leaf — so
 //! every ~90-day provider cert rotation silently expired the pins and the
 //! hardening self-disabled. SPKI pins on the stable intermediate/root survive
-//! leaf rotation. Unlike the API pinning, an unparseable chain fails CLOSED
+//! leaf rotation. As in the API pinning, an unparseable chain fails CLOSED
 //! here: the control-plane resolver (`api::doh_resolver`) then falls back to
 //! the system resolver, whose answer the API's own pinning still checks.
 //!
 //! WHAT THE PIN SET DOES **NOT** GUARANTEE. An intermediate and the root that
 //! signed it are ONE lineage: when the CA serves the host out of a different
 //! hierarchy, BOTH pins are absent from the same handshake (how dns.google's
-//! two-pin set went dark in 2026-09, while this client still used it). And a
-//! pin is only worth anything if the server actually SENDS the certificate it
-//! hashes: `cloudflare-dns.com` sends a shortened chain — leaf + intermediate,
-//! no root (measured 2026-09-06 and again 2026-09-08 from a UK consumer ISP
-//! and from the production hub, over every published IPv4 address and, from
-//! the hub, IPv6) — so of its 3 pins exactly ONE can ever match. It is one
-//! CA-side re-issue away from going dark, and that is stated here because it
-//! is true, not fixed: no second matchable certificate exists to pin.
+//! two-pin set went dark in 2026-09, while this client still used it). The
+//! pins are checked over the path WebPKI VERIFIED, leaf to trust anchor
+//! (`api::cert_pin::VerifiedPathPins`, shared with the API verifier), so an
+//! intermediate pin needs the server to SEND that intermediate, and a root
+//! pin needs the path to END at that root, sent or not. `cloudflare-dns.com`
+//! sends a shortened chain — leaf + intermediate, no root (measured
+//! 2026-09-06 and again 2026-09-08 from a UK consumer ISP and from the
+//! production hub, over every published IPv4 address and, from the hub,
+//! IPv6) — whose path ends at SSL.com Root Certification Authority ECC: of
+//! its 3 pins, the intermediate and that root match, and they are ONE
+//! lineage. A re-issue under that root still matches; a move to any other
+//! root takes this provider dark, and that is stated here because it is
+//! true, not fixed: no second lineage is served to pin.
 //!
 //! The real per-host position is machine-checked, not asserted in prose:
 //! `scripts/check-cert-pins.sh` check 2b counts the LINEAGES each host is
@@ -48,11 +53,14 @@ use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
 };
 use serde::Deserialize;
+
+use crate::api::cert_pin::{PinRejection, VerifiedPathPins};
 
 /// DoH response format (Cloudflare JSON API)
 #[derive(Deserialize)]
@@ -76,8 +84,11 @@ const _DNS_TYPE_AAAA: i32 = 28; // IPv6 (reserved for future use)
 
 /// DoH provider configuration with certificate pinning.
 /// Each provider specifies one or more CA-chain SPKI SHA-256 pin hashes.
-/// The connection succeeds if ANY pin matches ANY certificate in the chain
-/// the server presents (leaf + intermediates).
+/// The connection succeeds if ANY pin matches a certificate on a path WebPKI
+/// verifies from the leaf to a trusted root: the leaf, an intermediate the
+/// path uses, or the trust anchor it ends at, whether or not the server
+/// sends it. A certificate the server sends that is on no such path does
+/// not count.
 ///
 /// Pin generation (SPKI hash, identical to api/cert_pin.rs and OkHttp):
 ///   echo | openssl s_client -connect <host>:443 -servername <host> -showcerts \
@@ -111,19 +122,21 @@ struct DoHProvider {
     /// is dialled. IPv4 only — the client blocks IPv6 while connecting.
     bootstrap: &'static [Ipv4Addr],
     /// CA-chain SPKI SHA-256 pin hashes (base64-encoded). At least one must
-    /// match a certificate in the PRESENTED chain.
+    /// match a certificate on the VERIFIED path, trust anchor included.
     ///
     /// Counting entries in this slice tells you nothing about safety, and the
     /// doc that used to live here got that wrong: it promised ">= 2 OVERLAPPING
     /// pins — the current intermediate AND its root", which is one lineage and
     /// therefore one failure. What matters is how many INDEPENDENT LINEAGES
-    /// the server is actually observed to serve: a certificate the server
-    /// never presents can never satisfy a handshake, and an intermediate plus
-    /// the root that signed it vanish from the same handshake together.
+    /// the server is actually observed to serve: an intermediate the server
+    /// never presents can never satisfy a handshake (a root can, when the
+    /// verified path ends at it), and an intermediate plus the root that
+    /// signed it vanish from the same handshake together.
     /// Measured 2026-09-06 and again 2026-09-08 from two networks (a UK
     /// consumer ISP and the production hub in Hetzner DE):
     ///
-    ///   cloudflare-dns.com   1 live lineage, 1 of 3 pins presented — SINGLE
+    ///   cloudflare-dns.com   1 live lineage, 1 of 3 pins presented (2 match:
+    ///                        the root through the verified path) — SINGLE
     ///                        POINT OF FAILURE, waived in the SSOT with a date
     ///
     /// That count is enforced by `scripts/check-cert-pins.sh` check 2b
@@ -139,8 +152,9 @@ struct DoHProvider {
 ///
 /// SECURITY MODEL:
 /// - Pinning runs INSIDE the TLS handshake (DohSpkiPinningVerifier below),
-///   after full WebPKI validation, and sees the whole presented chain — the
-///   same model as api/cert_pin.rs and the Android OkHttp pinner.
+///   after full WebPKI validation, over the path WebPKI verified, leaf to
+///   trust anchor — the same check as api/cert_pin.rs (one shared helper)
+///   and the same meaning as the Android OkHttp pinner's.
 /// - If a provider's chain matches no pin (or cannot be parsed), the
 ///   handshake is refused and that provider is skipped.
 /// - An intermediate and the root that signed it are ONE lineage: a CA move
@@ -188,14 +202,16 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     // behind this name. The hostname itself is what a hostile resolver
     // hijacks, hence dialling by address.
     //
-    // SINGLE POINT OF FAILURE — ONE of these three pins can ever match. The
-    // SSL.com root and the legacy DigiCert anchor are dormant: they protect
-    // a future migration, but cannot satisfy today's handshake. An SSL.com
-    // re-issue of the intermediate takes this provider dark with no
-    // warning: the exact shape that took dns.google dark in 2026-09, and the reason
-    // `>= 2 pins` was never the right test. There is NO genuine second
-    // matchable certificate to pin today — no sibling SSL.com issuing CA
-    // was observed serving this host from either vantage — and a
+    // SINGLE POINT OF FAILURE — ONE lineage. The intermediate matches, and
+    // so does the SSL.com root: it is not sent, but the pins are checked
+    // over the verified path, which ends at it. The two are one lineage. A
+    // re-issue of the intermediate under the same SSL.com root still
+    // matches; a move to any other root takes this provider dark with no
+    // warning: the exact shape that took dns.google dark in 2026-09, and the
+    // reason `>= 2 pins` was never the right test. The legacy DigiCert
+    // anchor is dormant (webpki-roots 1.0.9 dropped that root, so no path
+    // can end there). There is NO genuine second lineage to pin today —
+    // none was observed serving this host from either vantage — and a
     // speculative pin is permanent under the SSOT's _rotation_rule. So
     // this is carried as an explicit, dated `_overlap_risk` waiver in
     // birdo-shared, which scripts/check-cert-pins.sh check 2b fails on the
@@ -203,7 +219,8 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     pins: &[
         // SSL.com SSL Intermediate CA ECC R2 (presented intermediate)
         "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=",
-        // SSL.com Root Certification Authority ECC (trust anchor, not sent)
+        // SSL.com Root Certification Authority ECC (trust anchor, not sent;
+        // matches through the verified path)
         "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
         // DigiCert High Assurance EV Root CA — Cloudflare's legacy anchor,
         // kept as migration overlap and to match the Android pin set.
@@ -238,9 +255,11 @@ pub(crate) const ALL_PROVIDERS_PINNING_FAILED: &str =
 
 /// Marker embedded in every pin-rejection `TlsError` so `resolve_single_provider`
 /// can classify a reqwest connect failure as a PIN failure (vs plain network
-/// trouble) by walking the error source chain. rustls carries a custom
-/// verifier's rejection only as `Error::General(String)`, so a distinctive
-/// substring is the only channel that survives reqwest's error wrapping.
+/// trouble) by walking the error source chain. This verifier rejects with
+/// `Error::General(String)`, so the distinctive substring is its channel
+/// through reqwest's error wrapping. It is not the only possible one: the API
+/// verifier rejects with a typed `CertificateError::Other(OtherError)` and
+/// finds it again by type (`api::cert_pin::PinRejection::in_chain`).
 const PIN_MISMATCH_MARKER: &str = "DoH-SPKI-pin-rejected";
 
 /// One bit per `DOH_PROVIDERS` entry: has this provider's pin failure already
@@ -297,6 +316,13 @@ fn pins_for_host(host: &str) -> Option<&'static [&'static str]> {
 /// against real, measured chains without standing up a TLS handshake. Nothing
 /// in the suite could previously see that dns.google's pin set covered its
 /// GTS Root R1 lineage and none of the GTS Root R4 one it had begun serving.
+///
+/// Tests only, now: the verifier checks the VERIFIED path, trust anchor
+/// included ([`VerifiedPathPins`]), which a list of SPKI hashes cannot model.
+/// The lineage counts below stay on the chains as SENT, the stricter
+/// reading: a root the path ends at matches too, but it is the same lineage
+/// as the intermediate under it.
+#[cfg(test)]
 fn chain_satisfies_pins(chain_spkis: &[String], pins: &[&str]) -> bool {
     chain_spkis.iter().any(|s| pins.contains(&s.as_str()))
 }
@@ -317,17 +343,19 @@ fn is_pin_rejection(e: &reqwest::Error) -> bool {
 
 /// CA-chain SPKI pinning for the DoH providers, layered inside the TLS
 /// handshake exactly like `api/cert_pin.rs`: the wrapped WebPKI verifier runs
-/// full standard validation first, then the presented chain must contain a
-/// certificate whose SPKI hash is pinned for the SNI hostname's provider.
+/// full standard validation first, then a path WebPKI verifies, leaf to trust
+/// anchor, must hold a certificate whose SPKI hash is pinned for the SNI
+/// hostname's provider (`VerifiedPathPins`, the API verifier's own check).
 ///
-/// Unlike the API verifier, this one fails CLOSED when the chain cannot be
-/// parsed: the API has a single host and availability wins there, while a
-/// refused DoH handshake costs only a fall back to the system resolver (whose
-/// answer the API's own pinning still checks), so refusing an unparseable
-/// chain keeps the pinning guarantee honest.
+/// Like the API verifier, this one fails CLOSED when a certificate on the
+/// verified path cannot be parsed. Here that costs little: a refused DoH
+/// handshake only falls back to the system resolver, whose answer the API's
+/// own pinning still checks.
 #[derive(Debug)]
 struct DohSpkiPinningVerifier {
     inner: Arc<WebPkiServerVerifier>,
+    /// Step 3: the pin over the paths `inner` verifies, on the same roots.
+    path: VerifiedPathPins,
 }
 
 impl ServerCertVerifier for DohSpkiPinningVerifier {
@@ -372,34 +400,28 @@ impl ServerCertVerifier for DohSpkiPinningVerifier {
             return Ok(ServerCertVerified::assertion());
         }
 
-        // 3) SPKI pin check across the PRESENTED chain (leaf + intermediates),
-        //    reusing the exact extraction api/cert_pin.rs uses. Any match passes.
-        let mut parse_failures = 0usize;
-        let mut chain_spkis: Vec<String> = Vec::new();
-        for cert in std::iter::once(end_entity).chain(intermediates.iter()) {
-            match crate::api::cert_pin::spki_sha256_b64(cert) {
-                Some(spki) => chain_spkis.push(spki),
-                None => parse_failures += 1,
-            }
-        }
-        // A match still wins over an unparseable sibling certificate, exactly as
-        // it did when this was a short-circuiting loop.
-        if chain_satisfies_pins(&chain_spkis, pins) {
+        // 3) SPKI pin check over the path WebPKI verified, leaf to trust
+        //    anchor, with the API verifier's own check
+        //    (`api::cert_pin::VerifiedPathPins`). Any match on the path passes;
+        //    a certificate the server sent that is on no verified path does not
+        //    count.
+        let verdict = self.path.check(end_entity, intermediates, now, pins);
+        let Err(rejection) = verdict else {
             tracing::debug!("DoH SPKI pin matched for {host}");
             return Ok(ServerCertVerified::assertion());
-        }
+        };
 
         // FAIL CLOSED — on mismatch AND on parse failure (see type-level doc).
-        if parse_failures > 0 {
+        if rejection == PinRejection::Unparseable {
             tracing::error!(
-                "DoH pinning: {parse_failures} unparseable certificate(s) in {host}'s chain — refusing"
+                "DoH pinning: an unparseable certificate on {host}'s verified path — refusing"
             );
             return Err(TlsError::General(format!(
                 "{PIN_MISMATCH_MARKER}: unparseable certificate in chain for {host}"
             )));
         }
         tracing::warn!(
-            "DoH pinning: no pinned CA SPKI matched {host}'s presented chain — refusing"
+            "DoH pinning: no pinned CA SPKI on any verified path of {host}'s chain — refusing"
         );
         Err(TlsError::General(format!(
             "{PIN_MISMATCH_MARKER}: no pinned SPKI matched for {host}"
@@ -438,16 +460,13 @@ fn doh_rustls_config() -> ClientConfig {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-
-    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .expect("doh-pin: failed to build WebPKI verifier from Mozilla roots");
+    let verifier = doh_verifier(roots, &provider);
 
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("doh-pin: ring provider must support default TLS versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(DohSpkiPinningVerifier { inner }))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     // Advertise ALPN http/1.1 — exactly what reqwest's own rustls setup sends
     // for this crate (our reqwest has no `http2` feature). A preconfigured
@@ -455,6 +474,19 @@ fn doh_rustls_config() -> ClientConfig {
     // with HTTP 505 (seen live 2026-08-12): the provider would silently degrade.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
+}
+
+/// The verifier [`doh_rustls_config`] installs: WebPKI over `roots` with
+/// `provider`'s signature algorithms, then the provider's pins over the path
+/// WebPKI verified. The tests call it directly, on real and TEST-ONLY chains,
+/// with no handshake and at a fixed time.
+fn doh_verifier(roots: RootCertStore, provider: &Arc<CryptoProvider>) -> DohSpkiPinningVerifier {
+    let roots = Arc::new(roots);
+    let inner = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider.clone())
+        .build()
+        .expect("doh-pin: failed to build WebPKI verifier from Mozilla roots");
+    let path = VerifiedPathPins::new(roots, provider);
+    DohSpkiPinningVerifier { inner, path }
 }
 
 /// Resolve a hostname to IPv4 address using DNS-over-HTTPS
@@ -838,9 +870,11 @@ mod tests {
 
     /// THE TEST THAT WOULD HAVE CAUGHT THE OUTAGE.
     ///
-    /// A pin only protects a handshake if the server actually SENDS the
-    /// certificate it hashes, and an intermediate plus the root that signed it
-    /// are absent from the same handshake together. So the number that matters
+    /// An intermediate pin only protects a handshake if the server actually
+    /// SENDS the certificate it hashes (a root pin matches when the verified
+    /// path ends at it, and is the same lineage as the intermediates under
+    /// it), and an intermediate plus the root that signed it are absent from
+    /// the same handshake together. So the number that matters
     /// per provider is not `pins.len()`, and not even "pins ever seen on the
     /// wire" — it is how many distinct LINEAGES the measured chains belong to
     /// that the pin set accepts.
@@ -864,10 +898,12 @@ mod tests {
             &["sslcom-ecc"],
             Some(
                 "Cloudflare sends leaf + SSL.com intermediate and NO root from \
-                 every address and vantage measured, so the SSL.com root pin \
-                 and the legacy DigiCert anchor are both dormant and there is \
-                 no second lineage to pin. One SSL.com re-issue takes this \
-                 provider dark. Waived, dated, in birdo-shared/cert-pins.json.",
+                 every address and vantage measured. The SSL.com root pin \
+                 matches only as the anchor of the verified path, the same \
+                 lineage, and the legacy DigiCert anchor is dormant, so there \
+                 is no second lineage to pin. A move off the SSL.com ECC root \
+                 takes this provider dark. Waived, dated, in \
+                 birdo-shared/cert-pins.json.",
             ),
         )];
 
@@ -1092,6 +1128,94 @@ mod tests {
                 .any(|r| r == SSL_COM_ROOT_ECC),
             "SSL.com Root Certification Authority ECC is no longer a webpki-roots trust anchor"
         );
+    }
+
+    // TEST-ONLY verified-path fixtures, shared with api/cert_pin.rs (see
+    // there): its root and intermediate, and a leaf the intermediate signed
+    // for cloudflare-dns.com. Nothing in the app trusts or pins them.
+    const TEST_ROOT: &[u8] = include_bytes!("../api/testdata/TEST-ONLY-path-root.der");
+    const TEST_INTERMEDIATE: &[u8] =
+        include_bytes!("../api/testdata/TEST-ONLY-path-intermediate.der");
+    const TEST_LEAF_DOH: &[u8] = include_bytes!("../api/testdata/TEST-ONLY-path-leaf-doh.der");
+    // The real cloudflare-dns.com chain as it was sent on 2026-12-11, leaf
+    // first (public certificates).
+    const CLOUDFLARE_LEAF: &[u8] =
+        include_bytes!("../api/testdata/real-cloudflare-dns-com-leaf-20261211.der");
+    const SSL_COM_ECC_R2: &[u8] = include_bytes!("../api/testdata/real-sslcom-ecc-r2.der");
+
+    /// The DoH verifier, all its steps, for cloudflare-dns.com over `roots`,
+    /// for the chain `leaf` then `sent`, at 2026-12-01T00:00:00Z (every
+    /// certificate above was valid then). The refusal comes back as text,
+    /// the only form the DoH client reads it in.
+    fn verify_cloudflare(
+        roots: RootCertStore,
+        leaf: &'static [u8],
+        sent: &[&'static [u8]],
+    ) -> Result<(), String> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let sent: Vec<CertificateDer<'static>> =
+            sent.iter().copied().map(CertificateDer::from).collect();
+        let host = ServerName::try_from("cloudflare-dns.com").expect("a DNS name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_796_083_200));
+        doh_verifier(roots, &provider)
+            .verify_server_cert(&CertificateDer::from(leaf), &sent, &host, &[], now)
+            .map(|_| ())
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    /// NEGATIVE, as in api/cert_pin.rs: the server chooses what it sends
+    /// after its leaf, and WebPKI ignores whatever no path needs. A chain
+    /// WebPKI accepts through a CA nothing pins, with the pinned SSL.com
+    /// intermediate appended (public, and on no path from this leaf), must
+    /// be refused by the pin. Checked over the chain as SENT, it was
+    /// accepted.
+    #[test]
+    fn an_appended_pinned_certificate_off_the_verified_path_is_refused() {
+        let pins = pins_for_host("cloudflare-dns.com").expect("cloudflare pins");
+        let r2 = crate::api::cert_pin::spki_sha256_b64(&CertificateDer::from(SSL_COM_ECC_R2));
+        assert!(pins.contains(&r2.expect("a real certificate parses").as_str()));
+        let mut roots = RootCertStore::empty();
+        assert!(
+            roots.add(CertificateDer::from(TEST_ROOT)).is_ok(),
+            "the TEST-ONLY root"
+        );
+        // Without it: refused by the pin, so WebPKI passed.
+        let alone = verify_cloudflare(roots.clone(), TEST_LEAF_DOH, &[TEST_INTERMEDIATE]);
+        assert!(
+            matches!(&alone, Err(refusal) if refusal.contains(PIN_MISMATCH_MARKER)),
+            "{alone:?}"
+        );
+        let appended =
+            verify_cloudflare(roots, TEST_LEAF_DOH, &[TEST_INTERMEDIATE, SSL_COM_ECC_R2]);
+        assert!(
+            matches!(&appended, Err(refusal) if refusal.contains(PIN_MISMATCH_MARKER)),
+            "a pinned certificate on no verified path satisfied the pin: {appended:?}"
+        );
+    }
+
+    /// POSITIVE: the live chain, leaf -> SSL.com SSL Intermediate CA ECC R2,
+    /// verifies to SSL.com Root Certification Authority ECC with the pinned
+    /// intermediate on the path.
+    #[test]
+    fn the_live_cloudflare_chain_is_accepted() {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        assert_eq!(
+            verify_cloudflare(roots, CLOUDFLARE_LEAF, &[SSL_COM_ECC_R2]),
+            Ok(())
+        );
+    }
+
+    /// The wiring: the DoH verifier pins with the API verifier's own
+    /// verified-path check, and hashes nothing it was merely sent.
+    #[test]
+    fn the_doh_verifier_pins_over_the_verified_path() {
+        const SOURCE: &str = include_str!("doh.rs");
+        let verifier = &SOURCE[SOURCE.find("fn verify_server_cert(").unwrap()..];
+        let verifier = &verifier[..verifier.find("\n    }").unwrap()];
+        assert!(verifier.contains("self.path.check("));
+        assert!(!verifier.contains("spki_sha256_b64"));
+        assert!(!verifier.contains("chain_satisfies_pins"));
     }
 
     /// The verifier dispatches pin sets by SNI hostname; every provider host
