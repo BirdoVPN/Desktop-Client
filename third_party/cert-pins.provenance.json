@@ -5,12 +5,12 @@
   "_merge_order": "upstream_commit_on_main is MEASURED by scripts/stamp-cert-pins-provenance.py (git merge-base --is-ancestor against birdo-shared origin/main) and cannot be written by hand without check 1 catching it on any checkout that has ../birdo-shared. While it is false, check 1b FAILS on every run, including CI: the consumer PR that vendors an unmerged SSOT branch stays red until the SSOT PR merges and this copy is re-vendored and re-stamped from main. That is the merge order, made mechanical.",
   "upstream_repo": "BirdoVPN/birdo-shared",
   "upstream_path": "cert-pins.json",
-  "upstream_commit": "55f6608c118ea541ed7c2765bfd44482aa7c1bc8",
+  "upstream_commit": "b15d3d5b28c5fed92c11792a460922fe318881c7",
   "upstream_branch": "HEAD",
-  "upstream_subject": "cert-pins: re-measure cloudflare-dns.com and re-date its overlap waiver to 2026-12-28 (#36)",
+  "upstream_subject": "cert-pins: pin cloudflare-dns.com's CT-logged lineages (MR-2995, re-cut of 6d32e2c1) (#37)",
   "upstream_commit_on_main": true,
-  "upstream_main_ref": "origin/main@55f6608c118e",
+  "upstream_main_ref": "origin/main@b15d3d5b28c5",
   "upstream_main_fetched": true,
-  "vendored_on": "2026-12-11",
-  "canonical_sha256": "c3e582b3432cefeed1d701de3d2a16788c64a4ecfb0dc185f95b235e1826118f"
+  "vendored_on": "2026-12-12",
+  "canonical_sha256": "603f188b65151d2a918165a4da8747e84472813282de3a9ad8448e416cb8bdf6"
 }

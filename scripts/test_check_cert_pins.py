@@ -38,7 +38,10 @@ were deleted from `DOH_PROVIDERS` on this branch and every check went green
 while all six were still written out, hash by hash, in a `#[cfg(test)]`
 block in the same file. Check 2 strips comments before it compares, so it
 could not see them; check 2c reads raw text, and that fixture is what
-proves it does.
+proves it does. Since 2026-12-11 two of those six, WE1 and WR1, are in
+`DOH_PROVIDERS` again - for cloudflare-dns.com, as dormant CT-logged
+issuers, not for dns.google - so the R1 cases use WR3, and the R2 cases run
+on R2_DOC, which names a dns.google-only pin file (see check 2c below).
 
 The second most important is CROSS_SIGNED_ROOT: Google serves its roots
 cross-signed (subject "GTS Root R1", issuer "GlobalSign Root CA"; measured
@@ -92,6 +95,19 @@ BASE["hosts"]["dns.google"] = copy.deepcopy(_FIXTURE["host"])
 BASE["_removed"] = [r for r in BASE["_removed"]
                     if r.get("host") is not None or r.get("hash") not in _FIXTURE_HASHES]
 BASE["_removed"] = BASE["_removed"] + copy.deepcopy(_FIXTURE["_removed"])
+# 2026-12-11: cloudflare-dns.com pins GTS WE1 and WR1 (dormant, CT-logged
+# issuers) in src-tauri/src/vpn/doh.rs - the file the fixture names as
+# dns.google's pin site. Check 2c's R2 keys on that file, so the fixture's
+# dns.google-scoped records for those two hashes would fail the committed
+# tree for pins that are correct there. BASE drops them (birdo-shared's S5 is
+# host-scoped and keeps them); R2 keeps its failing case on R2_DOC below.
+_CF_PINNED = {p["hash"] for p in COMMITTED["hosts"]["cloudflare-dns.com"]["pins"]}
+_DROPPED_FOR_CF = [r for r in BASE["_removed"]
+                   if r.get("host") == "dns.google" and r.get("hash") in _CF_PINNED]
+assert sorted(r["was_labelled"][:3] for r in _DROPPED_FOR_CF) == ["WE1", "WR1"], (
+    "expected exactly the WE1 and WR1 records to be pinned for cloudflare-dns.com; "
+    "the SSOT changed shape - rewrite this rather than widening it")
+BASE["_removed"] = [r for r in BASE["_removed"] if r not in _DROPPED_FOR_CF]
 
 # A fixed "today" so a waiver fixture with review_by 2099 never expires and one
 # with review_by 2025 is always in the past, whatever the runner's clock says.
@@ -432,15 +448,30 @@ def tree_with(path, addition):
     return t
 
 
-# WR1: retired for dns.google and live nowhere -> rule R1, forbidden repo-wide.
-WR1 = removed_hash("WR1", host="dns.google")
+# WR3: retired for dns.google and pinned for no host -> rule R1, forbidden
+# repo-wide. (WR1 until 2026-12-11, when cloudflare-dns.com pinned WR1 as a
+# dormant CT-logged issuer: a hash pinned for any host is not R1's.)
+WR3 = removed_hash("WR3", host="dns.google")
+assert WR3 not in {p["hash"] for e in COMMITTED["hosts"].values() for p in e["pins"]}, (
+    "the R1 example must be pinned for no host")
 # WE1: retired for dns.google, still the live birdo.app intermediate -> rule R2,
-# forbidden in the dns.google pin file and required in the birdo.app one.
-WE1_RETIRED = removed_hash("WE1", host="dns.google")
+# forbidden in a file that enforces dns.google and untouched where it is live.
+# Since 2026-12-11 doh.rs also pins WE1 for cloudflare-dns.com, so no real file
+# here enforces dns.google alone: R2_DOC puts the fixture's WE1 record back and
+# has dns.google enforced by DNS_GOOGLE_PINS, a dns.google-only pin file the
+# cases supply.
+WE1_RECORD = next(copy.deepcopy(r) for r in _FIXTURE["_removed"]
+                  if r.get("host") == "dns.google" and r["was_labelled"].startswith("WE1"))
+WE1_RETIRED = WE1_RECORD["hash"]
 WE1_LIVE = pin("birdo.app", lineage="gts-r4", role="active-intermediate")["hash"]
 assert WE1_RETIRED == WE1_LIVE, (
     "this fixture exists because WE1 is retired for dns.google AND live for "
     "birdo.app; if that stops being true, rewrite it rather than deleting it")
+DNS_GOOGLE_PINS = "src-tauri/src/vpn/doh_dns_google.rs"
+R2_DOC = copy.deepcopy(BASE)
+R2_DOC["hosts"]["dns.google"]["enforced_by"] = ["birdo-client-desktop:" + DNS_GOOGLE_PINS]
+R2_DOC["_removed"].append(WE1_RECORD)
+R2_CASES = ("WE1_BACK_IN_A_DNS_GOOGLE_PIN_FILE", "WE1_STAYS_IN_THE_API_FILE")
 
 RETIRED_CASES = [
     # name, files, want_failed, needles, forbidden
@@ -448,7 +479,7 @@ RETIRED_CASES = [
      ["ok    2c: no retired pin survives outside the SSOT"], ["FAIL"]),
 
     ("SIBLING_IN_A_COMMENT",
-     tree_with(DOH_RS, NL + '// kept for reference: "' + WR1 + '"' + NL),
+     tree_with(DOH_RS, NL + '// kept for reference: "' + WR3 + '"' + NL),
      True, ["FAIL  2c: " + DOH_RS, "carries RETIRED pin",
             "Never measured serving dns.google"], []),
 
@@ -457,27 +488,28 @@ RETIRED_CASES = [
     # cannot see this; 2c must.
     ("SIBLING_IN_A_TEST_FIXTURE",
      tree_with(DOH_RS, NL + '#[cfg(test)]' + NL +
-               'const SIBLINGS: &[&str] = &["' + WR1 + '"];' + NL),
+               'const SIBLINGS: &[&str] = &["' + WR3 + '"];' + NL),
      True, ["FAIL  2c: " + DOH_RS, "carries RETIRED pin"], []),
 
     # R1 is repo-wide, not pin-site-scoped: a hash retired outright has no home
     # here at all, including a doc that only quotes it.
     ("SIBLING_IN_A_DOC",
-     tree_with("SECURITY.md", NL + "We used to pin `" + WR1 + "`." + NL),
+     tree_with("SECURITY.md", NL + "We used to pin `" + WR3 + "`." + NL),
      True, ["FAIL  2c: SECURITY.md", "carries RETIRED pin"], []),
 
-    # R2: forbidden in the file the SSOT's enforced_by calls a dns.google pin
-    # site, even though the hash is a live pin somewhere else.
-    ("WE1_BACK_IN_THE_DOH_FILE",
-     tree_with(DOH_RS, NL + '// "' + WE1_RETIRED + '", // WE1' + NL),
-     True, ["FAIL  2c: " + DOH_RS, "retired for dns.google",
+    # R2 (on R2_DOC): forbidden in the file the SSOT's enforced_by calls a
+    # dns.google pin site, even though the hash is a live pin somewhere else.
+    ("WE1_BACK_IN_A_DNS_GOOGLE_PIN_FILE",
+     tree_with(DNS_GOOGLE_PINS, NL + '// "' + WE1_RETIRED + '", // WE1' + NL),
+     True, ["FAIL  2c: " + DNS_GOOGLE_PINS, "retired for dns.google",
             "enforced_by names this file as a dns.google pin site"], []),
 
-    # ...and untouched in the file that pins birdo.app, where it is live. A rule
-    # that simply grepped every _removed hash would brick the API pin set; this
-    # is the case that says it must not.
-    ("WE1_STAYS_IN_THE_API_FILE", TREE, False,
-     ["ok    2c:"], ["FAIL  2c: " + CERT_PIN_RS]),
+    # ...and untouched in the file that pins birdo.app, where it is live, and in
+    # doh.rs, where cloudflare-dns.com pins it. A rule that simply grepped every
+    # _removed hash would brick both pin sets; this is the case that says it
+    # must not.
+    ("WE1_STAYS_IN_THE_API_FILE", tree_with(DNS_GOOGLE_PINS, ""), False,
+     ["ok    2c:"], ["FAIL  2c: " + CERT_PIN_RS, "FAIL  2c: " + DOH_RS]),
 
     # Degrade honestly: an SSOT with nothing retired must say so, not print a
     # green line that reads like coverage.
@@ -538,6 +570,8 @@ def run():
         doc = copy.deepcopy(BASE)
         if name == "NO_RETIRED_RECORDS":
             doc["_removed"] = []
+        elif name in R2_CASES:
+            doc = copy.deepcopy(R2_DOC)
         elif name == "RETIRED_HOST_PIN_IN_A_DOC":
             doc = copy.deepcopy(COMMITTED)
         got_failed, lines = retired.scan(doc, files)
