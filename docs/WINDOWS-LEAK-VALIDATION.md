@@ -35,7 +35,7 @@ the first tunnel route. A connect whose guard cannot be installed fails.
 | `Birdo: Block DNS outside the tunnel` | connect v4, v6 | 12 | UDP/TCP 53 and 853 (DNS, DoT, DoQ) to any other resolver, on any interface |
 | `Birdo: Block LLMNR, mDNS and NetBIOS name queries` | connect v4, v6 | 12 | UDP 5355, 5353, 137 — only while **Local Network Sharing is off** |
 | `Birdo: Permit DNS to your own network's resolver (Custom DNS, Local Network Sharing)` | connect v4 | 13 | only when a Custom DNS server is in a private range AND Local Network Sharing is on: that resolver, any interface. A Custom DNS server in CGNAT space (100.64/10) or on a public address always goes through the tunnel. Owner decision 2026-10-26 (MR-689), accepting the residual: there is no DNS while connected for a LAN numbered in 100.64/10 or in a public range, or for an overlay network's resolver such as 100.100.100.100 |
-| `Birdo: Permit the relay (WireGuard) on a DNS port` | connect v4 | 13 | only when the WireGuard port is 53: BirdoVPN.exe + relay/32 + UDP 53 |
+| `Birdo: Permit the relay (WireGuard) on a DNS port` | connect v4 | 13 | only when the WireGuard port is 53: birdo-vpn-desktop.exe + relay/32 + UDP 53 |
 
 The block (12) and the loopback permit (13) are also carried by the kill
 switch's block-all, so they hold through a reconnect gap and behind a held
@@ -69,9 +69,9 @@ receive-accept (inbound) layers:
 | `Birdo: Permit IPv4 localhost (outbound)` / `(inbound)`, `Birdo: Permit IPv6 localhost (outbound)` / `(inbound)` | all four | 10 |
 | `Birdo: Permit DHCP`, `Birdo: Permit DHCP (inbound)`, `Birdo: Permit DHCPv6`, `Birdo: Permit DHCPv6 (inbound)` | | 10 |
 | `Birdo: Permit IPv6 neighbor discovery` | connect v6, recv-accept v6 | 10 |
-| `Birdo: Permit the relay (WireGuard)` and `… (inbound)`: **BirdoVPN.exe + relay/32 + UDP + the WireGuard port** | connect v4, recv-accept v4 | 10 |
+| `Birdo: Permit the relay (WireGuard)` and `… (inbound)`: **birdo-vpn-desktop.exe + relay/32 + UDP + the WireGuard port** | connect v4, recv-accept v4 | 10 |
 | `Birdo: Permit the relay (stealth)`: **xray.exe + relay/32 + TCP + the Reality port** (stealth sessions) | connect v4 | 10 |
-| `Birdo: Permit the app's own HTTPS (control plane)`: **BirdoVPN.exe + TCP 443** | connect v4, v6 | 10 |
+| `Birdo: Permit the app's own HTTPS (control plane)`: **birdo-vpn-desktop.exe + TCP 443** | connect v4, v6 | 10 |
 | `Birdo: Permit the tunnel interface` (lockdown, tunnel up) | all four | 10 |
 | `Birdo: Permit inbound on a host-only virtual network` (up adapters with no default gateway) | recv-accept v4, v6 | 10 |
 | `Birdo: Permit LAN 10.0.0.0/8`, `… 172.16.0.0/12`, `… 192.168.0.0/16`, `… link-local` (LAN sharing) | connect v4, recv-accept v4 | 10 |
@@ -79,7 +79,7 @@ receive-accept (inbound) layers:
 | `Birdo: Block STUN/UDP`, `Birdo: Block TURN/TCP`, `Birdo: Block Google STUN` | connect v4, v6 | 15 |
 
 There is no longer a permit for "anything to the relay's address" (D-24), or
-for "BirdoVPN.exe / xray.exe to anywhere". If an executable's app id cannot be
+for "birdo-vpn-desktop.exe / xray.exe to anywhere". If an executable's app id cannot be
 resolved, birdo.log says so at ERROR and the relay permit falls back to
 address + protocol + port; its name then ends `any app — app id unavailable`.
 
@@ -119,7 +119,7 @@ build, that took up to ~3 min.
 Run everything in an **elevated** PowerShell. Set these once per session:
 
 ```powershell
-$Exe   = "$env:ProgramFiles\BirdoVPN\BirdoVPN.exe"      # adjust for a dev build
+$Exe   = "$env:ProgramFiles\BirdoVPN\birdo-vpn-desktop.exe"   # the installed program; adjust for a dev build
 $Log   = "$env:APPDATA\BirdoVPN\logs\birdo.log"
 $Jrnl  = "$env:ProgramData\BirdoVPN\dns-restore.json"   # the route/DNS journal (admin-only, since #287)
 $LegacyJrnl = "$env:APPDATA\BirdoVPN\dns-restore.json"  # where builds before #287 wrote it; A1 only
@@ -233,7 +233,7 @@ every static `NameServer`.
 ```powershell
 $Rollback = "$Base\rollback.ps1"
 @'
-taskkill /F /IM BirdoVPN.exe 2>$null
+taskkill /F /IM birdo-vpn-desktop.exe 2>$null
 taskkill /F /IM xray.exe 2>$null
 Get-NetFirewallRule -DisplayName 'BirdoTest-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 $ifaces = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
@@ -310,7 +310,7 @@ Birdo-Compare
     the tunnel interface` (all four layers), `Permit inbound on a host-only
     virtual network` (inbound v4/v6; on the owner's PC: one pair each for
     VirtualBox and WSL).
-  - **Absent:** `Permit VPN server` and `Permit split-tunnel app (BirdoVPN.exe)`
+  - **Absent:** `Permit VPN server` and `Permit split-tunnel app (birdo-vpn-desktop.exe)`
     (the old unscoped permits).
 - The physical adapter still shows its own resolvers (`8.8.8.8, 8.8.4.4`
   here). It is not parked any more.
@@ -370,7 +370,7 @@ Get-ItemProperty "$Ifaces\$PhysGuid" | Select-Object NameServer, DhcpNameServer
 Connect with lockdown on (then repeat with Local Network Sharing on), and run:
 
 ```powershell
-taskkill /F /IM BirdoVPN.exe
+taskkill /F /IM birdo-vpn-desktop.exe
 Start-Sleep 2
 Birdo-Filters
 Resolve-DnsName example.com -DnsOnly -Server 8.8.8.8
@@ -407,7 +407,7 @@ previous session left behind`.
 
 ### B5. App-scoped relay permit (W1-013, D-24)
 
-The relay permit is `BirdoVPN.exe` + the relay's `/32` + UDP + the WireGuard
+The relay permit is `birdo-vpn-desktop.exe` + the relay's `/32` + UDP + the WireGuard
 port (51820, see "Accepted residuals"). The one flow that tells an app-scoped
 permit from an address- or port-scoped one is that same flow from another
 process: a UDP datagram to the relay on 51820. TCP probes to other ports prove
@@ -449,7 +449,7 @@ Invoke-WebRequest https://example.com -UseBasicParsing -TimeoutSec 10 | Select-O
   answer to wait for, so only the event decides. (`netsh wfp show netevents`
   shows the same drop, as a `CLASSIFY_DROP` with the same `filterId`, if you
   prefer it.)
-- The web request returns `200`: in the same seconds, BirdoVPN.exe still
+- The web request returns `200`: in the same seconds, birdo-vpn-desktop.exe still
   reaches the same relay on the same port.
 
 **FAIL:** no such event while `auditpol /get /subcategory:"Filtering Platform
@@ -517,11 +517,11 @@ another window, and run:
 
 ```powershell
 $m = Birdo-LogMark
-$udpBefore = Get-NetUDPEndpoint -OwningProcess (Get-Process BirdoVPN).Id | Select-Object -ExpandProperty LocalPort
+$udpBefore = Get-NetUDPEndpoint -OwningProcess (Get-Process birdo-vpn-desktop).Id | Select-Object -ExpandProperty LocalPort
 $ipBefore  = (Get-NetIPAddress -InterfaceAlias 'Birdo VPN' -AddressFamily IPv4).IPAddress
 # now plug in the Ethernet / switch the Wi-Fi network, wait 15 s
 Birdo-LogSince $m | Select-String 'Default route moved|Tunnel moved to|In-place roam|API response received|declared dead'
-Get-NetUDPEndpoint -OwningProcess (Get-Process BirdoVPN).Id | Select-Object -ExpandProperty LocalPort
+Get-NetUDPEndpoint -OwningProcess (Get-Process birdo-vpn-desktop).Id | Select-Object -ExpandProperty LocalPort
 (Get-NetIPAddress -InterfaceAlias 'Birdo VPN' -AddressFamily IPv4).IPAddress
 Get-NetRoute -DestinationPrefix "$Relay/32" | Select-Object NextHop, InterfaceAlias
 ```
@@ -577,7 +577,7 @@ Birdo-Compare
 **Rollback:** `Set-DnsClientServerAddress -InterfaceAlias $Phys -ServerAddresses $PhysDns`.
 
 **Part 2: uninstalling a killed session.** Connect, run
-`taskkill /F /IM BirdoVPN.exe`, then uninstall from Settings › Apps with
+`taskkill /F /IM birdo-vpn-desktop.exe`, then uninstall from Settings › Apps with
 **Delete this user's app data** ticked.
 
 **Pass:**
@@ -626,7 +626,7 @@ Birdo-Filters | Select-String 'LAN|LLMNR'
 Connect, use nothing, wait 2 minutes, then run:
 
 ```powershell
-$p = Get-Process BirdoVPN; $a = $p.TotalProcessorTime; Start-Sleep 60; $p.Refresh()
+$p = Get-Process birdo-vpn-desktop; $a = $p.TotalProcessorTime; Start-Sleep 60; $p.Refresh()
 '{0:N0} ms CPU in 60 s' -f ($p.TotalProcessorTime - $a).TotalMilliseconds
 ```
 
@@ -846,12 +846,12 @@ Parts 1 and 2 run a WireGuard session (Stealth Mode off), so `$Relay` names
 the relay. Part 3 repeats both exits in a Stealth session, where xray runs.
 
 **Part 1: Quit while connected.** Connect (lockdown on) and do not
-disconnect. Run `$p = Get-Process BirdoVPN`, choose **Quit BirdoVPN** in the
+disconnect. Run `$p = Get-Process birdo-vpn-desktop`, choose **Quit BirdoVPN** in the
 tray menu, and then at once:
 
 ```powershell
 $p.WaitForExit(20000)
-Get-Process BirdoVPN -ErrorAction SilentlyContinue
+Get-Process birdo-vpn-desktop -ErrorAction SilentlyContinue
 Birdo-Filters
 Get-NetAdapter -Name 'Birdo VPN' -ErrorAction SilentlyContinue
 route print -4 | Select-String $Relay
@@ -876,7 +876,7 @@ Select-String -Path $Log -Pattern 'Application exit requested|Exit teardown' | S
 
 **Part 2: End task.** Start the app again and connect. Open Task Manager **as
 administrator** (the app runs elevated; an unelevated Task Manager cannot end
-it), go to **Details**, select `BirdoVPN.exe` and choose **End task**. Then run
+it), go to **Details**, select `birdo-vpn-desktop.exe` and choose **End task**. Then run
 B4's two command blocks (skip its `taskkill` line).
 
 **Pass:** B4's criteria.
@@ -890,7 +890,7 @@ testing anything. Otherwise start the app, turn **Stealth Mode** on (Settings �
 VPN Settings), keep Always-on Kill Switch on, connect, and run:
 
 ```powershell
-$p = Get-Process BirdoVPN; $x = Get-Process xray; $x.Id
+$p = Get-Process birdo-vpn-desktop; $x = Get-Process xray; $x.Id
 ```
 
 It must print a process id. If `Get-Process xray` finds nothing, Stealth is
@@ -905,7 +905,7 @@ Birdo-Filters
 
 Start the app again and connect (Stealth Mode stays on). Run
 `$x = Get-Process xray; $x.Id` again; it must print a process id. Then, in
-the administrator Task Manager (Details), select `BirdoVPN.exe` and choose
+the administrator Task Manager (Details), select `birdo-vpn-desktop.exe` and choose
 **End task**, and run:
 
 ```powershell
@@ -940,7 +940,7 @@ port check of 2026-10-01). Record them if seen; do not file them.
 - **DNS-over-HTTPS on 443 over the physical adapter is not blocked.** The DNS
   guard filters the DNS ports (53, 853). DoH is HTTPS like any other, and while
   connected it is routed into the tunnel with everything else (see "What this
-  build does"). Through a kill-switch block, 443 is open only to BirdoVPN.exe
+  build does"). Through a kill-switch block, 443 is open only to birdo-vpn-desktop.exe
   (`Birdo: Permit the app's own HTTPS (control plane)`) and to any Kill Switch
   Exception the user added.
 - **Static DNS that 1.4.45 already erased cannot be recovered.** Its heal
