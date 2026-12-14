@@ -2318,7 +2318,7 @@ pub mod dns_journal {
             let define = format!("!define BIRDO_RM_CANNOT_CLOSE {cannot_close}");
             assert!(HOOKS.lines().any(|l| l == define), "{define}");
             in_order(
-                hook_function("BirdoExeHolders"),
+                hook_function("${un}BirdoExeHolders"),
                 &[
                     "RSTRTMGR::RmGetList(",
                     "IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}",
@@ -2326,16 +2326,16 @@ pub mod dns_journal {
                 ],
             );
             in_order(
-                hook_function("BirdoWaitForExe"),
+                hook_function("${un}BirdoWaitForExe"),
                 &[
                     "IntOp $3 $BirdoInstallWaitedMs + 0",
                     "IntOp $1 $1 - $3",
-                    "Call BirdoExeHolders",
+                    "Call ${un}BirdoExeHolders",
                     "${OrIf} $2 >= ${BIRDO_INSTALL_WAIT_MAX_MS}",
                     "${ExitDo}",
                     "Sleep 250",
                     "StrCpy $BirdoInstallWaitedMs $2",
-                    "Call BirdoLogInstallWait",
+                    "Call ${un}BirdoLogInstallWait",
                 ],
             );
             let pre = hook_macro("NSIS_HOOK_PREINSTALL");
@@ -2353,6 +2353,30 @@ pub mod dns_journal {
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
+        }
+
+        /// MR-3050: the uninstaller waits with the same functions, and does
+        /// nothing else before the check that would stop it.
+        #[test]
+        fn the_uninstaller_waits_for_a_program_that_has_the_exe() {
+            for prefix in ["", "un."] {
+                let compiled = format!(r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS "{prefix}""#);
+                assert!(HOOKS.lines().any(|l| l == compiled), "{compiled}");
+            }
+            let pre = hook_macro("NSIS_HOOK_PREUNINSTALL");
+            let check = pre
+                .find("!insertmacro BIRDO_STOP_APP_IF_RUNNING")
+                .expect("the check");
+            let before: Vec<&str> = pre[..check]
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                .collect();
+            assert_eq!(
+                before,
+                [r#"Push "uninstalling""#, "Call un.BirdoWaitForExe"]
+            );
         }
 
         /// D8: an upgrade from the old publisher adopts its install record

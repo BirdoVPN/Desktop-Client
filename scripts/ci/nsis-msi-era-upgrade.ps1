@@ -39,6 +39,9 @@
 #   installed). Held for a few seconds, it only delays the upgrade. Both leave
 #   the wait and the program's name in HKLM\SOFTWARE\BirdoVPN LastInstallWait.
 #   When any other upgrade here fails or had to wait, the log names the program.
+#   MR-3050: then our uninstaller, in phase E, with the exe held in the same way:
+#   for longer than its 30 s, it stops with everything still installed, and the
+#   same value says why; for a few seconds, it waits and removes everything.
 # R1, in every phase: an upgrade of a pre-#287 install (1.4.47 or older, or
 #   MSI-era) leaves the legacy-upgrade marker HKLM\SOFTWARE\BirdoVPN
 #   LegacyUpgradePending = 1 for the app's first start (nsis-install-smoke.ps1
@@ -795,6 +798,37 @@ function Test-HeldExe([string]$step, [string]$code) {
     }
 }
 
+# MR-3050: the same two cases for our uninstaller, which asks the same question.
+function Test-HeldUninstall {
+    try {
+        Step "the exe held for $LongHoldSec s: the uninstall stops, and changes nothing"
+        $before = @(Get-InstallSnapshot)
+        Remove-ItemProperty -LiteralPath $stateKey -Name $waitValue -ErrorAction SilentlyContinue
+        $p = Start-ExeHolder $LongHoldSec
+        # With _?= the uninstaller does the work itself instead of starting a
+        # copy of it, so this is the exit code of the uninstall. It has to be the
+        # last argument, without quotes.
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $rc = Invoke-Bounded $uninstaller @('/S', "_?=$instDir") 'the uninstaller'
+        $held = -not $p.HasExited
+        Write-Host ('   the uninstaller exited {0} after {1:N1} s' -f $rc, $clock.Elapsed.TotalSeconds)
+        if (-not $held) { Fail "the holder had ended before the uninstaller did: this run proves nothing (raise -LongHoldSec)" }
+        if ($rc -ne 2) { Fail "the uninstaller exited $rc with the exe held, expected 2 (stopped by the uninstaller)" }
+        Assert-InstallWait (Get-InstallWait) 'uninstalling' 'still held' 30000
+        $damage = @(Get-UpgradeDamage $before)
+        if ($damage.Count -ne 0) { $damage | ForEach-Object { Write-Host "   $_" }; Fail 'the stopped uninstall did not leave the install as it was' }
+        Write-Host '   every file and entry as before; the app starts'
+        Stop-ExeHolder
+
+        # It removes everything, which an uninstall that does not wait cannot.
+        Step "the exe held for $ShortHoldSec s: the uninstall waits, and goes through"
+        $null = Start-ExeHolder $ShortHoldSec
+        Invoke-OurUninstall
+    } finally {
+        Stop-ExeHolder
+    }
+}
+
 Write-Host ''
 Write-Host '== Phase E: v1.4.46, its exe held by a program the installer may not close -> this build (MR-3027)'
 Assert-Clean 'before phase E'
@@ -804,7 +838,7 @@ if ($rc -ne 0) { Fail "the v1.4.46 installer exited $rc" }
 Test-HeldExe 'copying the files' ''
 $entries = @(Get-ProductEntries)
 if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
-Invoke-OurUninstall
+Test-HeldUninstall
 if ($null -ne (Get-InstallWait)) { Fail "$stateKey $waitValue outlived the install" }
 Assert-Clean 'after phase E'
 
@@ -823,5 +857,5 @@ if ($script:copiesSeen -eq 0) { Fail 'no uninstaller copy was seen running from 
 Write-Host "   $($script:copiesSeen) uninstaller copies seen by where they ran from, every one matched by $copyPattern"
 
 Write-Host ''
-Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade, or stops it with the old version intact'
+Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed'
 exit 0

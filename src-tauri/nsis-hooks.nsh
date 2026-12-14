@@ -462,7 +462,8 @@ FunctionEnd
 ; keeps them: the time (UTC), the next step, the wait, the program's name and
 ; the outcome, of the last install that had to wait (one that did not wait
 ; leaves it alone). Only an administrator can write there. The uninstaller
-; deletes it.
+; deletes it, or, if it had to wait in vain itself, leaves its own line there
+; (MR-3050).
 !define BIRDO_INSTALL_WAIT_VALUE "LastInstallWait"
 !define BIRDO_INSTALL_WAIT_MAX_MS 30000
 ; sizeof(RM_PROCESS_INFO): the process id and its start time (12 bytes), the
@@ -472,13 +473,19 @@ FunctionEnd
 ; another session (2), a critical process (4), a critical service (8). Not 16,
 ; which means this installer itself.
 !define BIRDO_RM_CANNOT_CLOSE 15
+; Who has the file, when Restart Manager gives no name.
+!define BIRDO_RM_NO_NAME "another program"
 
 Var BirdoInstallWait
 Var BirdoInstallWaitedMs ; by this install so far: both waits share one limit
 
+; MR-3050: the uninstaller asks the same question, once, and stops in the same
+; way, so it waits too. NSIS wants its functions to have names of their own: the
+; three functions below are written once, in a macro, and compiled for both.
+!macro BIRDO_EXE_WAIT_FUNCTIONS un
 ; Stack in: a file. Stack out: the names of the programs that have it open, if
 ; one of them cannot be closed; else "".
-Function BirdoExeHolders
+Function ${un}BirdoExeHolders
   Exch $0
   Push $1
   Push $2
@@ -497,17 +504,23 @@ Function BirdoExeHolders
         IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}
         ${If} $3 <> 0
           ; The same question again, now with room for the names. It may have
-          ; another answer by now (one more program, or none): then say so
-          ; without a name, and the next look decides.
+          ; another answer by now. Nobody: the file was released in between, so
+          ; it is free. One more program: then say so without a name, and the
+          ; next look decides.
+          StrCpy $5 "${BIRDO_RM_NO_NAME}"
           IntOp $3 $2 * ${BIRDO_RM_PROCESS_INFO_SIZE}
           System::Alloc $3
           Pop $4
           ${If} $4 <> 0
             System::Call 'RSTRTMGR::RmGetList(i r1, *i .r3, *i r2r2, p r4, *i .r3) i .r0'
             ${If} $0 == 0
+              StrCpy $5 ""
               StrCpy $3 $4
               ${DoWhile} $2 > 0
                 System::Call '*$3(i, i, i, &w256 .r0)'
+                ${If} $0 == ""
+                  StrCpy $0 "${BIRDO_RM_NO_NAME}"
+                ${EndIf}
                 ${If} $5 != ""
                   StrCpy $5 "$5, "
                 ${EndIf}
@@ -517,9 +530,6 @@ Function BirdoExeHolders
               ${Loop}
             ${EndIf}
             System::Free $4
-          ${EndIf}
-          ${If} $5 == ""
-            StrCpy $5 "another program"
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -536,7 +546,7 @@ Function BirdoExeHolders
 FunctionEnd
 
 ; Stack in: what the install does next, for the log.
-Function BirdoWaitForExe
+Function ${un}BirdoWaitForExe
   Exch $0
   Push $1
   Push $2
@@ -552,7 +562,7 @@ Function BirdoWaitForExe
     IntOp $1 $1 - $3
     ${Do}
       Push "$INSTDIR\${BIRDO_MAIN_EXE}"
-      Call BirdoExeHolders
+      Call ${un}BirdoExeHolders
       Pop $4
       System::Call 'kernel32::GetTickCount() i .r2'
       IntOp $2 $2 - $1
@@ -566,23 +576,30 @@ Function BirdoWaitForExe
       ${If} $5 == ""
         DetailPrint "Waiting for $4 to release ${BIRDO_MAIN_EXE}..."
       ${EndIf}
-      StrCpy $5 $4
+      ; A look without a name does not replace the name that an earlier one had.
+      ${If} $5 == ""
+      ${OrIf} $4 != "${BIRDO_RM_NO_NAME}"
+        StrCpy $5 $4
+      ${EndIf}
       IntOp $3 $3 + 250
       Sleep 250
     ${Loop}
-    ; $4: who has it now. $5: who had it at the look before this one, if there
-    ; was one. Both empty: it was free at once, and there is nothing to log.
+    ; $4: who has it now. $5: who had it at the looks before this one, if there
+    ; were any. Both empty: it was free at once, and there is nothing to log.
     ${If} "$4$5" != ""
       IntOp $1 $2 - $BirdoInstallWaitedMs
       StrCpy $BirdoInstallWaitedMs $2
       ${If} $4 == ""
         StrCpy $4 "released"
       ${Else}
-        StrCpy $5 $4
+        ${If} $5 == ""
+        ${OrIf} $4 != "${BIRDO_RM_NO_NAME}"
+          StrCpy $5 $4
+        ${EndIf}
         StrCpy $4 "still held"
       ${EndIf}
       Push "before $0: waited $1 ms for $5 ($4)"
-      Call BirdoLogInstallWait
+      Call ${un}BirdoLogInstallWait
     ${EndIf}
   ${EndIf}
   Pop $5
@@ -595,7 +612,7 @@ FunctionEnd
 
 ; Stack in: a line for the details and for LastInstallWait. One install can
 ; wait twice (over an MSI-era install): then the value holds both lines.
-Function BirdoLogInstallWait
+Function ${un}BirdoLogInstallWait
   Exch $0
   Push $1
   Push $2
@@ -622,6 +639,9 @@ Function BirdoLogInstallWait
   Pop $1
   Pop $0
 FunctionEnd
+!macroend
+!insertmacro BIRDO_EXE_WAIT_FUNCTIONS ""
+!insertmacro BIRDO_EXE_WAIT_FUNCTIONS "un."
 
 !macro NSIS_HOOK_PREINSTALL
   ; The literals above must be the template's, or the adoption writes a key
@@ -725,6 +745,15 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; MR-3050: the check in the macro below asks once which programs have the exe
+  ; open, and if one of them cannot be closed it stops the uninstall: exit code 2,
+  ; with nothing said in a silent one. So wait for such a program first, 30 s at
+  ; most, as an install does (MR-3027, above). If it still has the exe then, the
+  ; check stops the uninstall as before. Nothing has been changed by then, and
+  ; LastInstallWait says which program it was.
+  Push "uninstalling"
+  Call un.BirdoWaitForExe
+
   ; REVIEW-WIN2-008: stop a running BirdoVPN FIRST. The template does it only
   ; AFTER this hook, so the reconcile below used to run beside a live
   ; session: it deleted the routes the session had just journaled (the
