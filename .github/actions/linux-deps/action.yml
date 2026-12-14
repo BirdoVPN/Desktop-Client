@@ -53,6 +53,7 @@ runs:
       shell: bash
       env:
         PINNED: ${{ inputs.pinned }}
+        UPDATE: ${{ github.action_path }}/apt-update.sh
       run: |
         set -euo pipefail
         opts=()
@@ -60,9 +61,17 @@ runs:
         # image already has back to the pinned version; apt refuses that
         # without --allow-downgrades.
         if [ "$PINNED" = true ]; then opts+=(--allow-downgrades); fi
-        # Mirror hiccups are the one flaky part of this step: let apt retry
-        # each download (bounded) instead of failing the job.
-        sudo apt-get -o Acquire::Retries=3 update
+        # Pinned: do not fetch two kinds of index that no install reads, the
+        # translated package descriptions and command-not-found's (cnf). On
+        # 2026-12-10 snapshot.ubuntu.com could not serve those and the update
+        # failed the job (MR-2955). Options of this one call, not files under
+        # /etc/apt: a self-hosted runner would keep those.
+        update_opts=()
+        if [ "$PINNED" = true ]; then
+          update_opts+=(-o Acquire::Languages=none -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false)
+        fi
+        # The runner's apt sources without the Microsoft one: see the script.
+        bash "$UPDATE" "${update_opts[@]}"
         # Same package set (recommends included) as before this was factored
         # out: the release .deb is built against what is installed here.
         # (The AppImage, which bundled these libraries, was dropped: owner
