@@ -31,6 +31,14 @@
 #   with it are re-created even in update mode.
 # Phase C - v1.4.46 alone, then this build silently: the ordinary upgrade of a
 #   release from before #287 (no MSI involved).
+# Phase D - this build, then this build again: no legacy-upgrade marker.
+# Phases E and F - MR-3027: another program has the installed exe open and the
+#   installer may not close it; E over v1.4.46, F over an MSI-era install. Held
+#   for longer than NSIS_HOOK_PREINSTALL waits (30 s), it stops the upgrade with
+#   the old version intact and able to start (and, in F, the MSI still
+#   installed). Held for a few seconds, it only delays the upgrade. Both leave
+#   the wait and the program's name in HKLM\SOFTWARE\BirdoVPN LastInstallWait.
+#   When any other upgrade here fails or had to wait, the log names the program.
 # R1, in every phase: an upgrade of a pre-#287 install (1.4.47 or older, or
 #   MSI-era) leaves the legacy-upgrade marker HKLM\SOFTWARE\BirdoVPN
 #   LegacyUpgradePending = 1 for the app's first start (nsis-install-smoke.ps1
@@ -60,7 +68,11 @@ param(
     [Parameter(Mandatory = $true)][string]$Msi,
     [Parameter(Mandatory = $true)][string]$Previous,
     [string]$MainBinaryName = 'birdo-vpn-desktop',
-    [int]$TimeoutSec = 180 # per wait
+    [int]$TimeoutSec = 180, # per wait
+    # MR-3027: how long the exe is held. The long one must outlast the hook's
+    # 30 s plus the installer's start; the short one, the installer's start.
+    [int]$LongHoldSec = 60,
+    [int]$ShortHoldSec = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,8 +86,22 @@ function Get-DefaultValue([string]$key) {
     if (Test-Path -LiteralPath $key) { return (Get-Item -LiteralPath $key).GetValue('') }
     return $null
 }
+# MR-3027: start installers as a user's PC does, without the debug privilege.
+# .NET switches it on in this process, once, when Get-Process first looks a
+# process up, and every program started from here inherits it. With it an
+# installer may close almost any program, so the case of phases E and F would not
+# exist here. The first line makes sure that the "once" is already over.
+function Disable-DebugPrivilege {
+    $null = Get-Process -Id $PID
+    [System.Diagnostics.Process]::LeaveDebugMode()
+    # What a program started from here gets, asked of one.
+    $whoami = Join-Path $env:SystemRoot 'System32\whoami.exe' # not Git's
+    $state = @(& $whoami /priv /fo csv /nh | ConvertFrom-Csv -Header Name, Description, State | Where-Object { $_.Name -eq 'SeDebugPrivilege' })
+    if ($state.Count -ne 1 -or $state[0].State -ne 'Disabled') { Fail "the programs started here get the debug privilege '$($state.State -join ', ')', expected one, 'Disabled'" }
+}
 # Start a process and wait for it, bounded. Returns its exit code.
 function Invoke-Bounded([string]$file, [string[]]$arguments, [string]$what) {
+    Disable-DebugPrivilege
     $p = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
     $null = $p.Handle # hold the handle, or ExitCode is unreadable once it exits
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
@@ -141,6 +167,12 @@ function Assert-NoLegacyMarker([string]$when) {
     if ($null -ne $m) { Fail "$stateKey $markerValue = $m ${when}: an unconsumed marker outlived the install" }
     Write-Host "   $stateKey $markerValue absent ($when)"
 }
+$waitValue = 'LastInstallWait'                                # nsis-hooks.nsh BIRDO_INSTALL_WAIT_VALUE
+function Get-InstallWait {
+    $p = Get-ItemProperty -LiteralPath $stateKey -Name $waitValue -ErrorAction SilentlyContinue
+    if ($p) { return $p.$waitValue }
+    return $null
+}
 $work = Join-Path $env:RUNNER_TEMP 'msi-era'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -150,6 +182,68 @@ public static extern int MsiQueryProductStateW(string product);
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
 public static extern uint GetLongPathNameW(string shortPath, System.Text.StringBuilder longPath, uint size);
 '@
+
+# MR-3027: who has a file open, asked the way the installer asks: Restart
+# Manager, and its reasons why one of them cannot be closed (nsis-hooks.nsh,
+# BIRDO_RM_CANNOT_CLOSE; 1 is "no permission").
+Add-Type -Namespace BirdoCi -Name RestartManager -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct ProcessInfo {
+    public uint ProcessId;
+    public uint StartTimeLow;
+    public uint StartTimeHigh;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string AppName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string ServiceShortName;
+    public int ApplicationType;
+    public uint AppStatus;
+    public uint TSSessionId;
+    public int Restartable;
+}
+[DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+static extern int RmStartSession(out uint session, int flags, System.Text.StringBuilder key);
+[DllImport("rstrtmgr.dll")]
+static extern int RmEndSession(uint session);
+[DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+static extern int RmRegisterResources(uint session, uint files, string[] names, uint apps, IntPtr appList, uint services, IntPtr serviceList);
+[DllImport("rstrtmgr.dll")]
+static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] ProcessInfo[] list, out uint reasons);
+// An error is returned as an error, never as "nobody has it open".
+public static int Query(string path, out uint reasons, out ProcessInfo[] list) {
+    uint session, needed, count;
+    reasons = 0;
+    list = new ProcessInfo[0];
+    int rc = RmStartSession(out session, 0, new System.Text.StringBuilder(33));
+    if (rc != 0) return rc;
+    try {
+        rc = RmRegisterResources(session, 1, new string[] { path }, 0, IntPtr.Zero, 0, IntPtr.Zero);
+        for (int i = 0; rc == 0 && i < 5; i++) {
+            count = (uint)list.Length;
+            rc = RmGetList(session, out needed, ref count, count == 0 ? null : list, out reasons);
+            if (rc != 234) { // ERROR_MORE_DATA: try again with room for them
+                System.Array.Resize(ref list, rc == 0 ? (int)count : 0);
+                return rc;
+            }
+            rc = 0;
+            list = new ProcessInfo[needed];
+        }
+        return rc == 0 ? 234 : rc;
+    } finally { RmEndSession(session); }
+}
+'@
+function Get-FileHolder([string]$path) {
+    $reasons = [uint32]0
+    $list = $null
+    $rc = [BirdoCi.RestartManager]::Query($path, [ref]$reasons, [ref]$list)
+    $names = @($list | ForEach-Object { '{0} (pid {1})' -f $_.AppName, $_.ProcessId })
+    [pscustomobject]@{
+        Error   = $rc
+        Names   = $names
+        Reasons = $reasons
+        Text    = if ($rc -ne 0) { "unknown (Restart Manager error $rc)" }
+        elseif ($names.Count -eq 0) { 'nobody' }
+        else { "$($names -join ', '), reboot reasons $reasons" }
+    }
+}
 function Get-ProductState([string]$code) { return [BirdoCi.Msi]::MsiQueryProductStateW($code) } # 5 installed, -1 unknown
 function Get-LongPath([string]$path) {
     $sb = New-Object System.Text.StringBuilder 1024
@@ -255,11 +349,58 @@ function Install-MsiEra([string]$code) {
     Write-Host "   shares with this installer: $exe, birdo://, $desktopLnk; only its own: $msiUninstallLnk, $msiStartFolder\, $hkcuRecord InstallDir"
 }
 
-function Invoke-Upgrade([string[]]$arguments) {
+# MR-3027: the installed version as a failed upgrade must leave it: every file,
+# every Apps & features entry. (The entries through the .NET API: phase A plants
+# a key with a "/" in its name, which the registry provider cannot open.)
+function Get-InstallSnapshot {
+    @(Get-ChildItem -LiteralPath $instDir -Recurse -File -Force | Sort-Object FullName |
+            ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $_.FullName })
+    $root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+    foreach ($name in @($root.GetSubKeyNames() | Sort-Object)) {
+        $k = $root.OpenSubKey($name)
+        if (@($product, $msiEraPublisher) -ccontains $k.GetValue('DisplayName')) { 'entry {0} {1}' -f $name, $k.GetValue('DisplayVersion') }
+        $k.Close()
+    }
+    $root.Close()
+}
+# What a failed upgrade changed, and whether the old version still starts.
+# Nothing returned: it is as it was. (--reconcile-and-exit starts the exe and
+# is a no-op on a runner, see the header.)
+function Get-UpgradeDamage([string[]]$before) {
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return "$exe is gone" }
+    Compare-Object -ReferenceObject $before -DifferenceObject @(Get-InstallSnapshot) |
+        ForEach-Object { '{0} {1}' -f $(if ($_.SideIndicator -eq '<=') { 'was:' } else { 'now:' }), $_.InputObject }
+    $rc = Invoke-Bounded $exe @('--reconcile-and-exit') 'the old version (--reconcile-and-exit)'
+    if ($rc -ne 0) { "the old version exited $rc" }
+}
+
+# Runs this build's installer over what is installed. Returns its exit code,
+# how long it took, and what it left in LastInstallWait.
+function Start-Upgrade([string[]]$arguments) {
     if (Test-Path -LiteralPath $hookLog) { Remove-Item -LiteralPath $hookLog -Force }
+    Remove-ItemProperty -LiteralPath $stateKey -Name $waitValue -ErrorAction SilentlyContinue
     Step "this build: $(Split-Path -Leaf $Installer) $($arguments -join ' ')"
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $rc = Invoke-Bounded $Installer $arguments 'the installer'
-    if ($rc -ne 0) { Fail "the installer exited $rc" }
+    [pscustomobject]@{ ExitCode = $rc; Seconds = $clock.Elapsed.TotalSeconds; Wait = Get-InstallWait }
+}
+
+function Invoke-Upgrade([string[]]$arguments) {
+    $before = @(Get-InstallSnapshot)
+    $run = Start-Upgrade $arguments
+    if ($run.ExitCode -ne 0) {
+        # MR-3027: upgrades stopped here now and then with exit code 2, and the
+        # log said neither why nor what was left. Asked first: who has the exe.
+        $holder = Get-FileHolder $exe
+        Write-Host ('   the installer stopped after {0:N1} s' -f $run.Seconds)
+        Write-Host "   open now in: $($holder.Text)"
+        Write-Host "   $waitValue`: $(if ($run.Wait) { $run.Wait } else { 'not set (it did not wait)' })"
+        $damage = @(Get-UpgradeDamage $before)
+        $damage | ForEach-Object { Write-Host "   $_" }
+        Fail ("the installer exited {0}; the old version {1}" -f $run.ExitCode, $(if ($damage.Count -eq 0) { 'is intact and starts' } else { 'is NOT intact (above)' }))
+    }
+    # Nothing here holds the exe, so a wait means that a program on the runner did.
+    if ($run.Wait) { Write-Host "::notice::nsis-msi-era-upgrade: the installer had to wait (MR-3027): $($run.Wait)" }
 }
 
 function Assert-Upgraded([string]$code) {
@@ -566,6 +707,115 @@ Assert-NoLegacyMarker 'after reinstalling the same post-#287 version (no window 
 Invoke-OurUninstall
 Assert-Clean 'after phase D'
 
+# -- phases E and F -----------------------------------------------------------
+# MR-3027. The holder is a process that has the exe open and that this
+# installer may not close, which is how Restart Manager describes the programs
+# the hook waits for. It ends by itself, after a time of its own.
+$holderScript = Join-Path $work 'mr3027-holder.ps1'
+Set-Content -LiteralPath $holderScript -Value @'
+param([string]$Path, [int]$Seconds, [string]$Ready)
+$ErrorActionPreference = 'Stop'
+Add-Type -Namespace BirdoCi -Name Holder -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);'
+$sd = [System.Security.AccessControl.RawSecurityDescriptor]::new('D:(D;;0x1;;;WD)(A;;0x1fffff;;;WD)')
+$bytes = [byte[]]::new($sd.BinaryLength)
+$sd.GetBinaryForm($bytes, 0)
+$me = [System.Diagnostics.Process]::GetCurrentProcess()
+if (-not [BirdoCi.Holder]::SetKernelObjectSecurity($me.Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+$file = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+Set-Content -LiteralPath $Ready -Value $PID
+Start-Sleep -Seconds $Seconds
+$file.Dispose()
+'@
+$script:exeHolder = $null
+function Start-ExeHolder([int]$seconds) {
+    $ready = Join-Path $work 'mr3027-ready.txt'
+    Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-File', "`"$holderScript`"", '-Path', "`"$exe`"", '-Seconds', "$seconds", '-Ready', "`"$ready`"")
+    # Opened before the process refuses to be closed: Stop-ExeHolder needs it.
+    $null = $p.Handle
+    $script:exeHolder = $p
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $ready) -and -not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (-not (Test-Path -LiteralPath $ready)) { Fail 'the process that should hold the exe did not start' }
+    # The model must hold on this runner before anything relies on it. Without
+    # the debug privilege, as the installer will ask.
+    Disable-DebugPrivilege
+    $holder = Get-FileHolder $exe
+    Write-Host "   the exe is open in: $($holder.Text), for $seconds s"
+    if (-not ($holder.Reasons -band 1) -or @($holder.Names -match "\(pid $($p.Id)\)$").Count -ne 1) { Fail 'Restart Manager does not report the holder as a program that the installer may not close: this runner cannot model a held exe' }
+    return $p
+}
+# Ends the holder now, if it still runs. Also on every failure (Test-HeldExe).
+function Stop-ExeHolder {
+    $p = $script:exeHolder
+    $script:exeHolder = $null
+    if ($null -eq $p -or $p.HasExited) { return }
+    try { $p.Kill() } catch { Write-Host "   could not stop the process that holds the exe (it ends by itself): $_" }
+    if (-not $p.WaitForExit(($LongHoldSec + 30) * 1000)) { Write-Host '   the process that holds the exe did not end' }
+}
+# One line of LastInstallWait: the time, the next step, the wait, who, the outcome.
+function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [int]$minMs) {
+    if ($value -notmatch "^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC before $step`: waited (\d+) ms for [^;]+ \($outcome\)$") {
+        Fail "$waitValue is '$value', expected one wait before $step that ended '$outcome'"
+    }
+    if ([int]$Matches[1] -lt $minMs) { Fail "the installer waited $($Matches[1]) ms, expected at least $minMs" }
+    Write-Host "   $waitValue = $value"
+}
+# $step: what the install does next where it waits. $code: the MSI, if any.
+function Test-HeldExe([string]$step, [string]$code) {
+    try {
+        Step "the exe held for $LongHoldSec s: the upgrade stops, and changes nothing"
+        $before = @(Get-InstallSnapshot)
+        $p = Start-ExeHolder $LongHoldSec
+        $run = Start-Upgrade @('/S')
+        $held = -not $p.HasExited
+        Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+        if (-not $held) { Fail "the holder had ended before the installer did: this run proves nothing (raise -LongHoldSec)" }
+        if ($run.ExitCode -ne 2) { Fail "the installer exited $($run.ExitCode) with the exe held, expected 2 (stopped by the installer)" }
+        # Written only by an installer that could not close the holder.
+        Assert-InstallWait $run.Wait $step 'still held' 30000
+        $damage = @(Get-UpgradeDamage $before)
+        if ($damage.Count -ne 0) { $damage | ForEach-Object { Write-Host "   $_" }; Fail 'the stopped upgrade did not leave the old version as it was' }
+        if ($code) {
+            if ((Get-ProductState $code) -ne 5) { Fail "the MSI is no longer installed after a stopped upgrade (state $(Get-ProductState $code))" }
+            if (Test-Path -LiteralPath $hookLog) { Fail "msiexec /x ran although the exe was still held ($hookLog exists)" }
+        }
+        Write-Host '   every file and entry as before; the old version starts'
+        Stop-ExeHolder
+
+        Step "the exe held for $ShortHoldSec s: the upgrade waits, and goes through"
+        $null = Start-ExeHolder $ShortHoldSec
+        $run = Start-Upgrade @('/S')
+        Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+        if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although the exe was released after $ShortHoldSec s ($waitValue`: $($run.Wait))" }
+        Assert-InstallWait $run.Wait $step 'released' 1000
+    } finally {
+        Stop-ExeHolder
+    }
+}
+
+Write-Host ''
+Write-Host '== Phase E: v1.4.46, its exe held by a program the installer may not close -> this build (MR-3027)'
+Assert-Clean 'before phase E'
+Step "v1.4.46, silently: $(Split-Path -Leaf $Previous) /S"
+$rc = Invoke-Bounded $Previous @('/S') 'the v1.4.46 installer'
+if ($rc -ne 0) { Fail "the v1.4.46 installer exited $rc" }
+Test-HeldExe 'copying the files' ''
+$entries = @(Get-ProductEntries)
+if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
+Invoke-OurUninstall
+if ($null -ne (Get-InstallWait)) { Fail "$stateKey $waitValue outlived the install" }
+Assert-Clean 'after phase E'
+
+Write-Host ''
+Write-Host '== Phase F: MSI-era install, its exe held by a program the installer may not close -> this build (MR-3027)'
+Install-MsiEra $code
+Test-HeldExe 'removing the old MSI' $code
+Assert-Upgraded $code
+Invoke-OurUninstall
+Assert-Clean 'after phase F'
+
 # The copy-name check in Invoke-OurUninstall proves something only if it saw a
 # copy: one that runs from somewhere else is not checked at all.
 Step 'the copy-name check saw the uninstaller copy'
@@ -573,5 +823,5 @@ if ($script:copiesSeen -eq 0) { Fail 'no uninstaller copy was seen running from 
 Write-Host "   $($script:copiesSeen) uninstaller copies seen by where they ran from, every one matched by $copyPattern"
 
 Write-Host ''
-Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none'
+Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade, or stops it with the old version intact'
 exit 0
