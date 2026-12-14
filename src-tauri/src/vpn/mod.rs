@@ -2294,12 +2294,65 @@ pub mod dns_journal {
                 r#"!if "${BIRDO_MANUPRODUCTKEY}" != "${MANUPRODUCTKEY}""#,
                 r#"!if "${BIRDO_MANUKEY}" != "${MANUKEY}""#,
                 r#"!if "${INSTALLMODE}" != "perMachine""#,
+                r#"!if "${BIRDO_MAIN_EXE}" != "${MAINBINARYNAME}.exe""#,
             ] {
                 assert!(pre.contains(guard), "{guard}");
             }
-            assert_eq!(pre.matches("!error").count(), 4);
+            assert_eq!(pre.matches("!error").count(), 5);
             // No second, unguarded copy of the parent key's literal.
             assert_eq!(HOOKS.matches(r#""Software\Birdo Networks Ltd"#).count(), 1);
+        }
+
+        /// MR-3027: the installer waits for a program that has the exe open
+        /// and that it cannot close, before each check that would stop the
+        /// install: before the MSI is removed, and as the hook's last act (the
+        /// template's own check comes right after it). Both waits share one
+        /// limit, because the VPN and the kill switch are off meanwhile.
+        #[test]
+        fn the_installer_waits_for_a_program_that_has_the_exe() {
+            assert!(HOOKS.contains(r#"!define BIRDO_MAIN_EXE "birdo-vpn-desktop.exe""#));
+            assert!(HOOKS.contains("!define BIRDO_INSTALL_WAIT_MAX_MS 30000"));
+            // RmRebootReason: PermissionDenied, SessionMismatch,
+            // CriticalProcess, CriticalService; not DetectedSelf (16).
+            let cannot_close = 1 | 2 | 4 | 8;
+            let define = format!("!define BIRDO_RM_CANNOT_CLOSE {cannot_close}");
+            assert!(HOOKS.lines().any(|l| l == define), "{define}");
+            in_order(
+                hook_function("BirdoExeHolders"),
+                &[
+                    "RSTRTMGR::RmGetList(",
+                    "IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}",
+                    "${If} $3 <> 0",
+                ],
+            );
+            in_order(
+                hook_function("BirdoWaitForExe"),
+                &[
+                    "IntOp $3 $BirdoInstallWaitedMs + 0",
+                    "IntOp $1 $1 - $3",
+                    "Call BirdoExeHolders",
+                    "${OrIf} $2 >= ${BIRDO_INSTALL_WAIT_MAX_MS}",
+                    "${ExitDo}",
+                    "Sleep 250",
+                    "StrCpy $BirdoInstallWaitedMs $2",
+                    "Call BirdoLogInstallWait",
+                ],
+            );
+            let pre = hook_macro("NSIS_HOOK_PREINSTALL");
+            in_order(
+                pre,
+                &[
+                    "Call BirdoMsiEraEntries",
+                    "Call BirdoWaitForExe",
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    "Call BirdoWaitForExe",
+                ],
+            );
+            assert_eq!(pre.matches("Call BirdoWaitForExe").count(), 2);
+            assert!(pre.trim_end().ends_with("Call BirdoWaitForExe"));
+            assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
+                r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
+            ));
         }
 
         /// D8: an upgrade from the old publisher adopts its install record
