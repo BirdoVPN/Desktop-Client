@@ -24,7 +24,7 @@ and none of them stands in for another:
 
 | Signature | Over | Checked by |
 |---|---|---|
-| **Authenticode** (Azure Trusted Signing) | the Windows installer and the binaries it installs (`BirdoVPN.exe`, `xray.exe`) | Windows itself, at download and at the UAC prompt |
+| **Authenticode** (Azure Trusted Signing) | the Windows installer and the binaries it installs (`birdo-vpn-desktop.exe`, `xray.exe`) | Windows itself, at download and at the UAC prompt |
 | **Tauri updater signature** (`.sig`, minisign) | each updater bundle: the Windows setup `.exe`, the macOS `.app.tar.gz` (Linux ships the `.deb` only, which apt/dpkg upgrades: no updater bundle) | the installed app, against `plugins.updater.pubkey`, before it installs an update |
 | **Sigstore** (cosign keyless) | **one** file, `SHA256SUMS.txt`, which lists every release asset except the `.sig` files | anyone, by hand: [VERIFICATION.md](./VERIFICATION.md) |
 
@@ -46,7 +46,7 @@ licence), anyone can tie a download to the workflow run that built it.
 
 ```
 Push tag v* → release.yml (test gate first)
-  → Windows: xray.exe signed (Authenticode) → Tauri build signs BirdoVPN.exe
+  → Windows: xray.exe signed (Authenticode) → Tauri build signs birdo-vpn-desktop.exe
              and the NSIS installer (Authenticode) → updater .sig (minisign)
   → Linux:   Tauri build → .deb (no AppImage since the owner decision of 2026-10-28;
              no updater bundle)
@@ -99,7 +99,7 @@ started in that window is blocked, even one Smart App Control would otherwise
 let run. This fails closed on purpose: the kill switch opens no path outside
 the tunnel for Windows' own lookups.
 
-- Released BirdoVPN builds are Authenticode-signed (`BirdoVPN.exe`,
+- Released BirdoVPN builds are Authenticode-signed (`birdo-vpn-desktop.exe`,
   `xray.exe`, the installer), so they are not affected, and neither is any
   other signed program.
 - A program that is blocked while BirdoVPN shows Protected, or with BirdoVPN
