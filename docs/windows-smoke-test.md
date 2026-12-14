@@ -9,7 +9,7 @@ DNS — are only observable at runtime.
 
 > Run elevated (the app manifest requires Administrator). Have a second network
 > path (phone hotspot) handy in case a test leaves the firewall armed; worst case,
-> end `BirdoVPN.exe` in Task Manager — the WFP session is dynamic, so killing the
+> end `birdo-vpn-desktop.exe` in Task Manager — the WFP session is dynamic, so killing the
 > process auto-removes every Birdo filter and restores networking.
 
 ## 0. Build & install
@@ -173,7 +173,7 @@ fails, the fix is a hotfix release, not a settings flip.
 
 ## 6. Updater + signing (release artifact only)
 
-1. Confirm the installed `BirdoVPN.exe` and the NSIS installer are Authenticode
+1. Confirm the installed `birdo-vpn-desktop.exe` and the NSIS installer are Authenticode
    signed: `Get-AuthenticodeSignature <path>` -> Status `Valid`, publisher Birdo.
    (Authenticode is applied by the **tag** build via Tauri `signCommand`; a local
    `cargo tauri build` is unsigned — that's expected.)

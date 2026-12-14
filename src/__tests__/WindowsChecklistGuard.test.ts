@@ -9,8 +9,11 @@
  *    that still looks in %APPDATA% passes B4 and B9 without testing anything,
  *    and plants B9's record where the build never reads it.
  *  - B5 (MR-655, AUD-DESK-04): TCP probes to other ports cannot show that the
- *    relay permit is scoped to BirdoVPN.exe. Only the permit's own flow from
+ *    relay permit is scoped to the app. Only the permit's own flow from
  *    another process can: UDP to the relay's WireGuard port.
+ *  - PROGRAM NAME (MR-3091): the installed program is birdo-vpn-desktop.exe,
+ *    the Cargo package's name. A command for another name finds no process and
+ *    ends none.
  *  - W7, W9, W10, W15 (MR-671, AUD-DOC-14): the four Windows checks that had
  *    no step and no Results row. The log lines they wait for and the UI labels
  *    they name must exist in the app, and their checks must be able to fail
@@ -21,7 +24,7 @@
  * Run: npx vitest run src/__tests__/WindowsChecklistGuard.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 function repoRoot(): string {
@@ -98,6 +101,31 @@ describe('the journal path (MR-2097, AUD-DESK-03)', () => {
     const s05 = DNS_DOC.slice(DNS_DOC.indexOf('## S0.5'), DNS_DOC.indexOf('## S0.6'));
     expect(s05).toContain(`%ProgramData%\\${STATE_DIR}\\${JOURNAL_FILE}`);
     expect(s05).toContain(`Get-Content "$env:ProgramData\\${STATE_DIR}\\${JOURNAL_FILE}"`);
+  });
+});
+
+describe('the program name (MR-3091)', () => {
+  // Tauri names the installed program after the Cargo package unless
+  // `mainBinaryName` says otherwise; `productName` names the folder and the
+  // Start menu entry only.
+  const program = read('src-tauri/Cargo.toml').match(/^name = "([^"]+)"/m)?.[1] ?? '';
+
+  it('is the Cargo package name', () => {
+    expect(JSON.parse(read('src-tauri/tauri.conf.json'))).not.toHaveProperty('mainBinaryName');
+    expect(program).toBe('birdo-vpn-desktop');
+    expect(CHECKLIST).toMatch(/^\$Exe\s*=\s*"\$env:ProgramFiles\\BirdoVPN\\birdo-vpn-desktop\.exe"/m);
+    expect(CHECKLIST).toContain(`taskkill /F /IM ${program}.exe`);
+  });
+
+  it('is the name every document looks for', () => {
+    const docs = readdirSync(resolve(ROOT, 'docs')).filter((name) => name.endsWith('.md'));
+    expect(docs).toContain('WINDOWS-LEAK-VALIDATION.md');
+    for (const name of docs) {
+      const wrong = read(`docs/${name}`)
+        .split('\n')
+        .filter((line) => /BirdoVPN\.exe|(?:Get|Stop)-Process (?:-Name )?BirdoVPN\b/.test(line));
+      expect(wrong, name).toEqual([]);
+    }
   });
 });
 

@@ -634,7 +634,7 @@ real `netsh`, so nothing else on the machine changes behaviour.
 
 ```powershell
 # Build it (Appendix A) and verify it standalone FIRST, then:
-$dir = Split-Path (Get-Process BirdoVPN).Path      # the app's install directory
+$dir = Split-Path (Get-Process birdo-vpn-desktop).Path      # the app's install directory
 Copy-Item C:\birdo-test\netsh.exe $dir
 ```
 
@@ -842,9 +842,9 @@ correct — while it exists it is the only description of what to put back.
    `dns-restore.json`. **Copy that file somewhere safe** — it is your ground
    truth for this scenario.
 2. Open Task Manager **as administrator** (the app is elevated; an unelevated
-   Task Manager cannot end it). Details → `BirdoVPN.exe` → **End task**. Or:
+   Task Manager cannot end it). Details → `birdo-vpn-desktop.exe` → **End task**. Or:
    ```powershell
-   Stop-Process -Name BirdoVPN -Force
+   Stop-Process -Name birdo-vpn-desktop -Force
    ```
 3. **Immediately** check the machine — do not relaunch yet:
    ```powershell
