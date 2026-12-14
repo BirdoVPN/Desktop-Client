@@ -25,7 +25,7 @@
 # Every failure here leaves the cache out and the install as it was: linux-deps
 # runs unchanged after `stage` and downloads whatever was not staged.
 #
-#   apt-archive-cache.sh plan              apt-get update; write the plan; key= and prefix= to $GITHUB_OUTPUT
+#   apt-archive-cache.sh plan              linux-deps' apt-update.sh; write the plan; key= and prefix= to $GITHUB_OUTPUT
 #   apt-archive-cache.sh packages          the package list read from linux-deps, one per line
 #   apt-archive-cache.sh parse             print-uris output on stdin -> plan lines on stdout (exit 1 on any line it does not understand)
 #   apt-archive-cache.sh stage <dir>       copy each archive in <dir> that matches the plan into apt's archive directory
@@ -33,7 +33,8 @@
 #
 # Environment: APT_PLAN (default $RUNNER_TEMP/apt-plan.txt), APT_ARCHIVES
 # (default /var/cache/apt/archives), LINUX_DEPS (default
-# .github/actions/linux-deps/action.yml). The self-test overrides them.
+# .github/actions/linux-deps/action.yml; its apt-update.sh is next to it). The
+# self-test overrides them.
 # Self-test: scripts/ci/apt-archive-cache.tests.sh
 # ============================================================================
 set -euo pipefail
@@ -100,9 +101,9 @@ plan() {
     fi
   done
   echo "linux-deps installs: ${pkgs[*]}"
-  # The same options linux-deps' update uses. Its own update, right after,
-  # then finds the lists current.
-  if ! sudo apt-get -o Acquire::Retries=3 update; then
+  # The same update linux-deps runs. Its own, right after, then finds the
+  # lists current.
+  if ! bash "$(dirname "$linux_deps")/apt-update.sh"; then
     echo "::warning::apt-archive-cache: apt-get update failed - installing without the cache"
     out key ""
     return 0

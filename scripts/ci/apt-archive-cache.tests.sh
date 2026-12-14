@@ -19,6 +19,14 @@
 #   collect  every planned archive present        -> complete=true
 #            one missing or altered               -> complete=false
 #   packages the list read from linux-deps        -> plan refuses a bad name
+#
+# and, with a stub in place of sudo, the apt-get calls of plan and of linux-deps
+# itself, pinned and unpinned (MR-2955):
+#   update   leaves out the runner's Microsoft source, and only that one, also in
+#            a file that names both hosts; stops if no Ubuntu source is left
+#            pinned also leaves out the Translation and cnf indexes
+#            runs in one place, apt-update.sh
+#   install  the same packages pinned and unpinned
 # ============================================================================
 set -euo pipefail
 
@@ -132,6 +140,131 @@ mapfile -t real < <(LINUX_DEPS="$here/../../.github/actions/linux-deps/action.ym
 bad_names=0
 for p in "${real[@]}"; do [[ $p =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || bad_names=1; done
 check "the real linux-deps list parses (${#real[@]} packages: ${real[*]})" test "${#real[@]}" -ge 5 -a "$bad_names" -eq 0
+
+# -- the apt-get calls themselves (MR-2955) ------------------------------------------
+# Run linux-deps' install step and `plan` as the runner does, with a sudo that
+# only records: its arguments, and the sources.list.d an update would read.
+# $noble stands in for /etc/apt of an ubuntu-24.04 runner with a pinned
+# linux-deps. (The one line of apt-update.sh that names /etc/apt is changed to
+# read the directory from TEST_ETC.)
+deps="$here/../../.github/actions/linux-deps"
+ms='https://packages.microsoft.com/ubuntu/24.04/prod'
+noble="$work/etc-noble"
+mkdir -p "$noble/sources.list.d" "$work/deps" "$work/stub"
+echo '# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources' >"$noble/sources.list"
+echo "deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] $ms noble main" >"$noble/sources.list.d/microsoft-prod.list"
+printf '%s\n' 'Types: deb' 'URIs: mirror+file:/etc/apt/apt-mirrors.txt' 'Suites: noble' 'Components: main universe' >"$noble/sources.list.d/ubuntu.sources"
+echo 'deb https://snapshot.ubuntu.com/ubuntu/20261130T000000Z jammy main universe' >"$noble/sources.list.d/birdo-snapshot.list"
+cp -r "$noble" "$work/noble-before"
+cp "$deps/action.yml" "$work/deps/"
+if [ -f "$deps/apt-update.sh" ]; then
+  sed 's#^etc=/etc/apt$#etc=$TEST_ETC#' "$deps/apt-update.sh" >"$work/deps/apt-update.sh"
+  check "apt-update: the test stands in for /etc/apt" grep -qxF 'etc=$TEST_ETC' "$work/deps/apt-update.sh"
+fi
+
+awk '
+  /^    - name: / { step = index($0, "    - name: apt-get install (") == 1; run = 0 }
+  step && /^      run: \|$/ { run = 1; next }
+  run { sub(/^        /, ""); print }
+' "$deps/action.yml" >"$work/install-step.sh"
+check "linux-deps: the install step's script is cut out (one install)" test "$(grep -cE '^sudo apt-get .*install -y ' "$work/install-step.sh")" = 1
+
+cat >"$work/stub/sudo" <<'STUB'
+#!/usr/bin/env bash
+args="$*"
+if [ "${*: -1}" = update ]; then
+  parts="$TEST_ETC/sources.list.d"
+  for a in "$@"; do case "$a" in Dir::Etc::sourceparts=*) parts="${a#*=}" ;; esac; done
+  cp -r "$parts" "$STUB_LOG.sources"
+  args="${args//" -o Dir::Etc::sourceparts=$parts"/}"
+fi
+echo "$args" >>"$STUB_LOG"
+STUB
+# plan's own `apt-get --print-uris` needs no root. It fails here, so plan stops
+# right after its update (and turns the cache off, exit 0).
+printf '%s\n' '#!/usr/bin/env bash' 'exit 1' >"$work/stub/apt-get"
+chmod +x "$work/stub/sudo" "$work/stub/apt-get"
+stubbed() { # stubbed <name> <etc> <command...>: run with the stubs; calls go to calls-<name>, output to out-<name>
+  local name="$1" etc="$2"
+  shift 2
+  STUB_LOG="$work/calls-$name" TEST_ETC="$etc" RUNNER_TEMP="$work" PATH="$work/stub:$PATH" "$@" >"$work/out-$name" || echo "exit $?" >>"$work/calls-$name"
+}
+if [ "$(PATH="$work/stub:$PATH" command -v sudo)" = "$work/stub/sudo" ]; then
+  for pinned in true false; do
+    stubbed "pinned-$pinned" "$noble" env PINNED="$pinned" UPDATE="$work/deps/apt-update.sh" bash --noprofile --norc -eo pipefail "$work/install-step.sh"
+    check "linux-deps pinned=$pinned: one update, then one install, no failure" \
+      test "$(sed -nE 's/^apt-get .* (update|install) ?.*/\1/p; /^exit/p' "$work/calls-pinned-$pinned" | tr '\n' ' ')" = "update install "
+  done
+  stubbed plan "$noble" env APT_PLAN="$work/p.txt" GITHUB_OUTPUT="$work/plan-output" LINUX_DEPS="$work/deps/action.yml" bash "$cache_sh" plan
+  check "plan: one update, no failure" test "$(sed -nE 's/^apt-get .* (update)$/\1/p; /^exit/p' "$work/calls-plan" | tr '\n' ' ')" = "update "
+
+  for who in pinned-true pinned-false plan; do
+    check "$who: update does not read the Microsoft source" test ! -e "$work/calls-$who.sources/microsoft-prod.list"
+    check "$who: update reads every other source, unchanged" \
+      test "$(cd "$work/calls-$who.sources" && sha256sum birdo-snapshot.list ubuntu.sources 2>&1)" = "$(cd "$noble/sources.list.d" && sha256sum birdo-snapshot.list ubuntu.sources)"
+  done
+  check "the runner's own source files are as they were" diff -r "$work/noble-before" "$noble"
+
+  retries='apt-get -o Acquire::Retries=3'
+  check "linux-deps pinned: update leaves out the Translation and cnf indexes" \
+    grep -qxF "$retries -o Acquire::Languages=none -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false update" "$work/calls-pinned-true"
+  check "linux-deps unpinned: update has no option of its own" grep -qxF "$retries update" "$work/calls-pinned-false"
+  check "plan: the update linux-deps unpinned runs" grep -qxF "$retries update" "$work/calls-plan"
+  check "linux-deps: pinned and unpinned install the same packages (pinned adds --allow-downgrades only)" \
+    test "$(sed -n 's/ --allow-downgrades install / install /p' "$work/calls-pinned-true")" = "$(grep ' install ' "$work/calls-pinned-false")"
+
+  # apt-update.sh alone: the host is matched exactly, per entry, in both formats.
+  update() { stubbed "$1" "$work/etc-$1" bash "$work/deps/apt-update.sh"; }
+  mkdir -p "$work/etc-both/sources.list.d" "$work/want-both"
+  printf '%s\n' \
+    "# $ms" \
+    "deb $ms noble main" \
+    "deb http://archive.ubuntu.com/ubuntu noble main # not $ms" \
+    'deb https://packages.microsoft.com noble main' \
+    'deb https://packages.microsoft.com.example.org/ubuntu noble main' >"$work/etc-both/sources.list.d/both.list"
+  printf '%s\n' \
+    "# $ms" \
+    "deb http://archive.ubuntu.com/ubuntu noble main # not $ms" \
+    'deb https://packages.microsoft.com.example.org/ubuntu noble main' >"$work/want-both/both.list"
+  printf '%s\n' \
+    'Types: deb' "URIs: $ms" 'Suites: noble' '' \
+    "# not $ms" 'Types: deb' 'URIs: http://archive.ubuntu.com/ubuntu' 'Suites: noble' '' \
+    'Types: deb' "uris: $ms http://security.ubuntu.com/ubuntu" 'Suites: noble-security' '' \
+    'Types: deb' 'URIs:' " $ms" ' http://archive.ubuntu.com/ubuntu' 'Suites: noble-updates' >"$work/etc-both/sources.list.d/both.sources"
+  printf '%s\n' \
+    '' \
+    "# not $ms" 'Types: deb' 'URIs: http://archive.ubuntu.com/ubuntu' 'Suites: noble' '' \
+    'Types: deb' 'uris: http://security.ubuntu.com/ubuntu' 'Suites: noble-security' '' \
+    'Types: deb' 'URIs:' ' http://archive.ubuntu.com/ubuntu' 'Suites: noble-updates' >"$work/want-both/both.sources"
+  update both
+  check "apt-update: files that name both hosts lose the Microsoft entries only" diff -r "$work/want-both" "$work/calls-both.sources"
+
+  # ubuntu-22.04: Ubuntu's source is in sources.list, so an empty copy is right.
+  mkdir -p "$work/etc-jammy/sources.list.d"
+  echo 'deb mirror+file:/etc/apt/apt-mirrors.txt jammy main universe' >"$work/etc-jammy/sources.list"
+  echo "deb $ms jammy main" >"$work/etc-jammy/sources.list.d/microsoft-prod.list"
+  update jammy
+  check "apt-update: Ubuntu in sources.list only: update runs" grep -qxF "$retries update" "$work/calls-jammy"
+  check "apt-update: ... and reads nothing from sources.list.d" test -z "$(command ls -A "$work/calls-jammy.sources")"
+
+  # No Ubuntu source left: stop, whatever else is there.
+  for who in only-microsoft look-alike; do mkdir -p "$work/etc-$who/sources.list.d"; done
+  echo '# deb http://archive.ubuntu.com/ubuntu noble main' >"$work/etc-only-microsoft/sources.list"
+  echo "deb $ms noble main" >"$work/etc-only-microsoft/sources.list.d/a.list"
+  printf '%s\n' 'Types: deb' "URIs: $ms" 'Suites: noble' >"$work/etc-only-microsoft/sources.list.d/b.sources"
+  printf '%s\n' 'deb https://ubuntu.com.example.org/ubuntu noble main' 'deb https://notubuntu.com/ubuntu noble main' >"$work/etc-look-alike/sources.list.d/a.list"
+  for who in only-microsoft look-alike; do
+    update "$who"
+    check "apt-update: no Ubuntu source left ($who): exit 1, apt-get not run" test "$(cat "$work/calls-$who")" = "exit 1"
+    check "apt-update: no Ubuntu source left ($who): says so" grep -qF '::error::apt-update.sh: no Ubuntu package source is left' "$work/out-$who"
+  done
+  check "no temporary source directory is left behind" test -z "$(find "$work" -maxdepth 1 -name 'apt-sources.*')"
+else
+  check "the stub stands in for sudo" false
+fi
+# A second place that updates would read the Microsoft source again.
+updates=$(cd "$here/../.." && grep -rnE --include='*.yml' --include='*.yaml' --include='*.sh' --exclude='*.tests.sh' '^[^#]*sudo apt(-get)? (.* )?update([^a-z-]|$)' .github scripts | cut -d: -f1)
+check "apt-update.sh is the one place that runs apt-get update (found: ${updates//$'\n'/ })" test "$updates" = .github/actions/linux-deps/apt-update.sh
 
 if [ "$fail" -ne 0 ]; then
   echo "::error::apt-archive-cache.tests.sh: at least one case failed - see above"
