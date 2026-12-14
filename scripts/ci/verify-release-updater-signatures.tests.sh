@@ -10,7 +10,7 @@
 # tauri.conf.json carries key A's public key.
 #
 #   pass  every bundle signed with key A
-#   pass  no macOS bundles (the Mac App Store app is live)
+#   pass  no macOS bundles (this gate checks signatures only)
 #   fail  a bundle changed after signing (one byte appended)
 #   fail  a bundle changed after signing (one bit flipped, same size)
 #   fail  a bundle signed with key B (wrong key)
@@ -25,6 +25,9 @@
 #   and   release.yml's release job runs the gate on release-files with
 #         src-tauri/tauri.conf.json, unconditionally, before SHA256SUMS.txt
 #         and the GitHub Release
+#   and   release.yml itself requires both macOS builds and their DMGs in every
+#         release (MR-2429): release-macos-required.node-test.mjs, run here so
+#         that tests.yml runs it on every PR
 #
 # Usage, from the repo root after `npm ci`:
 #   bash scripts/ci/verify-release-updater-signatures.tests.sh
@@ -154,7 +157,7 @@ expect_pass "every bundle signed with key A" "$pristine" "$work/conf-a.json"
 
 d=$(scenario no-macos)
 rm -r "$d/macos-arm64" "$d/macos-x64"
-expect_pass "no macOS bundles (the Mac App Store app is live)" "$d" "$work/conf-a.json"
+expect_pass "no macOS bundles (this gate checks signatures only)" "$d" "$work/conf-a.json"
 
 d=$(scenario appended)
 printf 'x' >>"$d/$win"
@@ -220,6 +223,13 @@ else
   else
     echo "ok   release.yml runs the gate in the release job (line $at), unconditionally, before SHA256SUMS.txt and the GitHub Release"
   fi
+fi
+
+# release.yml: no release without the Mac DMGs (owner decision 2026-12-14, MR-2429).
+if out=$(node --test "$here/release-macos-required.node-test.mjs" 2>&1); then
+  echo "ok   release.yml requires both macOS builds and their DMGs in every release"
+else
+  bad "release.yml no longer requires macOS in every release: $out"
 fi
 
 [ "$failures" -eq 0 ] || die "$failures check(s) failed"
