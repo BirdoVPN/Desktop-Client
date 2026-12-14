@@ -1462,12 +1462,26 @@ mod tests {
         assert!(udp_port_held(port), "a bound UDP socket must read as held");
         // and the probe itself must not have stolen or kept the port
         assert!(udp_port_held(port), "second probe still sees it held");
-        drop(held);
+        // Absence: where no socket holds the port, the probe reads it free.
+        // Not `port` after `drop(held)`: from then on that port is the host's,
+        // not this test's. Any other socket may take it, and it can even still
+        // be bound: a child process that a parallel test is spawning has a copy
+        // of every open socket until it execs. Probing it there failed on macOS
+        // runners three times (runs 39518488935, 48904522545 and 49025107847)
+        // with nothing wrong in the probe. Port 0 has the kernel choose, inside
+        // the probe's own bind, a port that no socket holds, so no other
+        // socket, and no socket still closing, can make it read held.
         assert!(
-            !udp_port_held(port),
-            "after the listener is gone the port is free"
+            !udp_port_held(0),
+            "where no socket holds the port, the probe reads it free"
         );
+        drop(held);
         // a TCP listener on the same port is NOT the proxy: UDP stays free.
+        // The probe is asked while the test's own TCP listener holds the port,
+        // and ONE port that reads free there proves it: a probe that a TCP
+        // listener could fool would read held on every try. A port that reads
+        // held proves nothing (its UDP side may be someone else's, reserved, or
+        // still closing, as above), so the next one is tried.
         // The port must be usable by BOTH protocols, which one bind cannot
         // promise: Hyper-V reserves separate TCP and UDP blocks (~100 ports
         // each) inside the dynamic range, and landing in one failed the setup
@@ -1482,30 +1496,27 @@ mod tests {
             h.write_usize(i);
             20_000 + (h.finish() % 40_000) as u16
         };
-        let (tcp, port) = (0..300)
-            .find_map(|i| {
-                let port = match i % 3 {
-                    0 => UdpSocket::bind(("127.0.0.1", 0))
-                        .ok()?
-                        .local_addr()
-                        .ok()?
-                        .port(),
-                    1 => TcpListener::bind(("127.0.0.1", 0))
-                        .ok()?
-                        .local_addr()
-                        .ok()?
-                        .port(),
-                    _ => random_port(i),
-                };
-                // UDP must really be bindable here, or the probe's "free"
-                // below would be measuring a reservation, not our listener.
-                drop(UdpSocket::bind(("127.0.0.1", port)).ok()?);
-                let tcp = TcpListener::bind(("127.0.0.1", port)).ok()?;
-                Some((tcp, port))
-            })
-            .expect("a loopback port free for both TCP and UDP (300 tries, 3 sources)");
-        assert!(!udp_port_held(port));
-        drop(tcp);
+        let reads_free = (0..300).find_map(|i| {
+            let port = match i % 3 {
+                0 => UdpSocket::bind(("127.0.0.1", 0))
+                    .ok()?
+                    .local_addr()
+                    .ok()?
+                    .port(),
+                1 => TcpListener::bind(("127.0.0.1", 0))
+                    .ok()?
+                    .local_addr()
+                    .ok()?
+                    .port(),
+                _ => random_port(i),
+            };
+            let _tcp = TcpListener::bind(("127.0.0.1", port)).ok()?;
+            (!udp_port_held(port) && !udp_port_held(port)).then_some(port)
+        });
+        assert!(
+            reads_free.is_some(),
+            "no port read free beside a TCP listener (300 tries, 3 sources)"
+        );
     }
 
     /// An EMPTY compiled-in value is the "pipeline never exported it" case
