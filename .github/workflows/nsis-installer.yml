@@ -321,7 +321,8 @@ jobs:
           Write-Host "verified $out ($actual)"
 
       # Safe on a GitHub-hosted runner for the same reasons as the smoke test
-      # (the script says why); refuses to run anywhere else.
+      # (the script says why); refuses to run anywhere else. Its last two
+      # phases hold the installed exe open (MR-3027), about 2 min in all.
       - name: Upgrade over an MSI-era install leaves one entry and no MSI (WIN2-012)
         timeout-minutes: 15
         run: |
