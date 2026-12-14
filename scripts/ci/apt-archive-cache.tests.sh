@@ -26,6 +26,7 @@
 #            a file that names both hosts; stops if no Ubuntu source is left
 #            pinned also leaves out the Translation and cnf indexes
 #            runs in one place, apt-update.sh
+#            a failure fails linux-deps, and turns plan's cache off
 #   install  the same packages pinned and unpinned
 # ============================================================================
 set -euo pipefail
@@ -143,7 +144,8 @@ check "the real linux-deps list parses (${#real[@]} packages: ${real[*]})" test 
 
 # -- the apt-get calls themselves (MR-2955) ------------------------------------------
 # Run linux-deps' install step and `plan` as the runner does, with a sudo that
-# only records: its arguments, and the sources.list.d an update would read.
+# only records: its arguments, and the sources.list.d an update would read. An
+# update then exits with UPDATE_RC, if that is set.
 # $noble stands in for /etc/apt of an ubuntu-24.04 runner with a pinned
 # linux-deps. (The one line of apt-update.sh that names /etc/apt is changed to
 # read the directory from TEST_ETC.)
@@ -179,6 +181,7 @@ if [ "${*: -1}" = update ]; then
   args="${args//" -o Dir::Etc::sourceparts=$parts"/}"
 fi
 echo "$args" >>"$STUB_LOG"
+[ "${*: -1}" != update ] || exit "${UPDATE_RC:-0}"
 STUB
 # plan's own `apt-get --print-uris` needs no root. It fails here, so plan stops
 # right after its update (and turns the cache off, exit 0).
@@ -197,6 +200,17 @@ if [ "$(PATH="$work/stub:$PATH" command -v sudo)" = "$work/stub/sudo" ]; then
   done
   stubbed plan "$noble" env APT_PLAN="$work/p.txt" GITHUB_OUTPUT="$work/plan-output" LINUX_DEPS="$work/deps/action.yml" bash "$cache_sh" plan
   check "plan: one update, no failure" test "$(sed -nE 's/^apt-get .* (update)$/\1/p; /^exit/p' "$work/calls-plan" | tr '\n' ' ')" = "update "
+
+  # A failed update (apt exits 100) fails linux-deps before it installs anything.
+  # plan goes on without the cache, and says why.
+  for pinned in true false; do
+    stubbed "failing-$pinned" "$noble" env UPDATE_RC=100 PINNED="$pinned" UPDATE="$work/deps/apt-update.sh" bash --noprofile --norc -eo pipefail "$work/install-step.sh"
+    check "linux-deps pinned=$pinned: a failed update fails the step, nothing is installed" \
+      test "$(sed -nE 's/^apt-get .* (update|install) ?.*/\1/p; /^exit/p' "$work/calls-failing-$pinned" | tr '\n' ' ')" = "update exit 100 "
+  done
+  stubbed failing-plan "$noble" env UPDATE_RC=100 APT_PLAN="$work/p.txt" GITHUB_OUTPUT="$work/plan-output" LINUX_DEPS="$work/deps/action.yml" bash "$cache_sh" plan
+  check "plan: a failed update is named, exit 0" \
+    test "$(grep '^::warning::' "$work/out-failing-plan")$(grep '^exit' "$work/calls-failing-plan")" = "::warning::apt-archive-cache: apt-get update failed - installing without the cache"
 
   for who in pinned-true pinned-false plan; do
     check "$who: update does not read the Microsoft source" test ! -e "$work/calls-$who.sources/microsoft-prod.list"
