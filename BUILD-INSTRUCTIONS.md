@@ -158,8 +158,9 @@ The commands are exactly what `release.yml` runs, minus signing.
 | macOS `.dmg` + `.app.tar.gz` (arm64) | `macos-15` | generate `src-tauri/icons/icon.icns` from `icon.png` with `sips`/`iconutil` as in `release.yml`, then `npx tauri build --target aarch64-apple-darwin -- --locked` |
 | macOS `.dmg` + `.app.tar.gz` (x64) | `macos-15` | same, `--target x86_64-apple-darwin` (needs `rustup target add x86_64-apple-darwin`) |
 
-The macOS DMG is retired once the Mac App Store app is live; the App Store build is made
-by the **Mobile-Client** repository (`macos.yml`, see its `BUILD-INSTRUCTIONS.md`).
+Every release builds the macOS DMG, also once the Mac App Store app is live (owner decision
+2026-12-14); the App Store build is made by the **Mobile-Client** repository (`macos.yml`,
+see its `BUILD-INSTRUCTIONS.md`).
 
 Outputs land in `src-tauri/target/[<target>/]release/bundle/`.
 
