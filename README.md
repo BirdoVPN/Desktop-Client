@@ -83,16 +83,10 @@ artefact is PGP-signed.
 Windows the block is a dynamic WFP session: Windows removes it if the app is closed
 or crashes, and it does not exist before the app starts.
 
-Crash reporting is **opt-in**: nothing is sent to Sentry unless the user turns it
-on (consent screen or Settings › Privacy); it is off by default, including for
-installs upgraded from builds that reported unconditionally. When on, it sends
-crash and error reports: crashes, and errors when an app feature such as
-connecting fails (today the secure-DNS certificate-pin failures), with the app and
-OS version and device model. The DSN is still
-compiled in at build time from the `SENTRY_DSN` secret, and a release build with no
-usable DSN fails rather than shipping an opt-in that cannot work — see
-[`docs/SENTRY-SETUP.md`](docs/SENTRY-SETUP.md) for the project setup, the
-verification steps and exactly what a crash report may contain.
+From 1.4.57 the app sends **no crash or error reports**. A crash file and the
+diagnostic log stay on your device, and Settings › Privacy & Security › Delete Logs Now
+removes them. (1.4.45 to 1.4.56 sent crash and error reports to Sentry only if the user
+had turned that on; older builds sent them without asking.)
 
 ## Related
 - `../birdo-shared/` — shared `protocol.json` + `cert-pins.json` contract (CA-chain SPKI pins are mirrored here in `third_party/cert-pins.json`).

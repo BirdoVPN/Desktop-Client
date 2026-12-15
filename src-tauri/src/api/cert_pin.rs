@@ -585,9 +585,9 @@ pub(crate) fn rustls_config_trusting(roots: RootCertStore) -> ClientConfig {
 /// [`build_config`] over a given root store.
 fn config_trusting(roots: RootCertStore, scope: PinScope) -> ClientConfig {
     // Select the ring CryptoProvider EXPLICITLY (for both the verifier and the
-    // client config) instead of relying on rustls' process-level default.
-    // Other dependencies (e.g. sentry's transport) may enable the aws-lc-rs
-    // feature too, and with both features enabled rustls refuses to guess.
+    // client config) instead of relying on rustls' process-level default: a
+    // dependency may enable a second provider's feature, and with two enabled
+    // rustls refuses to guess.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = pinning_verifier(roots, scope, PINNED_SPKI_SHA256, &provider);
 
@@ -754,15 +754,6 @@ mod tests {
             (
                 "release-assets.githubusercontent.com",
                 &[(ISRG_X1_SPKI, "ISRG Root X1")],
-            ),
-            // Sentry ingest (sentry.io, us. and de. regions alike):
-            // <- DigiCert Global G2 TLS RSA SHA256 2020 CA1 <- DigiCert Global Root G2.
-            (
-                "*.ingest.sentry.io",
-                &[(
-                    "i7WTqTvh0OioIruIfFR4kMPnBqrS2rdiVPl/s2uC/CY=",
-                    "DigiCert Global Root G2",
-                )],
             ),
         ];
         for (host, anchors) in hosts {

@@ -11,8 +11,8 @@
 //! [`crash_dir`]: `%LOCALAPPDATA%\Birdo VPN\crashes` on Windows; at most five,
 //! same window. Read together they are a dated record of when this device
 //! connected, reconnected, went offline and failed: connection history, on the
-//! user's own disk. Nothing here is sent anywhere. Sentry is a separate,
-//! opt-in channel (`crash_report`).
+//! user's own disk. Nothing here is sent anywhere, and the app sends no crash
+//! or error reports.
 //!
 //! ON WINDOWS, ALSO WEBVIEW2'S CRASH DUMPS (MR-1946). The engine that draws the
 //! window keeps its own: `<uuid>.dmp` in

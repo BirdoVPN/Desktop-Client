@@ -161,10 +161,6 @@ export interface AppSettings {
   // the next connection). Carried in the store so settings saves round-trip it
   // instead of silently resetting the persisted flag to the Rust serde default.
   lockdownMode: boolean;
-  // Crash reports to Sentry. OPT-IN, OFF by default (audit 2026-09-29, C-3).
-  // Written through the dedicated `set_crash_reports_enabled` command (consent
-  // screen, Settings › Privacy & Security) and round-tripped by every full save.
-  crashReportsEnabled: boolean;
   // The diagnostic log kept on this device (birdo.log + crash files, MR-808).
   // ON by default (Rust `AppSettings::file_logging_enabled`); Settings ›
   // Privacy & Security saves it like any setting, and Rust applies it live.
@@ -536,8 +532,6 @@ export const defaultSettings: AppSettings = {
   quantumProtection: true,
   // Matches the Rust `default_true` serde default for lockdown_mode.
   lockdownMode: true,
-  // Crash reporting is opt-in — matches the Rust `AppSettings::default()`.
-  crashReportsEnabled: false,
   // The on-device log is on — matches the Rust `AppSettings::default()`.
   fileLoggingEnabled: true,
 };

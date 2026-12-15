@@ -10,7 +10,7 @@ edition = "2021"
 # (tauri 2.12, tauri-build/-codegen/-macros/-plugin 2.7, tauri-runtime(-wry)
 # 2.12, tauri-utils 2.10, every tauri-plugin-* this app uses, muda 0.20 and
 # tray-icon 0.25 - from `cargo metadata --locked`, 2026-10-07). It was 1.88
-# (time 0.3.53, sentry 0.49, plist 1.10, darling 0.23, serde_with 3.22) until
+# (time 0.3.53, plist 1.10, darling 0.23, serde_with 3.22) until
 # the tauri 2.12 group raised the floor; cargo +1.88 refuses that graph. The
 # "1.85" before that (the RustCrypto 0.11 / ml-kem 0.3 floor) had been fiction
 # since those landed. tests.yml's `msrv` job builds at this value on Linux,
@@ -168,7 +168,7 @@ zeroize = { version = "1.7", features = ["derive"] }  # Secure memory wiping
 # place, for a net 761 -> 774 [[package]] entries. Of the 16, five (pkcs8,
 # spki, der, const-oid, base64ct) are optional ml-kem deps that our feature set
 # never builds - `cargo tree -i` prints "nothing to print" for each. `cc` does
-# NOT leave the build: aws-lc-sys and ring still use it. Neither does
+# NOT leave the build: ring still uses it. Neither does
 # extended-ISA code leave; see the "Implementation" section of
 # src/vpn/birdo_pq.rs for what did and did not change there.
 #
@@ -264,7 +264,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hostname = "0.4.2"
 once_cell = "1.19"
 regex = "1"
-sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 tauri-plugin-process = "2.2"
 
 # Windows-specific dependencies

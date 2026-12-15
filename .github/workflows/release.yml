@@ -340,16 +340,6 @@ jobs:
     needs: [test, approve]  # never build/sign/publish on a red test suite or without release approval
     runs-on: windows-2025
     timeout-minutes: 35  # Hard cap. Rust compile ~12m + signing ~3m. If we hit 35m, signing hung.
-    # SENTRY_DSN lives at JOB level, not on the build step.
-    #
-    # It was on the step, which is correct for exactly as long as a job has one
-    # build step — and release.yml's build-macos already has two (the signed
-    # build and the unsigned fallback). A job-level env is the only form that
-    # also covers a step somebody adds next year. Missing one build job is the
-    # twin-drift defect this estate keeps re-finding, and a build with no DSN
-    # now FAILS in build.rs rather than shipping an inert reporter.
-    env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     permissions:
@@ -844,16 +834,6 @@ jobs:
           - runner: ubuntu-22.04
             arch: x86_64-unknown-linux-gnu
             label: amd64
-    # SENTRY_DSN lives at JOB level, not on the build step.
-    #
-    # It was on the step, which is correct for exactly as long as a job has one
-    # build step — and release.yml's build-macos already has two (the signed
-    # build and the unsigned fallback). A job-level env is the only form that
-    # also covers a step somebody adds next year. Missing one build job is the
-    # twin-drift defect this estate keeps re-finding, and a build with no DSN
-    # now FAILS in build.rs rather than shipping an inert reporter.
-    env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25  # build ~8.5 min cold (v1.4.45)
     # Builds and uploads only: Sigstore signing happens once, in the release
@@ -1008,9 +988,9 @@ jobs:
 
       # MR-2359: the binary cargo left in target/ (unpatched: the bundler
       # restores it) and every file the .deb installs, label linux-amd64 in
-      # UNSIGNED-SHA256SUMS.txt. This binary carries the Sentry DSN and the
-      # attestation key, so a rebuild matches it only outside those bytes;
-      # the bit-for-bit reference is reference-linux below.
+      # UNSIGNED-SHA256SUMS.txt. This binary carries the attestation key, so a
+      # rebuild matches it only outside those bytes; the bit-for-bit reference
+      # is reference-linux below.
       - name: Unsigned-payload checksums and build info
         continue-on-error: true # MR-2359: additive; never fails the build
         env:
@@ -1073,16 +1053,6 @@ jobs:
           - runner: macos-15        # Intel x86_64 (macos-13 deprecated)
             arch: x86_64-apple-darwin
             label: x64
-    # SENTRY_DSN lives at JOB level, not on the build step.
-    #
-    # It was on the step, which is correct for exactly as long as a job has one
-    # build step — and release.yml's build-macos already has two (the signed
-    # build and the unsigned fallback). A job-level env is the only form that
-    # also covers a step somebody adds next year. Missing one build job is the
-    # twin-drift defect this estate keeps re-finding, and a build with no DSN
-    # now FAILS in build.rs rather than shipping an inert reporter.
-    env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -1382,10 +1352,10 @@ jobs:
 
   # ══════════════════════════════════════════════════════════════════════
   # REFERENCE BUILD (MR-2359) — linux-packages.yml, called: the .deb built
-  # with NO secrets (no Sentry DSN, no attestation key, a throwaway updater
-  # key), pinned packages, SOURCE_DATE_EPOCH and path remapping. The shipped
-  # binaries carry the DSN and the attestation key, so no third party can
-  # rebuild them bit for bit; this one they can, from the same commit, with
+  # with NO secrets (no attestation key, a throwaway updater key), pinned
+  # packages, SOURCE_DATE_EPOCH and path remapping. The shipped binaries carry
+  # the attestation key, so no third party can rebuild them bit for bit; this
+  # one they can, from the same commit, with
   # BUILD-INSTRUCTIONS.md. Its unsigned-payload checksums (label
   # reference-linux-amd64) go into UNSIGNED-SHA256SUMS.txt beside the shipped
   # builds'. Nothing secret, nothing published from it but those lines; the

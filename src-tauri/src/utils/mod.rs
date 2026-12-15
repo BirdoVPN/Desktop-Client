@@ -4,7 +4,6 @@
 #[cfg(unix)]
 pub mod app_data_removal;
 pub mod console_log;
-pub mod crash_report;
 pub mod device_id;
 pub mod elevation;
 pub mod file_log;

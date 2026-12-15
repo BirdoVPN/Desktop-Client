@@ -129,21 +129,16 @@ as the release job does.
 # Rust target triple you build for, <xray-zip-dir>/LICENSE is the LICENSE from the
 # Xray zip you extracted.
 node scripts/generate-third-party-notices.mjs --release --target <target>   --xray src-tauri/resources/xray --xray-license <xray-zip-dir>/LICENSE
-export SENTRY_DSN=https://example.invalid/0          # see below
 export TAURI_SIGNING_PRIVATE_KEY=...                  # see below, or omit updater artifacts
 npx tauri build -- --locked
 ```
 
 Two build inputs are secrets in our CI and will not match yours:
 
-- `SENTRY_DSN`. `src-tauri/build.rs` refuses a release build without one. For a
-  rebuild, set `BIRDO_ALLOW_MISSING_SENTRY_DSN=1` instead (the unsigned PR workflows
-  `nsis-installer.yml` and `linux-packages.yml` do exactly this). The DSN is compiled
-  into the binary, so **your binary differs from ours at that string, by design.**
 - `BIRDO_DESKTOP_ATTEST_SK` / `BIRDO_DESKTOP_ATTEST_KID`, the client-attestation key
   (`docs/CLIENT-ATTESTATION.md`). It is read with `option_env!`; leave it unset and the
-  build works but your client will not pass server attestation. Also compiled in, so a
-  further expected difference.
+  build works but your client will not pass server attestation. It is compiled into the
+  binary, so **your binary differs from ours there, by design.**
 - `TAURI_SIGNING_PRIVATE_KEY` signs the updater `.sig` files. `linux-packages.yml`
   shows the throwaway-key approach (`tauri signer generate`).
 
@@ -196,7 +191,7 @@ covered by its Sigstore bundle (check them with `docs/VERIFICATION.md` first):
 
   | Label | Lines | Can a third-party rebuild match it? |
   |---|---|---|
-  | `windows-x64` | `birdo-vpn-desktop.exe` as cargo left it in `target/release` (unsigned, before the bundler's per-bundle patch) | **No.** The binary compiles in the Sentry DSN and the attestation key (below), and a SHA-256 covers every byte, so a build without them cannot match it. The line identifies our build. |
+  | `windows-x64` | `birdo-vpn-desktop.exe` as cargo left it in `target/release` (unsigned, before the bundler's per-bundle patch) | **No.** The binary compiles in the attestation key (below), and a SHA-256 covers every byte, so a build without it cannot match it. The line identifies our build. |
   | `linux-amd64` | `birdo-vpn-desktop` from `target/x86_64-unknown-linux-gnu/release`, and every file the shipped `.deb` installs (`deb/data/...`) and its control files (`deb/control/...`) | **Only the `deb/data/` lines other than the binary's.** Not the binary (as `windows-x64`). Not `deb/control/md5sums` (it holds the binary's MD5) or `deb/control/control` (its `Installed-Size` depends on the binary). |
   | `macos-arm64`, `macos-x64` | `birdo-vpn-desktop` from `target/<target>/release` | **No** (as `windows-x64`). |
   | `reference-linux-amd64` | the same lines as `linux-amd64`, for the **reference build** | **Yes, every line, bit for bit.** The only full rebuild target. |
@@ -217,11 +212,11 @@ covered by its Sigstore bundle (check them with `docs/VERIFICATION.md` first):
 
 ## Rebuild the reference build and compare
 
-The shipped binaries carry the Sentry DSN and the attestation key, which no one outside
-can supply, so their lines match a rebuild only outside those bytes. The **reference
+The shipped binaries carry the attestation key, which no one outside can supply, so
+their lines match a rebuild only outside those bytes. The **reference
 build** is `.github/workflows/linux-packages.yml`, which `release.yml` runs for every
 release (job `reference-linux`) and every pull request that can change it runs too: the
-Linux `.deb` built with no secrets at all (no DSN, no attestation key, a throwaway
+Linux `.deb` built with no secrets at all (no attestation key, a throwaway
 updater key), the pinned packages and the build environment above. Its lines
 (`reference-linux-amd64`) are the target a third-party rebuild hits exactly.
 
@@ -233,7 +228,7 @@ On Ubuntu 22.04 x86-64, in a fresh clone at the release tag, after the common st
 key="$PWD/../throwaway-updater.key"            # never the release key
 npx tauri signer generate --ci -w "$key" -p ""
 export TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
-export BIRDO_ALLOW_MISSING_SENTRY_DSN=1        # and NO SENTRY_DSN, NO BIRDO_DESKTOP_ATTEST_*
+unset BIRDO_DESKTOP_ATTEST_SK BIRDO_DESKTOP_ATTEST_KID
 npx tauri build --target x86_64-unknown-linux-gnu -- --locked
 bash scripts/ci/reproducible.sh sums reference-linux-amd64 mine.txt \
   src-tauri/target/x86_64-unknown-linux-gnu/release/birdo-vpn-desktop \
@@ -241,7 +236,7 @@ bash scripts/ci/reproducible.sh sums reference-linux-amd64 mine.txt \
 grep '  reference-linux-amd64/' UNSIGNED-SHA256SUMS.txt | diff - mine.txt && echo MATCH
 ```
 
-`SENTRY_DSN` and `BIRDO_DESKTOP_ATTEST_SK`/`_KID` must be **unset**, not empty: the build
+`BIRDO_DESKTOP_ATTEST_SK`/`_KID` must be **unset**, not empty: the build
 reads them with `option_env!`, and an empty value is a different binary.
 
 A pull request's run uploads the same lines as the artifact
@@ -361,7 +356,7 @@ release's lines belong to the snapshot at **that release's tag**.
 - **Signatures and timestamps.** Authenticode and Apple signatures embed a signer
   certificate and an RFC 3161 timestamp. Azure Trusted Signing mints a fresh short-lived
   certificate per run, so two signings of identical bytes never match.
-- **Compiled-in secrets.** `SENTRY_DSN` and the attestation key (see above).
+- **Compiled-in secret.** The attestation key (see above).
 - **Embedded paths.** Rust embeds source paths (panic locations, debug-info remnants,
   the registry path of dependencies) and `strip = true` removes symbols but not all
   paths. Building from a different directory or with a different `CARGO_HOME` can change
@@ -382,11 +377,6 @@ release's lines belong to the snapshot at **that release's tag**.
   paths. The reference lines were made at CI's paths. Whether a build at other paths
   matches them has not been measured yet; MR-2359's rebuild runs a second build at
   other paths to find out. `BUILDINFO.txt` records that C toolchain.
-
-  **A side effect in Sentry.** From the first release built with the remap, panic
-  locations read `/cargo/registry/...` and `/birdo/...` instead of the runner's paths.
-  Sentry groups issues partly by those locations, so panics in dependency crates
-  open as new issues once, after that release.
 - **Tauri bundling.** The bundler builds NSIS/DMG/deb containers; file modification
   times and compression can vary (the NSIS toolchain itself is pinned since MR-2359).
   Since Tauri 2.10 the bundler also patches (and on Windows signs) a copy of the binary
@@ -414,7 +404,7 @@ arm64 machine; see the result below.
 Rust crate built on macOS 26.5.2 (arm64, Apple M3, Xcode 26.6 command line tools) with rustc 1.96.0
 (`RUSTUP_TOOLCHAIN=1.96.0`), `cargo build --locked --release --bins --features tauri/custom-protocol`
 in `src-tauri` (the CLI's own cargo invocation, host target `aarch64-apple-darwin`, a stub `dist/`,
-`BIRDO_ALLOW_MISSING_SENTRY_DSN=1`), `target/` removed before each build. The binary is the Tauri
+no keys compiled in), `target/` removed before each build. The binary is the Tauri
 executable alone, not a bundle.
 
 | Build | Directory | SHA-256 of `birdo-vpn-desktop` (9,616,272 bytes) |
@@ -434,7 +424,7 @@ mismatch and build twice. This was one machine and one OS; it says nothing about
 
 ## Gaps we know about
 
-- The shipped binaries compile in the Sentry DSN and the attestation key, so only the
+- The shipped binaries compile in the attestation key, so only the
   reference build (Linux) is a bit-for-bit target; there is no Windows or macOS
   reference build.
 - Runner images cannot be pinned on GitHub-hosted runners; `BUILDINFO.txt` records them.

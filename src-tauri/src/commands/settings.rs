@@ -127,16 +127,20 @@ pub struct AppSettings {
     /// was signed WITH the field (by this build, value true) carries it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dns_filtering: bool,
-    /// Send crash reports to Sentry. OPT-IN: false for a new install AND for
-    /// every install upgrading from a build that reported unconditionally
-    /// (audit 2026-09-29, C-3 / D-12). Driven by the consent-screen toggle and
-    /// Settings › Privacy; applied by `utils::crash_report::set_opted_in` at
-    /// startup and on every save.
+    /// RETIRED in 1.4.57: the app sends no crash or error reports. Nothing
+    /// reads this and nothing sets it.
     ///
-    /// `skip_serializing_if = is_false` for the same HMAC reason as
-    /// `dns_filtering`: an existing settings.json (no such key) must
-    /// re-serialize byte-identically, or every upgrade would be quarantined as
-    /// tampering and reset.
+    /// It is still parsed because it was SIGNED. A user of 1.4.45 to 1.4.56
+    /// who turned crash reports on has `"crash_reports_enabled":true` in the
+    /// bytes the signature covers, and the check re-serializes this struct, in
+    /// this field order. Without the field serde drops the key, the bytes
+    /// differ, and the whole file reads as tampered: set aside, and every
+    /// setting of that user back to its default.
+    ///
+    /// [`retire_crash_choice`] clears it on load and the file is saved once
+    /// without the key, so a stored "yes" ends with the first start. Removing
+    /// the field costs everyone who still updates from such a file their
+    /// settings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub crash_reports_enabled: bool,
     /// Keep a diagnostic log on this device (MR-808): `birdo.log` and the
@@ -149,8 +153,8 @@ pub struct AppSettings {
     /// log never leaves the device unless the user sends it; a release build
     /// keeps only INFO and above with addresses redacted, for at most
     /// `log_retention::MAX_LOG_AGE_DAYS` days; and it is the only diagnostic a
-    /// release GUI build has (no console, and Sentry is opt-in and off by
-    /// default), so with it off by default the first failure a user reports
+    /// release GUI build has (no console, and the app sends no crash
+    /// reports), so with it off by default the first failure a user reports
     /// would have left no trace anywhere. The privacy policy's "no connection
     /// logs" is about Birdo's servers and account system, which this file
     /// never reaches. A session whose settings cannot be verified runs with it
@@ -283,7 +287,7 @@ impl Default for AppSettings {
             stealth_mode: false,          // premium — off by default
             quantum_protection: true,     // post-quantum on by default
             dns_filtering: false,         // BirdoShield — opt-in (D18)
-            crash_reports_enabled: false, // crash reports — opt-in (C-3)
+            crash_reports_enabled: false, // retired — see the field
             file_logging_enabled: true,   // on-device log — see the field (MR-808)
             // LOCKDOWN mode. ON by default where it is REAL (Windows), OFF
             // elsewhere — on macOS and Linux `is_lockdown_mode()` returns a
@@ -638,7 +642,14 @@ fn normalized_mac(mac: &str) -> Option<String> {
 /// `AppHandle`/filesystem.
 fn normalize_loaded_settings(mut settings: AppSettings) -> AppSettings {
     migrate_wireguard_port(&mut settings);
+    retire_crash_choice(&mut settings);
     settings
+}
+
+/// Clear the retired crash-report choice ([`AppSettings::crash_reports_enabled`]).
+/// [`verify_signed`] saves a file that had it on once more, without the key.
+fn retire_crash_choice(settings: &mut AppSettings) {
+    settings.crash_reports_enabled = false;
 }
 
 /// WIN-FIX-3: the relays accept WireGuard on UDP 51820 only (vpn-a3, all
@@ -1355,9 +1366,10 @@ fn verify_signed(signed: SignedSettings, keys: &[Vec<u8>]) -> Result<Option<Veri
         .find(|key| verify_hmac(&settings_json, &signed.hmac, key))
     {
         let port_before = signed.settings.wireguard_port.clone();
+        let crash_choice_before = signed.settings.crash_reports_enabled;
         let settings = normalize_loaded_settings(signed.settings);
         // Persist a migration once rather than redo it on every load.
-        let resave = settings.wireguard_port != port_before;
+        let resave = settings.wireguard_port != port_before || crash_choice_before;
         return Ok(Some(Verified {
             key: key.clone(),
             settings,
@@ -1828,11 +1840,8 @@ fn save_settings_blocking(app: &AppHandle, settings: &AppSettings) -> Result<boo
     let _write = SETTINGS_WRITE.lock();
     may_save_over(load_settings(app))?;
     save_settings_inner(app, settings).map_err(IpcError::unknown)?;
-    // Keep the live crash-reporting gate equal to what is on disk, whichever
-    // screen saved.
-    crate::utils::crash_report::set_opted_in(settings.crash_reports_enabled);
-    // The same for the on-device log (MR-808): the Settings switch saves
-    // through here, and takes effect at once.
+    // The on-device log's switch (MR-808) saves through here, and takes
+    // effect at once, whichever screen saved.
     crate::utils::file_log::apply(settings.file_logging_enabled);
     tracing::info!("Settings saved successfully");
     Ok(true)
@@ -2054,64 +2063,6 @@ fn with_tunnel_settings_of(
     }
 }
 
-/// Turn crash reporting on or off (consent screen and Settings › Privacy).
-///
-/// A dedicated command rather than a full-object `save_settings`, because the
-/// consent screen runs before anything has hydrated the frontend store from
-/// Rust: saving the store's view there could overwrite a settings.json the
-/// store has never read. This reads the file, changes the one field and
-/// writes it back. Takes effect immediately in both directions (see
-/// `utils::crash_report`), so no restart is needed; in which order:
-/// `write_crash_choice`.
-#[tauri::command]
-pub async fn set_crash_reports_enabled(app: AppHandle, enabled: bool) -> Result<bool, IpcError> {
-    off_the_runtime(move || {
-        write_crash_choice(enabled, crate::utils::crash_report::set_opted_in, || {
-            // MR-692: one field over what is saved — never over the defaults a
-            // load serves while it cannot verify the file.
-            let _write = SETTINGS_WRITE.lock();
-            let mut settings = verified(load_settings(&app)?)?;
-            settings.crash_reports_enabled = enabled;
-            save_settings_inner(&app, &settings).map_err(IpcError::unknown)
-        })
-    })
-    .await
-}
-
-/// Write the crash-report choice with `save` and apply it with `apply`
-/// (MR-1516, review of #364).
-///
-/// An opt-OUT is applied FIRST, before anything that can wait or fail. The
-/// consent screen's accept records the consent (which opens the crash-report
-/// gate) only once this command has answered (`App.tsx`), and until the
-/// opt-out is applied the opt-in stored by an earlier consent still holds: a
-/// save after it would leave a window in which reports go out behind a screen
-/// that said OFF. And a save the settings file refuses (it cannot be
-/// verified) would leave them on for the whole session.
-///
-/// An opt-IN is applied only once it is saved. ANY save that fails leaves
-/// reports OFF: a choice that did not stick is shown as OFF
-/// (`saveConsentCrashChoice`, the Settings switch), so nothing may be sent
-/// for it, not even for the opt-in an earlier consent stored, which `setup()`
-/// applied and which the consent the accept records next would reopen.
-fn write_crash_choice(
-    enabled: bool,
-    mut apply: impl FnMut(bool),
-    save: impl FnOnce() -> Result<(), IpcError>,
-) -> Result<bool, IpcError> {
-    if !enabled {
-        apply(false);
-    }
-    if let Err(refused) = save() {
-        apply(false);
-        return Err(refused);
-    }
-    if enabled {
-        apply(true);
-    }
-    Ok(enabled)
-}
-
 /// Put the settings back to their defaults: the way out of a file that cannot
 /// be verified (`settings_unverified`) when its key source stays unreadable.
 /// The UI asks the user to confirm first, and this re-checks under the
@@ -2141,7 +2092,6 @@ pub async fn reset_settings(app: AppHandle) -> Result<bool, IpcError> {
         let path = get_settings_path(&app).map_err(IpcError::unknown)?;
         let defaults = AppSettings::default();
         reset_over(&path, quarantined, || save_settings_inner(&app, &defaults))?;
-        crate::utils::crash_report::set_opted_in(defaults.crash_reports_enabled);
         crate::utils::file_log::apply(defaults.file_logging_enabled);
         if let Err(e) = apply_autostart(&app, defaults.autostart) {
             tracing::warn!("Settings reset, but launch-at-login was not updated: {}", e);
@@ -2861,44 +2811,97 @@ mod tests {
         assert!(!back.dns_filtering);
     }
 
-    /// Crash reports are OPT-IN: off for a fresh install, off when an upgraded
-    /// install's file predates the key (1.4.44 reported unconditionally — that
-    /// must not carry over as consent), and `true` round-trips.
+    /// settings.json as 1.4.56 wrote it: `settings` is the exact text it
+    /// signed, every field in struct order, compact.
+    fn written_by_1_4_56(path: &Path, settings: &str, key: &[u8]) -> String {
+        let mac = compute_hmac(settings, key).unwrap();
+        let file = format!(r#"{{"settings":{settings},"hmac":"{mac}"}}"#);
+        fs::write(path, &file).unwrap();
+        file
+    }
+
+    /// The crash-report switch is gone, its stored "yes" is not yet: 1.4.45 to
+    /// 1.4.56 signed it into the file. Such a file still verifies, keeps every
+    /// other setting, and is saved once without the key. With the field simply
+    /// deleted from `AppSettings` this load quarantined the file and the user
+    /// was back on the defaults.
     #[test]
-    fn crash_reports_default_off_absent_loads_off_and_true_round_trips() {
-        assert!(!AppSettings::default().crash_reports_enabled);
-
-        let v144: AppSettings = serde_json::from_str(
-            r#"{"autostart":false,"start_minimized":false,"killswitch_enabled":true,
-               "notifications_enabled":true,"auto_connect":false,"preferred_server_id":null,
-               "split_tunneling_enabled":false,"split_tunnel_apps":[],"custom_dns":null,
-               "protocol":"wireguard","local_network_sharing":false,"wireguard_port":"auto",
-               "wireguard_mtu":0,"stealth_mode":false,"quantum_protection":true,
-               "lockdown_mode":true,"multi_hop_enabled":false,
-               "multi_hop_entry_node_id":null,"multi_hop_exit_node_id":null}"#,
-        )
-        .unwrap();
-        assert!(
-            !v144.crash_reports_enabled,
-            "an upgrade must not opt anyone in"
+    fn a_stored_crash_report_yes_goes_and_every_other_setting_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let key = rand::random::<[u8; 32]>().to_vec();
+        written_by_1_4_56(
+            &path,
+            concat!(
+                r#"{"autostart":true,"start_minimized":false,"killswitch_enabled":false,"#,
+                r#""notifications_enabled":true,"auto_connect":true,"#,
+                r#""preferred_server_id":"node-7","split_tunneling_enabled":true,"#,
+                r#""split_tunnel_apps":["C:\\games\\x.exe"],"#,
+                r#""custom_dns":["1.1.1.1"],"protocol":"wireguard","local_network_sharing":true,"#,
+                r#""wireguard_port":"auto","wireguard_mtu":1380,"stealth_mode":true,"#,
+                r#""quantum_protection":false,"crash_reports_enabled":true,"#,
+                r#""file_logging_enabled":false,"lockdown_mode":false,"multi_hop_enabled":true,"#,
+                r#""multi_hop_entry_node_id":"entry-1","multi_hop_exit_node_id":"exit-2"}"#
+            ),
+            &key,
         );
+        let keys = WindowsKeys::new(KeyFile::Key(key), &[]);
 
-        let off_json = serde_json::to_string(&AppSettings::default()).unwrap();
-        assert!(
-            !off_json.contains("crash_reports_enabled"),
-            "OFF must stay out of the signed JSON so older files keep verifying: {off_json}"
-        );
-        let on = AppSettings {
-            crash_reports_enabled: true,
-            ..AppSettings::default()
+        let Loaded::Saved(loaded) = load_at(&path, &keys).unwrap() else {
+            panic!("the file was not kept: the user is back on the defaults");
         };
-        let json = serde_json::to_string(&on).unwrap();
-        assert!(json.contains("\"crash_reports_enabled\":true"), "{json}");
-        assert!(
-            serde_json::from_str::<AppSettings>(&json)
-                .unwrap()
-                .crash_reports_enabled
+        assert_eq!(
+            serde_json::to_string(&loaded).unwrap(),
+            concat!(
+                r#"{"autostart":true,"start_minimized":false,"killswitch_enabled":false,"#,
+                r#""notifications_enabled":true,"auto_connect":true,"#,
+                r#""preferred_server_id":"node-7","split_tunneling_enabled":true,"#,
+                r#""split_tunnel_apps":["C:\\games\\x.exe"],"#,
+                r#""custom_dns":["1.1.1.1"],"protocol":"wireguard","local_network_sharing":true,"#,
+                r#""wireguard_port":"auto","wireguard_mtu":1380,"stealth_mode":true,"#,
+                r#""quantum_protection":false,"file_logging_enabled":false,"lockdown_mode":false,"#,
+                r#""multi_hop_enabled":true,"multi_hop_entry_node_id":"entry-1","#,
+                r#""multi_hop_exit_node_id":"exit-2"}"#
+            ),
+            "every other setting is the user's own, and the choice is gone"
         );
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("crash_reports"), "still stored: {saved}");
+
+        // The next start verifies what was saved, and writes nothing more.
+        assert!(
+            matches!(load_at(&path, &keys).unwrap(), Loaded::Saved(s) if s.wireguard_mtu == 1380)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved, "saved once");
+        assert!(names_in(dir.path(), "settings.json.tampered-").is_empty());
+    }
+
+    /// The other users, who never turned it on, have no such key in their
+    /// file: it loads as it is, and nothing is written.
+    #[test]
+    fn a_file_without_the_crash_report_choice_is_not_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let key = rand::random::<[u8; 32]>().to_vec();
+        let file = written_by_1_4_56(
+            &path,
+            concat!(
+                r#"{"autostart":false,"start_minimized":false,"killswitch_enabled":true,"#,
+                r#""notifications_enabled":true,"auto_connect":false,"preferred_server_id":null,"#,
+                r#""split_tunneling_enabled":false,"split_tunnel_apps":[],"#,
+                r#""custom_dns":null,"protocol":"wireguard","local_network_sharing":false,"#,
+                r#""wireguard_port":"auto","wireguard_mtu":1280,"stealth_mode":false,"#,
+                r#""quantum_protection":true,"lockdown_mode":true,"multi_hop_enabled":false,"#,
+                r#""multi_hop_entry_node_id":null,"multi_hop_exit_node_id":null}"#
+            ),
+            &key,
+        );
+        let keys = WindowsKeys::new(KeyFile::Key(key), &[]);
+
+        assert!(
+            matches!(load_at(&path, &keys).unwrap(), Loaded::Saved(s) if s.wireguard_mtu == 1280)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), file);
     }
 
     /// MR-808: the on-device log is ON for a fresh install and for every
@@ -2914,13 +2917,13 @@ mod tests {
                "notifications_enabled":true,"auto_connect":false,"preferred_server_id":null,
                "split_tunneling_enabled":false,"split_tunnel_apps":[],"custom_dns":null,
                "protocol":"wireguard","local_network_sharing":false,"wireguard_port":"auto",
-               "wireguard_mtu":0,"stealth_mode":false,"quantum_protection":true,
+               "wireguard_mtu":0,"stealth_mode":true,"quantum_protection":true,
                "crash_reports_enabled":true,"lockdown_mode":true,"multi_hop_enabled":false,
                "multi_hop_entry_node_id":null,"multi_hop_exit_node_id":null}"#,
         )
         .expect("a settings file from before the key still loads");
         assert!(before.file_logging_enabled, "absent loads as ON");
-        assert!(before.crash_reports_enabled, "other choices pass through");
+        assert!(before.stealth_mode, "other choices pass through");
 
         let on_json = serde_json::to_string(&AppSettings::default()).unwrap();
         assert!(
@@ -3001,7 +3004,7 @@ mod tests {
     }
 
     /// MR-808: the live gate follows every way the setting changes — a save
-    /// (the Settings switch) and a reset — like the crash-report opt-in.
+    /// (the Settings switch) and a reset.
     #[test]
     fn every_save_and_reset_applies_the_log_switch() {
         let source = include_str!("settings.rs").replace('\r', "");
@@ -3303,8 +3306,6 @@ mod tests {
             .find("may_save_over(load_settings(app))?;")
             .expect("the check");
         assert!(check < save.find("save_settings_inner(").unwrap());
-        assert!(body("pub async fn set_crash_reports_enabled(")
-            .contains("verified(load_settings(&app)?)?"));
         let autostart = body("fn set_autostart_blocking(");
         let read = autostart
             .find("verified(load_settings(app)?)?")
@@ -3879,7 +3880,6 @@ mod tests {
         for command in [
             "pub async fn get_settings(",
             "pub async fn save_settings(",
-            "pub async fn set_crash_reports_enabled(",
             "pub async fn set_autostart(",
             "pub async fn reset_settings(",
         ] {
@@ -3890,58 +3890,6 @@ mod tests {
                 "{command} does its work on the async runtime"
             );
         }
-    }
-
-    /// MR-1516 (review of #364): an opt-OUT is applied before the save, so
-    /// the consent the accept records next cannot reopen reports for the
-    /// opt-in stored earlier, and a save the file refuses still stops them;
-    /// an opt-IN only after the save; and any save that fails ends OFF, so a
-    /// choice that did not stick (shown OFF) sends nothing, not even for the
-    /// opt-in stored earlier. Until the review the command saved first and
-    /// applied after, in both directions: `off, save` below read `save, off`,
-    /// and a refused save applied nothing at all (fd362215 still left a
-    /// refused opt-in at the stored opt-in: `save` alone).
-    #[test]
-    fn a_crash_report_opt_out_applies_before_the_save_and_an_opt_in_after() {
-        let run = |enabled: bool, saved: bool| {
-            let events = std::cell::RefCell::new(Vec::new());
-            let result = write_crash_choice(
-                enabled,
-                |on| events.borrow_mut().push(if on { "on" } else { "off" }),
-                || {
-                    events.borrow_mut().push("save");
-                    if saved {
-                        Ok(())
-                    } else {
-                        Err(IpcError::unknown("refused (fixture)"))
-                    }
-                },
-            );
-            (result.is_ok(), events.into_inner())
-        };
-        assert_eq!(run(false, true), (true, vec!["off", "save"]));
-        assert_eq!(
-            run(false, false),
-            (false, vec!["off", "save", "off"]),
-            "a refused save still opts out"
-        );
-        assert_eq!(run(true, true), (true, vec!["save", "on"]));
-        assert_eq!(
-            run(true, false),
-            (false, vec!["save", "off"]),
-            "a refused opt-in is never applied, and leaves reports OFF"
-        );
-
-        // And the command is that function over the real gate and save.
-        let source = include_str!("settings.rs").replace('\r', "");
-        let command = &source[source
-            .find("pub async fn set_crash_reports_enabled(")
-            .expect("the command")..];
-        let command = &command[..command.find("\n}\n").expect("end of fn")];
-        assert!(command.contains(
-            "write_crash_choice(enabled, crate::utils::crash_report::set_opted_in, || {"
-        ));
-        assert_eq!(command.matches("set_opted_in").count(), 1, "{command}");
     }
 
     /// For a quarantine that writes nothing: there is nothing to sign.

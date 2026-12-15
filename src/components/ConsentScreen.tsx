@@ -1,8 +1,7 @@
-import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { openUrl as openExternal } from '@tauri-apps/plugin-opener';
-import { Shield, Eye, ChartColumn, ShieldOff } from 'lucide-react';
-import { AppIconMark, BirdoButton, BirdoCard, BirdoToggleRow } from './birdo';
+import { Shield, Eye, ShieldOff } from 'lucide-react';
+import { AppIconMark, BirdoButton, BirdoCard } from './birdo';
 import { brand, motion as motionTokens } from '@/lib/birdo-theme';
 
 export const TERMS_URL = 'https://birdo.app/terms';
@@ -17,7 +16,8 @@ export const PRIVACY_URL = 'https://birdo.app/privacy';
  * ordinary cloud servers with disks), that no connection timestamps or IP
  * addresses were logged (a live session record exists while you are
  * connected), and that crash reports carried "no personal data" while they
- * were sent unconditionally. Do not reintroduce any of those.
+ * were sent unconditionally. Do not reintroduce any of those. Crash reports
+ * are gone since 1.4.57, and the item about them with them.
  *
  * "Left out of our nightly backups" is exact: the nightly dump skips the
  * live record (an UNLOGGED table), and since 2026-10-04 the daily
@@ -35,37 +35,12 @@ export const CONSENT_COPY = {
   accountHolds:
     'Your email (or anonymous account number), plan, the devices you add, and your ' +
     'usage totals. Full list: birdo.app/privacy.',
-  // Second-pass #7 (option A, disclose): besides crashes, the app sends a
-  // non-fatal error event when a feature fails (report_security_event: the
-  // secure-DNS certificate-pin failures that stop it reaching our servers).
-  // So "crash and error reports", never "crash details" or "only". Desktop
-  // reports no kill-switch failures, so unlike Android it does not name one.
-  crashReports:
-    'Off by default. If you turn this on, the app sends crash and error reports to Sentry ' +
-    'so we can fix bugs: crashes, and errors when an app feature such as connecting ' +
-    'fails, with the app and OS version and device model. No account details, IP ' +
-    'address or browsing data. Change it any time in Settings.',
   noAds: "No advertising or analytics SDKs. We don't sell your data or share it with advertisers.",
 } as const;
 
-/** The crash-report toggle's subtitle. */
-export const CRASH_TOGGLE_SUBTITLE = 'Optional. Off unless you turn it on.';
-/**
- * The subtitle on a re-consent for a user who had crash reports on: the
- * toggle still starts OFF (MR-1516), and this says so (WIN2-026).
- */
-export const CRASH_TOGGLE_WAS_ON_SUBTITLE = 'Off unless you turn it on. You had it on before.';
-
 interface ConsentScreenProps {
-  /** Called with the user's crash-report choice. */
-  onAccept: (crashReportsEnabled: boolean) => void;
+  onAccept: () => void;
   onDecline: () => void;
-  /**
-   * The user had crash reports on before this re-consent. The toggle starts
-   * OFF all the same (owner decision 2026-10-28, MR-1516); this only changes
-   * its subtitle, so the change is not made unannounced (WIN2-026).
-   */
-  hadCrashReportsOn?: boolean;
 }
 
 /**
@@ -75,18 +50,8 @@ interface ConsentScreenProps {
  * Policy and confirms the user is 18 or over (the Terms' age). Every desktop
  * sign-up path (email, anonymous, SSO) sits behind this screen, so this is
  * where the Terms are accepted on desktop (audit B-13).
- *
- * Crash reporting is a separate, optional choice made here with a toggle that
- * starts OFF on every consent, a re-consent to a newer text included (owner
- * decision 2026-10-28, MR-1516); nothing is sent to Sentry unless it is
- * switched on (C-3). Accepting saves what the toggle shows. A user who had
- * turned reports on is told so on the toggle (`hadCrashReportsOn`) and keeps
- * them by turning it on again; declining quits and leaves the stored choice
- * as it was.
  */
-export function ConsentScreen({ onAccept, onDecline, hadCrashReportsOn = false }: ConsentScreenProps) {
-  const [crashReports, setCrashReports] = useState(false);
-
+export function ConsentScreen({ onAccept, onDecline }: ConsentScreenProps) {
   return (
     <div className="flex h-full flex-col">
       {/* Brand now lives in the window TitleBar. */}
@@ -146,35 +111,11 @@ export function ConsentScreen({ onAccept, onDecline, hadCrashReportsOn = false }
                   description={CONSENT_COPY.accountHolds}
                 />
                 <DataItem
-                  icon={ChartColumn}
-                  title="Crash Reports (optional)"
-                  description={CONSENT_COPY.crashReports}
-                />
-                <DataItem
                   icon={ShieldOff}
                   title="No Ads or Analytics"
                   description={CONSENT_COPY.noAds}
                 />
               </div>
-            </BirdoCard>
-          </motion.div>
-
-          {/* The crash-report choice: a real control, starting OFF on every
-              consent, a re-consent included (MR-1516). */}
-          <motion.div
-            className="mb-5 w-full"
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: motionTokens.slow, delay: 0.28 }}
-          >
-            <BirdoCard padding="0.25rem" cornerRadius={20}>
-              <BirdoToggleRow
-                title="Send crash reports"
-                subtitle={hadCrashReportsOn ? CRASH_TOGGLE_WAS_ON_SUBTITLE : CRASH_TOGGLE_SUBTITLE}
-                leadingIcon={ChartColumn}
-                checked={crashReports}
-                onCheckedChange={setCrashReports}
-              />
             </BirdoCard>
           </motion.div>
 
@@ -232,7 +173,7 @@ export function ConsentScreen({ onAccept, onDecline, hadCrashReportsOn = false }
               variant="brand"
               size="large"
               fullWidth
-              onClick={() => onAccept(crashReports)}
+              onClick={onAccept}
             />
           </motion.div>
 
