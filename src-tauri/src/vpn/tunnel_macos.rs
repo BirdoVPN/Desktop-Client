@@ -654,8 +654,6 @@ impl UtunTunnel {
     ) {
         tracing::info!("Packet loop started on utun fd={}", utun_fd.as_raw_fd());
 
-        // macOS utun prepends a 4-byte protocol header (AF_INET = 2 for IPv4)
-        const UTUN_HEADER_SIZE: usize = 4;
         const MAX_PACKET_SIZE: usize = 65536;
 
         // Same cadence Windows uses (tunnel.rs). 250ms is comfortably finer than
@@ -753,44 +751,18 @@ impl UtunTunnel {
                 if let Some(session) = wg_session.read().await.as_ref() {
                     if let Ok(Some(decrypted)) = session.recv_packet().await {
                         did_work = true;
-                        let packet_len = decrypted.len() as u64;
-
                         // Prepend utun header (AF_INET = 0x00000002 for IPv4)
                         write_buf[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x02]);
                         write_buf[4..4 + decrypted.len()].copy_from_slice(&decrypted);
 
-                        let write_len = 4 + decrypted.len();
+                        let framed = write_buf[..4 + decrypted.len()].to_vec();
                         let fd = Arc::clone(&utun_fd);
-                        let buf = write_buf[..write_len].to_vec();
-                        let expected = buf.len();
-                        // P1-dk-macos-rx-counters-on-failed-write: only count a
-                        // packet as received when the utun write fully succeeds
-                        // (as the Linux path does) — otherwise a dead utun keeps
-                        // RX rising and the watchdog's data-plane signal never
-                        // fires.
-                        let write_ok = tokio::task::spawn_blocking(move || {
-                            let written = unsafe {
-                                libc::write(
-                                    fd.as_raw_fd(),
-                                    buf.as_ptr() as *const libc::c_void,
-                                    buf.len(),
-                                )
-                            };
-                            if written < 0 {
-                                tracing::debug!(
-                                    "utun write error: {}",
-                                    std::io::Error::last_os_error()
-                                );
-                            }
-                            written == expected as isize
+                        let bytes = Arc::clone(&bytes_received);
+                        let packets = Arc::clone(&packets_received);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            deliver_to_utun(&fd, &framed, &bytes, &packets);
                         })
-                        .await
-                        .unwrap_or(false);
-
-                        if write_ok {
-                            bytes_received.fetch_add(packet_len, Ordering::Relaxed);
-                            packets_received.fetch_add(1, Ordering::Relaxed);
-                        }
+                        .await;
                     } else {
                         break; // nothing queued — stop draining
                     }
@@ -835,6 +807,33 @@ impl UtunTunnel {
         }
 
         tracing::info!("Packet loop exited");
+    }
+}
+
+/// macOS utun puts a 4-byte protocol family (AF_INET = 2 for IPv4) before
+/// every packet.
+const UTUN_HEADER_SIZE: usize = 4;
+
+/// Write one decrypted packet, `framed` with its utun header, to the device,
+/// and count it as received only if the whole of it went in, as the Linux loop
+/// does. A write that fails or is cut short brings the user nothing. Counted,
+/// a dead utun would keep the received numbers rising, and the watchdog's
+/// data-plane signal would never fire (P1-dk-macos-rx-counters-on-failed-write).
+fn deliver_to_utun(
+    utun: &OwnedFd,
+    framed: &[u8],
+    bytes_received: &AtomicU64,
+    packets_received: &AtomicU64,
+) {
+    // SAFETY: the pointer and the length are the slice's own, and the borrow
+    // keeps the descriptor open for the call.
+    let written = unsafe { libc::write(utun.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+    if written < 0 {
+        tracing::debug!("utun write error: {}", std::io::Error::last_os_error());
+    } else if written as usize == framed.len() {
+        let packet_len = framed.len().saturating_sub(UTUN_HEADER_SIZE);
+        bytes_received.fetch_add(packet_len as u64, Ordering::Relaxed);
+        packets_received.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2802,5 +2801,113 @@ mod utun_fd_tests {
         assert!(is_cloexec(&fd), "FD_CLOEXEC was not set");
 
         assert!(set_cloexec(-1).is_err(), "a bad fd passed as close-on-exec");
+    }
+}
+
+/// MR-805: what the app counts as received is what the utun took. A pipe stands
+/// in for the device, so no root and no interface are needed.
+#[cfg(test)]
+mod utun_write_tests {
+    use super::{deliver_to_utun, UTUN_HEADER_SIZE};
+    use crate::vpn::device_fd::set_nonblocking;
+    use std::io::{PipeReader, Read};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A pipe that never blocks: what goes into the second comes out of the first.
+    fn pipe() -> (PipeReader, OwnedFd) {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let writer = OwnedFd::from(writer);
+        for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+            set_nonblocking(fd).expect("O_NONBLOCK");
+        }
+        (reader, writer)
+    }
+
+    fn framed(payload: usize) -> Vec<u8> {
+        let mut frame = vec![0, 0, 0, 2];
+        frame.extend((0..payload).map(|i| i as u8));
+        frame
+    }
+
+    /// Deliver `frame`, and what it added to (bytes, packets) received.
+    fn counted(utun: &OwnedFd, frame: &[u8]) -> (u64, u64) {
+        let (bytes, packets) = (AtomicU64::new(7), AtomicU64::new(7));
+        deliver_to_utun(utun, frame, &bytes, &packets);
+        (
+            bytes.load(Ordering::Relaxed) - 7,
+            packets.load(Ordering::Relaxed) - 7,
+        )
+    }
+
+    /// Everything that is in the pipe now.
+    fn drain(reader: &mut PipeReader) -> Vec<u8> {
+        let (mut all, mut part) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = reader.read(&mut part) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&part[..n]);
+        }
+        all
+    }
+
+    #[test]
+    fn a_whole_packet_counts_once_without_its_header() {
+        let (mut reader, utun) = pipe();
+        let frame = framed(100);
+        assert_eq!(counted(&utun, &frame), (100, 1));
+        assert_eq!(drain(&mut reader), frame);
+    }
+
+    /// A failed write: the descriptor is the end that only reads (EBADF).
+    #[test]
+    fn a_packet_the_utun_refuses_does_not_count() {
+        let (reader, _writer) = pipe();
+        assert_eq!(counted(&OwnedFd::from(reader), &framed(100)), (0, 0));
+    }
+
+    /// A short write: the pipe has room for a part of the packet only.
+    #[test]
+    fn a_packet_the_utun_takes_only_a_part_of_does_not_count() {
+        const ROOM: usize = 4096;
+        let (mut reader, utun) = pipe();
+        let filler = vec![0u8; 2 * ROOM];
+        let mut inside = 0;
+        loop {
+            // SAFETY: the pointer and the length are the buffer's own.
+            let n = unsafe { libc::write(utun.as_raw_fd(), filler.as_ptr().cast(), filler.len()) };
+            if n <= 0 {
+                break; // full
+            }
+            inside += n as usize;
+        }
+        reader.read_exact(&mut [0u8; ROOM]).expect("make room");
+        inside -= ROOM;
+
+        let frame = framed(2 * ROOM);
+        let added = counted(&utun, &frame);
+        let went_in = drain(&mut reader).len() - inside;
+        assert!(
+            went_in > 0 && went_in < frame.len(),
+            "not a short write: {went_in} of {} bytes went in",
+            frame.len()
+        );
+        assert_eq!(added, (0, 0), "{went_in} of {} bytes went in", frame.len());
+    }
+
+    /// The loop has no count of its own beside it.
+    #[test]
+    fn only_a_delivered_packet_is_counted() {
+        let source = include_str!("tunnel_macos.rs").replace('\r', "");
+        let code = &source[..source.find("\n#[cfg(test)]\n").unwrap()];
+        let deliver = &code[code.find("\nfn deliver_to_utun(").unwrap()..];
+        let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
+        for count in ["bytes_received.fetch_add(", "packets_received.fetch_add("] {
+            assert_eq!(code.matches(count).count(), 1, "{count}");
+            assert!(deliver.contains(count), "{count}");
+        }
+        assert!(code.contains("deliver_to_utun(&fd, &framed, &bytes, &packets);"));
+        assert_eq!(UTUN_HEADER_SIZE, 4);
     }
 }
