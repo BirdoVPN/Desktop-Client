@@ -1634,6 +1634,22 @@ fn mirror(state: &PfState) {
     );
 }
 
+/// Run `work` on pf's state under its lock, on the blocking pool (MR-791):
+/// each step of it is a `pfctl` process that is spawned and waited for, and
+/// inline it held an async worker for that long. [`mirror`]ed before the lock
+/// is let go. A caller dropped while `work` runs lets go of neither.
+#[cfg(target_os = "macos")]
+async fn on_pf<T: Send + 'static>(
+    work: impl FnOnce(&mut PfState) -> T + Send + 'static,
+) -> Result<T, String> {
+    crate::utils::blocking_on(&PF, |pf| {
+        let done = work(pf);
+        mirror(pf);
+        done
+    })
+    .await
+}
+
 /// macOS: whether control-plane addresses of `generation` already get
 /// through — the resolver's lock-free fast path (N5).
 #[cfg(target_os = "macos")]
@@ -1947,20 +1963,16 @@ fn pf_load_ruleset(rules: &str) -> Result<(), String> {
 pub async fn ipv6_block_activate() -> Result<(), String> {
     // N6: the leak block is watched too, kill switch on or off.
     ensure_pf_watchdog();
-    let mut pf = PF.lock().await;
-    let result = pf.ipv6_on(&Pfctl);
-    mirror(&pf);
-    if result.is_ok() {
-        if pf.loaded {
-            tracing::info!(
-                "F-001: kill-switch block-all is active and already denies IPv6; \
-                 leak block recorded as the pf baseline"
-            );
-        } else {
-            tracing::info!("F-001: IPv6 egress blocked for the connect window (pf main ruleset)");
-        }
+    let kill_switch_owns = on_pf(|pf| pf.ipv6_on(&Pfctl).map(|()| pf.loaded)).await??;
+    if kill_switch_owns {
+        tracing::info!(
+            "F-001: kill-switch block-all is active and already denies IPv6; \
+             leak block recorded as the pf baseline"
+        );
+    } else {
+        tracing::info!("F-001: IPv6 egress blocked for the connect window (pf main ruleset)");
     }
-    result
+    Ok(())
 }
 
 /// MR-782: set while a server switch tears the outgoing tunnel down
@@ -2006,10 +2018,8 @@ pub(crate) async fn hold_ipv6_block() -> (Ipv6BlockHold, Result<(), String>) {
     let hold = Ipv6BlockHold(());
     // N6: the leak block is watched, kill switch on or off.
     ensure_pf_watchdog();
-    let mut pf = PF.lock().await;
-    let result = pf.ipv6_hold(&Pfctl);
-    mirror(&pf);
-    (hold, result)
+    let result = on_pf(|pf| pf.ipv6_hold(&Pfctl)).await;
+    (hold, result.and_then(|done| done))
 }
 
 /// F-001: lift the steady-state IPv6 leak block at teardown.
@@ -2019,13 +2029,18 @@ pub(crate) async fn hold_ipv6_block() -> (Ipv6BlockHold, Result<(), String>) {
 /// MR-782: a no-op while a server switch holds the block ([`hold_ipv6_block`]).
 #[cfg(target_os = "macos")]
 pub async fn ipv6_block_deactivate() {
-    let mut pf = PF.lock().await;
-    // Read once the lock is ours: a hold released while this waited for it
-    // is released.
-    let held = IPV6_BLOCK_HELD.load(Ordering::SeqCst);
-    let (wanted, kill_switch_owns) = (pf.ipv6_baseline, pf.loaded);
-    pf.ipv6_off(&Pfctl, held);
-    mirror(&pf);
+    let lifted = on_pf(|pf| {
+        // Read once the lock is ours: a hold released while this waited for it
+        // is released.
+        let held = IPV6_BLOCK_HELD.load(Ordering::SeqCst);
+        let (wanted, kill_switch_owns) = (pf.ipv6_baseline, pf.loaded);
+        pf.ipv6_off(&Pfctl, held);
+        (wanted, held, kill_switch_owns)
+    });
+    let (wanted, held, kill_switch_owns) = match lifted.await {
+        Ok(lifted) => lifted,
+        Err(e) => return tracing::error!("F-001: the IPv6 egress block was not lifted: {}", e),
+    };
     if wanted {
         if held {
             tracing::info!("F-001: IPv6 egress block kept in force for the server switch");
@@ -2061,12 +2076,11 @@ impl DnsHold {
     /// Lift the hold and wait for pf's read-back. `Err`: it may still be in
     /// force, and the watchdog retries the lift.
     pub(crate) async fn release(mut self) -> Result<(), String> {
-        let mut pf = PF.lock().await;
-        let result = pf.dns_hold_off(&Pfctl, self.generation);
+        let generation = self.generation;
+        let result = on_pf(move |pf| pf.dns_hold_off(&Pfctl, generation)).await?;
         // Only now: a release dropped while it waited for the lock is still
         // owed, and Drop does it.
         self.released = true;
-        mirror(&pf);
         if result.is_ok() {
             tracing::info!("MR-2135: DNS hold lifted");
         }
@@ -2085,14 +2099,14 @@ impl Drop for DnsHold {
             if let Err(e) = pf.dns_hold_off(&Pfctl, generation) {
                 tracing::warn!("MR-2135: lifting the DNS hold: {}", e);
             }
-            mirror(pf);
         };
         match PF.try_lock() {
-            Ok(mut pf) => lift(&mut pf),
+            Ok(mut pf) => {
+                lift(&mut pf);
+                mirror(&pf);
+            }
             Err(_) => {
-                tauri::async_runtime::spawn(async move {
-                    lift(&mut *PF.lock().await);
-                });
+                tauri::async_runtime::spawn(on_pf(lift));
             }
         }
     }
@@ -2113,9 +2127,8 @@ pub(crate) async fn hold_dns(
         released: false,
     };
     ensure_pf_watchdog();
-    let mut pf = PF.lock().await;
-    let result = pf.dns_hold_on(&Pfctl, exempt, generation);
-    mirror(&pf);
+    let result = on_pf(move |pf| pf.dns_hold_on(&Pfctl, exempt, generation)).await;
+    let result = result.and_then(|done| done);
     if result.is_ok() {
         tracing::info!("MR-2135: DNS held for the server switch");
     }
@@ -2186,23 +2199,24 @@ pub fn reconcile_stale_pf_state() {
 #[cfg(target_os = "macos")]
 async fn pf_activate_blocking() -> Result<bool, String> {
     ensure_pf_watchdog();
-    let mut pf = PF.lock().await;
-    let inputs = pf_inputs();
-    let result = pf.activate(&Pfctl, &inputs, KILLSWITCH_ENABLED.load(Ordering::SeqCst));
-    mirror(&pf);
-    match &result {
-        Ok(true) => tracing::info!(
-            "macOS pf kill switch activated (read back: pf enabled, block-all loaded)"
-        ),
-        Ok(false) => tracing::info!("Kill switch disarmed meanwhile; pf left alone"),
-        Err(e) => tracing::error!(
-            "macOS pf kill switch NOT confirmed: {} (enforcing={}, lift owed={})",
-            e,
-            pf.enforcing,
-            pf.loaded
-        ),
-    }
-    result
+    on_pf(|pf| {
+        let inputs = pf_inputs();
+        let result = pf.activate(&Pfctl, &inputs, KILLSWITCH_ENABLED.load(Ordering::SeqCst));
+        match &result {
+            Ok(true) => tracing::info!(
+                "macOS pf kill switch activated (read back: pf enabled, block-all loaded)"
+            ),
+            Ok(false) => tracing::info!("Kill switch disarmed meanwhile; pf left alone"),
+            Err(e) => tracing::error!(
+                "macOS pf kill switch NOT confirmed: {} (enforcing={}, lift owed={})",
+                e,
+                pf.enforcing,
+                pf.loaded
+            ),
+        }
+        result
+    })
+    .await?
 }
 
 /// The block-all's inputs as they are NOW — read while the `PF` lock is held
@@ -2235,7 +2249,7 @@ fn pf_inputs() -> pf_policy::Inputs {
 const PF_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Start the pf watchdog, once per process. Cheap while nothing is held: a
-/// lock and a flag every 30 s. Its own task rather than a hook in the
+/// lock and a flag on the blocking pool every 30 s. Its own task rather than a hook in the
 /// auto-reconnect loop, so it also covers a block held outside a session (a
 /// lift that failed after a give-up, a stale block found at startup).
 #[cfg(target_os = "macos")]
@@ -2254,16 +2268,16 @@ fn ensure_pf_watchdog() {
 /// One watchdog pass: see `PfState::watchdog`.
 #[cfg(target_os = "macos")]
 async fn pf_watchdog_tick() {
-    let mut pf = PF.lock().await;
-    let (loaded, wanted) = (pf.loaded, pf.wanted);
-    let outcome = pf.watchdog(
-        &Pfctl,
-        pf_inputs,
-        crate::api::doh_resolver::control_plane_generation(),
-    );
-    mirror(&pf);
-    drop(pf);
-    let Some(result) = outcome else {
+    let pass = on_pf(|pf| {
+        let (loaded, wanted) = (pf.loaded, pf.wanted);
+        let outcome = pf.watchdog(
+            &Pfctl,
+            pf_inputs,
+            crate::api::doh_resolver::control_plane_generation(),
+        );
+        outcome.map(|result| (loaded, wanted, result))
+    });
+    let Ok(Some((loaded, wanted, result))) = pass.await else {
         return;
     };
     match result {
@@ -2292,12 +2306,12 @@ async fn pf_watchdog_tick() {
 /// reach Connected behind a block that dropped everything in the tunnel.
 #[cfg(target_os = "macos")]
 pub async fn tunnel_interface_up(name: &str) -> Result<(), String> {
-    let mut pf = PF.lock().await;
-    let held = pf.loaded;
-    let inputs = pf_inputs();
-    let result = pf.tunnel_up(&Pfctl, &inputs, name);
-    mirror(&pf);
-    drop(pf);
+    let name = name.to_string();
+    let (held, result) = on_pf(move |pf| {
+        let held = pf.loaded;
+        (held, pf.tunnel_up(&Pfctl, &pf_inputs(), &name))
+    })
+    .await?;
     if held {
         blocking_may_have_changed();
     }
@@ -2310,12 +2324,9 @@ pub async fn tunnel_interface_up(name: &str) -> Result<(), String> {
 /// kill switch. Best-effort: a teardown must not fail on it.
 #[cfg(target_os = "macos")]
 pub async fn tunnel_interface_down(name: &str) {
-    let mut pf = PF.lock().await;
-    let inputs = pf_inputs();
-    let result = pf.tunnel_down(&Pfctl, &inputs, name);
-    mirror(&pf);
-    drop(pf);
-    if let Err(e) = result {
+    let device = name.to_string();
+    let result = on_pf(move |pf| pf.tunnel_down(&Pfctl, &pf_inputs(), &device)).await;
+    if let Err(e) = result.and_then(|done| done) {
         tracing::warn!("Kill switch: re-loading the block without {}: {}", name, e);
     }
     blocking_may_have_changed();
@@ -2350,10 +2361,7 @@ pub fn tunnel_interface_gone_then(name: &str, close: impl FnOnce() + Send + 'sta
 /// macOS: the kill switch turned off (N2) — see `PfState::lift_if_loaded`.
 #[cfg(target_os = "macos")]
 async fn pf_lift_if_loaded() -> Result<bool, String> {
-    let mut pf = PF.lock().await;
-    let result = pf.lift_if_loaded(&Pfctl);
-    mirror(&pf);
-    result
+    on_pf(|pf| pf.lift_if_loaded(&Pfctl)).await?
 }
 
 /// macOS: a DoH answer brought control-plane addresses of `generation` that
@@ -2362,10 +2370,8 @@ async fn pf_lift_if_loaded() -> Result<bool, String> {
 /// nothing, and the watchdog retries by generation.
 #[cfg(target_os = "macos")]
 pub async fn control_plane_learned(generation: u64) -> Result<(), String> {
-    let mut pf = PF.lock().await;
-    let result = pf.control_plane_learned(&Pfctl, pf_inputs, generation);
-    mirror(&pf);
-    drop(pf);
+    let result = on_pf(move |pf| pf.control_plane_learned(&Pfctl, pf_inputs, generation)).await;
+    let result = result.and_then(|done| done);
     match &result {
         Ok(()) => tracing::info!("Kill switch: control-plane table covers the new address"),
         Err(e) => tracing::warn!(
@@ -2388,26 +2394,27 @@ pub async fn control_plane_learned(generation: u64) -> Result<(), String> {
 /// reopen the leak for the rest of the session.
 #[cfg(target_os = "macos")]
 async fn pf_deactivate_blocking() -> Result<(), String> {
-    let mut pf = PF.lock().await;
-    let onto_baseline = pf.ipv6_baseline;
-    let result = pf.disengage(&Pfctl);
-    mirror(&pf);
-    match &result {
-        Ok(()) if onto_baseline => {
-            tracing::info!("macOS pf kill switch deactivated (IPv6 leak block retained)")
+    on_pf(|pf| {
+        let onto_baseline = pf.ipv6_baseline;
+        let result = pf.disengage(&Pfctl);
+        match &result {
+            Ok(()) if onto_baseline => {
+                tracing::info!("macOS pf kill switch deactivated (IPv6 leak block retained)")
+            }
+            Ok(()) => tracing::info!("macOS pf kill switch deactivated"),
+            Err(e) if pf.loaded => tracing::error!(
+                "macOS pf kill switch is STILL BLOCKING: {}. Left marked active so the next \
+                 lift retries; `sudo pfctl -f /etc/pf.conf` clears it manually.",
+                e
+            ),
+            Err(e) => tracing::warn!(
+                "macOS pf kill switch lifted, but its fallback ruleset did not apply cleanly: {}",
+                e
+            ),
         }
-        Ok(()) => tracing::info!("macOS pf kill switch deactivated"),
-        Err(e) if pf.loaded => tracing::error!(
-            "macOS pf kill switch is STILL BLOCKING: {}. Left marked active so the next \
-             lift retries; `sudo pfctl -f /etc/pf.conf` clears it manually.",
-            e
-        ),
-        Err(e) => tracing::warn!(
-            "macOS pf kill switch lifted, but its fallback ruleset did not apply cleanly: {}",
-            e
-        ),
-    }
-    result
+        result
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -3758,6 +3765,20 @@ mod tests {
     /// `source` without its test module: the code the app runs.
     fn non_test(source: &str) -> &str {
         &source[..source.find("\n#[cfg(test)]\nmod ").expect("a test module")]
+    }
+
+    /// MR-3074: pfctl runs under `PF` only through `on_pf`, on the blocking
+    /// pool; `try_lock` is left to startup and to `Drop`, which cannot wait.
+    #[test]
+    fn pf_runs_its_pfctl_off_the_async_workers() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let code = non_test(&source);
+        assert!(
+            !code.contains("PF.lock()"),
+            "a pfctl run on an async worker"
+        );
+        assert!(code.contains("crate::utils::blocking_on(&PF, |pf| {"));
+        assert!(code.matches("on_pf(").count() >= 12);
     }
 
     /// The wiring the Windows job cannot run: the Linux block starts the

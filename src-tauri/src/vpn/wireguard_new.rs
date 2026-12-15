@@ -38,7 +38,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use parking_lot::Mutex as FastMutex;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -661,8 +661,8 @@ pub struct WireGuardSession {
     /// permanent: the packet that would have restarted the handshake never
     /// reached `encapsulate`.
     closed: AtomicBool,
-    /// Only one warning per expiry, not one per 250 ms timer tick.
-    expiry_reported: AtomicBool,
+    /// Timer errors since the last handshake ([`Self::timer_failed`]).
+    timer_errors: AtomicU64,
     /// Track session creation for debugging/metrics
     created_at: Instant,
     /// When the last handshake COMPLETED, as last observed. boringtun forgets
@@ -857,7 +857,7 @@ impl WireGuardSession {
             socket: watch::Sender::new(Arc::new(socket)),
             endpoint: endpoint_addr,
             closed: AtomicBool::new(false),
-            expiry_reported: AtomicBool::new(false),
+            timer_errors: AtomicU64::new(0),
             created_at: Instant::now(),
             last_handshake: FastMutex::new(None),
             latency_ms: AtomicU32::new(NO_RTT),
@@ -1132,19 +1132,30 @@ impl WireGuardSession {
                 // idle session is re-handshaked by the auto-reconnect loop's
                 // nudge (`force_handshake`). Whether the session is DEAD is
                 // decided from `handshake_age()` (W1-002), not from this.
-                if matches!(
-                    e,
-                    boringtun::noise::errors::WireGuardError::ConnectionExpired
-                ) && !self.expiry_reported.swap(true, Ordering::SeqCst)
-                {
-                    tracing::warn!(
-                        "WireGuard session expired — waiting for traffic or a nudge to re-handshake"
-                    );
+                if let Some(line) = self.timer_failed(&e) {
+                    tracing::warn!("{}", line);
                 }
                 Err(format!("Timer update failed: {:?}", e))
             }
             _ => Ok(None),
         }
+    }
+
+    /// What to log for a failed timer tick (MR-848): the first one since the
+    /// last handshake. An expired session fails every tick, four a second, so
+    /// the rest are counted, and `publish` reports them with the next
+    /// handshake. The callers on all three systems pass the error on.
+    fn timer_failed(&self, e: &boringtun::noise::errors::WireGuardError) -> Option<String> {
+        use boringtun::noise::errors::WireGuardError;
+        if self.timer_errors.fetch_add(1, Ordering::SeqCst) > 0 {
+            return None;
+        }
+        Some(match e {
+            WireGuardError::ConnectionExpired => {
+                "WireGuard session expired — waiting for traffic or a nudge to re-handshake".into()
+            }
+            e => format!("WireGuard timer error: {e:?}"),
+        })
     }
 
     /// Record one timer tick's reading of the session (see `tick_timers`).
@@ -1153,8 +1164,11 @@ impl WireGuardSession {
             let mut last = self.last_handshake.lock();
             let carried = carry_last_handshake(*last, observed_age, now);
             if carried != *last {
-                // A new handshake completed: the next expiry is news again.
-                self.expiry_reported.store(false, Ordering::SeqCst);
+                // A new handshake completed: the next timer error is news again.
+                match self.timer_errors.swap(0, Ordering::SeqCst) {
+                    0 | 1 => {}
+                    n => tracing::info!("WireGuard: a new handshake after {} timer errors", n),
+                }
                 *last = carried;
             }
         }
@@ -2219,6 +2233,39 @@ mod handshake_tests {
         ));
         assert!(session.responses.lock().last_proof > proven_at_connect);
         assert!(session.proof_age() < Duration::from_secs(1));
+    }
+
+    /// MR-848: a failed timer tick is logged once, on every system (the
+    /// callers only pass it on); the rest are counted, until a new handshake
+    /// makes the next one news again.
+    #[tokio::test]
+    async fn a_timer_error_is_logged_once_per_handshake_and_the_rest_are_counted() {
+        use boringtun::noise::errors::WireGuardError;
+        let r = responder(false, 0).await;
+        let session = connect(&r).await.expect("handshake");
+        let first = session.timer_failed(&WireGuardError::InvalidPacket);
+        assert!(first
+            .expect("the first is logged")
+            .contains("InvalidPacket"));
+        for _ in 0..3 {
+            assert_eq!(
+                session.timer_failed(&WireGuardError::ConnectionExpired),
+                None
+            );
+        }
+        assert_eq!(session.timer_errors.load(Ordering::SeqCst), 4);
+
+        let later = Instant::now() + Duration::from_secs(60);
+        session.publish(Some(Duration::ZERO), None, later);
+        let next = session.timer_failed(&WireGuardError::ConnectionExpired);
+        assert!(next.expect("news again").contains("session expired"));
+
+        let source = include_str!("wireguard_new.rs");
+        let tick = &source[source
+            .find("pub(crate) fn tick_timers<")
+            .expect("tick_timers")..];
+        let tick = &tick[..tick.find("\n    }").expect("end of fn")];
+        assert!(tick.contains("if let Some(line) = self.timer_failed(&e) {"));
     }
 
     /// WIN-FIX-3 P0, reproduced. boringtun stalls inside its own lock — it
