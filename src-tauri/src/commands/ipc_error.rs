@@ -1810,6 +1810,37 @@ mod tests {
         assert!(updater.contains("message: for_ipc(format!(\"Update failed: {error}\")),"));
     }
 
+    /// MR-3075: the sign-in commands answer a `LoginResponse`, and a failed
+    /// one carries its error text in `message`. That text is a fixed sentence
+    /// or goes through `redact`, scanned from the source like the commands
+    /// above: the scan there sees only `Result<_, String>`.
+    #[test]
+    fn every_sign_in_message_is_a_fixed_sentence_or_redacted() {
+        const FIELD: &str = "message: Some(";
+        let mut fields = 0;
+        let mut raw = Vec::new();
+        for (file, source) in [
+            ("auth.rs", include_str!("auth.rs")),
+            ("oauth.rs", include_str!("oauth.rs")),
+        ] {
+            let source = source.replace('\r', "");
+            for (at, _) in source.match_indices(FIELD) {
+                fields += 1;
+                let value = source[at + FIELD.len()..].trim_start();
+                let fixed = value
+                    .strip_prefix('"')
+                    .and_then(|text| text.split_once('"'))
+                    .is_some_and(|(_, rest)| rest.starts_with(".to_string()"));
+                if !fixed && !value.starts_with("crate::utils::redact::") {
+                    let line = source[..at].matches('\n').count() + 1;
+                    raw.push(format!("{file}:{line}"));
+                }
+            }
+        }
+        assert!(fields >= 12, "the scan found {fields} messages");
+        assert!(raw.is_empty(), "error text handed on as it is: {raw:?}");
+    }
+
     /// What `for_ipc` does to a raw transport error a String command used to
     /// pass through untouched.
     #[test]
