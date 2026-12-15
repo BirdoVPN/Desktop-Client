@@ -53,7 +53,6 @@ describe('useAppStore', () => {
         quantumProtection: false,
         dnsFiltering: false,
         lockdownMode: true,
-        crashReportsEnabled: false,
         fileLoggingEnabled: true,
       },
       acceptedConsentVersion: 0,

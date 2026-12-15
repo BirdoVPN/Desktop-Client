@@ -9,11 +9,13 @@
  *  - 1: the text accepted before versioning (stored as `hasAcceptedConsent`);
  *  - 2: the text rewritten by the 29 Sep 2026 audit remediation
  *    (REMEDIATION-DECISIONS §1.5: the live session record, the backups, the
- *    opt-in crash and error reports).
+ *    opt-in crash and error reports). Since 1.4.57 it is shown without the
+ *    last item: the app sends no such reports any more.
  *
- * Bump it with ANY change to `CONSENT_COPY` (`components/ConsentScreen.tsx`);
- * `ConsentScreen.test.tsx` pins the copy to this number and fails until both
- * move together.
+ * Bump it with ANY change to `CONSENT_COPY` (`components/ConsentScreen.tsx`),
+ * except one that only takes a use of data away, as 1.4.57 did: who agreed to
+ * more has agreed to less, and nobody is asked again. `ConsentScreen.test.tsx`
+ * pins the copy to this number and fails until it is told of the new text.
  */
 export const CONSENT_VERSION = 2;
 

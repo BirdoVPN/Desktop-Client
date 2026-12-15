@@ -252,10 +252,9 @@ fn follows_a_path_separator(before: &str) -> bool {
 ///
 /// [`sanitize_error`] is deliberately a pass-through in debug builds so a
 /// developer reading their own console sees real addresses. That is the right
-/// trade for a LOCAL log and the wrong one for anything that leaves the
-/// machine, so the crash reporter calls this instead — see
-/// `utils::crash_report`. A developer who sets a DSN on a debug build must
-/// still not be able to post a customer's exit node to Sentry.
+/// trade for a developer's LOCAL log and the wrong one for anything shown to
+/// the user or kept whatever the build, so those callers use this instead: the
+/// message of every `IpcError`, a server notice, xray's stderr lines.
 ///
 /// One implementation, two thin wrappers: the same shape
 /// `tunnel_dns::parse_dns_config` uses for the v4/v6 twins, and for the same
@@ -455,9 +454,9 @@ mod tests {
     /// unwritable while the implementation lived inside
     /// `#[cfg(not(debug_assertions))]`: `cargo test` builds with
     /// `debug_assertions` ON, so the tests above it can only check that the
-    /// output is non-empty. This is the redaction the crash reporter relies
-    /// on, so it is asserted per class rather than in aggregate — a scrubber
-    /// that handles three of four classes must fail, not pass.
+    /// output is non-empty. Its callers rely on every class being gone, so it
+    /// is asserted per class rather than in aggregate — a scrubber that handles
+    /// three of four classes must fail, not pass.
     #[test]
     fn sanitize_always_removes_every_address_class() {
         let out = sanitize_always("node de-fra-01.birdo.app 185.199.110.153");

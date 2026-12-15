@@ -13,16 +13,14 @@ name: Linux packages
 #
 # No secrets: the updater signing key is a THROWAWAY generated in the job
 # (`tauri signer generate`), so the build is release.yml's command verbatim
-# (updater artifacts on); no Sentry DSN (build.rs's release gate is waived
-# with BIRDO_ALLOW_MISSING_SENTRY_DSN) and no attestation key. The package is
-# never uploaded.
+# (updater artifacts on); no attestation key. The package is never uploaded.
 #
 # Not a required check: path-filtered. No caches: nothing release-shaped
 # restores what a PR wrote (as nsis-installer.yml).
 #
 # MR-2359: also the REFERENCE BUILD. Because it has no secrets, this .deb is
 # the one a third party can rebuild bit for bit (BUILD-INSTRUCTIONS.md): the
-# release's own binary carries the Sentry DSN and the attestation key. So it
+# release's own binary carries the attestation key. So it
 # builds with release.yml's pinned packages, SOURCE_DATE_EPOCH and path
 # remapping, and uploads the unsigned-payload checksums of what it built
 # (artifact unsigned-sums-reference-linux-amd64). release.yml calls this
@@ -184,9 +182,6 @@ jobs:
 
       - name: Build the .deb
         timeout-minutes: 25
-        env:
-          # A PR has no SENTRY_DSN, and these packages are never shipped.
-          BIRDO_ALLOW_MISSING_SENTRY_DSN: "1"
         run: |
           set -euo pipefail
           # build-linux's command, verbatim.

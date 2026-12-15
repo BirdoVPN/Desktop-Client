@@ -177,11 +177,8 @@ fails, the fix is a hotfix release, not a settings flip.
    signed: `Get-AuthenticodeSignature <path>` -> Status `Valid`, publisher Birdo.
    (Authenticode is applied by the **tag** build via Tauri `signCommand`; a local
    `cargo tauri build` is unsigned — that's expected.)
-2. Confirm crash reporting: set the `SENTRY_DSN` repo secret, cut a tagged
-   build, **turn on Settings › Privacy › Crash reports** (it is opt-in and OFF by
-   default), force a panic, and verify the event lands in Sentry. With the
-   toggle OFF, confirm nothing arrives. Without the secret, Sentry is a no-op
-   (option_env! is None).
+2. Confirm that nothing about crash reports is left: Settings › Privacy & Security
+   has no Crash Reports row and the first-start screen has no switch for them.
 
 ---
 
@@ -196,4 +193,4 @@ fails, the fix is a hotfix release, not a settings flip.
 | 3c | Clean disconnect | firewall released, real IP returns |
 | 4 | Server switch / resume | clean, no leak |
 | 5 | Stealth + PQ | connects or fails closed (never downgrades) |
-| 6 | Signing + Sentry | signed artifact; Sentry receives events |
+| 6 | Signing, no crash reports | signed artifact; no Crash Reports row, no switch at first start |

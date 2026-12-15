@@ -34,7 +34,6 @@
     "allow-save-settings",
     "allow-set-autostart",
     "allow-reset-settings",
-    "allow-set-crash-reports-enabled",
     "allow-record-consent",
     "allow-delete-logs",
     "allow-get-killswitch-status",

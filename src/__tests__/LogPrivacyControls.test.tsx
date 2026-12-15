@@ -80,13 +80,13 @@ describe('Save Diagnostic Logs', () => {
     expect(logSwitch()).toHaveTextContent(/^Save Diagnostic Logs$/);
     expect(logSwitch()).toHaveAccessibleDescription('');
     expect(screen.queryByText(/Keeps a log of connection events/)).not.toBeInTheDocument();
-    // In Privacy & Security, after Crash Reports and before Connection.
+    // In Privacy & Security, after Quantum Protection and before Connection.
     const follows = (a: Element, b: Element) =>
       Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    const crash = screen.getByRole('switch', { name: 'Crash Reports' });
+    const quantum = screen.getByRole('switch', { name: 'Quantum Protection' });
     const connection = screen.getByText('Connection');
-    expect(follows(screen.getByText('Privacy & Security'), crash)).toBe(true);
-    expect(follows(crash, logSwitch())).toBe(true);
+    expect(follows(screen.getByText('Privacy & Security'), quantum)).toBe(true);
+    expect(follows(quantum, logSwitch())).toBe(true);
     expect(follows(logSwitch(), deleteRow())).toBe(true);
     expect(follows(deleteRow(), connection)).toBe(true);
   });
@@ -100,7 +100,6 @@ describe('Save Diagnostic Logs', () => {
       // The rest of the settings travel unchanged.
       killswitch_enabled: true,
       quantum_protection: true,
-      crash_reports_enabled: false,
     });
     expect(useAppStore.getState().settings.fileLoggingEnabled).toBe(false);
     expect(logSwitch()).toHaveAttribute('aria-checked', 'false');
