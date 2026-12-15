@@ -1006,7 +1006,7 @@ mod tests {
             );
         }
 
-        // Built right after the log and crash-report choices are applied, and
+        // Built right after the log choice is applied, and
         // before anything else in setup(), all of which ran after Tauri had
         // built the window when tauri.conf.json created it.
         let main = include_str!("../main.rs").replace('\r', "");
@@ -1018,7 +1018,6 @@ mod tests {
         };
         let built = at("webview2::build_main_window(");
         assert!(at("file_log::apply(") < built);
-        assert!(at("crash_report::set_opted_in(") < built);
         assert!(
             built < at("restore_launch_at_login_task()"),
             "the main window must be built before the rest of setup()"

@@ -51,7 +51,6 @@
 //! pins" claim here.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -293,42 +292,6 @@ pub(crate) const ALL_PROVIDERS_PINNING_FAILED: &str =
 /// verifier rejects with a typed `CertificateError::Other(OtherError)` and
 /// finds it again by type (`api::cert_pin::PinRejection::in_chain`).
 const PIN_MISMATCH_MARKER: &str = "DoH-SPKI-pin-rejected";
-
-/// One bit per `DOH_PROVIDERS` entry: has this provider's pin failure already
-/// been reported this process? A pin mismatch repeats on every single
-/// resolution — the API resolver alone re-resolves every 5 minutes — so an
-/// un-deduplicated report would be a flood, and a flood gets muted, which puts
-/// us back where we started. Compile-time guard below keeps this honest if a
-/// 33rd provider is ever added.
-static PIN_FAILURE_REPORTED: AtomicU32 = AtomicU32::new(0);
-
-/// Reported once per process: every provider failed pinning at the same time.
-static ALL_PROVIDERS_PIN_FAILURE_REPORTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-const _: () = assert!(
-    DOH_PROVIDERS.len() <= 32,
-    "PIN_FAILURE_REPORTED is a 32-bit mask; widen it before adding a 33rd DoH provider"
-);
-
-/// Send a provider's pin failure to Sentry the FIRST time it happens in this
-/// process, and never again. Returns without doing anything on repeats.
-fn report_pin_failure_once(provider: &DoHProvider) {
-    let Some(idx) = DOH_PROVIDERS.iter().position(|p| p.host == provider.host) else {
-        return;
-    };
-    let bit = 1u32 << idx;
-    if (PIN_FAILURE_REPORTED.fetch_or(bit, Ordering::Relaxed) & bit) != 0 {
-        return;
-    }
-    // provider.url is a compile-time constant. Nothing about the query goes out.
-    crate::utils::crash_report::report_security_event(&format!(
-        "DoH certificate pin mismatch for provider {} — this provider is \
-         unusable for this client until its pins are updated. Most likely a \
-         stale pin set (a CA moved), not an attack.",
-        provider.url
-    ));
-}
 
 /// The pin set for a provider hostname, or None if the host is not a known
 /// DoH provider (the DoH client never legitimately handshakes with anything
@@ -580,17 +543,13 @@ pub async fn resolve_all_via_doh(hostname: &str) -> Result<Vec<Ipv4Addr>, String
             Err(DoHError::PinningFailed(msg)) => {
                 pinning_failures += 1;
                 tracing::error!("DoH provider {} CERT PIN MISMATCH: {}", provider.url, msg);
-                // BREAK THE SILENCE. A pin mismatch used to be `tracing::error!`
-                // and nothing else, and nothing bridges tracing to Sentry in
-                // this app (see utils::crash_report::report_security_event), so
-                // a provider going dark in the field was invisible until
-                // somebody asked a user for a log file. When dns.google (then a
-                // provider here) went dark on every ECDSA Google edge, the only
-                // reason anyone found out was a scheduled CI job.
+                // This line is the only trace of it: it stays in the on-device
+                // log. What tells US that a pin set went stale is the scheduled
+                // check of the live chains (.github/workflows/cert-pins.yml),
+                // which is how dns.google's was found (then a provider here).
                 //
-                // NO PII: the message carries the provider's hardcoded URL and
-                // nothing about what was being resolved.
-                report_pin_failure_once(provider);
+                // NO PII: it carries the provider's hardcoded URL and nothing
+                // about what was being resolved.
                 last_error = msg;
                 // Continue to next provider — do NOT trust this connection
             }
@@ -611,17 +570,8 @@ pub async fn resolve_all_via_doh(hostname: &str) -> Result<Vec<Ipv4Addr>, String
             "ALL DoH providers failed certificate pinning — possible MITM attack. \
              DNS resolution refused for safety."
         );
-        // ...or a stale pin set, which is the far more common cause and the one
-        // this file exists to stop being silent about. Either way it is a total
-        // loss of encrypted resolution for this client and must leave the
-        // device. Reported once per process, no PII.
-        if !ALL_PROVIDERS_PIN_FAILURE_REPORTED.swap(true, Ordering::Relaxed) {
-            crate::utils::crash_report::report_security_event(
-                "DoH: ALL providers failed certificate pinning — either a \
-                 network-level attack or (more often) a stale pin set that has \
-                 taken every provider dark",
-            );
-        }
+        // ...or a stale pin set, which is the far more common cause. Either way
+        // it is a total loss of encrypted resolution for this client.
         return Err(format!(
             "DNS resolution blocked: {ALL_PROVIDERS_PINNING_FAILED}. \
              This may indicate a network-level attack."

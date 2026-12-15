@@ -94,7 +94,7 @@ Optionally connect automatically when the app starts.
 Expose a local service through the VPN tunnel.
 
 **Why Birdo VPN?**
-• No advertising or analytics SDKs. Optional crash reporting (off unless you turn it on)
+• No advertising or analytics SDKs, and the app sends no crash reports
 • No activity logs on our VPN servers (see above for the live session record)
 • Source-available apps (CC BY-NC 4.0)
 • Post-quantum key exchange (BirdoPQ, ML-KEM-1024) — see the caveat above
@@ -130,7 +130,7 @@ Create the following screenshots at 1366x768 or 1920x1080 (16:9):
 
 1. **Main dashboard** — Connected state showing server, IP, connection time
 2. **Server selection** — Server list with regions and load indicators
-3. **Settings panel** — Kill switch, crash-report and auto-connect options
+3. **Settings panel** — Kill switch, diagnostic log and auto-connect options
 4. **Stealth mode** — Stealth mode toggle and connection
 5. **Multi-hop** — Multi-hop route configuration
 6. **Login screen** — Clean login with 2FA option
@@ -173,6 +173,6 @@ reseller, shows the final total before you pay.
 - Does the app contain sexual content? No
 - Does the app facilitate gambling? No
 - Does the app collect personal information? Yes (email or anonymous account
-  number, devices, usage totals, optional crash reports — per the privacy policy)
+  number, devices, usage totals — per the privacy policy)
 - Does the app access the internet? Yes (VPN service)
 - Does the app contain user-generated content? No

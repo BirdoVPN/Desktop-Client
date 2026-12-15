@@ -3,10 +3,10 @@
 //! The desktop client cannot use Play Integrity, so it proves "official build"
 //! with a signing key that only the release pipeline holds. The private seed is
 //! baked in at COMPILE time from the `BIRDO_DESKTOP_ATTEST_SK` secret (base64 of
-//! the 32-byte Ed25519 seed) and identified by `BIRDO_DESKTOP_ATTEST_KID`, the
-//! same `option_env!` pattern `SENTRY_DSN` uses in main.rs. Dev builds and forks
-//! compile without the secret and simply send no attestation fields — the server
-//! policy (`off` / `log` / `enforce`) decides what that means.
+//! the 32-byte Ed25519 seed) and identified by `BIRDO_DESKTOP_ATTEST_KID`, both
+//! read with `option_env!`. Dev builds and forks compile without the secret and
+//! simply send no attestation fields — the server policy (`off` / `log` /
+//! `enforce`) decides what that means.
 //!
 //! The wire format is shared with the backend and MUST stay byte-identical to
 //! `birdo-web` `docs/CLIENT-ATTESTATION.md`:

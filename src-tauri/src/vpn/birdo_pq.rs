@@ -184,11 +184,11 @@ pub const CONFIRM_TAG_BYTES: usize = 32;
 
 /// Which ML-KEM implementation is linked into this binary.
 ///
-/// The Android JNI surfaces the same kind of string as `nativeImplName` into
-/// Sentry; the desktop had no equivalent, so a native fault in the KEM path
-/// could not be attributed to an implementation from a log alone — which is
-/// exactly how the 1.4.25 Android SIGILL took as long as it did to pin on
-/// PQClean's AArch64 assembly. It is emitted on every successful bilateral
+/// The Android JNI has the same kind of string as `nativeImplName`; the
+/// desktop had no equivalent, so a native fault in the KEM path could not be
+/// attributed to an implementation from a log alone — which is exactly how the
+/// 1.4.25 Android SIGILL took as long as it did to pin on PQClean's AArch64
+/// assembly. It is written to the log on every successful bilateral
 /// derivation. Change it whenever the KEM crate changes;
 /// `pq_impl_name_matches_linked_crate` enforces that it names the crate that
 /// is actually linked.

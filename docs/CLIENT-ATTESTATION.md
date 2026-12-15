@@ -44,10 +44,10 @@ allowed is a server-side policy decision.
 | `BIRDO_DESKTOP_ATTEST_SK` | base64 of the 32-byte Ed25519 **seed** (private — repo secret only) |
 | `BIRDO_DESKTOP_ATTEST_KID` | short key id, e.g. `desk-2026-07` |
 
-Both are baked in at compile time via `option_env!` (the `SENTRY_DSN` pattern)
-by the Windows, Linux and macOS release workflows. A `refs/tags/` build **fails**
-if either secret is empty, so an official release can never silently ship
-unattestable. Non-tag CI, local dev builds and forks compile without them.
+Both are baked in at compile time via `option_env!` by the Windows, Linux and
+macOS release workflows. A `refs/tags/` build **fails** if either secret is
+empty, so an official release can never silently ship unattestable. Non-tag CI,
+local dev builds and forks compile without them.
 
 Generate a key pair (the public half goes to the backend, keyed by the kid):
 
