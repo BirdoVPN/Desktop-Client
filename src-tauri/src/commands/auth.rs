@@ -1126,7 +1126,9 @@ pub async fn verify_2fa(
             tracing::warn!("2FA verification failed: {}", e);
             Ok(LoginResponse {
                 success: false,
-                message: Some(format!("2FA verification failed: {}", e)),
+                message: Some(crate::utils::redact::for_ipc(format!(
+                    "2FA verification failed: {e}"
+                ))),
                 user: None,
                 requires_two_factor: true,
                 challenge_token: Some(request.challenge_token),

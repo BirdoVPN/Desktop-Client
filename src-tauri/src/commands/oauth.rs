@@ -375,7 +375,7 @@ pub async fn native_oauth_login(
             tracing::warn!("Native SSO exchange failed: {e}");
             Ok(LoginResponse {
                 success: false,
-                message: Some(e.to_string()),
+                message: Some(crate::utils::redact::for_ipc(&e)),
                 user: None,
                 requires_two_factor: false,
                 challenge_token: None,
