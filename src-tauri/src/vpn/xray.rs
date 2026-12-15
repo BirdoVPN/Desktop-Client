@@ -447,7 +447,8 @@ impl XrayManager {
         // the VPN client — typically admin/root for tunnel setup. The xray
         // process also handles the entire VPN payload, so a malicious build
         // can silently downgrade Reality to plain TLS without the user noticing.
-        verify_xray_integrity(&xray_binary)?;
+        // It reads and hashes the whole program: not on an async worker.
+        crate::utils::in_place(|| verify_xray_integrity(&xray_binary))?;
 
         // Kill switch: xray is the process that carries the tunnel in stealth
         // mode, and the own-process permit does not cover it (see
@@ -480,7 +481,7 @@ impl XrayManager {
             cmd.creation_flags(0x08000000);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::utils::in_place(|| cmd.spawn()).map_err(|e| {
             format!(
                 "Failed to start Xray process: {}. Binary: {:?}",
                 e, xray_binary

@@ -79,13 +79,8 @@ pub fn is_elevated() -> bool {
 
     #[cfg(not(target_os = "windows"))]
     {
-        // On macOS/Linux, check if effective UID is 0 (root)
-        // Use `id -u` command to avoid needing libc as a direct dependency
-        std::process::Command::new("id")
-            .args(["-u"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-            .unwrap_or(false)
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
     }
 }
 

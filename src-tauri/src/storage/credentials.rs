@@ -4,7 +4,7 @@
 //! (Windows Credential Manager / macOS Keychain / Linux Secret Service).
 
 use keyring::Entry;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 // Build-time guard: refuse to compile against keyring's `mock` backend.
 //
@@ -67,6 +67,24 @@ impl Drop for TokenPair {
 
 pub struct CredentialStore;
 
+/// Run a keystore WRITE on tokio's blocking pool, after every write before it
+/// (MR-3074). A write waits: the Secret Service and the macOS Keychain may ask
+/// the user first, and Windows Credential Manager is an RPC. Done inline it
+/// held an async worker for that long.
+///
+/// One at a time, in the order they were asked for: the two writes of a
+/// sign-in and the two deletes of a Sign Out never mix. A caller cancelled
+/// meanwhile does not stop a write that has begun.
+pub(crate) async fn written<T: Send + 'static>(
+    write: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    crate::utils::locked_blocking(&WRITES, write).await
+}
+
+/// The keystore calls themselves: `store`, `retrieve` and `delete` wait for
+/// the OS, so async code calls the `_tokens` methods, or hands them to
+/// [`written`].
 impl CredentialStore {
     /// Store a string value securely
     pub fn store(key: CredentialKey, value: &str) -> Result<(), String> {
@@ -160,16 +178,29 @@ impl CredentialStore {
     // ========================================================================
 
     /// Store access and refresh tokens (instance method for State<CredentialStore>)
-    pub fn store_tokens(&self, access: &str, refresh: &str) -> Result<(), String> {
-        // Refresh token FIRST (review P469-L2): a kill between the two writes must
-        // never pair a new access token with an old, possibly consumed, refresh token.
-        Self::store(CredentialKey::RefreshToken, refresh)?;
-        Self::store(CredentialKey::AccessToken, access)?;
-        Ok(())
+    pub async fn store_tokens(&self, access: &str, refresh: &str) -> Result<(), String> {
+        let access = Zeroizing::new(access.to_owned());
+        let refresh = Zeroizing::new(refresh.to_owned());
+        written(move || {
+            // Refresh token FIRST (review P469-L2): a kill between the two writes must
+            // never pair a new access token with an old, possibly consumed, refresh token.
+            Self::store(CredentialKey::RefreshToken, &refresh)?;
+            Self::store(CredentialKey::AccessToken, &access)
+        })
+        .await?
     }
 
     /// Get stored tokens (instance method for State<CredentialStore>)
-    pub fn get_tokens(&self) -> Result<TokenPair, String> {
+    ///
+    /// On the blocking pool, but not in line with the writes: a keystore that
+    /// asks the user before it answers a READ must not hold up a Sign Out.
+    pub async fn get_tokens(&self) -> Result<TokenPair, String> {
+        tokio::task::spawn_blocking(Self::read_tokens)
+            .await
+            .map_err(|e| format!("The keystore read did not run: {e}"))?
+    }
+
+    fn read_tokens() -> Result<TokenPair, String> {
         tracing::trace!("get_tokens: retrieving access_token");
         let access = match Self::retrieve(CredentialKey::AccessToken) {
             Ok(Some(token)) => {
@@ -215,10 +246,12 @@ impl CredentialStore {
     }
 
     /// Clear stored tokens (instance method for State<CredentialStore>)
-    pub fn clear_tokens(&self) -> Result<(), String> {
-        Self::delete(CredentialKey::AccessToken)?;
-        Self::delete(CredentialKey::RefreshToken)?;
-        Ok(())
+    pub async fn clear_tokens(&self) -> Result<(), String> {
+        written(|| {
+            Self::delete(CredentialKey::AccessToken)?;
+            Self::delete(CredentialKey::RefreshToken)
+        })
+        .await?
     }
 }
 

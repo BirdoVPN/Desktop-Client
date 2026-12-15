@@ -590,7 +590,7 @@ pub fn load_at_start() {
 /// install that failed, and a sign-in typed in by hand (`auth`, `oauth`).
 /// Nothing is recorded again until [`session_started`].
 pub fn discard() {
-    STORE.discard();
+    crate::utils::in_place(|| STORE.discard());
 }
 
 /// A new session is on record (`AutoReconnectService::store_last_config`):

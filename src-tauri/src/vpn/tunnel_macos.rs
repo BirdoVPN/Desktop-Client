@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, RwLock};
 use super::device_fd::{self, CloseOutcome, DeviceSlot, SharedFd};
 use super::wireguard_new::{WgPrivateKey, WireGuardSession};
 use crate::api::types::VpnConfig;
-use crate::utils::redact_ip;
+use crate::utils::{redact_ip, OutputInPlace};
 use crate::vpn::dns_journal::DnsRestoreOutcome;
 use crate::vpn::route_journal::{self, GatewayRoute, RouteDelete};
 
@@ -46,7 +46,7 @@ struct NetworkSnapshot {
 fn list_network_services() -> Vec<String> {
     let output = match cmd("networksetup")
         .args(["-listallnetworkservices"])
-        .output()
+        .output_in_place()
     {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
@@ -85,7 +85,7 @@ fn dns_servers_for(service: &str) -> Vec<String> {
 fn query_dns_servers(service: &str) -> Option<Vec<String>> {
     let raw = match cmd("networksetup")
         .args(["-getdnsservers", service])
-        .output()
+        .output_in_place()
     {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         // The QUESTION failed: no such service, networksetup missing, a locked
@@ -1045,7 +1045,7 @@ fn configure_utun_address(utun_name: &str, client_ip: &str, mtu: &u16) -> Result
     // ifconfig utunN inet <client_ip> <client_ip> up
     let output = cmd("ifconfig")
         .args([utun_name, "inet", client_ip, client_ip, "up"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to configure utun address: {}", e))?;
 
     if !output.status.success() {
@@ -1057,7 +1057,7 @@ fn configure_utun_address(utun_name: &str, client_ip: &str, mtu: &u16) -> Result
     // Set MTU
     let output = cmd("ifconfig")
         .args([utun_name, "mtu", &mtu.to_string()])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to set MTU: {}", e))?;
 
     if !output.status.success() {
@@ -1186,7 +1186,7 @@ fn run_route(verb: &str, target: &[String]) -> Result<(bool, String), String> {
 fn run_route_args(args: &[String]) -> Result<(bool, String), String> {
     let out = cmd("route")
         .args(args)
-        .output()
+        .output_in_place()
         .map_err(|e| format!("could not run route: {}", e))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     Ok((
@@ -1557,7 +1557,7 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
         args.extend(dns_servers.iter().cloned());
         let output = cmd("networksetup")
             .args(&args)
-            .output()
+            .output_in_place()
             .map_err(|e| format!("Failed to set DNS: {}", e))?;
         if !output.status.success() {
             return Err(format!(
@@ -1569,8 +1569,10 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
             "Could not enumerate network services; configured DNS on '{}' only",
             service
         );
-        let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-        let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+        let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+        let _ = cmd("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output_in_place();
         return Ok(());
     }
 
@@ -1579,7 +1581,7 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
     for service in &services {
         let mut args = vec!["-setdnsservers".to_string(), service.clone()];
         args.extend(dns_servers.iter().cloned());
-        match cmd("networksetup").args(&args).output() {
+        match cmd("networksetup").args(&args).output_in_place() {
             Ok(o) if o.status.success() => configured += 1,
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1612,8 +1614,10 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
     );
 
     // Flush DNS cache
-    let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-    let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+    let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+    let _ = cmd("killall")
+        .args(["-HUP", "mDNSResponder"])
+        .output_in_place();
 
     Ok(())
 }
@@ -1662,8 +1666,10 @@ async fn restore_dns(snapshot: &NetworkSnapshot) {
     }
 
     // Flush DNS cache
-    let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-    let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+    let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+    let _ = cmd("killall")
+        .args(["-HUP", "mDNSResponder"])
+        .output_in_place();
 
     // Drop the on-disk record only for services that provably carry their own
     // resolvers again. A networksetup write that did not take (no privileges, a
@@ -1711,7 +1717,7 @@ fn set_service_dns(service: &str, servers: &[String]) -> bool {
     // and giving up after one turns a recoverable blip into a KEPT journal and a
     // user-visible banner. Neither Unix path retried; both do now.
     for attempt in 1..=2 {
-        match cmd("networksetup").args(&args).output() {
+        match cmd("networksetup").args(&args).output_in_place() {
             Ok(o) if o.status.success() => {}
             Ok(o) => tracing::warn!(
                 "networksetup rejected the DNS change for '{}' (attempt {}): {}",
@@ -1776,8 +1782,10 @@ pub(super) fn restore_services_still_on_tunnel_dns(
         set_service_dns,
     );
     if outcome.restored > 0 {
-        let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-        let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+        let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+        let _ = cmd("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output_in_place();
         tracing::warn!(
             "{} of {} network services were left on tunnel resolvers by a previous session — \
              restored their pre-connect DNS",
@@ -1872,7 +1880,7 @@ async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapsh
     // Get current DNS servers
     let output = cmd("networksetup")
         .args(["-getdnsservers", &service])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get DNS: {}", e))?;
 
     let dns_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1927,7 +1935,7 @@ async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapsh
 fn get_primary_network_service() -> Result<String, String> {
     let output = cmd("route")
         .args(["-n", "get", "default"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get default route: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1943,7 +1951,7 @@ fn get_primary_network_service() -> Result<String, String> {
     // Map interface to network service name
     let output = cmd("networksetup")
         .args(["-listallhardwareports"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to list hardware ports: {}", e))?;
 
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1967,7 +1975,7 @@ fn get_primary_network_service() -> Result<String, String> {
 fn get_default_gateway() -> Result<String, String> {
     let output = cmd("route")
         .args(["-n", "get", "default"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get default gateway: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);

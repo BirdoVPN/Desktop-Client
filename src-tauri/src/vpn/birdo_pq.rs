@@ -621,7 +621,8 @@ pub fn purge_legacy_keypair_files() {
     // thread beside auto-connect, and resetting the mode there could clobber a
     // connect that has already latched `Bilateral`. Logout and account
     // deletion reset it themselves (`record_disabled`).
-    let deleted: usize = legacy_keypair_files().iter().map(purge_legacy_file).sum();
+    let deleted: usize =
+        crate::utils::in_place(|| legacy_keypair_files().iter().map(purge_legacy_file).sum());
     if deleted > 0 {
         tracing::info!("BirdoPQ: deleted {deleted} legacy ML-KEM key file(s) (per-connect keys)");
     }

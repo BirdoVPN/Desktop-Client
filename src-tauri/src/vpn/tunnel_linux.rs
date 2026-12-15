@@ -19,7 +19,7 @@ use super::device_fd::{self, CloseOutcome, DeviceSlot, SharedFd};
 use super::emergency_teardown::{self, ERR_EMERGENCY_CLEANUP_RUNNING};
 use super::wireguard_new::{WgPrivateKey, WireGuardSession};
 use crate::api::types::VpnConfig;
-use crate::utils::redact_ip;
+use crate::utils::{redact_ip, OutputInPlace};
 use crate::vpn::dns_journal::DnsRestoreOutcome;
 use crate::vpn::route_journal::{self, GatewayRoute, RouteDelete};
 
@@ -125,7 +125,7 @@ fn ip6t(args: &[&str]) -> Result<(), String> {
     // `-w`: wait for the xtables lock instead of failing instantly under
     // contention (firewalld, docker) — same as firewall_linux.rs's helpers.
     // Unbounded, unlike MR-2000's `-w 5`: here a lock timeout (exit 4) would read as "absent".
-    match cmd("ip6tables").arg("-w").args(args).output() {
+    match cmd("ip6tables").arg("-w").args(args).output_in_place() {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
             "ip6tables {} failed: {}",
@@ -438,7 +438,11 @@ fn remove_dns_hold_with(t: Ip6tables<'_>) {
 /// with no IPv6 to hold: a no-op, as [`ip6t`] treats it. iptables absent
 /// is an error: there is nothing to hold DNS with.
 fn mangle(tool: &str, args: &[&str]) -> Result<(), String> {
-    match cmd(tool).args(["-w", "-t", "mangle"]).args(args).output() {
+    match cmd(tool)
+        .args(["-w", "-t", "mangle"])
+        .args(args)
+        .output_in_place()
+    {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
             "{} -t mangle {} failed: {}",
@@ -1879,7 +1883,7 @@ fn configure_tun_address(tun_name: &str, client_ip: &str, mtu: &u16) -> Result<(
     // ip addr add <client_ip>/32 dev <tun_name>
     let output = cmd("ip")
         .args(["addr", "add", &format!("{}/32", client_ip), "dev", tun_name])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to configure TUN address: {}", e))?;
 
     if !output.status.success() {
@@ -1894,7 +1898,7 @@ fn configure_tun_address(tun_name: &str, client_ip: &str, mtu: &u16) -> Result<(
     // ip link set <tun_name> mtu <mtu> up
     let output = cmd("ip")
         .args(["link", "set", tun_name, "mtu", &mtu.to_string(), "up"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to bring up TUN interface: {}", e))?;
 
     if !output.status.success() {
@@ -1942,7 +1946,7 @@ async fn configure_ipv6(tun_name: &str, config: &VpnConfig) -> Result<(), String
             "dev",
             tun_name,
         ])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to configure TUN IPv6 address: {}", e))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2000,7 +2004,7 @@ async fn configure_ipv6(tun_name: &str, config: &VpnConfig) -> Result<(), String
         }
         let output = cmd("ip")
             .args(["-6", "route", "add", route, "dev", tun_name])
-            .output()
+            .output_in_place()
             .map_err(|e| format!("Failed to add IPv6 route {}: {}", route, e))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2025,7 +2029,7 @@ async fn configure_ipv6(tun_name: &str, config: &VpnConfig) -> Result<(), String
     // the only answer that matters before we take the leak block down.
     let probe = cmd("ip")
         .args(["-6", "route", "get", "2606:4700:4700::1111"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to verify IPv6 routing: {}", e))?;
     let probe_out = String::from_utf8_lossy(&probe.stdout);
     if !probe.status.success() || !probe_out.contains(tun_name) {
@@ -2171,7 +2175,7 @@ fn take_owned_routes(owned: &OwnedRoutes) -> Vec<OwnedRoute> {
 fn add_owned_route(route: OwnedRoute, owned: &OwnedRoutes) -> Result<(), String> {
     let output = cmd("ip")
         .args(route.ip_args("add"))
-        .output()
+        .output_in_place()
         .map_err(|e| format!("could not run ip: {}", e))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
@@ -2464,7 +2468,7 @@ async fn configure_dns(
 
         let output = cmd("resolvectl")
             .args(&args)
-            .output()
+            .output_in_place()
             .map_err(|e| format!("resolvectl dns failed: {}", e))?;
 
         if !output.status.success() {
@@ -2485,7 +2489,7 @@ async fn configure_dns(
         // puts resolv.conf back.
         let output = cmd("resolvectl")
             .args(["domain", tun_name, "~."])
-            .output()
+            .output_in_place()
             .map_err(|e| format!("resolvectl domain failed: {}", e))?;
 
         if !output.status.success() {
@@ -3065,7 +3069,7 @@ async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
     // Check if systemd-resolved is active
     let uses_resolved = cmd("systemctl")
         .args(["is-active", "--quiet", "systemd-resolved"])
-        .output()
+        .output_in_place()
         .map(|o| o.status.success())
         .unwrap_or(false);
 
@@ -3112,7 +3116,7 @@ async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
         // Read from resolvectl
         let output = cmd("resolvectl")
             .args(["status", "--no-pager"])
-            .output()
+            .output_in_place()
             .map_err(|e| format!("Failed to get DNS status: {}", e))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3159,7 +3163,7 @@ async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
 fn get_default_gateway() -> Result<String, String> {
     let output = cmd("ip")
         .args(["route", "show", "default"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get default route: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3176,7 +3180,7 @@ fn get_default_gateway() -> Result<String, String> {
 fn get_default_interface() -> Result<String, String> {
     let output = cmd("ip")
         .args(["route", "show", "default"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get default route: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);

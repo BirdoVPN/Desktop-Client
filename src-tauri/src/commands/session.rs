@@ -46,7 +46,7 @@ pub(crate) async fn ensure_signed_in(
     credentials: &CredentialStore,
 ) -> Result<(), IpcError> {
     if !api.is_authenticated().await {
-        if let Ok(tokens) = credentials.get_tokens() {
+        if let Ok(tokens) = credentials.get_tokens().await {
             api.restore_tokens_if_absent(tokens.access_token.clone(), tokens.refresh_token.clone())
                 .await;
         }
@@ -1649,7 +1649,7 @@ async fn end_expired(app: &AppHandle, ended: EndedSession) {
         return;
     }
     if ended.stored == StoredSession::Discard {
-        if let Err(e) = app.state::<CredentialStore>().clear_tokens() {
+        if let Err(e) = app.state::<CredentialStore>().clear_tokens().await {
             tracing::warn!(
                 "Could not clear the stored session: {}",
                 crate::utils::redact::sanitize_error(&e.to_string())
@@ -2228,8 +2228,10 @@ mod lifecycle_tests {
             1,
             "the handler names the expired token itself"
         );
+        // The keystore's own clear (MR-3074: it is awaited too) is the one above.
         assert!(
-            !handled.contains("api.clear_tokens()") && !handled.contains(".clear_tokens().await"),
+            !handled.contains("api.clear_tokens()")
+                && handled.matches(".clear_tokens().await").count() == 1,
             "an unconditional clear wipes a session signed in during the teardown"
         );
     }
