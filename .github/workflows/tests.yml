@@ -463,7 +463,9 @@ jobs:
           # and start() refuses while one runs). macOS: dns_journal_restore_tests
           # (restore_services_pass, interpret_dns_query, dns_write_verified),
           # utun_fd_tests (the utun socket is close-on-exec, checked
-          # unprivileged) and owned_route_tests (MR-2088: a route is deleted
+          # unprivileged), utun_write_tests (MR-805: a packet the utun refuses
+          # or takes only a part of is not counted as received, run on a pipe)
+          # and owned_route_tests (MR-2088: a route is deleted
           # with the qualifiers it was added with, only while `route -n get`
           # shows it is still ours, and a collision is taken over only from a
           # utun that no longer exists). Both: log_retention::tests,
@@ -513,14 +515,14 @@ jobs:
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
           # Space-separated: libtest
           # runs every test matching ANY of the filters after `--`.
-          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
+          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
           # The cfg-gated file those tests live in.
           SRC: ${{ matrix.os == 'macos' && 'src/vpn/tunnel_macos.rs' || 'src/vpn/tunnel_linux.rs' }}
           # Every test module in $SRC that some step of THIS job executes -
           # FILTER plus the root-only steps further down (ipv6, the netns
           # teardown tests), whose tests are #[ignore]d and so cannot run in
           # the loop above.
-          COVERED: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests' || 'configure_ipv6_tests dns_hold_tests ipv6_leak_block_tests netns_teardown_tests owned_route_tests resolv_conf_restore_tests tun_read_tests' }}
+          COVERED: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests' || 'configure_ipv6_tests dns_hold_tests ipv6_leak_block_tests netns_teardown_tests owned_route_tests resolv_conf_restore_tests tun_read_tests' }}
         run: |
           set -euo pipefail
           # $FILTER/$COVERED are space-separated lists; split them explicitly
