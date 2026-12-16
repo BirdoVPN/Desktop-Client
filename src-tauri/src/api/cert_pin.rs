@@ -582,13 +582,33 @@ pub(crate) fn rustls_config_trusting(roots: RootCertStore) -> ClientConfig {
     config_trusting(roots, PinScope::AllHosts)
 }
 
+/// The crypto provider of every TLS client this app sets up: ring, with the
+/// key-exchange groups in an order that is written here.
+///
+/// It is chosen EXPLICITLY (for the verifiers, the client configs and, in
+/// `main.rs`, as the process default) instead of being left to rustls: a
+/// dependency may enable a second provider's feature, and with two enabled
+/// rustls refuses to guess.
+///
+/// The order decides the first message of the handshake: a TLS 1.3 client sends
+/// its key share for the first group, and a server without that group asks for
+/// another round trip. rustls' own order is not stable across patch releases
+/// (0.23.48 moved P-384 to the front), so a dependency update could change what
+/// our servers and the network see. This is the order 0.23.46 had.
+// 0.23.48 also deprecates this ring constructor, because ring has no
+// post-quantum groups. Moving to another provider is a change of its own.
+#[allow(deprecated)]
+pub(crate) fn tls_provider() -> CryptoProvider {
+    use rustls::crypto::ring::{default_provider, kx_group};
+    CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    }
+}
+
 /// [`build_config`] over a given root store.
 fn config_trusting(roots: RootCertStore, scope: PinScope) -> ClientConfig {
-    // Select the ring CryptoProvider EXPLICITLY (for both the verifier and the
-    // client config) instead of relying on rustls' process-level default: a
-    // dependency may enable a second provider's feature, and with two enabled
-    // rustls refuses to guess.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tls_provider());
     let verifier = pinning_verifier(roots, scope, PINNED_SPKI_SHA256, &provider);
 
     ClientConfig::builder_with_provider(provider)
@@ -620,6 +640,51 @@ fn pinning_verifier(
         pins,
         scope,
     }
+}
+
+/// Tests: the key-exchange groups the first message of a client with `config`
+/// offers, in order, and the handshake a server that has X25519 alone answers
+/// it with. That message is all the server sees here, so no certificate is
+/// checked and nothing leaves the process.
+#[cfg(test)]
+pub(crate) fn first_message(
+    config: ClientConfig,
+) -> (Vec<rustls::NamedGroup>, Option<rustls::HandshakeKind>) {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let name = ServerName::try_from("example.test").expect("a DNS name");
+    let mut client = rustls::ClientConnection::new(Arc::new(config), name).expect("a client");
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).expect("the first message");
+
+    let mut acceptor = rustls::server::Acceptor::default();
+    acceptor
+        .read_tls(&mut hello.as_slice())
+        .expect("the message is read");
+    let Ok(Some(accepted)) = acceptor.accept() else {
+        panic!("the first message is not a whole ClientHello");
+    };
+    let groups = accepted.client_hello().named_groups();
+    let groups = groups.expect("the client names its groups").to_vec();
+
+    let x25519_alone = CryptoProvider {
+        kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+        ..tls_provider()
+    };
+    let leaf: &[u8] = include_bytes!("testdata/TEST-ONLY-pin-leaf.der");
+    let key: &[u8] = include_bytes!("testdata/TEST-ONLY-pin-leaf-key.pkcs8.der");
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(x25519_alone))
+        .with_safe_default_protocol_versions()
+        .expect("the server's TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        )
+        .expect("the server's certificate");
+    let Ok(server) = accepted.into_connection(Arc::new(server)) else {
+        panic!("the server refused the first message");
+    };
+    (groups, server.handshake_kind())
 }
 
 /// SPKI SHA-256 pins (base64, same form as [`PINNED_SPKI_SHA256`]) of every
@@ -679,6 +744,26 @@ pub(crate) fn failed_handshake(tls: TlsError) -> Box<dyn StdError + Send + Sync>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first message of the API client and of the updater does not change
+    /// with a rustls update: X25519 first, then P-256 and P-384, and a server
+    /// that has X25519 answers without a second round trip.
+    #[test]
+    fn the_first_tls_message_puts_x25519_first() {
+        use rustls::{HandshakeKind, NamedGroup};
+        for config in [rustls_config(), rustls_config_pinning_birdo_hosts_only()] {
+            let (groups, handshake) = first_message(config);
+            assert_eq!(
+                groups,
+                [
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                    NamedGroup::secp384r1
+                ]
+            );
+            assert_eq!(handshake, Some(HandshakeKind::Full));
+        }
+    }
 
     /// The WebPKI verifier runs BEFORE the pin check, against the
     /// webpki-roots store. A root missing from that store fails every chain
@@ -1024,7 +1109,7 @@ mod tests {
         leaf: &'static [u8],
         sent: &[&'static [u8]],
     ) -> Result<(), Option<PinRejection>> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(tls_provider());
         let verifier = pinning_verifier(roots, PinScope::AllHosts, pins, &provider);
         let sent: Vec<CertificateDer<'static>> = sent.iter().copied().map(der).collect();
         let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_796_083_200));
@@ -1162,7 +1247,7 @@ mod tests {
     /// not. A chain with no verified path is refused whatever is pinned.
     #[test]
     fn the_verified_path_pins_match_on_the_path_and_only_there() {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = tls_provider();
         let path = VerifiedPathPins::new(Arc::new(test_only_roots()), &provider);
         let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_796_083_200));
         let leaf = spki_sha256_b64(&der(TEST_LEAF_API)).expect("the TEST-ONLY leaf parses");

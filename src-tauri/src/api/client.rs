@@ -3414,7 +3414,7 @@ mod send_failed_tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(crate::api::cert_pin::tls_provider());
         let Ok(versions) = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
         else {
