@@ -683,6 +683,23 @@ fn main() {
                 info!("Auto-reconnect service registered");
             }
 
+            // MR-3170: closing the Terminal that started the app, Ctrl+C and a
+            // plain `kill` end it the way Quit does. They used to end it on
+            // the spot, with the kill switch's block and the tunnel's DNS left
+            // in the system. Here, not earlier: the teardown needs the service
+            // above, and before it there is no session to tear down.
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                utils::quit_signals::quit_on_a_signal(
+                    EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN + EXIT_FALLBACK_MARGIN,
+                    move |signal| {
+                        info!("{signal} received: ending BirdoVPN the way Quit does");
+                        handle.exit(0);
+                    },
+                );
+            }
+
             // The OS network signals the reconnect engine reads (default-route
             // changes, resume). Registered once for the process: zero packets,
             // nothing to start or stop per session (W1-011, W1-018).
