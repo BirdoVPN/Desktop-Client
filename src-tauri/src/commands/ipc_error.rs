@@ -75,6 +75,16 @@ pub enum IpcErrorCode {
     /// computer (antivirus HTTPS scanning, an office proxy) is intercepting
     /// secure connections. Retryable: it can pass on another network.
     TlsIntercepted,
+    /// MR-3169: a 403 the API did not write (`ApiError::Forbidden`): the
+    /// network in front of it refused the request. It used to read as
+    /// `subscription_required`, "Upgrade to unlock". Retryable: it passes by
+    /// itself or on another network, so auto-reconnect goes on.
+    RequestBlocked,
+    /// MR-3169: the API blocks this network's address for a while after a
+    /// flood (403 `details.code: "address_blocked"`). Everybody behind a
+    /// shared address meets it, so it is nothing the account did and no plan.
+    /// Retryable: the block ends by itself.
+    AddressBlocked,
     StealthFailed,
     PqFailed,
     /// MR-2417: the server's BirdoPQ key-confirmation tag (`pqKeyConfirmTag`)
@@ -349,9 +359,19 @@ impl IpcError {
                 "Couldn't reach BirdoVPN. Check your internet connection.",
             ),
             ApiError::NotAuthenticated | ApiError::Unauthorized => Self::session_expired(),
+            // MR-3169: not the API's answer, so nothing about the plan.
             ApiError::Forbidden => Self::new(
-                IpcErrorCode::SubscriptionRequired,
-                "Your plan does not include this.",
+                IpcErrorCode::RequestBlocked,
+                "Something between this computer and BirdoVPN refused the connection. Try again \
+                 in a moment, or use a different network.",
+            ),
+            ApiError::AddressBlocked => Self::new(
+                IpcErrorCode::AddressBlocked,
+                // Shorter than the app's own words (errors.ts): `new` cuts a
+                // message at 200 characters, and auto-reconnect's give-up
+                // puts about 50 of its own in front of this one.
+                "BirdoVPN has blocked this network's address for a while. On a shared network this \
+                 can be somebody else. Try again later, or use a different network.",
             ),
             ApiError::NotFound => Self::new(
                 IpcErrorCode::ServerUnavailable,
@@ -763,6 +783,8 @@ mod tests {
             (IpcErrorCode::StepUpUnavailable, "step_up_unavailable"),
             (IpcErrorCode::CertPinFailed, "cert_pin_failed"),
             (IpcErrorCode::TlsIntercepted, "tls_intercepted"),
+            (IpcErrorCode::RequestBlocked, "request_blocked"),
+            (IpcErrorCode::AddressBlocked, "address_blocked"),
             (IpcErrorCode::StealthFailed, "stealth_failed"),
             (IpcErrorCode::PqFailed, "pq_failed"),
             (IpcErrorCode::PqKeyMismatch, "pq_key_mismatch"),
@@ -803,7 +825,15 @@ mod tests {
             (ApiError::Network("x".into()), IpcErrorCode::NetworkOffline),
             (ApiError::Unauthorized, IpcErrorCode::SessionExpired),
             (ApiError::NotAuthenticated, IpcErrorCode::SessionExpired),
-            (ApiError::Forbidden, IpcErrorCode::SubscriptionRequired),
+            (ApiError::Forbidden, IpcErrorCode::RequestBlocked),
+            (ApiError::AddressBlocked, IpcErrorCode::AddressBlocked),
+            (
+                ApiError::Rejected {
+                    status: 403,
+                    message: "x".into(),
+                },
+                IpcErrorCode::SubscriptionRequired,
+            ),
             (ApiError::NotFound, IpcErrorCode::ServerUnavailable),
             (
                 ApiError::RateLimited {
@@ -1096,6 +1126,8 @@ mod tests {
         for code in [
             IpcErrorCode::ServerUnreachable,
             IpcErrorCode::NetworkOffline,
+            IpcErrorCode::RequestBlocked,
+            IpcErrorCode::AddressBlocked,
             IpcErrorCode::AdapterFailed,
             IpcErrorCode::StealthFailed,
             IpcErrorCode::KillswitchFailed,

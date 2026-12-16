@@ -1392,6 +1392,70 @@ mod tests {
         }
     }
 
+    /// MR-3169: a 403 the API did not write (the network in front of it) is
+    /// tried again like any other connection problem, and the spent budget is
+    /// a failed recovery. It used to end auto-reconnect on the first one, as
+    /// a plan refusal; the API's own 403 still does.
+    #[test]
+    fn a_403_that_is_not_the_apis_is_redialled_and_the_apis_own_is_not() {
+        use crate::api::BirdoApi;
+        let refused = |body: &str| {
+            IpcError::from_api(&BirdoApi::classify_error_response(
+                reqwest::StatusCode::FORBIDDEN,
+                body,
+            ))
+        };
+        for (foreign, code) in [
+            ("", IpcErrorCode::RequestBlocked),
+            (
+                "<html>Just a moment...</html>",
+                IpcErrorCode::RequestBlocked,
+            ),
+            (r#"{"message":"no"}"#, IpcErrorCode::RequestBlocked),
+            // The API's own block of this network's address ends by itself.
+            (
+                r#"{"statusCode":403,"message":"Access denied","details":{"code":"address_blocked"}}"#,
+                IpcErrorCode::AddressBlocked,
+            ),
+        ] {
+            // As many tries as the app makes, for the longest give-up message.
+            let mut p = ReconnectPolicy::new(Budget {
+                max_attempts: 10,
+                ..budget()
+            });
+            let now = Instant::now();
+            for attempt in 1..=10 {
+                match p.decide(&not_connected(now)) {
+                    Action::Dial { attempt: got, .. } => assert_eq!(got, attempt, "{foreign}"),
+                    other => panic!("{foreign}: {other:?}"),
+                }
+                p.on_dial_failed(refused(foreign));
+            }
+            match p.decide(&not_connected(now)) {
+                Action::GiveUp(err) => {
+                    assert_eq!(err.code, code);
+                    assert!(err.message.contains("after 10 attempts"), "{}", err.message);
+                    assert!(marks_give_up(err.code));
+                    // Whole in both places: `IpcError::new` cuts a message at
+                    // 200 characters and ends it with "...".
+                    for words in [refused(foreign).message, err.message] {
+                        assert!(!words.ends_with("..."), "{words}");
+                        assert!(words.ends_with("use a different network."), "{words}");
+                    }
+                }
+                other => panic!("{foreign}: expected give-up, got {other:?}"),
+            }
+        }
+        let mut p = ReconnectPolicy::new(budget());
+        let now = Instant::now();
+        assert!(matches!(p.decide(&not_connected(now)), Action::Dial { .. }));
+        p.on_dial_failed(refused(r#"{"statusCode":403,"message":"Upgrade first"}"#));
+        assert!(matches!(
+            p.decide(&not_connected(now)),
+            Action::GiveUp(err) if err.code == IpcErrorCode::SubscriptionRequired
+        ));
+    }
+
     /// MR-1639: the retryable 503s (`psk_delivery_unavailable`,
     /// `quota_check_unavailable`, and MR-2057's `tunnel_address_unavailable`)
     /// are re-dialled, never given up on at once, and never sooner than the
