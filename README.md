@@ -80,6 +80,11 @@ not yet on sale; neither changes how this DMG is built.) No release
 artefact is PGP-signed.
 
 **Kill switch limit.** The kill switch only protects while the app is running. On
+macOS and Linux, Quit, closing the Terminal that BirdoVPN was started from and a plain
+`kill` remove the block. If the app is ended by force (Force Quit, `kill -9`), the
+block stays: nothing leaves outside the VPN, and the computer has no internet. To get
+it back, start BirdoVPN again as an administrator, or restart the computer
+([step by step](docs/UNINSTALL.md#no-internet-after-birdovpn-was-ended-by-force-macos-linux)). On
 Windows the block is a dynamic WFP session: Windows removes it if the app is closed
 or crashes, and it does not exist before the app starts.
 

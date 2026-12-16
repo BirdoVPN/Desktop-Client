@@ -838,6 +838,138 @@ pub fn emergency_cleanup() {
     IPTABLES_BLOCKING.store(false, Ordering::SeqCst);
 }
 
+/// MR-3170: what an app that ends without Disconnect or Quit leaves in the
+/// kernel, measured with the real chains in a network namespace of its own.
+#[cfg(test)]
+mod ended_run_tests {
+    use std::io::{BufRead, BufReader};
+    use std::net::UdpSocket;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    const HOST_NET: &str = "BIRDO_ENDED_RUN_HOST_NET";
+
+    fn net_namespace() -> String {
+        let link = std::fs::read_link("/proc/self/ns/net").expect("this process's namespace");
+        link.to_string_lossy().into_owned()
+    }
+
+    /// Refuse to run where the rules would cut the machine's own network.
+    fn assert_a_namespace_of_its_own() {
+        let host = std::env::var(HOST_NET).expect("started by the test below");
+        assert_ne!(host, net_namespace(), "still in the machine's own network");
+    }
+
+    fn this_binary(test: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", "--nocapture"])
+            .arg(format!("vpn::firewall_linux::ended_run_tests::{test}"));
+        cmd
+    }
+
+    /// Run by tests.yml's kill-switch chain step, as root.
+    #[test]
+    #[ignore = "needs root, iptables and unshare: run by tests.yml's kill-switch chain step"]
+    fn a_killed_run_stays_blocked_and_a_signalled_one_cleans_up() {
+        let test = this_binary("in_a_namespace_of_its_own");
+        let status = Command::new("unshare")
+            .arg("--net")
+            .arg(test.get_program())
+            .args(test.get_args())
+            .env(HOST_NET, net_namespace())
+            .status()
+            .expect("unshare");
+        assert!(status.success(), "in the namespace: {status}");
+    }
+
+    /// The app's part: the kill switch up, as in a session, and the signals
+    /// listened to, as in main.rs. Its end is the parent's.
+    #[test]
+    #[ignore = "a child process of the test below"]
+    fn the_app_with_its_kill_switch_up() {
+        assert_a_namespace_of_its_own();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let armed = runtime.block_on(crate::commands::killswitch::netns_kill_switch::arm());
+        // Not its Drop: what ends this process has to do the cleaning.
+        std::mem::forget(armed);
+        let teardown = runtime.handle().clone();
+        crate::utils::quit_signals::as_from_a_terminal();
+        crate::utils::quit_signals::quit_on_a_signal(Duration::from_secs(60), move |_| {
+            let lifted = teardown.block_on(crate::commands::killswitch::disarm());
+            std::process::exit(if lifted.is_ok() { 0 } else { 8 });
+        });
+        crate::utils::quit_signals::wait_until_listening();
+        println!("the block is up");
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(9);
+    }
+
+    fn the_app() -> Child {
+        let mut child = this_binary("the_app_with_its_kill_switch_up")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("the block is up") {
+            line.clear();
+            assert_ne!(out.read_line(&mut line).unwrap(), 0, "it ended early");
+        }
+        child
+    }
+
+    /// Whether a packet to the internet leaves by the uplink, IPv4 and IPv6: a
+    /// DROP or REJECT in OUTPUT fails the send.
+    fn leaves() -> [bool; 2] {
+        [
+            ("0.0.0.0:0", "192.0.2.1:9"),
+            ("[::]:0", "[2001:db8:1::1]:9"),
+        ]
+        .map(|(from, to)| {
+            let socket = UdpSocket::bind(from).expect("a socket");
+            socket.send_to(b"x", to).is_ok()
+        })
+    }
+
+    #[test]
+    #[ignore = "a child process of the test above"]
+    fn in_a_namespace_of_its_own() {
+        assert_a_namespace_of_its_own();
+        for args in [
+            "link set lo up",
+            "link add uplink0 type dummy",
+            "link set uplink0 up",
+            "addr add 10.99.0.2/24 dev uplink0",
+            "addr add 2001:db8:99::2/64 dev uplink0 nodad",
+            "route add default via 10.99.0.1 dev uplink0",
+            "-6 route add default via 2001:db8:99::1 dev uplink0",
+        ] {
+            let done = Command::new("ip").args(args.split(' ')).status().unwrap();
+            assert!(done.success(), "ip {args}");
+        }
+        assert_eq!(leaves(), [true, true], "before the app starts");
+
+        // `kill -9`: nothing can clean up. Nothing leaks either.
+        let mut app = the_app();
+        assert_eq!(leaves(), [false, false], "the kill switch is up");
+        app.kill().unwrap();
+        app.wait().unwrap();
+        assert_eq!(leaves(), [false, false], "killed: the block holds");
+        // What setup() runs at the next start as root.
+        super::emergency_cleanup();
+        assert_eq!(leaves(), [true, true], "the next start removes it");
+
+        // Its Terminal is closed: the app cleans up before it ends.
+        let mut app = the_app();
+        assert_eq!(leaves(), [false, false], "the kill switch is up again");
+        // SAFETY: the child has not been waited for, so the number is its own.
+        let sent = unsafe { libc::kill(app.id() as libc::pid_t, libc::SIGHUP) };
+        assert_eq!(sent, 0);
+        assert_eq!(app.wait().unwrap().code(), Some(0), "the disarm");
+        assert_eq!(leaves(), [true, true], "a closed Terminal leaves nothing");
+    }
+}
+
 /// The chains as the KERNEL holds them. `iptables_policy`'s unit tests prove
 /// what we ask for; this proves what iptables actually loaded from it.
 #[cfg(test)]

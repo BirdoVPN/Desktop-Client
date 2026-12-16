@@ -13,6 +13,8 @@ pub mod navigation_guard;
 pub mod os_rng;
 #[cfg(windows)]
 pub mod protected_dir;
+#[cfg(unix)]
+pub mod quit_signals;
 pub mod redact;
 #[cfg(unix)]
 pub mod root_state;
