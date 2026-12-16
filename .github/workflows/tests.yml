@@ -1121,7 +1121,7 @@ jobs:
   # the published v1.4.45 artifacts when the gate was written.
   xray-gate-selftest-unix:
     name: Bundled-xray gate self-test (${{ matrix.os }})
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
@@ -1143,6 +1143,25 @@ jobs:
 
       - name: Run the gate against fake packages (pass + must-fail scenarios)
         run: bash scripts/ci/verify-bundled-xray.tests.sh
+
+      # MR-3178: release.yml's other post-bundle gate on the Mac packages, the
+      # signature (scripts/ci/verify-macos-signature.sh). On macOS the locked
+      # Tauri CLI packs a tiny program with this repo's tauri.conf.json, so a
+      # change that loses the signature fails here and not on release day.
+      - name: Setup Node.js
+        if: matrix.os == 'macos'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (the locked @tauri-apps/cli)
+        if: matrix.os == 'macos'
+        run: npm ci
+
+      - name: Run the Mac signature gate (pass + must-fail scenarios)
+        run: bash scripts/ci/verify-macos-signature.tests.sh
 
   # MR-2072 (AUD-DESK-21): release.yml's release job verifies every updater
   # .sig against tauri.conf.json's updater pubkey before it publishes
