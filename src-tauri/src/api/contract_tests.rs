@@ -1303,9 +1303,9 @@ fn a_country_refusal_at_sign_up_shows_the_servers_sentence_and_other_403s_do_not
     assert_eq!(err.message, sentence);
     assert!(!err.retryable);
     for other in [
-        json!({ "message": "Stealth mode requires an Operative subscription", "details": { "code": "attestation_required" } }),
+        json!({ "statusCode": 403, "message": "Stealth mode requires an Operative subscription", "details": { "code": "attestation_required" } }),
         json!({ "message": sentence, "details": { "code": "registration_country_not_allowed" } }),
-        json!({ "message": "Forbidden" }),
+        json!({ "statusCode": 403, "message": "Forbidden" }),
     ] {
         // The same body is a plan refusal on any status but 403 as well.
         let status = if other["details"]["code"] == "registration_country_not_allowed" {
@@ -1934,7 +1934,7 @@ fn an_unverified_email_refusal_is_its_own_code_and_a_bare_403_is_not() {
     assert!(!err.retryable);
     let bare = IpcError::from_api(&BirdoApi::classify_error_response(
         StatusCode::FORBIDDEN,
-        &json!({ "message": "Forbidden" }).to_string(),
+        &json!({ "statusCode": 403, "message": "Forbidden" }).to_string(),
     ));
     assert_eq!(bare.code, IpcErrorCode::SubscriptionRequired);
     let other_status = IpcError::from_api(&BirdoApi::classify_error_response(
@@ -1942,6 +1942,28 @@ fn an_unverified_email_refusal_is_its_own_code_and_a_bare_403_is_not() {
         &body,
     ));
     assert_ne!(other_status.code, IpcErrorCode::EmailNotVerified);
+}
+
+/// MR-3169: the whole answer of birdo-web's address block, as its error filter
+/// sends it. `correlationId` is there only if the request named one. The app
+/// says its own sentence, and that it passes; it never offers a plan.
+#[test]
+fn the_whole_address_block_answer_is_read_as_one() {
+    use crate::api::client::BirdoApi;
+    use reqwest::StatusCode;
+    let plain = r#"{"statusCode":403,"message":"BirdoVPN has blocked your internet address for now. On a shared connection, such as in a hotel or an office, somebody else can be the cause. Try again later, or use a different connection.","error":"FORBIDDEN","timestamp":"2026-12-15T23:20:00.000Z","path":"/vpn/connect","requestId":"8a52e7a4-0000-4000-8000-000000000000","details":{"code":"address_blocked"}}"#;
+    let named = plain.replace(r#""details""#, r#""correlationId":"c-1","details""#);
+    for body in [plain, named.as_str()] {
+        let err = IpcError::from_api(&BirdoApi::classify_error_response(
+            StatusCode::FORBIDDEN,
+            body,
+        ));
+        assert_eq!(err.code, IpcErrorCode::AddressBlocked);
+        assert!(err.retryable && !err.code.is_hard_refusal());
+        assert!(err
+            .message
+            .contains("Try again later, or use a different network."));
+    }
 }
 
 /// MR-2417 (birdo-web connect contract 1.1.0): `pqKeyConfirmTag` is an

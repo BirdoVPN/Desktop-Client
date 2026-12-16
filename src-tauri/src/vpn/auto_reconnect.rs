@@ -2284,7 +2284,7 @@ fn heartbeat_failure(e: &crate::api::ApiError) -> String {
         E::Network(_) => "network error".into(),
         E::NotAuthenticated => "not signed in".into(),
         E::Unauthorized => "HTTP 401".into(),
-        E::Forbidden => "HTTP 403".into(),
+        E::Forbidden | E::AddressBlocked => "HTTP 403".into(),
         E::NotFound => "HTTP 404".into(),
         E::RateLimited { .. } => "HTTP 429".into(),
         E::Held { status, .. } => format!("not sent (waiting out HTTP {status}'s Retry-After)"),
@@ -2322,6 +2322,7 @@ mod tests {
             );
         }
         assert_eq!(heartbeat_failure(&ApiError::ServerError(503)), "HTTP 503");
+        assert_eq!(heartbeat_failure(&ApiError::AddressBlocked), "HTTP 403");
         assert_eq!(
             heartbeat_failure(&ApiError::RateLimited {
                 retry_after_secs: Some(30)
