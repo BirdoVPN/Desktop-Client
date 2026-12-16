@@ -63,7 +63,7 @@ use rustls::{
 };
 use serde::Deserialize;
 
-use crate::api::cert_pin::{PinRejection, VerifiedPathPins};
+use crate::api::cert_pin::{tls_provider, PinRejection, VerifiedPathPins};
 
 /// DoH response format (Cloudflare JSON API)
 #[derive(Deserialize)]
@@ -454,7 +454,7 @@ fn doh_rustls_config() -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tls_provider());
     let verifier = doh_verifier(roots, &provider);
 
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -742,6 +742,23 @@ fn is_private_ip(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As for the API client (`cert_pin`): the first message to a DoH provider
+    /// does not change with a rustls update.
+    #[test]
+    fn the_first_tls_message_puts_x25519_first() {
+        use rustls::{HandshakeKind, NamedGroup};
+        let (groups, handshake) = crate::api::cert_pin::first_message(doh_rustls_config());
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
+        assert_eq!(handshake, Some(HandshakeKind::Full));
+    }
 
     #[test]
     fn test_parse_ip_address() {
@@ -1135,7 +1152,7 @@ mod tests {
         leaf: &'static [u8],
         sent: &[&'static [u8]],
     ) -> Result<(), String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(tls_provider());
         let sent: Vec<CertificateDer<'static>> =
             sent.iter().copied().map(CertificateDer::from).collect();
         let host = ServerName::try_from("cloudflare-dns.com").expect("a DNS name");

@@ -458,15 +458,12 @@ fn main() {
     info!("Birdo VPN Client starting...");
 
     // Install ring as the process-level rustls CryptoProvider. Our own client
-    // configs select ring explicitly (see api/cert_pin.rs), but library code we
+    // configs select it explicitly (`cert_pin::tls_provider`), but library code we
     // don't control (e.g. the updater plugin's reqwest) may build rustls configs
     // from the process default, and rustls panics rather than guessing when a
     // dependency turns a second provider on. Installing one here keeps that
     // from depending on what else is in the graph.
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
+    if api::cert_pin::tls_provider().install_default().is_err() {
         tracing::warn!("rustls CryptoProvider was already installed — continuing");
     }
 
