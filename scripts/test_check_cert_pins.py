@@ -137,8 +137,25 @@ WR2 = pin("dns.google", lineage="gts-r1", role="active-intermediate")
 R1 = pin("dns.google", lineage="gts-r1", role="active-root")
 WE2 = pin("dns.google", lineage="gts-r4", role="active-intermediate")
 R4 = pin("dns.google", lineage="gts-r4", role="active-root")
-CF_ECC_R2 = pin("cloudflare-dns.com", lineage="sslcom-ecc", role="active-intermediate")
-CF_ROOT = pin("cloudflare-dns.com", lineage="sslcom-ecc", role="dormant-backup")
+# cloudflare-dns.com since 2026-12-18: SSL.com TLS Issuing ECC CA R2 under SSL.com
+# TLS ECC Root CA 2022, root presented (lineage sslcom-ecc-2022). The chain it
+# served until 2026-12-17 (lineage sslcom-ecc) stays pinned, dormant.
+CF_TLS_R2 = pin("cloudflare-dns.com", lineage="sslcom-ecc-2022", role="active-intermediate")
+CF_ROOT_2022 = pin("cloudflare-dns.com", lineage="sslcom-ecc-2022", role="active-root")
+
+
+def labelled(host, label_prefix):
+    """The one pin in `host` whose label starts with `label_prefix`."""
+    found = [copy.deepcopy(p) for p in BASE["hosts"][host]["pins"]
+             if p.get("label", "").startswith(label_prefix)]
+    if len(found) != 1:
+        raise AssertionError("expected exactly one pin in %s labelled %r..., found %d"
+                             % (host, label_prefix, len(found)))
+    return found[0]
+
+
+CF_ECC_R2 = labelled("cloudflare-dns.com", "SSL.com SSL Intermediate CA ECC R2")
+CF_ROOT = labelled("cloudflare-dns.com", "SSL.com Root Certification Authority ECC")
 WE1 = pin("birdo.app", lineage="gts-r4", role="active-intermediate")
 BIRDO_R4 = pin("birdo.app", lineage="gts-r4", role="active-root")
 ISRG_X1 = pin("birdo.app", lineage="isrg-x1", role="dormant-backup", live=False) \
@@ -150,7 +167,8 @@ ISRG_X1 = pin("birdo.app", lineage="isrg-x1", role="dormant-backup", live=False)
 # set must NOT accept"). Not pins, not in the SSOT, so the sweep ignores them.
 LEAF_GOOGLE_R1 = "qW3FYuXf0SK210sV5lcUYE1NGTmBA398Ee6LXLqneUY="
 LEAF_GOOGLE_R4 = "wyib/Zb8QzNvhqZ9QF7LzXCMzYApj7PsLe/ZjlfJzuI="
-LEAF_CLOUDFLARE = "ltQ6aXy3tqpNZKJdnevMD7oR+IsI5rNWbOssFDrl+Ew="
+LEAF_CLOUDFLARE = "LthmteW0BvMC+26+NbWvJcHtEyU7R6ZzwZ0/VLMKU10="
+LEAF_CLOUDFLARE_UNTIL_2026_12_17 = "ltQ6aXy3tqpNZKJdnevMD7oR+IsI5rNWbOssFDrl+Ew="
 LEAF_BIRDO = "nyzbCYB1+JcItoSGtxXfjT7t2Cm023p3pk0NmqGnyYo="
 UNPINNED = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
@@ -286,13 +304,13 @@ LINEAGE_CASES = [
     ("committed file passes: waived hosts named, no retired host left",
      committed, False,
      ["ok    birdo.app: 1 live lineage gts-r4", "KNOWN, ACCEPTED, DATED",
-      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc"],
+      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc-2022"],
      ["FAIL", "ok    dns.google", "dns.quad9.net"]),
     ("committed file + the retired dns.google fixture passes (the base every case below mutates)",
      unchanged, False,
      ["ok    dns.google: 2 live lineages", "gts-r1", "gts-r4",
       "ok    birdo.app: 1 live lineage gts-r4",
-      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc"],
+      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc-2022"],
      ["FAIL"]),
     ("PRE_OUTAGE: WR2 + R1 live in one lineage + dormant foreign pin, no waiver -> FAIL",
      pre_outage, True,
@@ -362,8 +380,18 @@ GOOGLE_R4_CHAIN = [
     # As measured 2026-09-08 from the production hub, 6 of 6 samples.
     row(R4, "CN=GTS Root R4", "CN=GlobalSign Root CA"),
 ]
+# As measured 2026-12-19 from a UK consumer ISP, all four Cloudflare addresses,
+# 16 of 16 handshakes: the root comes CROSS-SIGNED (subject SSL.com TLS ECC Root
+# CA 2022, issuer SecureTrust CA); the self-signed root has the same SPKI.
 CLOUDFLARE_CHAIN = [
-    row(LEAF_CLOUDFLARE, "CN=cloudflare-dns.com", "CN=SSL.com SSL Intermediate CA ECC R2"),
+    row(LEAF_CLOUDFLARE, "CN=cloudflare-dns.com", "CN=SSL.com TLS Issuing ECC CA R2"),
+    row(CF_TLS_R2, "CN=SSL.com TLS Issuing ECC CA R2", "CN=SSL.com TLS ECC Root CA 2022"),
+    row(CF_ROOT_2022, "CN=SSL.com TLS ECC Root CA 2022", "CN=SecureTrust CA"),
+]
+# The two-certificate chain served until 2026-12-17.
+CLOUDFLARE_CHAIN_UNTIL_2026_12_17 = [
+    row(LEAF_CLOUDFLARE_UNTIL_2026_12_17, "CN=cloudflare-dns.com",
+        "CN=SSL.com SSL Intermediate CA ECC R2"),
     row(CF_ECC_R2, "CN=SSL.com SSL Intermediate CA ECC R2",
         "CN=SSL.com Root Certification Authority ECC"),
 ]
@@ -385,10 +413,24 @@ LIVE_CASES = [
      ["ok    dns.google: live chain satisfies pin", "(lineage gts-r4)",
       "NOT OBSERVED from this vantage point: lineage(s) gts-r1"],
      ["FAIL"]),
-    ("cloudflare-dns.com two-certificate chain, SSOT says no root -> ok, nothing unobserved",
+    ("cloudflare-dns.com three-certificate chain (2026-12-19), root cross-signed -> ok, "
+     "nothing unobserved",
      "cloudflare-dns.com", entry("cloudflare-dns.com"), CLOUDFLARE_CHAIN, False,
-     ["ok    cloudflare-dns.com: live chain satisfies pin", "(lineage sslcom-ecc)"],
-     ["FAIL", "NOT OBSERVED", "SHORTENED"]),
+     ["ok    cloudflare-dns.com: live chain satisfies pin", "(lineage sslcom-ecc-2022)"],
+     ["FAIL", "NOT OBSERVED", "SHORTENED", "presented but not pinned", "note:"]),
+    ("cloudflare-dns.com SHORTENED chain: the SSOT says the root is presented, the wire has "
+     "leaf + issuing CA only -> FAIL",
+     "cloudflare-dns.com", entry("cloudflare-dns.com"), CLOUDFLARE_CHAIN[:2], True,
+     ["ok    cloudflare-dns.com: live chain satisfies pin", "(lineage sslcom-ecc-2022)",
+      "FAIL  cloudflare-dns.com", "SHORTENED chain", "no active-root pin"], []),
+    ("the chain served until 2026-12-17 turns up again -> clients still connect (its pins are "
+     "kept) but the flags are stale -> FAIL, re-measure",
+     "cloudflare-dns.com", entry("cloudflare-dns.com"), CLOUDFLARE_CHAIN_UNTIL_2026_12_17, True,
+     ["ok    cloudflare-dns.com: live chain satisfies pin " + CF_ECC_R2["hash"],
+      "(lineage sslcom-ecc)", "FAIL  cloudflare-dns.com: presented pin " + CF_ECC_R2["hash"],
+      "is marked in_live_chain: false", "SHORTENED chain",
+      "NOT OBSERVED from this vantage point: lineage(s) sslcom-ecc-2022"],
+     ["CANNOT CONNECT"]),
     ("birdo.app WE1 chain, root cross-signed -> ok (the other shape the self-signed test failed)",
      "birdo.app", entry("birdo.app"), BIRDO_CHAIN, False,
      ["ok    birdo.app: live chain satisfies pin", "(lineage gts-r4)"], ["FAIL", "SHORTENED"]),
@@ -413,8 +455,9 @@ LIVE_CASES = [
      CLOUDFLARE_CHAIN + [row(CF_ROOT, "CN=SSL.com Root Certification Authority ECC",
                              "CN=SSL.com Root Certification Authority ECC")],
      True, ["ok    cloudflare-dns.com: live chain satisfies pin",
-            "FAIL  cloudflare-dns.com: presented pin", "is marked in_live_chain: false",
-            "presented 3 certificate(s); chain_shape.presented lists 2"], []),
+            "FAIL  cloudflare-dns.com: presented pin " + CF_ROOT["hash"],
+            "is marked in_live_chain: false",
+            "presented 4 certificate(s); chain_shape.presented lists 3"], []),
 ]
 
 
