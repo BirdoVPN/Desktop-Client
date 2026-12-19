@@ -70,6 +70,15 @@ pub(crate) fn check_private_dir(dir: &Path) -> io::Result<()> {
     check_owner(&meta, "the folder")
 }
 
+/// `dir` is root's and this process is not root: what a start as root that
+/// kept HOME leaves of the config folder ([`make_private`]). It is 0700, so to
+/// this process every file in it looks absent.
+pub(crate) fn is_roots_not_ours(dir: &Path) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    !root && std::fs::metadata(dir).is_ok_and(|meta| meta.uid() == 0)
+}
+
 /// Create `dir` owner-only (0700) if it is absent, never its parents, and
 /// verify it either way.
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
@@ -560,6 +569,16 @@ mod root_write_tests {
             check_private_dir(Path::new("/")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    /// Both ways, so a run as root checks something too: what is root's is
+    /// "not ours" only to a process that is not root.
+    #[test]
+    fn a_folder_of_roots_is_told_from_one_of_ours_and_from_none() {
+        assert_eq!(is_roots_not_ours(Path::new("/")), !is_root());
+        let root = tempfile::tempdir().unwrap();
+        assert!(!is_roots_not_ours(root.path()), "ours");
+        assert!(!is_roots_not_ours(&root.path().join("absent")), "none");
     }
 
     #[test]
