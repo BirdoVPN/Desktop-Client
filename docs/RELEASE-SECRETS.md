@@ -68,7 +68,8 @@ GitHub OIDC token is exchanged for an Azure access token at runtime.
 
 > **Status (2026-09-29): none of these secrets exists.** There is no Apple
 > Developer account, `APPLE_CERTIFICATE` is not configured, and `release.yml`
-> therefore always builds the macOS Tauri app **unsigned and un-notarised**.
+> therefore always builds the macOS Tauri app with an **ad hoc signature** (no
+> developer name; `signingIdentity` is `"-"` in `tauri.conf.json`) and **un-notarised**.
 > This section only documents what the workflow would do if the secrets were
 > added. Nothing may describe the shipped macOS build as Developer-ID signed or
 > notarised (audit D-22 / B-5).
@@ -96,15 +97,16 @@ When all of the above are present the workflow performs:
    Sandbox keys such as `com.apple.security.network.client` would do
    nothing, and it needs no hardened-runtime exception. The old
    `Entitlements.plist` declared only those, plus a keychain key Apple does
-   not define (MR-845); no build ever applied it, since every macOS build so
-   far is unsigned. When signing is first turned on, check the result with
+   not define (MR-845); no build ever applied it. The ad hoc signature uses the
+   hardened runtime in the same way. When signing is first turned on, check the result with
    `codesign -d --entitlements - BirdoVPN.app` before notarising.
 2. `notarytool submit --wait` (Apple notarization service)
 3. `stapler staple` — embeds the notarization ticket into the DMG so the
    user can install offline without contacting Apple.
 
-If `APPLE_CERTIFICATE` is **missing** the workflow gracefully degrades to
-an unsigned DMG (Gatekeeper will quarantine — used for dev branches only).
+If `APPLE_CERTIFICATE` is **missing**, as it is today, the app gets the ad hoc
+signature and no notarisation, and the user has to allow it once
+([CODE_SIGNING.md](CODE_SIGNING.md#macos-gatekeeper)).
 
 ---
 

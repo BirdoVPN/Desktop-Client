@@ -3,7 +3,7 @@
 Cross-platform desktop VPN client for [Birdo.app](https://birdo.app), built with
 [Tauri](https://tauri.app) — a TypeScript/React frontend wrapped in a Rust core.
 
-- **Product:** `BirdoVPN`  •  **Bundle ID:** `uk.birdo.vpn.desktop`  •  **Targets:** Windows (NSIS), macOS (DMG/app — **unsigned and un-notarised**, see below), Linux (.deb)
+- **Product:** `BirdoVPN`  •  **Bundle ID:** `uk.birdo.vpn.desktop`  •  **Targets:** Windows (NSIS), macOS (DMG/app — **ad hoc signature, not notarised**, see below), Linux (.deb)
 - **Licence:** source-available under CC BY-NC 4.0 (see `LICENSE`) — not an OSI open-source licence. © Birdo Networks Ltd.
 - **Version** is the single source of truth in `src-tauri/tauri.conf.json` **and** `package.json` — they **must match** (CI enforces this; a mismatch fails the release build).
 
@@ -74,7 +74,8 @@ What is signed, today: Windows tag builds are Authenticode-signed (Azure Trusted
 Signing) and every release's artefacts are listed in one `SHA256SUMS.txt` that carries a
 Sigstore (cosign keyless) signature ([verify a download](docs/VERIFICATION.md)).
 The **macOS** desktop build (the DMG) is **not** Developer-ID signed or notarised:
-`release.yml` always builds it unsigned. (BirdoVPN does have an Apple Developer
+the app in it carries an ad hoc signature (no developer name), so macOS asks before
+the first start ([what to click](docs/CODE_SIGNING.md#macos-gatekeeper)). (BirdoVPN does have an Apple Developer
 account, used for the iOS app on the App Store and the Mac App Store app, which is
 not yet on sale; neither changes how this DMG is built.) No release
 artefact is PGP-signed.

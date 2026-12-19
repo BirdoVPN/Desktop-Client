@@ -164,15 +164,17 @@ Outputs land in `src-tauri/target/[<target>/]release/bundle/`.
 | Platform | What we add after the build | What you compare |
 |---|---|---|
 | Windows | Authenticode via Azure Trusted Signing. `release.yml` signs `xray.exe` **before** bundling and recomputes `XRAY_BINARY_SHA256` from the signed bytes; the bundler then signs the installer and the binaries in it. | Build unsigned (no `signCommand`). Compare the unsigned `birdo-vpn-desktop.exe` and the unsigned `xray.exe` hash. Our shipped `xray.exe` is the Xray release binary **plus a signature**, so its hash differs from the zip's on purpose: remove the signature (for example with `osslsigncode remove-signature`) and compare with the hash of `xray.exe` inside the verified zip. |
-| macOS | Developer ID codesign and Apple notarisation plus a stapled ticket, when Apple secrets exist. | Compare the unsigned binary inside `BirdoVPN.app/Contents/MacOS/` after `codesign --remove-signature`, and the bundled `xray`. |
+| macOS | An ad hoc signature over the whole `.app`, by the bundler (`signingIdentity` `"-"`); it needs no key, so your own build has one too. Developer ID codesign and Apple notarisation plus a stapled ticket instead, when Apple secrets exist. | Compare the unsigned binary inside `BirdoVPN.app/Contents/MacOS/` after `codesign --remove-signature`, and the bundled `xray`. |
 | Linux | Nothing is added to the `.deb`. | Compare the `.deb` payload: `dpkg-deb -x` both and `diff -r`, or run `diffoscope`. |
 | All | `SHA256SUMS.txt` plus `SHA256SUMS.txt.sigstore` over every released file. Updater `.sig` files from the Tauri key. | Use `docs/VERIFICATION.md` for these. |
 
-CI records two build-time hash gates you can read and rerun:
+CI records three build-time gates you can read and rerun:
 
 - `scripts/ci/verify-bundled-xray.sh` (Linux, macOS) and
   `scripts/ci/verify-bundled-xray-hash.ps1` (Windows): the xray inside the finished
   installer or package must hash to the `XRAY_BINARY_SHA256` compiled into the app.
+- `scripts/ci/verify-macos-signature.sh` (macOS): `codesign --verify --deep --strict` accepts
+  the app inside the finished `.dmg` and `.app.tar.gz`.
 - `scripts/ci/verify-release-updater-signatures.sh`: the updater `.sig` files verify.
 
 ## Expected outputs
