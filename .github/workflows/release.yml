@@ -1018,13 +1018,20 @@ jobs:
 
   # ══════════════════════════════════════════════════════════════════════
   # MACOS — faithful copy of build-macos.yml's `build-macos` job, with the
-  # owner's explicit instruction: NO Apple Developer account exists, so this
-  # MUST always build UNSIGNED (no codesign, no notarization). The job
-  # already self-guards on APPLE_CERTIFICATE being present/absent (see
-  # "Detect Apple signing capability" below) — since that secret is not
-  # configured, it naturally always takes the unsigned-fallback path and
-  # skips the notarize/staple step. Sigstore signing of the release (the one
-  # SHA256SUMS.txt bundle) happens in the release job.
+  # owner's explicit instruction: there is no Apple Developer ID for this app,
+  # so it is never signed with one and never notarized. The job already
+  # self-guards on APPLE_CERTIFICATE being present/absent (see "Detect Apple
+  # signing capability" below) — since that secret is not configured, it
+  # always takes the ad hoc path and skips the notarize/staple step. Sigstore
+  # signing of the release (the one SHA256SUMS.txt bundle) happens in the
+  # release job.
+  #
+  # AD HOC is not unsigned (MR-3178): tauri.conf.json's signingIdentity "-"
+  # has the bundler sign the whole .app before it makes the .dmg and the
+  # .app.tar.gz from it. Up to v1.4.56 nothing did, and macOS could call the
+  # Apple silicon download damaged, with no way to open it. With the signature
+  # it shows its normal warning, and the user can allow the app. The gate
+  # below checks the finished packages (scripts/ci/verify-macos-signature.sh).
   #
   # REQUIRED, always (owner decision 2026-12-14, MR-2429, replacing that of
   # 2026-10-01): every release builds the Mac DMG for everyone, also once the
@@ -1173,7 +1180,7 @@ jobs:
             echo "have_apple_signing=true" >> "$GITHUB_OUTPUT"
           else
             echo "have_apple_signing=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::APPLE_CERTIFICATE secret not set — building UNSIGNED DMG. Gatekeeper will quarantine it."
+            echo "::warning::APPLE_CERTIFICATE secret not set — the app gets an ad hoc signature and no notarization. macOS asks the user to allow it (Open Anyway)."
           fi
 
       - name: Import Apple Developer ID certificate
@@ -1230,15 +1237,16 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: npx tauri build --target "$ARCH" -- --locked
 
-      - name: Build Tauri application (unsigned fallback)
+      # No APPLE_* here: the identity is tauri.conf.json's "-" (ad hoc).
+      - name: Build Tauri application (ad hoc signature)
         if: steps.signcap.outputs.have_apple_signing != 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # CD-3: SHA of the bundled xray binary, verified at runtime by xray.rs.
           XRAY_BINARY_SHA256: ${{ env.XRAY_BINARY_SHA256 }}
-          # Attestation must ride the fallback too — an unsigned DMG that also
-          # could not attest would be refused by an `enforce` server policy.
+          # Attestation must ride this build too — a DMG that could not attest
+          # would be refused by an `enforce` server policy.
           BIRDO_DESKTOP_ATTEST_SK: ${{ secrets.BIRDO_DESKTOP_ATTEST_SK }}
           BIRDO_DESKTOP_ATTEST_KID: ${{ secrets.BIRDO_DESKTOP_ATTEST_KID }}
           ARCH: ${{ matrix.arch }}
@@ -1300,6 +1308,24 @@ jobs:
             exit 1
           fi
           bash scripts/ci/verify-bundled-xray.sh "${XRAY_BINARY_SHA256:-}" "${apps[0]}" "${tars[0]}" "${dmgs[0]}"
+
+      # MR-3178: the app as the user gets it. Inside the finished .dmg and the
+      # updater archive, the signature must cover the whole bundle. After
+      # everything that writes to the packages, and before the upload. Pinned
+      # by release-macos-required.node-test.mjs; self-test: scripts/ci/.
+      - name: Gate — the app in the .app, .app.tar.gz and .dmg must have a complete signature (codesign --verify --deep --strict)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/$ARCH/release/bundle"
+          shopt -s nullglob
+          packages=("$bundle"/macos/*.app "$bundle"/macos/*.app.tar.gz "$bundle"/dmg/*.dmg)
+          if [ "${#packages[@]}" -ne 3 ]; then
+            echo "::error::expected one .app, one .app.tar.gz and one .dmg under $bundle, found ${#packages[@]}: ${packages[*]}"
+            exit 1
+          fi
+          bash scripts/ci/verify-macos-signature.sh "${packages[@]}"
 
       # Integrity/provenance is handled ONCE in the release job (unified
       # SHA256SUMS.txt + one Sigstore bundle over the final asset names).
