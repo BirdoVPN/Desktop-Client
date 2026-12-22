@@ -12,7 +12,7 @@
  * subscription with a short cache).
  */
 import { invoke } from '@tauri-apps/api/core';
-import { parseServers } from '@/lib/ipc';
+import { parseServers, toIpcError } from '@/lib/ipc';
 import { command } from '@/session/command';
 import { useAppStore, type AppSettings, type UsageStats } from '@/store/app-store';
 import { selectTunnelActive } from '@/store/selectors';
@@ -51,13 +51,16 @@ export async function loadSettings(
   try {
     const rs = await invoke<RustSettings>('get_settings');
     useAppStore.getState().hydrateSettings(adjust(settingsFromRust(rs)));
+    useAppStore.setState({ settingsAdminOwned: false });
     return true;
-  } catch {
+  } catch (e) {
     // Keep what the store holds. That includes `settings_unverified` (round 5
     // of the review of #222): the defaults Rust runs on while it cannot
     // verify the file are not the user's settings, and hydrating them let
     // the next whole-object save write them over the file. Rust logs the
-    // failure.
+    // failure. Settings that are root's (`settings_admin_owned`) are not shown
+    // either, and the settings screens say so (`AdminOwnedSettingsNote`).
+    useAppStore.setState({ settingsAdminOwned: toIpcError(e).code === 'settings_admin_owned' });
     return false;
   }
 }
