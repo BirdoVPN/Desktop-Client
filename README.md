@@ -39,6 +39,11 @@ Download from the [latest release](https://github.com/BirdoVPN/Desktop-Client/re
 
 - **Windows:** `BirdoVPN_<version>_Windows_x64-setup.exe`. It updates itself in the app.
 - **macOS:** `BirdoVPN_<version>_macOS_aarch64.dmg` (Apple silicon) or `..._macOS_x64.dmg` (Intel).
+  The tunnel needs administrator rights, and macOS does not ask for them when you
+  open the app. Start it in Terminal, and keep that window open:
+  ```bash
+  sudo /Applications/BirdoVPN.app/Contents/MacOS/birdo-vpn-desktop
+  ```
 - **Linux (Debian, Ubuntu and derivatives, x86_64):** the `.deb` only.
   ```bash
   sudo apt install ./BirdoVPN_<version>_Linux_amd64.deb
