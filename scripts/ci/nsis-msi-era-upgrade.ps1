@@ -53,7 +53,7 @@
 #   silent install: no restart and no note.
 # Phases G and H - MR-3065: an MSI-era install that msiexec cannot remove is
 #   said, never passed over as a success. G: another installation holds Windows
-#   Installer (a stand-in holds its Global\_MSIExecute mutex). Busy for longer
+#   Installer (a small MSI that waits, then fails and rolls back). Busy for longer
 #   than the hook's 30 s, this build is installed all the same, the MSI and its
 #   entry stay, the silent install exits 3 and HKLM\SOFTWARE\BirdoVPN
 #   OldVersionLeft says which and why; the same installer again, with nothing in
@@ -1120,48 +1120,88 @@ Invoke-OurUninstall
 Assert-Clean 'after phase F'
 
 # -- phases G and H -----------------------------------------------------------
-# MR-3065. The stand-in for another installation holds the mutex that Windows
-# Installer holds while it runs one, Global\_MSIExecute; msiexec then answers
-# 1618. It lets go after $Seconds, or sooner when $Stop appears; it is killed
-# only if it does not, since a mutex left by a killed process is "abandoned",
-# which the next installation would have to cope with too. The mutex may exist
-# already, not held: the Windows Installer service keeps it while it runs.
+# MR-3065. The stand-in for another installation is a real one: an MSI whose only
+# action, in its execute sequence, runs $busyScript and waits for it. While it
+# does, Windows Installer answers 1618 to every other installation. (Holding
+# its Global\_MSIExecute mutex from outside is not enough: msiexec /x went
+# through.) The script ends after $Seconds, or sooner when $Stop appears, and
+# always with 1: the installation then fails (1603) before it has installed or
+# registered anything, so it leaves nothing on the runner.
 $busyScript = Join-Path $work 'mr3065-busy.ps1'
 $busyReady = Join-Path $work 'mr3065-ready.txt'
 $busyStop = Join-Path $work 'mr3065-stop.txt'
+$busyMsi = Join-Path $work 'mr3065-busy.msi'
+$busyLog = Join-Path $work 'mr3065-busy.log'
+$busyProduct = '{5B0D8E0C-7C0B-4E57-9B3C-3065A1D0C1E5}'
 Set-Content -LiteralPath $busyScript -Encoding ascii -Value @'
 param([int]$Seconds, [string]$Ready, [string]$Stop)
-$m = $null
-$held = $false
-try {
-    $m = [System.Threading.Mutex]::new($false, 'Global\_MSIExecute')
-    try { $held = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
-    $say = if ($held) { "$PID" } else { 'taken' }
-} catch {
-    $say = "error: $($_.Exception.Message)"
-}
-Set-Content -LiteralPath "$Ready.tmp" -Value $say
+Set-Content -LiteralPath "$Ready.tmp" -Value "$PID"
 Move-Item -LiteralPath "$Ready.tmp" -Destination $Ready -Force
-if (-not $held) { exit 1 }
 $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
 while ([DateTime]::UtcNow -lt $deadline -and -not (Test-Path -LiteralPath $Stop)) { Start-Sleep -Milliseconds 200 }
-$m.ReleaseMutex()
-$m.Dispose()
+exit 1
 '@
+function New-BusyMsi {
+    $com = [System.Collections.Generic.List[object]]::new()
+    function Invoke-Com($object, [string]$name, [string]$kind, [object[]]$arguments) {
+        # Plain values: Windows Installer refuses the wrapper PowerShell puts around what a cmdlet returned.
+        $plain = if ($null -ne $arguments) { , [object[]]@($arguments | ForEach-Object { $_.PSObject.BaseObject }) } else { $null }
+        $object.GetType().InvokeMember($name, $kind, $null, $object, $plain)
+    }
+    try {
+        $wi = New-Object -ComObject WindowsInstaller.Installer
+        $com.Add($wi)
+        $db = Invoke-Com $wi 'OpenDatabase' 'InvokeMethod' @($busyMsi, 3) # msiOpenDatabaseModeCreate
+        $com.Add($db)
+        $command = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$busyScript`" -Seconds [HOLDSECONDS] -Ready `"$busyReady`" -Stop `"$busyStop`""
+        $sql = @(
+            'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)'
+            'CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` LONGCHAR PRIMARY KEY `Action`)'
+            'CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)'
+            # 50: run the program that the property names, and wait for it; anything but 0 fails the installation.
+            "INSERT INTO ``CustomAction`` (``Action``, ``Type``, ``Source``, ``Target``) VALUES ('HoldInstaller', 50, 'HOLDEXE', '$command')"
+            "INSERT INTO ``InstallExecuteSequence`` (``Action``, ``Sequence``) VALUES ('HoldInstaller', 100)"
+        )
+        $properties = [ordered]@{
+            ProductCode = $busyProduct; ProductName = 'Installer test stand-in'; ProductVersion = '1.0.0'; ProductLanguage = '1033'
+            Manufacturer = 'Installer test'; ALLUSERS = '1'; HOLDSECONDS = '10'; HOLDEXE = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+        }
+        foreach ($name in $properties.Keys) { $sql += "INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('$name', '$($properties[$name])')" }
+        foreach ($q in $sql) {
+            $view = Invoke-Com $db 'OpenView' 'InvokeMethod' @($q)
+            $com.Add($view)
+            $null = Invoke-Com $view 'Execute' 'InvokeMethod' $null
+            $null = Invoke-Com $view 'Close' 'InvokeMethod' $null
+        }
+        $info = Invoke-Com $db 'SummaryInformation' 'GetProperty' @(10)
+        $com.Add($info)
+        # Template, package code, Windows Installer 2.0 or later, source type (compressed, long names).
+        foreach ($pair in @(@(7, 'Intel;1033'), @(9, "{$([guid]::NewGuid().ToString().ToUpperInvariant())}"), @(14, 200), @(15, 2))) {
+            $null = Invoke-Com $info 'Property' 'SetProperty' $pair
+        }
+        $null = Invoke-Com $info 'Persist' 'InvokeMethod' $null
+        $null = Invoke-Com $db 'Commit' 'InvokeMethod' $null
+    } catch {
+        Fail "the stand-in MSI cannot be made: $($_.Exception.Message)"
+    } finally {
+        # msiexec opens the file only once this process has let go of it.
+        for ($i = $com.Count - 1; $i -ge 0; $i--) { $null = [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($com[$i]) }
+    }
+}
 $script:msiBusy = $null
 function Start-MsiBusy([int]$seconds) {
-    Remove-Item -LiteralPath $busyReady, $busyStop -Force -ErrorAction SilentlyContinue
-    $p = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden -PassThru -ArgumentList @(
-        '-NoProfile', '-NonInteractive', '-File', "`"$busyScript`"", '-Seconds', "$seconds", '-Ready', "`"$busyReady`"", '-Stop', "`"$busyStop`"")
+    Remove-Item -LiteralPath $busyReady, $busyStop, $busyLog -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $busyMsi)) { New-BusyMsi }
+    $p = Start-Process -FilePath $msiexec -PassThru -ArgumentList @('/i', "`"$busyMsi`"", '/qn', '/norestart', '/l*v', "`"$busyLog`"", "HOLDSECONDS=$seconds")
     $null = $p.Handle
     $script:msiBusy = $p
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     while (-not (Test-Path -LiteralPath $busyReady) -and -not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
-    $line = if (Test-Path -LiteralPath $busyReady) { ([string](Get-Content -LiteralPath $busyReady -TotalCount 1)).Trim() } else { '' }
-    if ($line -eq 'taken') { Fail 'Global\_MSIExecute is held already: another installation runs on this runner, so this run would prove nothing' }
-    if ($line -like 'error:*') { Fail "the stand-in for another installation could not take Global\_MSIExecute ($line)" }
-    if ($line -ne "$($p.Id)") { Fail 'the stand-in for another installation did not start' }
-    Write-Host "   Global\_MSIExecute held by pid $($p.Id), for at most $seconds s"
+    if (-not (Test-Path -LiteralPath $busyReady)) {
+        if (Test-Path -LiteralPath $busyLog) { Get-Content -LiteralPath $busyLog -Tail 40 | ForEach-Object { Write-Host "   | $_" } }
+        Fail "the stand-in for another installation did not start (msiexec $(if ($p.HasExited) { "exited $($p.ExitCode)" } else { 'still runs' }))"
+    }
+    Write-Host "   another installation runs (msiexec, pid $($p.Id)), for at most $seconds s"
     return $p
 }
 function Stop-MsiBusy {
@@ -1169,12 +1209,11 @@ function Stop-MsiBusy {
     $script:msiBusy = $null
     if ($null -eq $p) { return }
     Set-Content -LiteralPath $busyStop -Value 'stop'
-    if (-not $p.WaitForExit(15000)) {
-        Write-Host "   the stand-in (pid $($p.Id)) did not let go of Global\_MSIExecute: killed"
-        $p.Kill()
-        $null = $p.WaitForExit(10000)
-    }
+    if (-not $p.WaitForExit(30000)) { Fail "the stand-in for another installation (msiexec, pid $($p.Id)) did not end" }
     Remove-Item -LiteralPath $busyStop -Force -ErrorAction SilentlyContinue
+    # Not through, or not rolled back: then it was no such installation, or it left something.
+    if ($p.ExitCode -ne 1603) { Fail "the stand-in for another installation ended with $($p.ExitCode), expected 1603" }
+    if ((Get-ProductState $busyProduct) -ne -1) { Fail "the stand-in for another installation is installed (state $(Get-ProductState $busyProduct))" }
 }
 # The line of LastInstallWait that the MSI's wait left, if any.
 function Get-MsiWaitLine([string]$value) {
@@ -1211,7 +1250,10 @@ function Test-BusyMsi([string]$code, [string[]]$arguments, [bool]$inApp) {
         Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
         if (-not $held) { Fail "the stand-in had ended before the installer did: this run proves nothing (raise -LongHoldSec)" }
         $line = @(Get-MsiWaitLine $run.Wait)
-        if ($line.Count -ne 1) { Fail "$waitValue is '$($run.Wait)': msiexec never answered 1618 while Global\_MSIExecute was held, so this runner cannot model a busy Windows Installer" }
+        if ($line.Count -ne 1) {
+            if (Test-Path -LiteralPath $hookLog) { Get-Content -LiteralPath $hookLog | Select-String -Pattern 'mutex|1618|another installation|MainEngineThread' | Select-Object -Last 20 | ForEach-Object { Write-Host "   | $_" } }
+            Fail "$waitValue is '$($run.Wait)': msiexec never answered 1618 while another installation ran, so this run proves nothing"
+        }
         Assert-InstallWait $line[0] 'removing the old MSI' 'still running' 30000
         if ($run.ExitCode -ne 3) { Fail "the installer exited $($run.ExitCode), expected 3 (installed, but the old MSI is still there)" }
         if ((Get-ProductState $code) -ne 5) { Fail "the MSI is not installed any more (state $(Get-ProductState $code)): the stand-in did not keep msiexec out" }
@@ -1277,7 +1319,7 @@ $goneMsi = Join-Path $goneDir (Split-Path -Leaf $Msi)
 Copy-Item -LiteralPath $Msi -Destination $goneMsi -Force
 Install-MsiEra $code $goneMsi
 $wi = New-Object -ComObject WindowsInstaller.Installer
-$cache = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($code, 'LocalPackage'))
+$cache = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @([string]$code, 'LocalPackage'))
 if (-not $cache -or -not (Test-Path -LiteralPath $cache -PathType Leaf)) { Fail "Windows Installer names no cached copy of $code ('$cache')" }
 Remove-Item -LiteralPath $cache, $goneMsi -Force
 Write-Host "   deleted Windows' cached copy $cache and the MSI it was installed from"
