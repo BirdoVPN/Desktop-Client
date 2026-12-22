@@ -51,6 +51,19 @@
 #   under another account in another session, or a process that only has its
 #   name, does not count. Phase F's runs as an administrator's
 #   silent install: no restart and no note.
+# Phases G and H - MR-3065: an MSI-era install that msiexec cannot remove is
+#   said, never passed over as a success. G: another installation holds Windows
+#   Installer (a stand-in holds its Global\_MSIExecute mutex). Busy for longer
+#   than the hook's 30 s, this build is installed all the same, the MSI and its
+#   entry stay, the silent install exits 3 and HKLM\SOFTWARE\BirdoVPN
+#   OldVersionLeft says which and why; the same installer again, with nothing in
+#   the way, removes the MSI and deletes the record. Busy for a few seconds, it
+#   only waits. The in-app updater's form (/P /UPDATE) also leaves
+#   OldVersionLeftNotice for the app. H: Windows' cached copy of the MSI and the
+#   MSI it was installed from are gone, so msiexec cannot remove it (1612). With
+#   its entry naming another folder, the entry stays and the install says so;
+#   naming ours, only the entry and its "Uninstall BirdoVPN.lnk" go, every file
+#   of ours stays, and the record is deleted.
 # R1, in every phase: an upgrade of a pre-#287 install (1.4.47 or older, or
 #   MSI-era) leaves the legacy-upgrade marker HKLM\SOFTWARE\BirdoVPN
 #   LegacyUpgradePending = 1 for the app's first start (nsis-install-smoke.ps1
@@ -191,6 +204,13 @@ $failedValue = 'UpdateFailed'                                 # nsis-hooks.nsh B
 function Get-FailedUpdateNote {
     $p = Get-ItemProperty -LiteralPath $stateKey -Name $failedValue -ErrorAction SilentlyContinue
     if ($p) { return $p.$failedValue }
+    return $null
+}
+$leftValue = 'OldVersionLeft'                                 # nsis-hooks.nsh BIRDO_OLD_VERSION_LEFT_VALUE
+$noticeValue = 'OldVersionLeftNotice'                         # nsis-hooks.nsh BIRDO_OLD_VERSION_NOTICE_VALUE
+function Get-StateValue([string]$name) {
+    $p = Get-ItemProperty -LiteralPath $stateKey -Name $name -ErrorAction SilentlyContinue
+    if ($p) { return $p.$name }
     return $null
 }
 $work = Join-Path $env:RUNNER_TEMP 'msi-era'
@@ -334,10 +354,11 @@ function Assert-Clean([string]$when) {
     if ($installDir) { Fail "$hkcuRecord InstallDir is still '$installDir' ($when): the MSI's record" }
 }
 
-function Install-MsiEra([string]$code) {
-    Step "install the MSI-era MSI: msiexec /i $(Split-Path -Leaf $Msi) /qn"
+# $from: the MSI to install from (MR-3065, phase H, installs a copy it then deletes).
+function Install-MsiEra([string]$code, [string]$from = $Msi) {
+    Step "install the MSI-era MSI: msiexec /i $(Split-Path -Leaf $from) /qn"
     $log = Join-Path $work 'msi-install.log'
-    $rc = Invoke-Bounded $msiexec @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$log`"") 'msiexec /i'
+    $rc = Invoke-Bounded $msiexec @('/i', "`"$from`"", '/qn', '/norestart', '/l*v', "`"$log`"") 'msiexec /i'
     if ($rc -ne 0) {
         if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 40 | ForEach-Object { Write-Host "   | $_" } }
         Fail "msiexec /i exited $rc"
@@ -1098,6 +1119,210 @@ Assert-Upgraded $code
 Invoke-OurUninstall
 Assert-Clean 'after phase F'
 
+# -- phases G and H -----------------------------------------------------------
+# MR-3065. The stand-in for another installation holds the mutex that Windows
+# Installer holds while it runs one, Global\_MSIExecute; msiexec then answers
+# 1618. It lets go after $Seconds, or sooner when $Stop appears; it is killed
+# only if it does not, since a mutex left by a killed process is "abandoned",
+# which the next installation would have to cope with too. The mutex may exist
+# already, not held: the Windows Installer service keeps it while it runs.
+$busyScript = Join-Path $work 'mr3065-busy.ps1'
+$busyReady = Join-Path $work 'mr3065-ready.txt'
+$busyStop = Join-Path $work 'mr3065-stop.txt'
+Set-Content -LiteralPath $busyScript -Encoding ascii -Value @'
+param([int]$Seconds, [string]$Ready, [string]$Stop)
+$m = $null
+$held = $false
+try {
+    $m = [System.Threading.Mutex]::new($false, 'Global\_MSIExecute')
+    try { $held = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+    $say = if ($held) { "$PID" } else { 'taken' }
+} catch {
+    $say = "error: $($_.Exception.Message)"
+}
+Set-Content -LiteralPath "$Ready.tmp" -Value $say
+Move-Item -LiteralPath "$Ready.tmp" -Destination $Ready -Force
+if (-not $held) { exit 1 }
+$deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+while ([DateTime]::UtcNow -lt $deadline -and -not (Test-Path -LiteralPath $Stop)) { Start-Sleep -Milliseconds 200 }
+$m.ReleaseMutex()
+$m.Dispose()
+'@
+$script:msiBusy = $null
+function Start-MsiBusy([int]$seconds) {
+    Remove-Item -LiteralPath $busyReady, $busyStop -Force -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden -PassThru -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-File', "`"$busyScript`"", '-Seconds', "$seconds", '-Ready', "`"$busyReady`"", '-Stop', "`"$busyStop`"")
+    $null = $p.Handle
+    $script:msiBusy = $p
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $busyReady) -and -not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    $line = if (Test-Path -LiteralPath $busyReady) { ([string](Get-Content -LiteralPath $busyReady -TotalCount 1)).Trim() } else { '' }
+    if ($line -eq 'taken') { Fail 'Global\_MSIExecute is held already: another installation runs on this runner, so this run would prove nothing' }
+    if ($line -like 'error:*') { Fail "the stand-in for another installation could not take Global\_MSIExecute ($line)" }
+    if ($line -ne "$($p.Id)") { Fail 'the stand-in for another installation did not start' }
+    Write-Host "   Global\_MSIExecute held by pid $($p.Id), for at most $seconds s"
+    return $p
+}
+function Stop-MsiBusy {
+    $p = $script:msiBusy
+    $script:msiBusy = $null
+    if ($null -eq $p) { return }
+    Set-Content -LiteralPath $busyStop -Value 'stop'
+    if (-not $p.WaitForExit(15000)) {
+        Write-Host "   the stand-in (pid $($p.Id)) did not let go of Global\_MSIExecute: killed"
+        $p.Kill()
+        $null = $p.WaitForExit(10000)
+    }
+    Remove-Item -LiteralPath $busyStop -Force -ErrorAction SilentlyContinue
+}
+# The line of LastInstallWait that the MSI's wait left, if any.
+function Get-MsiWaitLine([string]$value) {
+    @(($value -split '; ') | Where-Object { $_ -match ' UTC before removing the old MSI: waited \d+ ms for another installation ' })
+}
+function Assert-NoOldVersionRecord([string]$when) {
+    foreach ($n in @($leftValue, $noticeValue)) {
+        $v = Get-StateValue $n
+        if ($null -ne $v) { Fail "$stateKey $n = '$v' $when" }
+    }
+    Write-Host "   no $leftValue and no $noticeValue ($when)"
+}
+# This version installed beside the old MSI: our entry, every file, and it starts.
+function Assert-InstalledBesideMsi([string]$code) {
+    $mine = @(Get-ProductEntries | Where-Object { $_.Key -eq $product })
+    if ($mine.Count -ne 1 -or $mine[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "our entry does not say $version" }
+    if (-not (Test-Path -LiteralPath "$uninstRoot\$code")) { Fail "the MSI's entry $code is gone" }
+    foreach ($f in @($exe, $uninstaller, (Join-Path $instDir 'resources\xray.exe'), (Join-Path $instDir 'resources\wintun.dll'))) {
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Fail "missing after the upgrade: $f" }
+    }
+    $rc = Invoke-Bounded $exe @('--reconcile-and-exit') 'this version (--reconcile-and-exit)'
+    if ($rc -ne 0) { Fail "this version exited $rc" }
+    Write-Host "   $version installed and starts; the MSI's entry $code is still there"
+}
+# The upgrade over an MSI-era install while Windows Installer is busy for
+# longer than the hook waits. $arguments: how the installer runs.
+function Test-BusyMsi([string]$code, [string[]]$arguments, [bool]$inApp) {
+    try {
+        Assert-NoOldVersionRecord 'before the upgrade'
+        $p = Start-MsiBusy $LongHoldSec
+        $run = Start-Upgrade $arguments
+        $held = -not $p.HasExited
+        Stop-MsiBusy
+        Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+        if (-not $held) { Fail "the stand-in had ended before the installer did: this run proves nothing (raise -LongHoldSec)" }
+        $line = @(Get-MsiWaitLine $run.Wait)
+        if ($line.Count -ne 1) { Fail "$waitValue is '$($run.Wait)': msiexec never answered 1618 while Global\_MSIExecute was held, so this runner cannot model a busy Windows Installer" }
+        Assert-InstallWait $line[0] 'removing the old MSI' 'still running' 30000
+        if ($run.ExitCode -ne 3) { Fail "the installer exited $($run.ExitCode), expected 3 (installed, but the old MSI is still there)" }
+        if ((Get-ProductState $code) -ne 5) { Fail "the MSI is not installed any more (state $(Get-ProductState $code)): the stand-in did not keep msiexec out" }
+        Assert-InstalledBesideMsi $code
+        $left = Get-StateValue $leftValue
+        if ($left -cne "$code another installation was still running (msiexec 1618)") { Fail "$stateKey $leftValue is '$left'" }
+        $notice = Get-StateValue $noticeValue
+        if ($inApp -and $notice -ne 1) { Fail "$stateKey $noticeValue is '$notice' after an in-app update, expected 1" }
+        if (-not $inApp -and $null -ne $notice) { Fail "$stateKey $noticeValue = $notice after an administrator's install" }
+        Write-Host "   $leftValue = $left; $noticeValue = $(if ($null -ne $notice) { $notice } else { 'not set' })"
+    } finally {
+        Stop-MsiBusy
+    }
+    Step 'the same installer again, with nothing in the way: the MSI goes, and so does the record'
+    Invoke-Upgrade $arguments
+    Assert-Upgraded $code
+    Assert-NoOldVersionRecord 'after the upgrade that removed the MSI'
+}
+
+Write-Host ''
+Write-Host '== Phase G: MSI-era install while another installation is running -> this build (MR-3065)'
+Assert-Clean 'before phase G'
+Install-MsiEra $code
+Step "Windows Installer busy for $LongHoldSec s, silent install: this build goes in, the MSI stays, exit code 3"
+Test-BusyMsi $code @('/S') $false
+Invoke-OurUninstall
+Assert-Clean 'after phase G, silent'
+
+Install-MsiEra $code
+Step "Windows Installer busy for $LongHoldSec s, as the in-app updater runs it: also the notice for the app"
+Test-BusyMsi $code @('/P', '/UPDATE') $true
+Invoke-OurUninstall
+Assert-Clean 'after phase G, in-app'
+
+Install-MsiEra $code
+Step "Windows Installer busy for $ShortHoldSec s: the installer only waits"
+try {
+    $null = Start-MsiBusy $ShortHoldSec
+    $run = Start-Upgrade @('/S')
+} finally {
+    Stop-MsiBusy
+}
+Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although the other installation ended after $ShortHoldSec s ($waitValue`: $($run.Wait))" }
+$line = @(Get-MsiWaitLine $run.Wait)
+if ($line.Count -ne 1) { Fail "$waitValue is '$($run.Wait)', expected one wait before removing the old MSI" }
+Assert-InstallWait $line[0] 'removing the old MSI' 'ended' 1000
+Assert-Upgraded $code
+Assert-NoOldVersionRecord 'after the upgrade that waited'
+Step 'our uninstall deletes a record that an earlier install left'
+Set-ItemProperty -LiteralPath $stateKey -Name $leftValue -Value "$code another installation was still running (msiexec 1618)"
+New-ItemProperty -LiteralPath $stateKey -Name $noticeValue -PropertyType DWord -Value 1 -Force | Out-Null
+Invoke-OurUninstall
+Assert-NoOldVersionRecord 'after our uninstall'
+Assert-Clean 'after phase G'
+
+Write-Host ''
+Write-Host '== Phase H: MSI-era install whose MSI Windows can no longer open -> this build (MR-3065)'
+Assert-Clean 'before phase H'
+$goneDir = Join-Path $work 'gone'
+New-Item -ItemType Directory -Force -Path $goneDir | Out-Null
+$goneMsi = Join-Path $goneDir (Split-Path -Leaf $Msi)
+Copy-Item -LiteralPath $Msi -Destination $goneMsi -Force
+Install-MsiEra $code $goneMsi
+$wi = New-Object -ComObject WindowsInstaller.Installer
+$cache = $wi.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $wi, @($code, 'LocalPackage'))
+if (-not $cache -or -not (Test-Path -LiteralPath $cache -PathType Leaf)) { Fail "Windows Installer names no cached copy of $code ('$cache')" }
+Remove-Item -LiteralPath $cache, $goneMsi -Force
+Write-Host "   deleted Windows' cached copy $cache and the MSI it was installed from"
+$entryKey = "$uninstRoot\$code"
+$location = (Get-ItemProperty -LiteralPath $entryKey).InstallLocation
+
+Step 'its entry names another folder: the entry stays, and the install says so'
+Set-ItemProperty -LiteralPath $entryKey -Name InstallLocation -Value 'C:\Elsewhere\BirdoVPN\'
+$run = Start-Upgrade @('/S')
+Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+if ((Get-ProductState $code) -ne 5) { Fail "msiexec removed the MSI without its cached copy and its source (state $(Get-ProductState $code)): this runner cannot model a lost MSI" }
+if ($run.ExitCode -ne 3) { Fail "the installer exited $($run.ExitCode), expected 3 (installed, but the old entry is still there)" }
+Assert-InstalledBesideMsi $code
+if (-not (Test-Path -LiteralPath $msiUninstallLnk -PathType Leaf)) { Fail "$msiUninstallLnk was deleted although the entry stays" }
+$left = Get-StateValue $leftValue
+if ($left -cnotmatch "^$([regex]::Escape($code)) msiexec (1612|1619|1620), its folder is not this install's$") { Fail "$stateKey $leftValue is '$left'" }
+Write-Host "   $leftValue = $left"
+
+Step 'its entry names our folder: only the entry and its uninstall shortcut go, every file of ours stays'
+Set-ItemProperty -LiteralPath $entryKey -Name InstallLocation -Value $location
+Invoke-Upgrade @('/S')
+if ((Get-ProductState $code) -ne 5) { Fail "Windows Installer no longer lists $code (state $(Get-ProductState $code)): this run proves nothing" }
+if (Test-Path -LiteralPath $entryKey) { Fail "the MSI's entry $code is still there" }
+if (Test-Path -LiteralPath $msiUninstallLnk) { Fail "$msiUninstallLnk (msiexec /x) is still there" }
+Assert-NoOldVersionRecord 'after the upgrade that removed the lost MSI''s entry'
+Show-Entries 'after the upgrade'
+$mine = @(Get-ProductEntries)
+if ($mine.Count -ne 1 -or $mine[0].Key -ne $product -or $mine[0].DisplayVersion -ne $version) { Fail "expected one entry, ours, for $version" }
+foreach ($f in @($exe, $uninstaller, (Join-Path $instDir 'resources\xray.exe'), (Join-Path $instDir 'resources\wintun.dll'))) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Fail "missing after the upgrade: $f" }
+}
+foreach ($s in $schemes) {
+    $cmd = Get-DefaultValue "HKLM:\SOFTWARE\Classes\$s\shell\open\command"
+    if ($cmd -ne "`"$exe`" `"%1`"") { Fail "${s}:// opens '$cmd', expected the installed exe" }
+}
+Step "msiexec /x $code still cannot remove it, and our files survive"
+$rc = Invoke-Bounded $msiexec @('/x', $code, '/qn', '/norestart') 'msiexec /x'
+if (@(1612, 1619, 1620) -notcontains $rc) { Fail "msiexec /x $code exited $rc, expected 1612, 1619 or 1620" }
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "$exe is gone after msiexec /x" }
+Write-Host "   msiexec /x $code -> $rc; $exe still there"
+# The last phase, and nothing is uninstalled after it: Windows Installer still
+# lists the lost MSI, with its own Start-menu folder and HKCU record, as it
+# would on a user's PC, so our uninstall could not leave the runner clean
+# (phase G has checked that it deletes the record). The runner is thrown away.
+
 # The copy-name check in Invoke-OurUninstall proves something only if it saw a
 # copy: one that runs from somewhere else is not checked at all.
 Step 'the copy-name check saw the uninstaller copy'
@@ -1105,5 +1330,5 @@ if ($script:copiesSeen -eq 0) { Fail 'no uninstaller copy was seen running from 
 Write-Host "   $($script:copiesSeen) uninstaller copies seen by where they ran from, every one matched by $copyPattern"
 
 Write-Host ''
-Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed, and after a failed in-app update the old version starts again'
+Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed, and after a failed in-app update the old version starts again; an MSI-era install that cannot be removed is said (exit code 3, OldVersionLeft, the notice for the app) and removed by the next install, a busy Windows Installer is waited for, and a lost MSI loses only its entry, and only when its folder is ours'
 exit 0

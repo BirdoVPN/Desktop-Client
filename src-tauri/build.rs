@@ -68,6 +68,7 @@ const APP_COMMANDS: &[&str] = &[
     "get_required_update",
     "take_update_resume",
     "take_failed_update",
+    "take_old_version_left",
     // A-M50: Linux new-version notice
     "check_linux_release",
     "open_linux_release_page",
