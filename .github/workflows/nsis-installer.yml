@@ -318,11 +318,11 @@ jobs:
 
       # Safe on a GitHub-hosted runner for the same reasons as the smoke test
       # (the script says why); refuses to run anywhere else. Phases E and F
-      # hold the installed exe open (MR-3027, MR-3050, MR-3026), about 6 min in
+      # hold the installed exe open (MR-3027, MR-3050, MR-3026), about 5 min in
       # all; G and H keep Windows Installer busy or lose the old MSI (MR-3065),
-      # about 6 min more.
+      # about 2 min more.
       - name: Upgrade over an MSI-era install leaves one entry and no MSI (WIN2-012)
-        timeout-minutes: 25
+        timeout-minutes: 15
         run: |
           $nsis = @(Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe")
           if ($nsis.Count -ne 1) { throw "expected one NSIS installer, found $($nsis.Count)" }
