@@ -270,6 +270,33 @@ fn consume_legacy_upgrade_marker() -> io::Result<()> {
         .delete_value(LEGACY_UPGRADE_VALUE)
 }
 
+/// MR-3026: the value the installer leaves when an in-app update did not go in:
+/// the version it was to install (nsis-hooks.nsh, `BIRDO_UPDATE_FAILED_VALUE`).
+/// Pinned by a test.
+pub const UPDATE_FAILED_VALUE: &str = "UpdateFailed";
+
+/// The version an in-app update could not install, once: the note is deleted as
+/// it is read, and one that cannot be deleted is not used (it would be used
+/// again). The next update that goes in deletes it too. Only an administrator
+/// can write there, so no unelevated process can leave one.
+pub fn take_failed_update() -> Option<String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
+    use winreg::RegKey;
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(STATE_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+        .ok()?;
+    let version = key.get_value::<String, _>(UPDATE_FAILED_VALUE).ok()?;
+    match key.delete_value(UPDATE_FAILED_VALUE) {
+        Ok(()) => Some(version),
+        Err(e) => {
+            tracing::warn!(
+                "Could not delete the installer's note of a failed update ({e}); ignoring it"
+            );
+            None
+        }
+    }
+}
+
 /// The fallback directory name recorded in HKLM, if any (M3). HKLM is writable
 /// only by administrators, so a user cannot point this at a directory of
 /// theirs.
@@ -1245,6 +1272,10 @@ mod tests {
         assert!(hooks.contains(&format!(r#"!define BIRDO_STATE_KEY "{STATE_KEY}""#)));
         assert!(hooks.contains(&format!(
             r#"!define BIRDO_LEGACY_UPGRADE_VALUE "{LEGACY_UPGRADE_VALUE}""#
+        )));
+        // MR-3026: and the note of a failed update.
+        assert!(hooks.contains(&format!(
+            r#"!define BIRDO_UPDATE_FAILED_VALUE "{UPDATE_FAILED_VALUE}""#
         )));
     }
 

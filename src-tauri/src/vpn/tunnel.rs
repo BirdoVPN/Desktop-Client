@@ -2337,6 +2337,16 @@ impl WintunTunnel {
             .and_then(|wg| wg.last_progress())
     }
 
+    /// MR-3225: has the packet path lost its adapter (see
+    /// `WireGuardSession::adapter_lost`)? False with no session.
+    pub async fn adapter_lost(&self) -> bool {
+        self.wg_session
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|wg| wg.adapter_lost())
+    }
+
     /// Forget the unanswered-handshake run (after a resume).
     pub async fn restart_response_watch(&self) {
         if let Some(wg) = self.wg_session.read().await.as_ref() {
@@ -2763,6 +2773,83 @@ mod repath_tests {
                 .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
             last += at + needle.len();
         }
+    }
+}
+
+/// MR-3225: the rebuild after an adapter loss is a new connect, and a new
+/// connect resolves the interface afresh. The manager builds a new tunnel for
+/// every connect; its start opens or creates the adapter, and the wintun
+/// crate reads the interface index from the adapter's LUID when it does (and
+/// keeps it, so only a new `Adapter` reads it again); and every step that
+/// names the interface asks THIS start's adapter: the LUID the kill switch
+/// permits, the address, the /1 routes, IPv6. Windows may hand out a new
+/// index after a disable and enable, so an index kept from the tunnel that
+/// died would name an interface that may not be ours.
+#[cfg(test)]
+mod interface_identity_tests {
+    fn in_order(haystack: &str, needles: &[&str]) {
+        let mut last = 0;
+        for needle in needles {
+            let at = haystack[last..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
+            last += at + needle.len();
+        }
+    }
+
+    fn body<'a>(source: &'a str, head: &str) -> &'a str {
+        let rest = &source[source.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+        &rest[..rest.find("\n    }\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn every_connect_resolves_the_interface_afresh() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        in_order(
+            body(
+                &source,
+                "async fn start_inner(&self, private_key: WgPrivateKey)",
+            ),
+            &[
+                "Adapter::open(&wintun, ADAPTER_NAME)",
+                "*self.adapter.write().await = Some(adapter.clone());",
+                "self.configure_adapter().await?;",
+                "self.configure_routes(",
+            ],
+        );
+        let index = body(&source, "async fn get_adapter_index(&self)");
+        assert!(index.contains("self.adapter.read().await"), "{index}");
+        in_order(
+            body(&source, "async fn configure_adapter(&self)"),
+            &[
+                "let if_index = self.get_adapter_index().await.ok();",
+                "ConvertInterfaceIndexToLuid(",
+                "crate::vpn::wfp::set_tunnel_luid(",
+            ],
+        );
+        for head in [
+            "async fn configure_routes(&self, endpoint_ip: &str)",
+            "async fn configure_ipv6(&self)",
+        ] {
+            assert!(
+                body(&source, head).contains("let if_index = self.get_adapter_index().await?;"),
+                "{head}"
+            );
+        }
+        let tunnel = &source[source.find("pub struct WintunTunnel {").unwrap()..];
+        let tunnel = &tunnel[..tunnel.find("\n}\n").unwrap()];
+        for kept in ["if_index:", "luid:"] {
+            assert!(!tunnel.contains(kept), "the tunnel keeps `{kept}`");
+        }
+
+        let manager = include_str!("manager.rs").replace('\r', "");
+        in_order(
+            &manager,
+            &[
+                "let tunnel = PlatformTunnel::create(config, local_network_sharing)",
+                ".start(private_key)",
+            ],
+        );
     }
 }
 

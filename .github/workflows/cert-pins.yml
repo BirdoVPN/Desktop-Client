@@ -16,6 +16,17 @@ name: Cert Pins
 # looked at the three DoH hosts, and failed only when NONE of the pins in that
 # one file matched — so a DoH provider that had migrated CA passed clean.
 #
+# Daily, it also holds the live chains against the pin lists of every RELEASED
+# version still in use (scripts/cert_pins_released.py and
+# third_party/released-cert-pins.json): installed apps carry the lists of their
+# own release tag, not this tree's, so a green check of this tree says nothing
+# about them. It also reads the certificates logged in Certificate
+# Transparency for the names the apps dial, and fails when one comes from an
+# issuer that no pin of a version in use covers, before it is served. A
+# second run at 18:17 UTC repeats the live and CT checks. A red scheduled run
+# opens an issue (or comments on the open one), so it is seen without anyone
+# opening the Actions tab.
+#
 # WHAT THIS WORKFLOW STILL DOES NOT COVER — read this before trusting a green run:
 #
 #   * Check 1 (vendored copy == birdo-shared/cert-pins.json) NEVER RUNS HERE.
@@ -71,6 +82,9 @@ on:
       - 'scripts/cert_pins_shipped_roots.py'
       - 'scripts/test_check_cert_pins.py'
       - 'scripts/test_cert_pins_shipped_roots.py'
+      - 'third_party/released-cert-pins.json'
+      - 'scripts/cert_pins_released.py'
+      - 'scripts/test_cert_pins_released.py'
       # Check 3s reads the roots the app ships from the webpki-roots version
       # this lockfile locks: a bump re-runs the bundle step below.
       - 'src-tauri/Cargo.lock'
@@ -82,6 +96,9 @@ on:
     branches: [main]
   schedule:
     - cron: '17 6 * * *'   # daily 06:17 UTC — catches a CA migration we did not make
+    # 18:17 UTC: the live chains and the CT logs once more (job liveness only;
+    # the other jobs skip this schedule by its cron string, below).
+    - cron: '17 18 * * *'
   workflow_dispatch: {}
 
 permissions: {}
@@ -100,7 +117,9 @@ jobs:
   divergence:
     name: Pin sets agree with the SSOT
     # Forks get no scheduled runs.
-    if: github.event_name != 'schedule' || github.repository == 'BirdoVPN/Desktop-Client'
+    if: >-
+      (github.event_name != 'schedule' || github.repository == 'BirdoVPN/Desktop-Client') &&
+      github.event.schedule != '17 18 * * *'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -141,6 +160,12 @@ jobs:
       - name: the roots the app ships (check 3s's bundle, from src-tauri/Cargo.lock)
         if: success() || failure()
         run: python3 scripts/cert_pins_shipped_roots.py bundle src-tauri/Cargo.lock "$RUNNER_TEMP/shipped-roots.pem"
+      # The released-lists checker against known-bad input (no network): a chain
+      # that matches main's list but not a released one must FAIL, so must an
+      # address that never answered and a recorded list that differs from its tag.
+      - name: test_cert_pins_released.py (the released-lists checker against known-bad input)
+        if: success() || failure()
+        run: python3 scripts/test_cert_pins_released.py
 
   liveness:
     name: Live chains still satisfy the pins
@@ -150,12 +175,61 @@ jobs:
       github.repository == 'BirdoVPN/Desktop-Client' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The tags, the live look, the RSA-only look and the CT read (with its
+    # one 30 s retry): 15 minutes.
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The release tags: cert_pins_released.py reads each version's lists from its tag.
+          fetch-depth: 0
       - name: check-cert-pins.sh (full, incl. live chains)
         run: bash scripts/check-cert-pins.sh
+      # Every released version still in use, read from its tag (hence
+      # fetch-depth: 0 above), against the same live chains and against the
+      # certificates CT logs for the names the apps dial (a new issuer shows
+      # there days before it is served). Runs even when the step above is
+      # red: the two answer different questions.
+      - name: cert_pins_released.py (every released version in use)
+        if: success() || failure()
+        run: python3 scripts/cert_pins_released.py
+
+  # A red scheduled run used to be a red mark in the Actions tab and nothing
+  # else. This opens an issue, or comments on the one still open, so the
+  # people who watch this repository are told. It holds no checkout and no
+  # other permission.
+  alert:
+    name: A red scheduled run opens an issue
+    needs: [divergence, liveness]
+    # failure() is false when a job ran out of time (it ends as cancelled),
+    # so the results are tested by name. A scheduled run cancelled by hand
+    # also opens or comments on the issue.
+    if: >-
+      always() && github.event_name == 'schedule' && github.repository == 'BirdoVPN/Desktop-Client' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    # Two red runs at once make one issue, not two.
+    concurrency:
+      group: cert-pins-alert
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Scheduled cert-pins check failed'
+          number=$(gh issue list --state open --limit 200 --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "Scheduled cert-pins check failed: $RUN_URL"
+          fi

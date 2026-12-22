@@ -23,7 +23,11 @@
 #      path for Restart Manager; the hook's bare name still compiled and
 #      silently matched nothing (REVIEW-WIN2-008). The line count is what
 #      catches a second call the form comparison cannot see, such as one with
-#      unquoted arguments.
+#      unquoted arguments;
+#   5. the hook starts BirdoVPN after a failed in-app update (MR-3026) on
+#      exactly one line, with the very call the generated template makes after a
+#      successful one (.onInstSuccess), and in no other way. That call decides
+#      with whose rights the app runs; another one must not slip in here.
 #
 # NSIS keywords are case-insensitive: `!Macro`, `!INSERTMACRO` and `!Include`
 # compile like the lower-case forms. Every keyword is therefore matched in any
@@ -91,7 +95,7 @@ name=${installers[0]##*/}
   fail "the installer is $name; tauri.conf.json says ${product}_${version}_x64-setup.exe"
 size=$(wc -c <"${installers[0]}" | tr -d ' ')
 [ "$size" -gt 1000000 ] || fail "$name is only $size bytes"
-echo "OK 1/4 installer: $name ($size bytes)"
+echo "OK 1/5 installer: $name ($size bytes)"
 
 # -- 2. the hook file is included --------------------------------------------
 included=()
@@ -101,7 +105,7 @@ while IFS= read -r inc; do
 done < <(plain "$nsi" | sed -n 's/^[[:space:]]*'"$kw_include"' "\([^"]*\)"[[:space:]]*$/\1/p')
 [ "${#included[@]}" -eq 1 ] ||
   fail "installer.nsi includes $hook ${#included[@]} times (want 1): bundle.windows.nsis.installerHooks is not reaching the bundler, so no hook is in the installer"
-echo "OK 2/4 installer.nsi includes ${included[0]} (the same bytes as $hook)"
+echo "OK 2/5 installer.nsi includes ${included[0]} (the same bytes as $hook)"
 
 # -- 3. every hook the file defines is one the template invokes --------------
 defined=$(plain "$hook" | sed -n 's/^[[:space:]]*'"$kw_macro"'[[:space:]]\{1,\}\(NSIS_HOOK_[A-Za-z0-9_]*\).*$/\1/p' | sort -u)
@@ -111,7 +115,7 @@ invoked=$(plain "$nsi" | sed -n 's/^[[:space:]]*'"$kw_insertmacro"'[[:space:]]\{
 dead=$(comm -23 <(printf '%s\n' "$defined") <(printf '%s\n' "$invoked") | tr '\n' ' ')
 [ -z "$dead" ] ||
   fail "hook never invoked: $hook defines [ ${dead}] but the generated template invokes only [ $(tr '\n' ' ' <<<"$invoked")]; !ifmacrodef skips the rest silently"
-echo "OK 3/4 hooks defined and invoked: $(tr '\n' ' ' <<<"$defined")"
+echo "OK 3/5 hooks defined and invoked: $(tr '\n' ' ' <<<"$defined")"
 
 # -- 4. CheckIfAppIsRunning: the template's form, and the full path ----------
 sig=$(cat "$nsis_dir"/*.nsh | tr -d '\r' | grep -oE "$kw_macro"' CheckIfAppIsRunning [A-Za-z_]+ [A-Za-z_]+' | sort -u || true)
@@ -131,4 +135,24 @@ echo "   hook calls:       ${ours:-<not found>} (on $call_lines line(s))"
   fail "call form mismatch: $hook calls [$ours] but the generated template ($sig) calls [$template]"
 [ "$ours" = "$want_call" ] ||
   fail "call form mismatch: $hook calls [$ours]; the uninstall hook must pass the full path [$want_call]"
-echo "OK 4/4 the hook calls CheckIfAppIsRunning exactly as the generated template does, with the full path"
+echo "OK 4/5 the hook calls CheckIfAppIsRunning exactly as the generated template does, with the full path"
+
+# -- 5. the restart after a failed update: the template's own call -----------
+# Literal NSIS text, not shell expansions.
+# shellcheck disable=SC2016
+want_start='nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"'
+# Every command of the hook that can start a program (NSIS commands and plugin
+# calls are case-insensitive), without the runs that only do one job and end:
+# the exe's *-and-exit flags, msiexec and schtasks.
+starts=$(plain "$hook" | sed 's/^[[:space:]]*//' |
+  grep -iE '^(Exec|ExecWait|ExecShell|ExecShellWait|nsExec::[A-Za-z]+|nsis_tauri_utils::RunAsUser)[[:space:]]' |
+  grep -vE -- '--(reconcile|remove-leftovers)-and-exit|msiexec\.exe" /x |schtasks /Delete ' || true)
+after_success=$(plain "$nsi" | sed -n '/^[[:space:]]*Function \.onInstSuccess[[:space:]]*$/,/^[[:space:]]*FunctionEnd/p' |
+  sed 's/^[[:space:]]*//' | grep -F 'RunAsUser' || true)
+echo "   after a successful update: ${after_success:-<not found>}"
+echo "   after a failed one:        ${starts:-<not found>}"
+[ "$after_success" = "$want_start" ] ||
+  fail "the generated template no longer restarts the app with [$want_start] after an update - decide by hand how $hook must do it after a failed one"
+[ "$starts" = "$want_start" ] ||
+  fail "restart mismatch: $hook starts programs with [$starts], expected exactly the template's [$want_start]"
+echo "OK 5/5 after a failed update the hook starts BirdoVPN as the template does after a successful one"
