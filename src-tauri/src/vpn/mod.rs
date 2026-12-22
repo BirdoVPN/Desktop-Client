@@ -2343,13 +2343,16 @@ pub mod dns_journal {
                 pre,
                 &[
                     "Call BirdoMsiEraEntries",
-                    "Call BirdoWaitForExe",
+                    r#"!insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
                     "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
-                    "Call BirdoWaitForExe",
+                    r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#,
                 ],
             );
-            assert_eq!(pre.matches("Call BirdoWaitForExe").count(), 2);
-            assert!(pre.trim_end().ends_with("Call BirdoWaitForExe"));
+            assert_eq!(pre.matches("BIRDO_WAIT_FOR_EXE").count(), 2);
+            assert!(pre
+                .trim_end()
+                .ends_with(r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#));
+            assert!(hook_macro("BIRDO_WAIT_FOR_EXE").contains("Call BirdoWaitForExe"));
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
@@ -2375,8 +2378,105 @@ pub mod dns_journal {
                 .collect();
             assert_eq!(
                 before,
-                [r#"Push "uninstalling""#, "Call un.BirdoWaitForExe"]
+                [
+                    r#"Push "uninstalling""#,
+                    "Call un.BirdoWaitForExe",
+                    "Exch $0",
+                    "Pop $0",
+                ]
             );
+        }
+
+        /// MR-3026: after an in-app update that failed, the installer starts
+        /// BirdoVPN again, once, and only the files that it found: recorded
+        /// before anything changes, dropped before the old MSI is removed, and
+        /// compared right before the start. If BirdoVPN runs by then, there is
+        /// no note and no start. (nsis-msi-era-upgrade.ps1 runs it;
+        /// check-generated-nsis.sh compares the call with the template's.)
+        #[test]
+        fn a_failed_update_starts_only_the_version_it_found() {
+            let pre = hook_macro("NSIS_HOOK_PREINSTALL");
+            in_order(
+                pre,
+                &[
+                    "birdo_update_failed:",
+                    r#"StrCpy $BirdoUpdateFailed """#,
+                    r#"${GetOptions} $CMDLINE "/R" $R0"#,
+                    "${AndIf} $UpdateMode = 1",
+                    "Push $R1",
+                    r#"System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${BUNDLEID}-sim") p .R0 ?e'"#,
+                    "Pop $R1",
+                    "System::Call 'kernel32::CloseHandle(p R0)'",
+                    "${ElseIf} $R1 = 5",
+                    r#"${If} $R1 == "running""#,
+                    "${Else}",
+                    r#""${BIRDO_UPDATE_FAILED_VALUE}" "${VERSION}""#,
+                    "Call BirdoAppStamp",
+                    r#"${If} $R0 != """#,
+                    "${AndIf} $R0 == $BirdoOldApp",
+                    "nsis_tauri_utils::RunAsUser",
+                    "Pop $R1",
+                    "Call BirdoLogInstallWait",
+                    "birdo_update_failed_end:",
+                    "Call BirdoAdoptLegacyRecord",
+                    "Call BirdoAppStamp",
+                    "Pop $BirdoOldApp",
+                    "GetLabelAddress $BirdoUpdateFailed birdo_update_failed",
+                    r#"BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
+                    r#"StrCpy $BirdoOldApp """#,
+                    "Call BirdoMsiEraEntries",
+                    r#"BIRDO_WAIT_FOR_EXE "copying the files""#,
+                ],
+            );
+            assert_eq!(pre.matches("RunAsUser").count(), 1);
+            assert!(!HOOKS.contains("FindProcessCurrentUser"));
+            assert_eq!(pre.matches("${BIRDO_UPDATE_FAILED_VALUE}").count(), 1);
+            in_order(
+                hook_function("BirdoAppStamp"),
+                &[
+                    r#"Push "$INSTDIR\${BIRDO_MAIN_EXE}""#,
+                    r#"Push "$INSTDIR\resources\xray.exe""#,
+                    r#"Push "$INSTDIR\resources\wintun.dll""#,
+                ],
+            );
+            in_order(
+                hook_function(".onInstFailed"),
+                &[
+                    r#"${If} $BirdoUpdateFailed != """#,
+                    "Call $BirdoUpdateFailed",
+                ],
+            );
+            // An install that went in leaves nothing to do, and no old note.
+            in_order(
+                hook_macro("NSIS_HOOK_POSTINSTALL"),
+                &[
+                    r#"StrCpy $BirdoUpdateFailed """#,
+                    r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}""#,
+                ],
+            );
+        }
+
+        /// MR-3026: the installer finds a running BirdoVPN by the mutex that
+        /// tauri-plugin-single-instance holds in the user's session,
+        /// "<identifier>-sim" (src/platform_impl/windows.rs of 2.5.5). Another
+        /// version may name it otherwise: read that file before moving the pin.
+        #[test]
+        fn the_installer_asks_for_the_single_instance_mutex_of_the_pinned_plugin() {
+            let lock = include_str!("../../Cargo.lock").replace('\r', "");
+            let entries: Vec<&str> = lock
+                .split("\n[[package]]\n")
+                .filter(|p| p.starts_with("name = \"tauri-plugin-single-instance\"\n"))
+                .collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "one tauri-plugin-single-instance in Cargo.lock"
+            );
+            assert!(
+                entries[0].contains("\nversion = \"2.5.5\"\n"),
+                "tauri-plugin-single-instance moved: check its mutex name against nsis-hooks.nsh"
+            );
+            assert_eq!(HOOKS.matches(r#"w "${BUNDLEID}-sim")"#).count(), 1);
         }
 
         /// D8: an upgrade from the old publisher adopts its install record

@@ -36,9 +36,12 @@ import { CONSENT_VERSION } from '@/lib/consent';
 import {
   connectToServer,
   switchToServer,
+  RESUME_AFTER_FAILED_UPDATE_COPY,
   RESUME_AFTER_UPDATE_COPY,
   RESUME_ROUTE_GONE_COPY,
   RESUME_SERVER_GONE_COPY,
+  UPDATE_NOT_INSTALLED_COPY,
+  UPDATE_NOT_INSTALLED_LEAD,
 } from '@/session/vpn-actions';
 import { UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
 
@@ -825,6 +828,74 @@ describe('Resume after an update (MR-1861)', () => {
     await act(async () => {});
     expect(callsTo('connect_vpn')).toHaveLength(1);
     expect(callsTo('take_update_resume')).toHaveLength(1);
+  });
+
+  describe('after an update that was not installed (MR-3026)', () => {
+    /** `take_failed_update` answers true once, as Rust does. */
+    function failedUpdate(target: unknown) {
+      answerResume(target);
+      const scripted = mockedInvoke.getMockImplementation();
+      let told = false;
+      mockedInvoke.mockImplementation(async (cmd, args, options) => {
+        if (cmd !== 'take_failed_update') return scripted?.(cmd, args, options);
+        const answer = !told;
+        told = true;
+        return answer;
+      });
+    }
+
+    it('the session comes back, and the text says that the update was not installed', async () => {
+      failedUpdate({ kind: 'singleHop', serverId: 'c', updateFailed: true });
+      render(<VpnSessionController />);
+      await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c', origin: 'user' }]]));
+      expect(useAppStore.getState().notice?.text).toBe(RESUME_AFTER_FAILED_UPDATE_COPY);
+      // The update itself is not tried again (FailedUpdateRetry.test.tsx).
+      expect(callsTo('install_update')).toHaveLength(0);
+    });
+
+    // The notice of a server or route that is gone replaces the one that says
+    // the update was not installed, so it says that too.
+    it('a server that is gone now: nothing dials, and the text still says that the update was not installed', async () => {
+      failedUpdate({ kind: 'singleHop', serverId: 'retired', updateFailed: true });
+      render(<VpnSessionController />);
+      await waitFor(() =>
+        expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_SERVER_GONE_COPY),
+      );
+      await act(async () => {});
+      expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_SERVER_GONE_COPY);
+      expect(callsTo('connect_vpn')).toHaveLength(0);
+      expect(callsTo('quick_connect')).toHaveLength(0);
+    });
+
+    it('a Multi-Hop route that is gone now: the same', async () => {
+      failedUpdate({ kind: 'multiHop', entryId: 'a', exitId: 'retired', updateFailed: true });
+      render(<VpnSessionController />);
+      await waitFor(() =>
+        expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_ROUTE_GONE_COPY),
+      );
+      await act(async () => {});
+      expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_ROUTE_GONE_COPY);
+      expect(callsTo('connect_multi_hop')).toHaveLength(0);
+      expect(callsTo('connect_vpn')).toHaveLength(0);
+    });
+
+    it('with no session on record nothing dials, and the user is told once', async () => {
+      failedUpdate(null);
+      const { unmount } = render(<VpnSessionController />);
+      await waitFor(() => expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_COPY));
+      await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+      await act(async () => {});
+      expect(callsTo('connect_vpn')).toHaveLength(0);
+      expect(callsTo('quick_connect')).toHaveLength(0);
+
+      // Signed out and in again in the same run: the controller is new.
+      unmount();
+      useAppStore.setState({ notice: null });
+      render(<VpnSessionController />);
+      await waitFor(() => expect(callsTo('take_failed_update')).toHaveLength(2));
+      await act(async () => {});
+      expect(useAppStore.getState().notice).toBeNull();
+    });
   });
 
   it('a Multi-Hop session comes back on the same route', async () => {
