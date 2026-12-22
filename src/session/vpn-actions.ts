@@ -350,6 +350,9 @@ export const RESUME_ROUTE_GONE_COPY =
   "Your Multi-Hop route from before the update isn't available now, so BirdoVPN didn't " +
   'reconnect. Choose its servers again to connect.';
 
+/** MR-3026: the two above start with this after an update that was not installed, as they replace its notice. */
+export const UPDATE_NOT_INSTALLED_LEAD = "The update wasn't installed. ";
+
 /**
  * Put back the session an update ended (MR-1861): the same server, or the
  * same Multi-Hop route, through the ordinary connect commands — so with the
@@ -370,11 +373,12 @@ export const RESUME_ROUTE_GONE_COPY =
 export async function resumeAfterUpdate({ target, updateFailed }: UpdateResume): Promise<boolean> {
   const s = useAppStore.getState();
   const text = updateFailed ? RESUME_AFTER_FAILED_UPDATE_COPY : RESUME_AFTER_UPDATE_COPY;
+  const lead = updateFailed ? UPDATE_NOT_INSTALLED_LEAD : '';
   const listed = s.servers.length > 0;
   const live = (id: string) => usable(s.servers.find((srv) => srv.id === id));
   if (target.kind === 'multiHop') {
     if (listed && !(live(target.entryId) && live(target.exitId))) {
-      s.showNotice({ text: RESUME_ROUTE_GONE_COPY, tone: 'danger' });
+      s.showNotice({ text: lead + RESUME_ROUTE_GONE_COPY, tone: 'danger' });
       return false;
     }
     s.showNotice({ text, tone: 'info' });
@@ -382,7 +386,7 @@ export async function resumeAfterUpdate({ target, updateFailed }: UpdateResume):
   }
   const server = s.servers.find((srv) => srv.id === target.serverId);
   if (listed && !usable(server)) {
-    s.showNotice({ text: RESUME_SERVER_GONE_COPY, tone: 'danger' });
+    s.showNotice({ text: lead + RESUME_SERVER_GONE_COPY, tone: 'danger' });
     return false;
   }
   s.showNotice({ text, tone: 'info' });

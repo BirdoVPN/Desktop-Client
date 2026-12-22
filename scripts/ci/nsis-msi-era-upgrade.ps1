@@ -862,17 +862,28 @@ function Start-SystemStandIns([int]$seconds) {
     if ([int]$f[1] -eq $mine -or [int]$f[3] -eq $mine) { Fail "SYSTEM runs in this job's session ($mine): this runner cannot show that BirdoVPN of another session does not count" }
     if (Test-AppMutex) { Fail "this session sees the mutex of the stand-in under SYSTEM: this runner cannot show that BirdoVPN of another session does not count" }
 }
-function Test-SystemStandIns { return @($script:systemPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -eq 2 }
-# Ends both, and the task. Also on every failure (Test-HeldExe).
-function Stop-SystemStandIns {
+function Get-SystemStandInsLeft { return @($script:systemPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) }
+function Test-SystemStandIns { return (Get-SystemStandInsLeft).Count -eq 2 }
+# Ends both, and the task. Also on every failure (Test-HeldExe), with -Cleanup:
+# then a stand-in that does not end is a warning, so the failure that brought
+# the run here stays the one the job reports.
+# Polled, not Wait-Process: on a hosted runner Wait-Process on these two came
+# back at once while both still ran (PR #546's first run).
+function Stop-SystemStandIns([switch]$Cleanup) {
     if (-not (Get-ScheduledTask -TaskName $systemTask -ErrorAction SilentlyContinue)) { return }
     Set-Content -LiteralPath $systemStop -Value 'stop'
-    foreach ($id in $script:systemPids) { Wait-Process -Id $id -Timeout 30 -ErrorAction SilentlyContinue }
-    $left = @($script:systemPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-    $script:systemPids = @()
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ((Get-SystemStandInsLeft).Count -ne 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
     Stop-ScheduledTask -TaskName $systemTask -ErrorAction SilentlyContinue
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while ((Get-SystemStandInsLeft).Count -ne 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    $left = Get-SystemStandInsLeft
+    $script:systemPids = @()
     Unregister-ScheduledTask -TaskName $systemTask -Confirm:$false
-    if ($left.Count -ne 0) { Fail "the stand-ins under SYSTEM did not end: pid $($left -join ', ')" }
+    if ($left.Count -ne 0) {
+        $msg = "the stand-ins under SYSTEM did not end: pid $($left -join ', ')"
+        if ($Cleanup) { Write-Host "::warning::nsis-msi-era-upgrade: $msg (while cleaning up)" } else { Fail $msg }
+    }
 }
 # One line of LastInstallWait: the time, the next step, the wait, who, the outcome.
 function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [int]$minMs) {
@@ -1031,7 +1042,7 @@ function Test-HeldExe([string]$step, [string]$code, [bool]$inApp) {
     } finally {
         Stop-ExeHolder
         Stop-AppStandIn
-        Stop-SystemStandIns
+        Stop-SystemStandIns -Cleanup
     }
 }
 
