@@ -761,7 +761,7 @@ pub(crate) async fn load_session_settings_off_runtime(
 /// What [`load_session_settings_off_runtime`] answers for a load.
 fn session_settings(loaded: Result<Loaded, LoadError>) -> Result<(AppSettings, bool), String> {
     let loaded = loaded?;
-    let own = !matches!(loaded, Loaded::Unverified(_));
+    let own = !matches!(loaded, Loaded::Unverified(_) | Loaded::AdminOwned(_));
     Ok((loaded.settings(), own))
 }
 
@@ -793,7 +793,7 @@ fn settings_to_reapply(loaded: Result<Loaded, LoadError>) -> Result<AppSettings,
 pub fn load_startup_settings(app: &AppHandle) -> (Option<AppSettings>, bool) {
     match load_settings(app) {
         Ok(Loaded::Saved(settings)) => (Some(settings), true),
-        Ok(Loaded::Unverified(settings)) => (Some(settings), false),
+        Ok(Loaded::Unverified(settings) | Loaded::AdminOwned(settings)) => (Some(settings), false),
         Ok(Loaded::Quarantined(defaults)) => {
             let (settings, own) = after_quarantine(defaults, crate::utils::file_log::saved());
             // `quarantine` has saved this already if the bytes the load read
@@ -912,6 +912,11 @@ enum Loaded {
     /// save may go ahead. Kept apart from `Saved` so a reset whose re-check
     /// did the quarantine reports a reset (round 4 of the review of #222).
     Quarantined(AppSettings),
+    /// Defaults served for this session because the settings are root's and
+    /// this start is not root ([`kept_by_root`]). Nothing can be saved here,
+    /// and there is nothing to reset: the next start as root reads its file as
+    /// before.
+    AdminOwned(AppSettings),
 }
 
 impl Loaded {
@@ -919,7 +924,8 @@ impl Loaded {
         match self {
             Loaded::Saved(settings)
             | Loaded::Unverified(settings)
-            | Loaded::Quarantined(settings) => settings,
+            | Loaded::Quarantined(settings)
+            | Loaded::AdminOwned(settings) => settings,
         }
     }
 }
@@ -1436,9 +1442,37 @@ fn adopt_legacy(path: &Path, settings: &AppSettings, keys: &dyn SettingsKeys) ->
     }
 }
 
+/// Whether the settings at `path` are root's and out of this process's reach.
+///
+/// Off Windows the app connects only as root, and `sudo` on macOS (`sudo -E`
+/// on Linux) keeps HOME. That start makes the user's config folder root's
+/// alone ([`make_config_dir_private`]), as it must. A later start from Finder
+/// or the desktop menu cannot look into it: the file seemed absent, so the
+/// screen showed the defaults as if they were what is saved, and every save
+/// failed with "try again". Now it says whose the settings are.
+#[cfg(unix)]
+fn kept_by_root(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(crate::utils::root_state::is_roots_not_ours)
+        && fs::File::open(path).is_err()
+}
+
+/// Windows has one config folder per user, and the app is always elevated.
+#[cfg(not(unix))]
+fn kept_by_root(_path: &Path) -> bool {
+    false
+}
+
 /// [`load_settings`] for the file at `path`, verified and signed with `keys`.
 fn load_at(path: &Path, keys: &dyn SettingsKeys) -> Result<Loaded, LoadError> {
     let _write = SETTINGS_WRITE.lock();
+
+    if kept_by_root(path) {
+        tracing::warn!(
+            "The settings belong to a start as root: defaults for this session, nothing is saved"
+        );
+        return Ok(Loaded::AdminOwned(AppSettings::default()));
+    }
 
     if !path.exists() {
         return Ok(Loaded::Saved(AppSettings::default()));
@@ -1948,13 +1982,18 @@ fn restored_over(
 ///
 /// The refusal has its own code, `settings_unverified` (review of #222): the
 /// UI offers a reset with it (`reset_settings`), the way out when the key
-/// source stays unreadable.
+/// source stays unreadable. Settings that are root's ([`kept_by_root`]) answer
+/// `settings_admin_owned`, which no reset can help.
 fn verified(loaded: Loaded) -> Result<AppSettings, IpcError> {
     match loaded {
         Loaded::Saved(settings) | Loaded::Quarantined(settings) => Ok(settings),
         Loaded::Unverified(_) => Err(IpcError::new(
             IpcErrorCode::SettingsUnverified,
             "the settings file could not be verified, so it was left as it is",
+        )),
+        Loaded::AdminOwned(_) => Err(IpcError::new(
+            IpcErrorCode::SettingsAdminOwned,
+            "the settings belong to BirdoVPN started as an administrator",
         )),
     }
 }
@@ -2108,11 +2147,13 @@ pub async fn reset_settings(app: AppHandle) -> Result<bool, IpcError> {
 /// re-check's own load just quarantined (its key gone for good) is a reset
 /// already: it goes ahead — there is nothing left to set aside, and the
 /// defaults are saved — and is reported as one (round 4 of the review; it
-/// used to read as "nothing was reset").
+/// used to read as "nothing was reset"). Settings that are root's are refused
+/// like any save of them: this process can set nothing aside there.
 fn resettable(loaded: Result<Loaded, LoadError>) -> Result<bool, IpcError> {
     match loaded? {
         Loaded::Unverified(_) | Loaded::Quarantined(_) => Ok(true),
         Loaded::Saved(_) => Ok(false),
+        root @ Loaded::AdminOwned(_) => verified(root).map(|_| false),
     }
 }
 
@@ -3531,6 +3572,27 @@ mod tests {
         assert!(session.quantum_protection, "post-quantum stays on");
     }
 
+    /// Settings that are root's, at a start that is not root: the UI's read, a
+    /// save, a live reapply and a reset are each refused with a code of their
+    /// own, Rust runs on the defaults and says they are not the file's, and
+    /// the log stays off (MR-808: its default is on, and the choice in the
+    /// file is not known).
+    #[test]
+    fn settings_that_are_roots_are_never_shown_or_saved_as_ours() {
+        let roots = || Ok(Loaded::AdminOwned(AppSettings::default()));
+        let code = IpcErrorCode::SettingsAdminOwned;
+        assert_eq!(settings_for_the_ui(roots()).unwrap_err().code, code);
+        assert_eq!(may_save_over(roots()).unwrap_err().code, code);
+        assert_eq!(settings_to_reapply(roots()).unwrap_err().code, code);
+        assert_eq!(resettable(roots()).unwrap_err().code, code);
+        assert!(!code.retryable(), "the same start meets the same folder");
+
+        let (session, own) = session_settings(roots()).unwrap();
+        assert_secure_defaults(&session);
+        assert!(!own, "the defaults are not the file's");
+        assert!(!file_logging_for_session(Some(&session), own));
+    }
+
     /// Follow-up 5 to the review of #222: no Rust code reads through the UI's
     /// read. A source scan for `get_settings(` stood here, and missed an
     /// alias, a fn value, a macro's call and any caller in this file; clippy
@@ -4539,7 +4601,7 @@ mod tests {
 /// write. Unix only; tests.yml runs these unprivileged on Linux and macOS.
 #[cfg(all(test, unix))]
 mod root_write_tests {
-    use super::{legacy_key_path, write_atomically, write_key_file};
+    use super::{legacy_key_path, load_at, write_atomically, write_key_file, Loaded, OsKeys};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -4577,6 +4639,33 @@ mod root_write_tests {
     fn is_root() -> bool {
         // SAFETY: geteuid has no preconditions and cannot fail.
         unsafe { libc::geteuid() == 0 }
+    }
+
+    /// A start as root made the config folder root's alone, and the next start
+    /// is not root: it saw "no file yet" and served the defaults as what is
+    /// saved. Root's own closed home stands in for that folder, and "/" for
+    /// one that can be looked into and holds no file. A folder of ours without
+    /// a file is still a first run. Both ways: a run as root sees no such
+    /// folder.
+    #[test]
+    fn a_folder_that_is_roots_is_not_no_settings_yet() {
+        let closed = if cfg!(target_os = "macos") {
+            "/var/root"
+        } else {
+            "/root"
+        };
+        for dir in [closed, "/"] {
+            let path = Path::new(dir).join("birdovpn-test-no-such-settings.json");
+            assert!(!path.exists(), "{dir}: seen as absent");
+            let loaded = load_at(&path, &OsKeys::new(&path)).unwrap();
+            assert_eq!(matches!(loaded, Loaded::AdminOwned(_)), !is_root(), "{dir}");
+            assert_eq!(matches!(loaded, Loaded::Saved(_)), is_root(), "{dir}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let ours = settings_in(root.path());
+        let first_run = load_at(&ours, &OsKeys::new(&ours)).unwrap();
+        assert!(matches!(first_run, Loaded::Saved(_)), "a first run");
     }
 
     fn mode(path: &Path) -> u32 {

@@ -68,7 +68,20 @@ export interface AccountInfo {
    * `formatDataCap`. (The Limit tab's `usage.bandwidthLimitGb` IS in GB.)
    */
   bandwidthLimit: number;
-  status: 'active' | 'expired' | 'cancelled' | 'unknown';
+  /** `trialing` renews as `active` does, as on the website. */
+  status: 'active' | 'trialing' | 'expired' | 'cancelled' | 'unknown';
+  // MR-2396: the dates the website's billing page shows, from `/auth/me`
+  // (web #1185; `renews` from web #1220). `expiresAt` above is when access
+  // ends, credit included. All null from an older server.
+  /** The next charge while a card subscription renews; otherwise the plan's end. */
+  nextBillingDate: string | null;
+  /** The plan is set to end at that date. */
+  cancelAtPeriodEnd: boolean | null;
+  /** `false`: nothing is charged at that date. `null` (older server) counts as renewing. */
+  renews: boolean | null;
+  /** Credit days kept for after the card subscription ends, and when access then ends. */
+  creditDays: number | null;
+  accessUntil: string | null;
   /**
    * Whether the account has a password. SSO accounts have none, so the UI must
    * not demand one from them. Defaults to `true` so an unknown identity keeps
@@ -312,6 +325,8 @@ export interface AppState {
   // Settings
   settings: AppSettings;
   settingsHydrated: boolean;
+  /** The saved settings are root's and this start is not root (`loadSettings`). */
+  settingsAdminOwned: boolean;
   /** A live `reapply_vpn_settings` is in flight (VPN Settings says so). */
   reapplying: boolean;
 
@@ -460,6 +475,11 @@ const defaultAccount: AccountInfo = {
   bandwidthUsed: 0,
   bandwidthLimit: 0,
   status: 'unknown',
+  nextBillingDate: null,
+  cancelAtPeriodEnd: null,
+  renews: null,
+  creditDays: null,
+  accessUntil: null,
   hasPassword: true,
   isAnonymous: null,
   accountNumber: null,
@@ -598,6 +618,7 @@ export const useAppStore = create<AppState>()(
 
       settings: { ...defaultSettings },
       settingsHydrated: false,
+      settingsAdminOwned: false,
       reapplying: false,
 
       // See the AppState doc comment: unknown until the server says (owner

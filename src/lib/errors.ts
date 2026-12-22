@@ -95,6 +95,14 @@ export const CONSENT_REQUIRED_COPY = "Your privacy consent wasn't saved, so Bird
 export const SETTINGS_UNVERIFIED_COPY =
   "Your saved settings couldn't be verified right now, so this change wasn't saved. " +
   'Try again in a moment, or reset your settings to their defaults.';
+/**
+ * macOS and Linux: BirdoVPN ran as root before and keeps its settings where
+ * only root can read them. The note in Settings, and the notice for a save
+ * that was refused.
+ */
+export const SETTINGS_ADMIN_OWNED_COPY =
+  'Your settings are saved for BirdoVPN started as an administrator. What you see here may differ, ' +
+  "and changes can't be saved. Start BirdoVPN as an administrator to see and change them.";
 
 export const ACCOUNT_RESTRICTED_COPY =
   'New connections on this account are paused for now. If this is a mistake, ask for a review.';
@@ -243,6 +251,7 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
   // The settings file's signing key is unreadable, so Rust refused to write
   // over the file. The save notice offers the reset itself.
   settings_unverified: { message: SETTINGS_UNVERIFIED_COPY, action: null },
+  settings_admin_owned: { message: SETTINGS_ADMIN_OWNED_COPY, action: null },
   // The server's attestation policy refused this build (MR-1944). It used to
   // read as `subscription_required`, whose "upgrade" cannot help. Plain on
   // purpose: attestation is log-only on the server today, so this is rare,
