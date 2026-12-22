@@ -177,7 +177,7 @@ struct DoHProvider {
 /// finds one):
 /// 1. When a provider is MEASURED serving a new lineage, add its
 ///    intermediate+root pins alongside the old ones — in birdo-shared first.
-///    One recorded exception: cloudflare-dns.com's CT-logged issuers, pinned
+///    A recorded exception: cloudflare-dns.com's CT-logged issuers, pinned
 ///    on 2026-12-11 before any was seen served for that name (birdo-shared
 ///    `_selection_rule`).
 /// 2. After the migration is confirmed fleet-wide, remove the old pins in a
@@ -232,14 +232,14 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     // From 2026-12-11 the set also pins the issuing CAs of the other
     // certificates Certificate Transparency shows Cloudflare holding for this
     // exact name: GTS WE1 + GTS Root R4, GTS WR1 (its root, GTS Root R1, is
-    // retired and not pinned) and SSL.com RSA SSL subCA + SSL.com Root
+    // not pinned here) and SSL.com RSA SSL subCA + SSL.com Root
     // Certification Authority RSA. None of them is in today's chain. A switch
     // to one of those lineages still matches (each root pin matches any
     // verified path that ends at its root, through any intermediate); a move
     // to any other root takes this provider dark with no warning: the exact
     // shape that took dns.google dark in 2026-09, and the reason `>= 2 pins`
     // was never the right test. Those five were pinned before any was seen
-    // served for this host, the one recorded exception to the SSOT's
+    // served for this host, a recorded exception to the SSOT's
     // _selection_rule; each cites its CT entry and the published CA
     // certificate whose key it hashes. None is a MEASURED second lineage for
     // this host, so the explicit, dated `_overlap_risk` waiver in
@@ -273,7 +273,7 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
         // verified path that ends at this root, through any intermediate.
         "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
         // GTS WR1 — Google Trust Services RSA issuing intermediate. Its
-        // root, GTS Root R1, is retired and not pinned.
+        // root, GTS Root R1, is not pinned for this host.
         "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
         // SSL.com RSA SSL subCA.
         "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
