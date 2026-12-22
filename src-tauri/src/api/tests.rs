@@ -2254,6 +2254,57 @@ mod types_serialization_tests {
         assert_eq!(status.plan, "OPERATIVE");
         assert_eq!(status.devices_used, 2);
         assert_eq!(status.bandwidth_limit, Some(10737418240));
+        // MR-2396: a server older than web #1185 sends none of the billing dates.
+        assert_eq!(status.next_billing_date, None);
+        assert_eq!(status.cancel_at_period_end, None);
+        assert_eq!(status.renews, None);
+        assert_eq!(status.credit_days, None);
+        assert_eq!(status.access_until, None);
+    }
+
+    /// MR-2396: `/auth/me`'s billing dates (web #1185, `renews` from #1220)
+    /// reach the UI under the same camelCase names.
+    #[test]
+    fn subscription_status_carries_the_billing_dates() {
+        let json = r#"{
+            "plan": "operative", "status": "active",
+            "expiresAt": "2030-02-10T12:00:00.000Z",
+            "nextBillingDate": "2030-01-31T12:00:00.000Z",
+            "cancelAtPeriodEnd": false, "renews": true,
+            "creditDays": 10, "accessUntil": "2030-02-10T12:00:00.000Z",
+            "devicesUsed": 1, "devicesLimit": 5, "bandwidthLimit": null
+        }"#;
+        let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
+        assert_eq!(status.next_billing_date.as_deref(), Some("2030-01-31T12:00:00.000Z"));
+        assert_eq!(status.cancel_at_period_end, Some(false));
+        assert_eq!(status.renews, Some(true));
+        assert_eq!(status.credit_days, Some(10));
+        assert_eq!(status.access_until.as_deref(), Some("2030-02-10T12:00:00.000Z"));
+
+        let out = serde_json::to_value(&status).unwrap();
+        assert_eq!(out["nextBillingDate"], "2030-01-31T12:00:00.000Z");
+        assert_eq!(out["cancelAtPeriodEnd"], false);
+        assert_eq!(out["renews"], true);
+        assert_eq!(out["creditDays"], 10);
+        assert_eq!(out["accessUntil"], "2030-02-10T12:00:00.000Z");
+    }
+
+    /// A billing date in a shape this build does not know is absent; the plan
+    /// itself still decodes (a failed decode shows "Couldn't load your plan.").
+    #[test]
+    fn subscription_status_reads_the_billing_dates_leniently() {
+        let json = r#"{
+            "plan": "operative", "status": "active", "expiresAt": null,
+            "nextBillingDate": 17, "cancelAtPeriodEnd": "no", "renews": null,
+            "creditDays": -3, "accessUntil": {"at": "later"}
+        }"#;
+        let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
+        assert_eq!(status.plan, "operative");
+        assert_eq!(status.next_billing_date, None);
+        assert_eq!(status.cancel_at_period_end, None);
+        assert_eq!(status.renews, None);
+        assert_eq!(status.credit_days, None);
+        assert_eq!(status.access_until, None);
     }
 
     /// `GET /api/client-config` → `dnsFilteringAvailable` (the BirdoShield

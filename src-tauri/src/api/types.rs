@@ -1261,6 +1261,29 @@ pub struct SubscriptionStatus {
     #[serde(default = "default_one")]
     pub devices_limit: u32,
     pub bandwidth_limit: Option<u64>,
+    // MR-2396: the dates the website's billing page shows, from `/auth/me`
+    // (web #1185, and `renews` from web #1220). `expires_at` above is when
+    // access ends, credit included; these are additions. All are absent from
+    // an older server, and each is read leniently: a shape this build does not
+    // know is absent, never a failed decode of the whole plan.
+    /// The next charge while a card subscription renews; otherwise the plan's
+    /// end (once it is set to end, when access ends).
+    #[serde(default, deserialize_with = "lenient")]
+    pub next_billing_date: Option<String>,
+    /// The plan is set to end at that date.
+    #[serde(default, deserialize_with = "lenient")]
+    pub cancel_at_period_end: Option<bool>,
+    /// `Some(false)` on a paid plan: nothing is charged at that date (a
+    /// voucher, referral, grant or crypto plan). Absent counts as renewing,
+    /// as on the website.
+    #[serde(default, deserialize_with = "lenient")]
+    pub renews: Option<bool>,
+    /// Only while a card subscription renews with credit kept for after it:
+    /// how many days, and when access ends with them used.
+    #[serde(default, deserialize_with = "lenient")]
+    pub credit_days: Option<u32>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub access_until: Option<String>,
 }
 
 fn default_plan() -> String {
