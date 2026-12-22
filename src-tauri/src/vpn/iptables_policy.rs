@@ -652,7 +652,31 @@ mod tests {
             assert_eq!(verdict(&out, &relay), Some(want));
             let lan = if shape.lan_sharing { "ACCEPT" } else { "DROP" };
             assert_eq!(verdict(&out, &tcp443(printer, any_uid)), Some(lan));
+            // Each range to its last host, and not one address beyond.
+            for edge in [
+                "10.255.255.254",
+                "172.31.255.254",
+                "192.168.255.254",
+                "169.254.255.254",
+            ] {
+                let to = tcp443(edge.parse().unwrap(), any_uid);
+                assert_eq!(verdict(&out, &to), Some(lan), "{edge}");
+            }
+            for beside in ["11.0.0.1", "172.32.0.1", "192.169.0.1", "169.255.0.1"] {
+                let to = tcp443(beside.parse().unwrap(), any_uid);
+                assert_eq!(verdict(&out, &to), Some("DROP"), "{beside}");
+            }
         }
+        // in_v4 and the switch hold take the ranges from the same constant.
+        assert_eq!(
+            LAN_RANGES,
+            [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16"
+            ]
+        );
     }
 
     /// An exhaustive whitelist of the OUT chain, as pf_policy keeps for the
