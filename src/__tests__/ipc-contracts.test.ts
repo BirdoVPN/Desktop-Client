@@ -377,11 +377,17 @@ describe('save_settings payload ↔ Rust AppSettings (commands/settings.rs)', ()
       'quantum_protection',
       'killswitch_enabled',
       'dns_filtering',
-      'crash_reports_enabled',
       'file_logging_enabled',
     ]) {
       expect(written).toContain(k);
     }
+  });
+
+  // 1.4.57: the app sends no crash reports. Rust still parses the old choice,
+  // because a file signed with it must keep verifying; the UI never writes it.
+  it('never writes the retired crash-report choice', () => {
+    expect(fields.map((f) => f.name)).toContain('crash_reports_enabled');
+    expect(written).not.toContain('crash_reports_enabled');
   });
 });
 
@@ -434,7 +440,6 @@ const FRONTEND_COMMANDS = [
   'save_settings',
   'set_autostart',
   'reset_settings',
-  'set_crash_reports_enabled',
   // The consent text accepted, Rust's own record (MR-1607)
   'record_consent',
   // The on-device diagnostic log's "Delete Logs Now" (MR-808)
@@ -452,6 +457,7 @@ const FRONTEND_COMMANDS = [
   'get_required_update',
   // The session an update ended, resumed once (MR-1861)
   'take_update_resume',
+  'take_failed_update',
   // A-M50: the Linux new-version notice (GitHub Releases), and its release-page opener
   'check_linux_release',
   'open_linux_release_page',

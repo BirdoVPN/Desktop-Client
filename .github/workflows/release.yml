@@ -96,7 +96,7 @@ jobs:
   # TAG-ON-MAIN GATE (register A-H09 / MR-2264 part b, A-M72) — a release tag
   # pushed from ANY commit used to build, sign and publish. This job fails the
   # run unless the tagged commit is an ancestor of origin/main, BEFORE any job
-  # that signs or uploads starts: test, mac-app-store and corresponding-source
+  # that signs or uploads starts: test, reference-linux and corresponding-source
   # all `needs` it, the three build jobs `need` test, and `release` refuses to
   # publish unless test succeeded. A dispatch from a branch is not a release
   # (it never publishes), so the check is skipped for it and test builds still
@@ -124,7 +124,7 @@ jobs:
         run: bash .github/scripts/require-tag-on-main.sh "$GITHUB_SHA"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false # no caches in this workflow (header)
@@ -285,7 +285,7 @@ jobs:
           EOF
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           # No npm cache: a release restores nothing a PR could have written
@@ -340,16 +340,6 @@ jobs:
     needs: [test, approve]  # never build/sign/publish on a red test suite or without release approval
     runs-on: windows-2025
     timeout-minutes: 35  # Hard cap. Rust compile ~12m + signing ~3m. If we hit 35m, signing hung.
-    # SENTRY_DSN lives at JOB level, not on the build step.
-    #
-    # It was on the step, which is correct for exactly as long as a job has one
-    # build step — and release.yml's build-macos already has two (the signed
-    # build and the unsigned fallback). A job-level env is the only form that
-    # also covers a step somebody adds next year. Missing one build job is the
-    # twin-drift defect this estate keeps re-finding, and a build with no DSN
-    # now FAILS in build.rs rather than shipping an inert reporter.
-    env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     permissions:
@@ -366,7 +356,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           # No npm cache: a release restores nothing a PR could have written
@@ -661,6 +651,22 @@ jobs:
             --wintun-license "$env:RUNNER_TEMP\wintun\wintun\LICENSE.txt"
           if ($LASTEXITCODE -ne 0) { throw "the notices generator exited $LASTEXITCODE" }
 
+      # MR-2359: the NSIS toolset the bundler builds the installer with, from
+      # SHA-256 pins (scripts/ci/pin-nsis.ps1 names the tauri-bundler version
+      # they come from); the bundler finds it valid and does not download its
+      # own. Checked again after the build.
+      - name: Pin the bundler's NSIS toolset (SHA-256)
+        run: ./scripts/ci/pin-nsis.ps1
+
+      # MR-2359: SOURCE_DATE_EPOCH (the tagged commit's time) and path
+      # remapping for rustc, plus /Brepro for the MSVC linker (no link-time
+      # PE timestamp), from the script BUILD-INSTRUCTIONS.md tells a rebuild
+      # to run. CARGO_ENCODED_RUSTFLAGS: nothing else in this job sets
+      # RUSTFLAGS (the test job's /DELAYLOAD flags are its own).
+      - name: Reproducible build environment (SOURCE_DATE_EPOCH, path remapping)
+        shell: bash
+        run: bash scripts/ci/reproducible.sh env | tee -a "$GITHUB_ENV"
+
       - name: Build Tauri application
         timeout-minutes: 25
         env:
@@ -783,6 +789,37 @@ jobs:
           if-no-files-found: error
           compression-level: 0 # NSIS installers are already compressed
 
+      - name: The build used the pinned NSIS toolset
+        run: ./scripts/ci/pin-nsis.ps1 -Verify
+
+      # MR-2359: the unsigned payload. The bundler patches and signs a copy of
+      # the app binary per bundle and restores the unsigned, unpatched bytes in
+      # target/ afterwards (see "Verify Authenticode signatures"); those are
+      # what an unsigned rebuild produces, so they are what is published
+      # (UNSIGNED-SHA256SUMS.txt, label windows-x64). reproducible.sh refuses
+      # the line if the file carries a signature. Plus BUILDINFO (runner image,
+      # MSVC, Windows SDK, NSIS) for BUILDINFO.txt.
+      - name: Unsigned-payload checksums and build info
+        continue-on-error: true # MR-2359: additive; never fails the build
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/unsigned-sums"
+          mkdir -p "$out"
+          bash scripts/ci/reproducible.sh sums windows-x64 "$out/UNSIGNED-SHA256SUMS-windows-x64.txt" \
+            src-tauri/target/release/birdo-vpn-desktop.exe
+          bash scripts/ci/reproducible.sh buildinfo windows-x64 "$out/BUILDINFO-windows-x64.txt"
+          cat "$out/UNSIGNED-SHA256SUMS-windows-x64.txt" "$out/BUILDINFO-windows-x64.txt"
+
+      - name: Upload the unsigned-payload checksums
+        continue-on-error: true # MR-2359: additive; never fails the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-sums-windows-x64
+          path: ${{ runner.temp }}/unsigned-sums/
+          retention-days: 30
+          if-no-files-found: error
+
   # ══════════════════════════════════════════════════════════════════════
   # LINUX — began as a faithful copy of the retired build-linux.yml `build-linux` job.
   # The .deb only: owner decision 2026-10-28 (MR-2020/MR-2041/MR-2042) dropped
@@ -798,16 +835,6 @@ jobs:
           - runner: ubuntu-22.04
             arch: x86_64-unknown-linux-gnu
             label: amd64
-    # SENTRY_DSN lives at JOB level, not on the build step.
-    #
-    # It was on the step, which is correct for exactly as long as a job has one
-    # build step — and release.yml's build-macos already has two (the signed
-    # build and the unsigned fallback). A job-level env is the only form that
-    # also covers a step somebody adds next year. Missing one build job is the
-    # twin-drift defect this estate keeps re-finding, and a build with no DSN
-    # now FAILS in build.rs rather than shipping an inert reporter.
-    env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25  # build ~8.5 min cold (v1.4.45)
     # Builds and uploads only: Sigstore signing happens once, in the release
@@ -819,11 +846,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system dependencies
+      # MR-2359: the package versions are pinned (jammy.pref, from an Ubuntu
+      # archive snapshot) and what was installed goes into BUILDINFO.txt.
+      - name: Install system dependencies (pinned)
         uses: ./.github/actions/linux-deps
+        with:
+          pinned: "true"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           # No npm cache: a release restores nothing a PR could have written
@@ -894,6 +925,10 @@ jobs:
           fi
           echo "Attestation key present (kid: ${BIRDO_DESKTOP_ATTEST_KID})"
 
+      # MR-2359: SOURCE_DATE_EPOCH and path remapping (scripts/ci/reproducible.sh).
+      - name: Reproducible build environment (SOURCE_DATE_EPOCH, path remapping)
+        run: bash scripts/ci/reproducible.sh env | tee -a "$GITHUB_ENV"
+
       - name: Build Tauri application
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -952,59 +987,64 @@ jobs:
           if-no-files-found: error
           compression-level: 0 # a .deb is already compressed
 
-  # ══════════════════════════════════════════════════════════════════════
-  # Is the signed Mac App Store app live yet? (owner decision 2026-10-01)
-  # The unsigned Tauri DMG keeps shipping ONLY until it is: Mac users must
-  # never be left with no way to install. Apple's public lookup API decides;
-  # a lookup failure counts as 'not live', so the DMG keeps shipping.
-  # ══════════════════════════════════════════════════════════════════════
-  mac-app-store:
-    needs: tag-on-main  # nothing runs for a tag that is not on main
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    outputs:
-      live: ${{ steps.lookup.outputs.live }}
-    steps:
-      - name: Look up BirdoVPN on the Mac App Store
-        id: lookup
-        shell: bash
+      # MR-2359: the binary cargo left in target/ (unpatched: the bundler
+      # restores it) and every file the .deb installs, label linux-amd64 in
+      # UNSIGNED-SHA256SUMS.txt. This binary carries the attestation key, so a
+      # rebuild matches it only outside those bytes; the bit-for-bit reference
+      # is reference-linux below.
+      - name: Unsigned-payload checksums and build info
+        continue-on-error: true # MR-2359: additive; never fails the build
+        env:
+          ARCH: ${{ matrix.arch }}
+          LABEL: linux-${{ matrix.label }}
         run: |
-          set -uo pipefail
-          live=false
-          for c in gb us; do
-            n=$(curl -fsS -m 20 "https://itunes.apple.com/lookup?bundleId=app.birdo.vpn&entity=macSoftware&country=$c" \
-                | jq '[.results[]? | select(.kind == "mac-software")] | length' 2>/dev/null || echo 0)
-            if [ "${n:-0}" -gt 0 ]; then live=true; fi
-          done
-          echo "live=$live" >> "$GITHUB_OUTPUT"
-          if [ "$live" = true ]; then
-            echo "::notice::BirdoVPN is live on the Mac App Store - the unsigned DMG is no longer built."
-          else
-            echo "Not on the Mac App Store yet - building the unsigned DMG for Mac users."
-          fi
+          set -euo pipefail
+          out="$RUNNER_TEMP/unsigned-sums"
+          mkdir -p "$out"
+          shopt -s nullglob
+          debs=("src-tauri/target/$ARCH/release/bundle/deb"/*.deb)
+          bash scripts/ci/reproducible.sh sums "$LABEL" "$out/UNSIGNED-SHA256SUMS-$LABEL.txt" \
+            "src-tauri/target/$ARCH/release/birdo-vpn-desktop" "${debs[@]}"
+          bash scripts/ci/reproducible.sh buildinfo "$LABEL" "$out/BUILDINFO-$LABEL.txt"
+          cat "$out/UNSIGNED-SHA256SUMS-$LABEL.txt" "$out/BUILDINFO-$LABEL.txt"
+
+      - name: Upload the unsigned-payload checksums
+        continue-on-error: true # MR-2359: additive; never fails the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-sums-linux-${{ matrix.label }}
+          path: ${{ runner.temp }}/unsigned-sums/
+          retention-days: 30
+          if-no-files-found: error
 
   # ══════════════════════════════════════════════════════════════════════
   # MACOS — faithful copy of build-macos.yml's `build-macos` job, with the
-  # owner's explicit instruction: NO Apple Developer account exists, so this
-  # MUST always build UNSIGNED (no codesign, no notarization). The job
-  # already self-guards on APPLE_CERTIFICATE being present/absent (see
-  # "Detect Apple signing capability" below) — since that secret is not
-  # configured, it naturally always takes the unsigned-fallback path and
-  # skips the notarize/staple step. Sigstore signing of the release (the one
-  # SHA256SUMS.txt bundle) happens in the release job.
+  # owner's explicit instruction: there is no Apple Developer ID for this app,
+  # so it is never signed with one and never notarized. The job already
+  # self-guards on APPLE_CERTIFICATE being present/absent (see "Detect Apple
+  # signing capability" below) — since that secret is not configured, it
+  # always takes the ad hoc path and skips the notarize/staple step. Sigstore
+  # signing of the release (the one SHA256SUMS.txt bundle) happens in the
+  # release job.
   #
-  # REQUIRED while it runs (register MR-720): this job used to carry
-  # `continue-on-error: true`, so a failed macOS build - or a .app that
-  # shipped without its xray - published a release silently missing the Mac
-  # assets or carrying a broken one. The `release` job now refuses to publish
-  # unless this job succeeded, or was skipped because the Mac App Store app
-  # is live (owner decision 2026-10-01: Mac users must never be left with no
-  # way to install).
+  # AD HOC is not unsigned (MR-3178): tauri.conf.json's signingIdentity "-"
+  # has the bundler sign the whole .app before it makes the .dmg and the
+  # .app.tar.gz from it. Up to v1.4.56 nothing did, and macOS could call the
+  # Apple silicon download damaged, with no way to open it. With the signature
+  # it shows its normal warning, and the user can allow the app. The gate
+  # below checks the finished packages (scripts/ci/verify-macos-signature.sh).
+  #
+  # REQUIRED, always (owner decision 2026-12-14, MR-2429, replacing that of
+  # 2026-10-01): every release builds the Mac DMG for everyone, also once the
+  # Mac App Store app is live, because the store does not serve every Mac user.
+  # So this job has no `if:` and no `continue-on-error` (which once let a
+  # failed macOS build, or a .app without its xray, through: register MR-720),
+  # and the `release` job publishes nothing unless it succeeded: a skipped
+  # macOS build counts as a failed one. Both are pinned by
+  # scripts/ci/release-macos-required.node-test.mjs.
   # ══════════════════════════════════════════════════════════════════════
   build-macos:
-    needs: [test, approve, mac-app-store]  # never build on a red test suite or without release approval
-    if: needs.mac-app-store.outputs.live != 'true'  # retire the DMG once the Mac App Store app is live
+    needs: [test, approve]  # never build on a red test suite or without release approval
     # ~8 min build (v1.4.45); 45 leaves room for the 30-minute notarytool
     # wait if Apple signing is ever configured.
     timeout-minutes: 45
@@ -1021,16 +1061,6 @@ jobs:
           - runner: macos-15        # Intel x86_64 (macos-13 deprecated)
             arch: x86_64-apple-darwin
             label: x64
-    # SENTRY_DSN lives at JOB level, not on the build step.
-    #
-    # It was on the step, which is correct for exactly as long as a job has one
-    # build step — and release.yml's build-macos already has two (the signed
-    # build and the unsigned fallback). A job-level env is the only form that
-    # also covers a step somebody adds next year. Missing one build job is the
-    # twin-drift defect this estate keeps re-finding, and a build with no DSN
-    # now FAILS in build.rs rather than shipping an inert reporter.
-    env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -1040,7 +1070,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           # No npm cache: a release restores nothing a PR could have written
@@ -1151,7 +1181,7 @@ jobs:
             echo "have_apple_signing=true" >> "$GITHUB_OUTPUT"
           else
             echo "have_apple_signing=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::APPLE_CERTIFICATE secret not set — building UNSIGNED DMG. Gatekeeper will quarantine it."
+            echo "::warning::APPLE_CERTIFICATE secret not set — the app gets an ad hoc signature and no notarization. macOS asks the user to allow it (Open Anyway)."
           fi
 
       - name: Import Apple Developer ID certificate
@@ -1185,6 +1215,11 @@ jobs:
           rm -f "$CERT_PATH"
 
       # ── Tauri build ────────────────────────────────────────────────
+      # MR-2359: SOURCE_DATE_EPOCH and path remapping (scripts/ci/reproducible.sh),
+      # for whichever of the two builds below runs.
+      - name: Reproducible build environment (SOURCE_DATE_EPOCH, path remapping)
+        run: bash scripts/ci/reproducible.sh env | tee -a "$GITHUB_ENV"
+
       - name: Build Tauri application (signed)
         if: steps.signcap.outputs.have_apple_signing == 'true'
         env:
@@ -1203,15 +1238,16 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: npx tauri build --target "$ARCH" -- --locked
 
-      - name: Build Tauri application (unsigned fallback)
+      # No APPLE_* here: the identity is tauri.conf.json's "-" (ad hoc).
+      - name: Build Tauri application (ad hoc signature)
         if: steps.signcap.outputs.have_apple_signing != 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # CD-3: SHA of the bundled xray binary, verified at runtime by xray.rs.
           XRAY_BINARY_SHA256: ${{ env.XRAY_BINARY_SHA256 }}
-          # Attestation must ride the fallback too — an unsigned DMG that also
-          # could not attest would be refused by an `enforce` server policy.
+          # Attestation must ride this build too — a DMG that could not attest
+          # would be refused by an `enforce` server policy.
           BIRDO_DESKTOP_ATTEST_SK: ${{ secrets.BIRDO_DESKTOP_ATTEST_SK }}
           BIRDO_DESKTOP_ATTEST_KID: ${{ secrets.BIRDO_DESKTOP_ATTEST_KID }}
           ARCH: ${{ matrix.arch }}
@@ -1274,6 +1310,24 @@ jobs:
           fi
           bash scripts/ci/verify-bundled-xray.sh "${XRAY_BINARY_SHA256:-}" "${apps[0]}" "${tars[0]}" "${dmgs[0]}"
 
+      # MR-3178: the app as the user gets it. Inside the finished .dmg and the
+      # updater archive, the signature must cover the whole bundle. After
+      # everything that writes to the packages, and before the upload. Pinned
+      # by release-macos-required.node-test.mjs; self-test: scripts/ci/.
+      - name: Gate — the app in the .app, .app.tar.gz and .dmg must have a complete signature (codesign --verify --deep --strict)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/$ARCH/release/bundle"
+          shopt -s nullglob
+          packages=("$bundle"/macos/*.app "$bundle"/macos/*.app.tar.gz "$bundle"/dmg/*.dmg)
+          if [ "${#packages[@]}" -ne 3 ]; then
+            echo "::error::expected one .app, one .app.tar.gz and one .dmg under $bundle, found ${#packages[@]}: ${packages[*]}"
+            exit 1
+          fi
+          bash scripts/ci/verify-macos-signature.sh "${packages[@]}"
+
       # Integrity/provenance is handled ONCE in the release job (unified
       # SHA256SUMS.txt + one Sigstore bundle over the final asset names).
       - name: Cleanup keychain
@@ -1296,6 +1350,50 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           compression-level: 0 # .dmg / .app.tar.gz are already compressed
+
+      # MR-2359: the binary cargo left in target/<arch>/release, before the
+      # bundler put it in the .app (and, with Apple secrets, signed that);
+      # label macos-<arch> in UNSIGNED-SHA256SUMS.txt.
+      - name: Unsigned-payload checksums and build info
+        continue-on-error: true # MR-2359: additive; never fails the build
+        env:
+          ARCH: ${{ matrix.arch }}
+          LABEL: macos-${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/unsigned-sums"
+          mkdir -p "$out"
+          bash scripts/ci/reproducible.sh sums "$LABEL" "$out/UNSIGNED-SHA256SUMS-$LABEL.txt" \
+            "src-tauri/target/$ARCH/release/birdo-vpn-desktop"
+          bash scripts/ci/reproducible.sh buildinfo "$LABEL" "$out/BUILDINFO-$LABEL.txt"
+          cat "$out/UNSIGNED-SHA256SUMS-$LABEL.txt" "$out/BUILDINFO-$LABEL.txt"
+
+      - name: Upload the unsigned-payload checksums
+        continue-on-error: true # MR-2359: additive; never fails the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-sums-macos-${{ matrix.label }}
+          path: ${{ runner.temp }}/unsigned-sums/
+          retention-days: 30
+          if-no-files-found: error
+
+  # ══════════════════════════════════════════════════════════════════════
+  # REFERENCE BUILD (MR-2359) — linux-packages.yml, called: the .deb built
+  # with NO secrets (no attestation key, a throwaway updater key), pinned
+  # packages, SOURCE_DATE_EPOCH and path remapping. The shipped binaries carry
+  # the attestation key, so no third party can rebuild them bit for bit; this
+  # one they can, from the same commit, with
+  # BUILD-INSTRUCTIONS.md. Its unsigned-payload checksums (label
+  # reference-linux-amd64) go into UNSIGNED-SHA256SUMS.txt beside the shipped
+  # builds'. Nothing secret, nothing published from it but those lines; the
+  # package itself is thrown away with the runner. The same workflow builds
+  # every pull request that can change it.
+  # ══════════════════════════════════════════════════════════════════════
+  reference-linux:
+    needs: tag-on-main  # nothing runs for a tag that is not on main
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux-packages.yml
 
   # ══════════════════════════════════════════════════════════════════════
   # CORRESPONDING SOURCE — owner decision 2026-10-14 (L1: mirror the source
@@ -1331,7 +1429,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           # No npm cache (the workflow header says why); nothing is installed.
@@ -1352,18 +1450,19 @@ jobs:
   # ══════════════════════════════════════════════════════════════════════
   # ONE GitHub Release for ALL platforms, from ONE tag.
   # Windows, Linux AND macOS are REQUIRED: the guard below refuses to publish
-  # unless each succeeded. The only exception is macOS once the Mac App Store
-  # app is live (then build-macos is skipped by design and no DMG ships).
+  # unless each succeeded, with no exception: the Mac DMG ships in every
+  # release, whatever the Mac App Store has (owner decision 2026-12-14).
   # The corresponding source (corresponding-source) is required too: every
   # package's notices point at it.
   # ══════════════════════════════════════════════════════════════════════
   release:
-    needs: [test, approve, build-windows, build-linux, mac-app-store, build-macos, corresponding-source]
+    # reference-linux is in needs only so its checksums can be downloaded;
+    # the `if` below does not read its result (MR-2359: additive only).
+    needs: [test, approve, build-windows, build-linux, build-macos, corresponding-source, reference-linux]
     # MR-2264 / A-H09: ONE approval prompt, at `approve`, before anything signs.
     # This job is deliberately NOT under the environment (no second prompt) and
-    # only starts when approval, tests and every required build succeeded; a
-    # skipped macOS build counts only when the Mac App Store app is live (the
-    # same rule as build-macos's own `if`).
+    # only starts when approval, tests and every required build succeeded
+    # (a skipped build is not a success).
     if: >-
       always()
       && needs.approve.result == 'success'
@@ -1371,8 +1470,7 @@ jobs:
       && needs.build-windows.result == 'success'
       && needs.build-linux.result == 'success'
       && needs.corresponding-source.result == 'success'
-      && (needs.build-macos.result == 'success'
-          || (needs.build-macos.result == 'skipped' && needs.mac-app-store.outputs.live == 'true'))
+      && needs.build-macos.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1384,13 +1482,17 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           WINDOWS_RESULT: ${{ needs.build-windows.result }}
           LINUX_RESULT: ${{ needs.build-linux.result }}
-          MAS_RESULT: ${{ needs.mac-app-store.result }}
-          MAS_LIVE: ${{ needs.mac-app-store.outputs.live }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
           SOURCE_RESULT: ${{ needs.corresponding-source.result }}
+          REFERENCE_RESULT: ${{ needs.reference-linux.result }}
         run: |
           set -euo pipefail
           fail=0
+          # MR-2359: additive only. A failed reference build costs the
+          # release its reference-linux-amd64 lines, never the release.
+          if [ "$REFERENCE_RESULT" != "success" ]; then
+            echo "::warning::reference-linux result=$REFERENCE_RESULT — UNSIGNED-SHA256SUMS.txt will lack the reference-linux-amd64 lines"
+          fi
           if [ "$SOURCE_RESULT" != "success" ]; then
             echo "::error::corresponding-source result=$SOURCE_RESULT — every package's notices point at this release's corresponding-source asset (GPL-3.0 §6, LGPL-2.1 §6; owner decision 2026-10-14), refusing to publish a release without it"
             fail=1
@@ -1407,13 +1509,8 @@ jobs:
             echo "::error::build-linux result=$LINUX_RESULT — Linux is a REQUIRED platform, refusing to publish a release"
             fail=1
           fi
-          if [ "$MAS_RESULT" != "success" ]; then
-            echo "::error::mac-app-store result=$MAS_RESULT — cannot tell whether the Mac DMG is still required, refusing to publish a release"
-            fail=1
-          elif [ "$MAS_LIVE" = "true" ]; then
-            echo "Mac App Store app is live — no DMG/updater bundle in this release (build-macos: $MACOS_RESULT)"
-          elif [ "$MACOS_RESULT" != "success" ]; then
-            echo "::error::build-macos result=$MACOS_RESULT — macOS is a REQUIRED platform until the Mac App Store app is live (owner decision 2026-10-01), refusing to publish a release without it"
+          if [ "$MACOS_RESULT" != "success" ]; then
+            echo "::error::build-macos result=$MACOS_RESULT — macOS is a REQUIRED platform (owner decision 2026-12-14), refusing to publish a release without the Mac DMG"
             fail=1
           fi
           [ "$fail" -eq 0 ] || exit 1
@@ -1428,7 +1525,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           # No npm cache (the workflow header says why); nothing is installed.
@@ -1453,19 +1550,14 @@ jobs:
           name: birdo-vpn-linux-amd64
           path: release-files/linux/
 
-      # The guard above has already refused to publish if macOS was required
-      # and failed, so a skipped build-macos here means only "Mac App Store
-      # app is live"; otherwise both downloads must succeed. The `files:`
-      # globs below match nothing for a skipped platform.
+      # Both downloads must succeed: macOS is required like the others.
       - name: Download macOS arm64 artifacts
-        if: needs.build-macos.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: birdo-vpn-macos-arm64
           path: release-files/macos-arm64/
 
       - name: Download macOS x64 artifacts
-        if: needs.build-macos.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: birdo-vpn-macos-x64
@@ -1476,6 +1568,58 @@ jobs:
         with:
           name: birdo-vpn-corresponding-source
           path: release-files/source/
+
+      # MR-2359: each build job's unsigned-payload checksums and build info,
+      # and the reference build's. Outside release-files/: only the two files
+      # assembled from them below are published.
+      - name: Download the unsigned-payload checksums
+        continue-on-error: true # MR-2359: additive; never fails the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-sums-*
+          path: unsigned-sums/
+          merge-multiple: true
+
+      # UNSIGNED-SHA256SUMS.txt: the SHA-256 of the unsigned build outputs,
+      # by platform label (windows-x64, linux-amd64, macos-arm64, macos-x64,
+      # reference-linux-amd64), in sha256sum format. BUILDINFO.txt: the runner
+      # image and toolchain of each build, which hosted runners cannot pin.
+      # Both are release files, so SHA256SUMS.txt below lists them and its
+      # Sigstore bundle covers them. Additive (MR-2359): a label whose lines
+      # are missing or malformed is left out with a warning, and nothing
+      # about the release's other assets or its publishing changes.
+      - name: Assemble UNSIGNED-SHA256SUMS.txt and BUILDINFO.txt
+        continue-on-error: true # MR-2359: additive; never fails the release
+        run: |
+          set -euo pipefail
+          labels=(windows-x64 linux-amd64 reference-linux-amd64 macos-arm64 macos-x64)
+          sums_out=$(mktemp)
+          info_out=$(mktemp)
+          got=()
+          for l in "${labels[@]}"; do
+            sums="unsigned-sums/UNSIGNED-SHA256SUMS-$l.txt"
+            info="unsigned-sums/BUILDINFO-$l.txt"
+            if [ ! -s "$sums" ] || [ ! -s "$info" ]; then
+              echo "::warning::no unsigned-payload checksums or build info for $l - left out of UNSIGNED-SHA256SUMS.txt"
+              continue
+            fi
+            # Every line is "<64 hex>  <label>/<name>" for this label.
+            if grep -vqE "^[0-9a-f]{64}  $l/[^[:cntrl:]]+\$" "$sums"; then
+              echo "::warning::$sums has a line that is not '<sha256>  $l/<name>' - $l left out"
+              continue
+            fi
+            cat "$sums" >>"$sums_out"
+            cat "$info" >>"$info_out"
+            got+=("$l")
+          done
+          if [ "${#got[@]}" -eq 0 ]; then
+            echo "::warning::no unsigned-payload checksums at all - UNSIGNED-SHA256SUMS.txt and BUILDINFO.txt are not published"
+            exit 0
+          fi
+          mv "$sums_out" release-files/UNSIGNED-SHA256SUMS.txt
+          mv "$info_out" release-files/BUILDINFO.txt
+          echo "UNSIGNED-SHA256SUMS.txt: $(wc -l <release-files/UNSIGNED-SHA256SUMS.txt) lines for ${got[*]}"
+          cat release-files/UNSIGNED-SHA256SUMS.txt release-files/BUILDINFO.txt
 
       # Every package's THIRD-PARTY-NOTICES.txt names this asset by URL
       # (releases/download/v<version>/BirdoVPN-<version>-corresponding-
@@ -1578,7 +1722,10 @@ jobs:
           fail=0
           check() {
             local dir="$1" desc="$2" installer_re="$3" arch_re="$4"
-            [ -d "$dir" ] || return 0
+            if [ ! -d "$dir" ]; then
+              echo "::error::no $dir - the release has no $desc build"
+              fail=1; return 0
+            fi
             local hit
             hit="$(find "$dir" -type f | grep -E "$installer_re" | grep -vE '\.(sig|sigstore|asc)$' || true)"
             if [ -z "$hit" ]; then
@@ -1601,6 +1748,15 @@ jobs:
           check release-files/windows     "Windows NSIS" '\-setup\.exe$'   '(x86[_-]?64|x64|amd64)'
           check release-files/macos-arm64 "macOS arm64"  '\.app\.tar\.gz$' '(aarch64|arm64)'
           check release-files/macos-x64   "macOS x64"    '\.app\.tar\.gz$' '(x86[_-]?64|x64|amd64)'
+          # Owner decision 2026-12-14 (MR-2429): every release carries the Mac
+          # DMG, one per chip, whether or not the Mac App Store app is live.
+          for dir in release-files/macos-arm64 release-files/macos-x64; do
+            dmgs="$({ find "$dir" -type f -name '*.dmg' 2>/dev/null || true; } | wc -l)"
+            if [ "$dmgs" -ne 1 ]; then
+              echo "::error::expected exactly one Mac .dmg in $dir, found $dmgs"
+              fail=1
+            fi
+          done
           # Owner decision 2026-10-28 (MR-2020/MR-2041/MR-2042): Linux ships
           # the .deb only, which apt/dpkg installs and upgrades, so a Linux
           # release carries no updater bundle. Exactly one .deb; an AppImage
@@ -1762,7 +1918,7 @@ jobs:
       # required platform succeeded.
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           files: |
@@ -1773,6 +1929,8 @@ jobs:
             release-files/source/*
             release-files/SHA256SUMS.txt
             release-files/SHA256SUMS.txt.sigstore
+            release-files/UNSIGNED-SHA256SUMS.txt
+            release-files/BUILDINFO.txt
           generate_release_notes: true
           draft: ${{ steps.draft.outputs.draft == 'true' }}
           prerelease: ${{ steps.latest.outputs.prerelease }}

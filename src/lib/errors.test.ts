@@ -75,6 +75,7 @@ const ALL: IpcErrorCode[] = [
   'cancelled',
   'server_error',
   'settings_unverified',
+  'settings_admin_owned',
   'client_attestation_required',
   'consent_required',
   'email_not_verified',

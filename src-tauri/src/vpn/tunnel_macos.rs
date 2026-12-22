@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, RwLock};
 use super::device_fd::{self, CloseOutcome, DeviceSlot, SharedFd};
 use super::wireguard_new::{WgPrivateKey, WireGuardSession};
 use crate::api::types::VpnConfig;
-use crate::utils::redact_ip;
+use crate::utils::{redact_ip, OutputInPlace};
 use crate::vpn::dns_journal::DnsRestoreOutcome;
 use crate::vpn::route_journal::{self, GatewayRoute, RouteDelete};
 
@@ -46,7 +46,7 @@ struct NetworkSnapshot {
 fn list_network_services() -> Vec<String> {
     let output = match cmd("networksetup")
         .args(["-listallnetworkservices"])
-        .output()
+        .output_in_place()
     {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
@@ -85,7 +85,7 @@ fn dns_servers_for(service: &str) -> Vec<String> {
 fn query_dns_servers(service: &str) -> Option<Vec<String>> {
     let raw = match cmd("networksetup")
         .args(["-getdnsservers", service])
-        .output()
+        .output_in_place()
     {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         // The QUESTION failed: no such service, networksetup missing, a locked
@@ -654,8 +654,6 @@ impl UtunTunnel {
     ) {
         tracing::info!("Packet loop started on utun fd={}", utun_fd.as_raw_fd());
 
-        // macOS utun prepends a 4-byte protocol header (AF_INET = 2 for IPv4)
-        const UTUN_HEADER_SIZE: usize = 4;
         const MAX_PACKET_SIZE: usize = 65536;
 
         // Same cadence Windows uses (tunnel.rs). 250ms is comfortably finer than
@@ -753,44 +751,18 @@ impl UtunTunnel {
                 if let Some(session) = wg_session.read().await.as_ref() {
                     if let Ok(Some(decrypted)) = session.recv_packet().await {
                         did_work = true;
-                        let packet_len = decrypted.len() as u64;
-
                         // Prepend utun header (AF_INET = 0x00000002 for IPv4)
                         write_buf[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x02]);
                         write_buf[4..4 + decrypted.len()].copy_from_slice(&decrypted);
 
-                        let write_len = 4 + decrypted.len();
+                        let framed = write_buf[..4 + decrypted.len()].to_vec();
                         let fd = Arc::clone(&utun_fd);
-                        let buf = write_buf[..write_len].to_vec();
-                        let expected = buf.len();
-                        // P1-dk-macos-rx-counters-on-failed-write: only count a
-                        // packet as received when the utun write fully succeeds
-                        // (as the Linux path does) — otherwise a dead utun keeps
-                        // RX rising and the watchdog's data-plane signal never
-                        // fires.
-                        let write_ok = tokio::task::spawn_blocking(move || {
-                            let written = unsafe {
-                                libc::write(
-                                    fd.as_raw_fd(),
-                                    buf.as_ptr() as *const libc::c_void,
-                                    buf.len(),
-                                )
-                            };
-                            if written < 0 {
-                                tracing::debug!(
-                                    "utun write error: {}",
-                                    std::io::Error::last_os_error()
-                                );
-                            }
-                            written == expected as isize
+                        let bytes = Arc::clone(&bytes_received);
+                        let packets = Arc::clone(&packets_received);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            deliver_to_utun(&fd, &framed, &bytes, &packets);
                         })
-                        .await
-                        .unwrap_or(false);
-
-                        if write_ok {
-                            bytes_received.fetch_add(packet_len, Ordering::Relaxed);
-                            packets_received.fetch_add(1, Ordering::Relaxed);
-                        }
+                        .await;
                     } else {
                         break; // nothing queued — stop draining
                     }
@@ -835,6 +807,33 @@ impl UtunTunnel {
         }
 
         tracing::info!("Packet loop exited");
+    }
+}
+
+/// macOS utun puts a 4-byte protocol family (AF_INET = 2 for IPv4) before
+/// every packet.
+const UTUN_HEADER_SIZE: usize = 4;
+
+/// Write one decrypted packet, `framed` with its utun header, to the device,
+/// and count it as received only if the whole of it went in, as the Linux loop
+/// does. A write that fails or is cut short brings the user nothing. Counted,
+/// a dead utun would keep the received numbers rising, and the watchdog's
+/// data-plane signal would never fire (P1-dk-macos-rx-counters-on-failed-write).
+fn deliver_to_utun(
+    utun: &OwnedFd,
+    framed: &[u8],
+    bytes_received: &AtomicU64,
+    packets_received: &AtomicU64,
+) {
+    // SAFETY: the pointer and the length are the slice's own, and the borrow
+    // keeps the descriptor open for the call.
+    let written = unsafe { libc::write(utun.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+    if written < 0 {
+        tracing::debug!("utun write error: {}", std::io::Error::last_os_error());
+    } else if written as usize == framed.len() {
+        let packet_len = framed.len().saturating_sub(UTUN_HEADER_SIZE);
+        bytes_received.fetch_add(packet_len as u64, Ordering::Relaxed);
+        packets_received.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1046,7 +1045,7 @@ fn configure_utun_address(utun_name: &str, client_ip: &str, mtu: &u16) -> Result
     // ifconfig utunN inet <client_ip> <client_ip> up
     let output = cmd("ifconfig")
         .args([utun_name, "inet", client_ip, client_ip, "up"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to configure utun address: {}", e))?;
 
     if !output.status.success() {
@@ -1058,7 +1057,7 @@ fn configure_utun_address(utun_name: &str, client_ip: &str, mtu: &u16) -> Result
     // Set MTU
     let output = cmd("ifconfig")
         .args([utun_name, "mtu", &mtu.to_string()])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to set MTU: {}", e))?;
 
     if !output.status.success() {
@@ -1187,7 +1186,7 @@ fn run_route(verb: &str, target: &[String]) -> Result<(bool, String), String> {
 fn run_route_args(args: &[String]) -> Result<(bool, String), String> {
     let out = cmd("route")
         .args(args)
-        .output()
+        .output_in_place()
         .map_err(|e| format!("could not run route: {}", e))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     Ok((
@@ -1558,7 +1557,7 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
         args.extend(dns_servers.iter().cloned());
         let output = cmd("networksetup")
             .args(&args)
-            .output()
+            .output_in_place()
             .map_err(|e| format!("Failed to set DNS: {}", e))?;
         if !output.status.success() {
             return Err(format!(
@@ -1570,8 +1569,10 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
             "Could not enumerate network services; configured DNS on '{}' only",
             service
         );
-        let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-        let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+        let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+        let _ = cmd("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output_in_place();
         return Ok(());
     }
 
@@ -1580,7 +1581,7 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
     for service in &services {
         let mut args = vec!["-setdnsservers".to_string(), service.clone()];
         args.extend(dns_servers.iter().cloned());
-        match cmd("networksetup").args(&args).output() {
+        match cmd("networksetup").args(&args).output_in_place() {
             Ok(o) if o.status.success() => configured += 1,
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1613,8 +1614,10 @@ async fn configure_dns(dns_servers: &[String]) -> Result<(), String> {
     );
 
     // Flush DNS cache
-    let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-    let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+    let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+    let _ = cmd("killall")
+        .args(["-HUP", "mDNSResponder"])
+        .output_in_place();
 
     Ok(())
 }
@@ -1663,8 +1666,10 @@ async fn restore_dns(snapshot: &NetworkSnapshot) {
     }
 
     // Flush DNS cache
-    let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-    let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+    let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+    let _ = cmd("killall")
+        .args(["-HUP", "mDNSResponder"])
+        .output_in_place();
 
     // Drop the on-disk record only for services that provably carry their own
     // resolvers again. A networksetup write that did not take (no privileges, a
@@ -1712,7 +1717,7 @@ fn set_service_dns(service: &str, servers: &[String]) -> bool {
     // and giving up after one turns a recoverable blip into a KEPT journal and a
     // user-visible banner. Neither Unix path retried; both do now.
     for attempt in 1..=2 {
-        match cmd("networksetup").args(&args).output() {
+        match cmd("networksetup").args(&args).output_in_place() {
             Ok(o) if o.status.success() => {}
             Ok(o) => tracing::warn!(
                 "networksetup rejected the DNS change for '{}' (attempt {}): {}",
@@ -1777,8 +1782,10 @@ pub(super) fn restore_services_still_on_tunnel_dns(
         set_service_dns,
     );
     if outcome.restored > 0 {
-        let _ = cmd("dscacheutil").args(["-flushcache"]).output();
-        let _ = cmd("killall").args(["-HUP", "mDNSResponder"]).output();
+        let _ = cmd("dscacheutil").args(["-flushcache"]).output_in_place();
+        let _ = cmd("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output_in_place();
         tracing::warn!(
             "{} of {} network services were left on tunnel resolvers by a previous session — \
              restored their pre-connect DNS",
@@ -1873,7 +1880,7 @@ async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapsh
     // Get current DNS servers
     let output = cmd("networksetup")
         .args(["-getdnsservers", &service])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get DNS: {}", e))?;
 
     let dns_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1928,7 +1935,7 @@ async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapsh
 fn get_primary_network_service() -> Result<String, String> {
     let output = cmd("route")
         .args(["-n", "get", "default"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get default route: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1944,7 +1951,7 @@ fn get_primary_network_service() -> Result<String, String> {
     // Map interface to network service name
     let output = cmd("networksetup")
         .args(["-listallhardwareports"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to list hardware ports: {}", e))?;
 
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1968,7 +1975,7 @@ fn get_primary_network_service() -> Result<String, String> {
 fn get_default_gateway() -> Result<String, String> {
     let output = cmd("route")
         .args(["-n", "get", "default"])
-        .output()
+        .output_in_place()
         .map_err(|e| format!("Failed to get default gateway: {}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2802,5 +2809,113 @@ mod utun_fd_tests {
         assert!(is_cloexec(&fd), "FD_CLOEXEC was not set");
 
         assert!(set_cloexec(-1).is_err(), "a bad fd passed as close-on-exec");
+    }
+}
+
+/// MR-805: what the app counts as received is what the utun took. A pipe stands
+/// in for the device, so no root and no interface are needed.
+#[cfg(test)]
+mod utun_write_tests {
+    use super::{deliver_to_utun, UTUN_HEADER_SIZE};
+    use crate::vpn::device_fd::set_nonblocking;
+    use std::io::{PipeReader, Read};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A pipe that never blocks: what goes into the second comes out of the first.
+    fn pipe() -> (PipeReader, OwnedFd) {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let writer = OwnedFd::from(writer);
+        for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+            set_nonblocking(fd).expect("O_NONBLOCK");
+        }
+        (reader, writer)
+    }
+
+    fn framed(payload: usize) -> Vec<u8> {
+        let mut frame = vec![0, 0, 0, 2];
+        frame.extend((0..payload).map(|i| i as u8));
+        frame
+    }
+
+    /// Deliver `frame`, and what it added to (bytes, packets) received.
+    fn counted(utun: &OwnedFd, frame: &[u8]) -> (u64, u64) {
+        let (bytes, packets) = (AtomicU64::new(7), AtomicU64::new(7));
+        deliver_to_utun(utun, frame, &bytes, &packets);
+        (
+            bytes.load(Ordering::Relaxed) - 7,
+            packets.load(Ordering::Relaxed) - 7,
+        )
+    }
+
+    /// Everything that is in the pipe now.
+    fn drain(reader: &mut PipeReader) -> Vec<u8> {
+        let (mut all, mut part) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = reader.read(&mut part) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&part[..n]);
+        }
+        all
+    }
+
+    #[test]
+    fn a_whole_packet_counts_once_without_its_header() {
+        let (mut reader, utun) = pipe();
+        let frame = framed(100);
+        assert_eq!(counted(&utun, &frame), (100, 1));
+        assert_eq!(drain(&mut reader), frame);
+    }
+
+    /// A failed write: the descriptor is the end that only reads (EBADF).
+    #[test]
+    fn a_packet_the_utun_refuses_does_not_count() {
+        let (reader, _writer) = pipe();
+        assert_eq!(counted(&OwnedFd::from(reader), &framed(100)), (0, 0));
+    }
+
+    /// A short write: the pipe has room for a part of the packet only.
+    #[test]
+    fn a_packet_the_utun_takes_only_a_part_of_does_not_count() {
+        const ROOM: usize = 4096;
+        let (mut reader, utun) = pipe();
+        let filler = vec![0u8; 2 * ROOM];
+        let mut inside = 0;
+        loop {
+            // SAFETY: the pointer and the length are the buffer's own.
+            let n = unsafe { libc::write(utun.as_raw_fd(), filler.as_ptr().cast(), filler.len()) };
+            if n <= 0 {
+                break; // full
+            }
+            inside += n as usize;
+        }
+        reader.read_exact(&mut [0u8; ROOM]).expect("make room");
+        inside -= ROOM;
+
+        let frame = framed(2 * ROOM);
+        let added = counted(&utun, &frame);
+        let went_in = drain(&mut reader).len() - inside;
+        assert!(
+            went_in > 0 && went_in < frame.len(),
+            "not a short write: {went_in} of {} bytes went in",
+            frame.len()
+        );
+        assert_eq!(added, (0, 0), "{went_in} of {} bytes went in", frame.len());
+    }
+
+    /// The loop has no count of its own beside it.
+    #[test]
+    fn only_a_delivered_packet_is_counted() {
+        let source = include_str!("tunnel_macos.rs").replace('\r', "");
+        let code = &source[..source.find("\n#[cfg(test)]\n").unwrap()];
+        let deliver = &code[code.find("\nfn deliver_to_utun(").unwrap()..];
+        let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
+        for count in ["bytes_received.fetch_add(", "packets_received.fetch_add("] {
+            assert_eq!(code.matches(count).count(), 1, "{count}");
+            assert!(deliver.contains(count), "{count}");
+        }
+        assert!(code.contains("deliver_to_utun(&fd, &framed, &bytes, &packets);"));
+        assert_eq!(UTUN_HEADER_SIZE, 4);
     }
 }

@@ -12,8 +12,6 @@ import { openUrl as openExternal } from '@tauri-apps/plugin-opener';
 import {
   ConsentScreen,
   CONSENT_COPY,
-  CRASH_TOGGLE_SUBTITLE,
-  CRASH_TOGGLE_WAS_ON_SUBTITLE,
   TERMS_URL,
   PRIVACY_URL,
 } from '@/components/ConsentScreen';
@@ -71,11 +69,8 @@ describe('ConsentScreen copy', () => {
     render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} />);
     expect(screen.getByText(CONSENT_COPY.noActivityLogs)).toBeInTheDocument();
     expect(screen.getByText(CONSENT_COPY.accountHolds)).toBeInTheDocument();
-    expect(screen.getByText(CONSENT_COPY.crashReports)).toBeInTheDocument();
+    expect(screen.getByText(CONSENT_COPY.noAds)).toBeInTheDocument();
     expect(CONSENT_COPY.noActivityLogs).toContain('keeps a live record of your session');
-    // Second-pass #7: the app sends error events as well as crashes.
-    expect(CONSENT_COPY.crashReports).toContain('crash and error reports');
-    expect(CONSENT_COPY.crashReports).not.toMatch(/crash details|\bonly\b/i);
     // Second-pass #2: the nightly dump leaves it out; the 7-day PITR copy can hold it.
     expect(CONSENT_COPY.noActivityLogs).toContain('is left out of our nightly backups');
   });
@@ -120,43 +115,13 @@ describe('ConsentScreen controls', () => {
     expect(PRIVACY_URL).toBe('https://birdo.app/privacy');
   });
 
-  it('crash reports start OFF: accepting without touching the toggle opts out', async () => {
-    render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} />);
-    const toggle = screen.getByRole('switch', { name: /send crash reports/i });
-    expect(toggle).toHaveAttribute('aria-checked', 'false');
-    expect(screen.getByText(CRASH_TOGGLE_SUBTITLE)).toBeInTheDocument();
-    expect(screen.queryByText(CRASH_TOGGLE_WAS_ON_SUBTITLE)).not.toBeInTheDocument();
+  // 1.4.57: there is nothing left to choose, so the screen has no switch.
+  it('accepting is one button, with nothing to switch on or off', async () => {
+    const { container } = render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} />);
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/crash|report/i);
     await userEvent.click(screen.getByRole('button', { name: /i agree & continue/i }));
-    expect(onAccept).toHaveBeenCalledWith(false);
-  });
-
-  // MR-1516 (owner decision 2026-10-28): OFF on a re-consent too. A user who
-  // had reports on is told so, and keeps them only by turning it on again.
-  it('a re-consent for a user who had reports on still starts OFF, and says they had it on', async () => {
-    render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} hadCrashReportsOn />);
-    expect(screen.getByRole('switch', { name: /send crash reports/i })).toHaveAttribute('aria-checked', 'false');
-    expect(screen.getByText(CRASH_TOGGLE_WAS_ON_SUBTITLE)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /i agree & continue/i }));
-    expect(onAccept).toHaveBeenCalledWith(false);
-  });
-
-  it('a re-consent passes a renewed opt-in through', async () => {
-    render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} hadCrashReportsOn />);
-    await userEvent.click(screen.getByRole('switch', { name: /send crash reports/i }));
-    await userEvent.click(screen.getByRole('button', { name: /i agree & continue/i }));
-    expect(onAccept).toHaveBeenCalledWith(true);
-  });
-
-  it('the re-consent subtitle still says the toggle is off unless turned on', () => {
-    expect(CRASH_TOGGLE_WAS_ON_SUBTITLE).toMatch(/^Off unless you turn it on\./);
-    expect(CRASH_TOGGLE_SUBTITLE).toMatch(/Off unless you turn it on\./);
-  });
-
-  it('passes an explicit opt-in through', async () => {
-    render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} />);
-    await userEvent.click(screen.getByRole('switch', { name: /send crash reports/i }));
-    await userEvent.click(screen.getByRole('button', { name: /i agree & continue/i }));
-    expect(onAccept).toHaveBeenCalledWith(true);
+    expect(onAccept).toHaveBeenCalledTimes(1);
   });
 
   it('Decline declines', async () => {
@@ -176,11 +141,17 @@ describe('ConsentScreen controls', () => {
  *
  * A tripwire, not a lock (REVIEW-WIN2-028): it fires when the text changes,
  * but a hash edited in place under the same number would pass. What stops
- * that is review: an entry here is never changed, only added — one per
- * version, which the second test checks.
+ * that is review: an entry here is never changed, only added — one list per
+ * version, which the first test checks. A second text under the same number is
+ * for a change that only takes a use of data away (`src/lib/consent.ts`): what
+ * the user agreed to before still covers it, so nobody is asked again.
  */
-const CONSENT_TEXT_FINGERPRINTS: Record<number, string> = {
-  2: '5fcddce0de685ce26e80ef04a509b9b0bd694e5bb4f11a2d40c15ca31628bf49',
+const CONSENT_TEXT_FINGERPRINTS: Record<number, string[]> = {
+  2: [
+    '5fcddce0de685ce26e80ef04a509b9b0bd694e5bb4f11a2d40c15ca31628bf49',
+    // 1.4.57: the crash-report item and its switch are gone, and nothing else.
+    'daee175519a3432a818ce0f3e6e2615ee45508d0837c69eb60c138c0ab29a93b',
+  ],
 };
 
 describe('consent version (D7)', () => {
@@ -191,11 +162,12 @@ describe('consent version (D7)', () => {
 
   it('the text on screen is the one CONSENT_VERSION stands for', () => {
     const { container } = render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} />);
+    const texts = CONSENT_TEXT_FINGERPRINTS[CONSENT_VERSION];
     const digest = createHash('sha256').update(container.textContent ?? '').digest('hex');
     expect(
       digest,
       'The consent text changed: bump CONSENT_VERSION (src/lib/consent.ts) so every user sees it ' +
         'once, and record the new text fingerprint here under the new number.',
-    ).toBe(CONSENT_TEXT_FINGERPRINTS[CONSENT_VERSION]);
+    ).toBe(texts[texts.length - 1]);
   });
 });

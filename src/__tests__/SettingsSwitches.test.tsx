@@ -1,19 +1,19 @@
 /**
- * Settings › Privacy › Crash reports (audit C-3 / D-12) and the kill-switch
- * rows' copy and lockdown toggle (D-7 / D-21).
+ * The kill-switch rows' copy and the lockdown toggle in Settings (D-7 / D-21),
+ * and what a switch with its own command says when the settings file cannot be
+ * verified. (Until 1.4.57 in CrashReportsToggle.test.tsx; the crash-report
+ * switch is gone, the app sends no such reports.)
  *
- * Crash reporting is opt-in: the row reads the persisted choice and writes it
- * through the dedicated `set_crash_reports_enabled` command, which applies it
- * live on the Rust side (no restart). The lockdown ("always-on") toggle is
- * Windows-only and persisted without a live reapply.
+ * The lockdown ("always-on") toggle is Windows-only and persisted without a
+ * live reapply.
  *
- * Run: npx vitest run src/__tests__/CrashReportsToggle.test.tsx
+ * Run: npx vitest run src/__tests__/SettingsSwitches.test.tsx
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
-import { CRASH_REPORTS_LINE, Settings } from '@/components/Settings';
+import { Settings } from '@/components/Settings';
 import { SETTINGS_UNVERIFIED_COPY } from '@/lib/errors';
 
 vi.mock('@tauri-apps/api/core');
@@ -67,7 +67,6 @@ const mockStoreState = {
     quantumProtection: true,
     preferredServerId: null,
     lockdownMode: true,
-    crashReportsEnabled: false,
   },
   updateSettings,
   hydrateSettings: vi.fn(),
@@ -100,7 +99,6 @@ function setUserAgent(ua: string) {
 beforeEach(() => {
   mockedInvoke.mockReset();
   updateSettings.mockReset();
-  mockStoreState.settings.crashReportsEnabled = false;
   mockStoreState.settings.killSwitchEnabled = true;
   mockedInvoke.mockImplementation((cmd: string) => {
     switch (cmd) {
@@ -116,73 +114,6 @@ beforeEach(() => {
 
 afterEach(() => setUserAgent(realUserAgent));
 
-describe('Crash reports toggle', () => {
-  // Owner, 2026-11-07: one short line under the toggle, the same as mobile.
-  // The full disclosure of what crash reports send stays where the choice is
-  // first made (ConsentScreen).
-  it("reads OFF by default; the row is its title, its switch and the owner's one line", async () => {
-    render(<Settings />);
-    const row = await screen.findByRole('switch', { name: /crash reports/i });
-    expect(row).toHaveAttribute('aria-checked', 'false');
-    expect(row).toHaveTextContent(/^Crash Reports/);
-    expect(CRASH_REPORTS_LINE).toBe('Sends crash and error reports to Sentry. Off by default.');
-    expect(row).toHaveAccessibleDescription(CRASH_REPORTS_LINE);
-    expect(row.textContent).toBe(`Crash Reports${CRASH_REPORTS_LINE}`);
-    expect(screen.queryByText(/No account details/)).not.toBeInTheDocument();
-    // Applied live on the Rust side, so there is no restart note either.
-    expect(screen.queryByText(/restart/i)).not.toBeInTheDocument();
-  });
-
-  it('opting in goes through the dedicated command, not a full-object save', async () => {
-    render(<Settings />);
-    await userEvent.click(await screen.findByRole('switch', { name: /crash reports/i }));
-    await waitFor(() => {
-      expect(mockedInvoke).toHaveBeenCalledWith('set_crash_reports_enabled', { enabled: true });
-    });
-    expect(updateSettings).toHaveBeenCalledWith({ crashReportsEnabled: true });
-    expect(mockedInvoke).not.toHaveBeenCalledWith('save_settings', expect.anything());
-  });
-
-  it('a failed write puts the row back', async () => {
-    mockedInvoke.mockImplementation((cmd: string) =>
-      cmd === 'set_crash_reports_enabled'
-        ? Promise.reject(new Error('disk full'))
-        : cmd === 'check_biometric_available'
-          ? Promise.resolve({ available: false, enabled: false, method: 'none' })
-          : Promise.resolve(undefined),
-    );
-    render(<Settings />);
-    await userEvent.click(await screen.findByRole('switch', { name: /crash reports/i }));
-    await waitFor(() => {
-      expect(updateSettings).toHaveBeenLastCalledWith({ crashReportsEnabled: false });
-    });
-  });
-
-  // MR-1516 (review of #364): a save that fails leaves reports OFF in Rust in
-  // both directions (`write_crash_choice`), so a failed opt-OUT shows OFF too.
-  // It used to put the switch back ON, a state Rust no longer had.
-  it('a failed opt-out shows OFF, the state Rust has', async () => {
-    mockStoreState.settings.crashReportsEnabled = true;
-    mockedInvoke.mockImplementation((cmd: string) =>
-      cmd === 'set_crash_reports_enabled'
-        ? Promise.reject(new Error('disk full'))
-        : cmd === 'check_biometric_available'
-          ? Promise.resolve({ available: false, enabled: false, method: 'none' })
-          : Promise.resolve(undefined),
-    );
-    render(<Settings />);
-    await userEvent.click(await screen.findByRole('switch', { name: /crash reports/i }));
-    await waitFor(() => {
-      expect(mockedInvoke).toHaveBeenCalledWith('set_crash_reports_enabled', { enabled: false });
-    });
-    const crashWrites = () =>
-      updateSettings.mock.calls.filter(([partial]) => 'crashReportsEnabled' in (partial as object));
-    // The optimistic OFF, then OFF again once the save has failed.
-    await waitFor(() => expect(crashWrites()).toHaveLength(2));
-    expect(crashWrites()).toEqual([[{ crashReportsEnabled: false }], [{ crashReportsEnabled: false }]]);
-  });
-});
-
 describe('a settings file that cannot be verified (review of #222, round 3)', () => {
   const unverified = {
     code: 'settings_unverified',
@@ -192,9 +123,8 @@ describe('a settings file that cannot be verified (review of #222, round 3)', ()
   };
 
   it.each([
-    ['crash reports', /crash reports/i, 'set_crash_reports_enabled'],
     ['Launch at Login', /launch at login/i, 'set_autostart'],
-  ])('%s say so and offer the reset, like every other setting', async (_label, name, command) => {
+  ])('%s says so and offers the reset, like every other setting', async (_label, name, command) => {
     mockStoreState.showNotice.mockClear();
     mockedInvoke.mockImplementation((cmd: string) =>
       cmd === command

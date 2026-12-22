@@ -25,6 +25,10 @@ the fixture's own sha256 as well). Moving to a newer ACVP-Server commit means
 changing COMMIT, both UPSTREAM_SHA256 values and the test's pin together, and
 doing the same in birdo-web (its extractor of the same name and
 backend/src/vpn/birdo-pq.acvp.spec.ts) so both repos run the same vectors.
+
+It also refuses an upstream test that lacks a field it keeps, naming the field
+and the tcId, instead of writing the test without it. Its self-test,
+scripts/test_extract_acvp_ml_kem_1024.py, runs in CI.
 """
 import hashlib
 import json
@@ -57,6 +61,29 @@ def load(path, mode):
     return doc
 
 
+def kept_fields(path, function, group, keep):
+    """Each test of the group, cut to the kept fields, in KEEP's order.
+
+    A test that lacks a kept field fails the run (ACVP-EXTRACT-MISSING-FIELD-FAILS).
+    The pins rule that out at COMMIT, but not at the next pin move, if NIST
+    drops or renames a field. Writing the test without it would give a fixture
+    that still parses, and the Rust test would fail far from the cause, or not
+    at all for a field it reads only for a message.
+    """
+    tests = []
+    for i, t in enumerate(group["tests"]):
+        missing = [k for k in keep if k not in t]
+        if missing:
+            which = f"tcId {t['tcId']}" if "tcId" in t else f"test {i + 1} (it has no tcId)"
+            names = ", ".join(repr(k) for k in missing)
+            sys.exit(
+                f"{path}: {PARAMETER_SET} {function} group tgId {group['tgId']}, {which}: "
+                f"no {names}, a field the fixture keeps"
+            )
+        tests.append({k: t[k] for k in keep})
+    return tests
+
+
 def main(keygen_path, encapdecap_path):
     out = {
         "_source": (
@@ -82,7 +109,7 @@ def main(keygen_path, encapdecap_path):
                 "function": function or "keyGen",
                 "tgId": group["tgId"],
                 "testType": group["testType"],
-                "tests": [{k: t[k] for k in keep if k in t} for t in group["tests"]],
+                "tests": kept_fields(path, function or "keyGen", group, keep),
             })
     # One group per line, one test per line: diffable, and LF only.
     lines = ["{", f'  "_source": {json.dumps(out["_source"])},', '  "groups": [']

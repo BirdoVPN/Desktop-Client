@@ -334,7 +334,10 @@ pub async fn native_oauth_login(
     let device_id = crate::utils::get_device_id();
     match api.native_exchange(&code, &verifier, &device_id).await {
         Ok(LoginResult::Success { tokens, .. }) => {
-            if let Err(e) = credentials.store_tokens(&tokens.access_token, &tokens.refresh_token) {
+            if let Err(e) = credentials
+                .store_tokens(&tokens.access_token, &tokens.refresh_token)
+                .await
+            {
                 // ERROR, not warn: the login itself succeeded, but a session that
                 // cannot be persisted is one the user must repeat on every launch.
                 // Logged at warn this was invisible in the shipped log level, which
@@ -375,7 +378,7 @@ pub async fn native_oauth_login(
             tracing::warn!("Native SSO exchange failed: {e}");
             Ok(LoginResponse {
                 success: false,
-                message: Some(e.to_string()),
+                message: Some(crate::utils::redact::for_ipc(&e)),
                 user: None,
                 requires_two_factor: false,
                 challenge_token: None,

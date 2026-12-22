@@ -238,7 +238,6 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::settings::save_settings,
         commands::settings::set_autostart,
         commands::settings::reset_settings,
-        commands::settings::set_crash_reports_enabled,
         // The consent text accepted, Rust's own record (MR-1607)
         commands::consent::record_consent,
         // The on-device diagnostic log's "Delete Logs Now" (MR-808)
@@ -254,6 +253,7 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::updater::install_update,
         commands::updater::get_required_update,
         commands::update_resume::take_update_resume, // MR-1861: the session an update ended
+        commands::update_resume::take_failed_update, // MR-3026: the last update did not go in
         // A-M50: Linux new-version notice (no updater endpoint, no apt repo)
         commands::linux_release::check_linux_release,
         commands::linux_release::open_linux_release_page,
@@ -459,26 +459,17 @@ fn main() {
     info!("Birdo VPN Client starting...");
 
     // Install ring as the process-level rustls CryptoProvider. Our own client
-    // configs select ring explicitly (see api/cert_pin.rs), but library code we
+    // configs select it explicitly (`cert_pin::tls_provider`), but library code we
     // don't control (e.g. the updater plugin's reqwest) may build rustls configs
-    // from the process default — and with BOTH `ring` and `aws-lc-rs` features
-    // present in the dependency graph (sentry 0.48 enables aws-lc), rustls
-    // panics rather than guessing. Installing a default removes that ambiguity.
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
+    // from the process default, and rustls panics rather than guessing when a
+    // dependency turns a second provider on. Installing one here keeps that
+    // from depending on what else is in the graph.
+    if api::cert_pin::tls_provider().install_default().is_err() {
         tracing::warn!("rustls CryptoProvider was already installed — continuing");
     }
 
-    // Crash reporting is NOT initialised here any more. It used to be — on
-    // every launch, before the consent screen, with no way to switch it off
-    // (audit 2026-09-29, C-3 / D-12). It is opt-in now: `setup()` below reads
-    // the persisted `crash_reports_enabled` setting (default OFF) and only
-    // then builds the Sentry client. See `utils::crash_report`. Until that
-    // point sentry's panic hook does not exist, so a panic during startup
-    // reaches `setup_panic_hook` (local log + local crash file) and nothing
-    // else.
+    // A panic reaches `setup_panic_hook` (local log + local crash file) and
+    // nothing else: no crash or error report leaves this device.
 
     // ── Elevation ───────────────────────────────────────────────────────
     // Wintun adapter creation is an in-process FFI call that requires
@@ -543,7 +534,7 @@ fn main() {
         .setup(|app| {
             info!("Setting up Birdo VPN application...");
 
-            // Settings first: the crash-reporting opt-in must be applied before
+            // Settings first: the on-device log's switch must be applied before
             // anything else in setup can fail, and `start_minimized` is read
             // from the same load further down. A synchronous load is right
             // here: `setup` runs on the main thread before the async runtime
@@ -560,18 +551,6 @@ fn main() {
                 startup_settings.as_ref(),
                 startup_verified,
             ));
-            // The stored choice only: the client is built once the webview's
-            // start-up `record_consent` says it holds the current consent too
-            // (MR-1516, owner decision 2026-10-28: no crash reports while a
-            // consent screen is up, a re-consent included). Not consent.json
-            // here: a webview that lost its storage shows the consent screen
-            // while that file still says "accepted" (MR-2016).
-            crate::utils::crash_report::set_opted_in(
-                startup_settings
-                    .as_ref()
-                    .map(|s| s.crash_reports_enabled)
-                    .unwrap_or(false),
-            );
 
             // MR-2373: the BirdoShield fleet gate the last run's config fetch
             // left on record, before the window exists: a cold-start
@@ -583,9 +562,9 @@ fn main() {
             // tauri.conf.json ("create": false), so that on Windows it runs on
             // a WebView2 environment that keeps WebView2's crash reports on
             // this device. Before everything below, which finds it as it did
-            // when Tauri built it before `setup` ran; after the two choices
-            // above, so a window that cannot be built is logged and reported
-            // the way the user chose.
+            // when Tauri built it before `setup` ran; after the log's switch
+            // above, so a window that cannot be built is logged the way the
+            // user chose.
             {
                 let config = app
                     .config()
@@ -700,6 +679,23 @@ fn main() {
                 auto_reconnect.set_app_handle(app.handle().clone());
                 app.manage(auto_reconnect);
                 info!("Auto-reconnect service registered");
+            }
+
+            // MR-3170: closing the Terminal that started the app, Ctrl+C and a
+            // plain `kill` end it the way Quit does. They used to end it on
+            // the spot, with the kill switch's block and the tunnel's DNS left
+            // in the system. Here, not earlier: the teardown needs the service
+            // above, and before it there is no session to tear down.
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                utils::quit_signals::quit_on_a_signal(
+                    EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN + EXIT_FALLBACK_MARGIN,
+                    move |signal| {
+                        info!("{signal} received: ending BirdoVPN the way Quit does");
+                        handle.exit(0);
+                    },
+                );
             }
 
             // The OS network signals the reconnect engine reads (default-route
@@ -1021,9 +1017,6 @@ fn main() {
                     }
                     #[cfg(not(target_os = "windows"))]
                     info!("Restart requested — skipping exit teardown");
-                    // Second-pass #17: queued crash/error reports go out
-                    // before the process is replaced (no-op unless opted in).
-                    crate::utils::crash_report::flush_on_exit();
                     return;
                 }
                 if !EXIT_TEARDOWN_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1083,10 +1076,6 @@ fn main() {
                             }
                         }
                         EXIT_TEARDOWN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
-                        // Second-pass #17: the lazily built Sentry client has
-                        // no drop guard, so flush what is queued (at most
-                        // EXIT_FLUSH_TIMEOUT; a no-op unless opted in).
-                        crate::utils::crash_report::flush_on_exit();
                         app.exit(0);
                     });
                 } else if !EXIT_TEARDOWN_DONE.load(std::sync::atomic::Ordering::SeqCst) {

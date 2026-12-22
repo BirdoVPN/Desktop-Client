@@ -150,6 +150,11 @@ export function Profile() {
           planStatus={planStatus}
           accountStatus={account.status}
           expiresAt={account.expiresAt}
+          nextBillingDate={account.nextBillingDate}
+          cancelAtPeriodEnd={account.cancelAtPeriodEnd}
+          renews={account.renews}
+          creditDays={account.creditDays}
+          accessUntil={account.accessUntil}
           maxDevices={account.maxDevices}
           bandwidthLimit={account.bandwidthLimit}
           onRetry={() => void loadSubscription(true)}

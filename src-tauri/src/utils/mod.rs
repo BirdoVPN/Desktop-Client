@@ -4,7 +4,6 @@
 #[cfg(unix)]
 pub mod app_data_removal;
 pub mod console_log;
-pub mod crash_report;
 pub mod device_id;
 pub mod elevation;
 pub mod file_log;
@@ -14,6 +13,8 @@ pub mod navigation_guard;
 pub mod os_rng;
 #[cfg(windows)]
 pub mod protected_dir;
+#[cfg(unix)]
+pub mod quit_signals;
 pub mod redact;
 #[cfg(unix)]
 pub mod root_state;
@@ -108,7 +109,7 @@ pub async fn run_bounded(
 }
 
 /// [`run_bounded`]'s twin for blocking code: run `cmd` to completion within
-/// `limit`, killing the child if it has not exited by then. For short-output
+/// `limit` ([`in_place`]), killing the child if it has not exited by then. For short-output
 /// tools (the pipes are drained once the child exits, so a child that fills
 /// one first would read as hung and be cut off at the limit).
 // Called on Windows (schtasks, the emergency cleanup's netsh) and on Linux
@@ -116,6 +117,14 @@ pub async fn run_bounded(
 // macOS calls it.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn output_within(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    in_place(|| wait_within(cmd, limit))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn wait_within(
     cmd: &mut std::process::Command,
     limit: std::time::Duration,
 ) -> Result<std::process::Output, String> {
@@ -146,6 +155,33 @@ pub fn output_within(
     }
 }
 
+/// Run blocking `work` where it stands, but not on an async worker: tokio
+/// moves the worker's other tasks to another thread first (MR-3074, W1-017).
+/// For a step that must run to its end and be recorded (a route, a DNS
+/// change): as a task of its own, a cancelled caller would leave it behind,
+/// and its teardown would miss what the task adds afterwards. Where there is
+/// no such worker (startup, the blocking pool, a test's runtime), it just runs.
+pub fn in_place<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// `Command::output` through [`in_place`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub trait OutputInPlace {
+    fn output_in_place(&mut self) -> std::io::Result<std::process::Output>;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl OutputInPlace for std::process::Command {
+    fn output_in_place(&mut self) -> std::io::Result<std::process::Output> {
+        in_place(|| self.output())
+    }
+}
+
 /// Run blocking `work` with `lock` held, on tokio's blocking pool instead of
 /// the async worker that awaits it (MR-2000: the Linux kill switch's
 /// iptables runs, each a process spawn, dozens to an activation).
@@ -154,16 +190,21 @@ pub fn output_within(
 /// would be released by a caller cancelled while `work` runs, and the next
 /// holder would start while `work` is still going. `Err` only if the runtime
 /// shut down before `work` ran; a panic in `work` is resumed here.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the Linux kill switch is its one caller
 pub async fn locked_blocking<T: Send + 'static>(
     lock: &'static tokio::sync::Mutex<()>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    let held = lock.lock().await;
-    let task = tokio::task::spawn_blocking(move || {
-        let _held = held;
-        work()
-    });
+    blocking_on(lock, |()| work()).await
+}
+
+/// [`locked_blocking`] for `work` on the state its lock guards (MR-3074: the
+/// macOS kill switch's `pfctl` runs).
+pub async fn blocking_on<S: Send + 'static, T: Send + 'static>(
+    lock: &'static tokio::sync::Mutex<S>,
+    work: impl FnOnce(&mut S) -> T + Send + 'static,
+) -> Result<T, String> {
+    let mut held = lock.lock().await;
+    let task = tokio::task::spawn_blocking(move || work(&mut held));
     match task.await {
         Ok(done) => Ok(done),
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -326,6 +367,58 @@ pub fn device_platform() -> &'static str {
 
 #[cfg(test)]
 mod bounded_process_tests {
+    /// MR-3074: blocking work done in place leaves the async workers free.
+    /// This runtime has ONE, and the work waits for a task only a worker can
+    /// run: called inline, it waited out its time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn work_in_place_holds_no_async_worker() {
+        let step = tokio::spawn(async {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tokio::spawn(async move { tx.send(7) });
+            super::in_place(|| rx.recv_timeout(std::time::Duration::from_secs(10)))
+        });
+        assert_eq!(step.await.unwrap(), Ok(7));
+    }
+
+    /// Where there is no such worker, it just runs (tokio would panic in a
+    /// current-thread runtime).
+    #[test]
+    fn work_in_place_runs_without_a_worker_too() {
+        assert_eq!(super::in_place(|| 7), 7);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(runtime.block_on(async { super::in_place(|| 8) }), 8);
+    }
+
+    /// MR-3074: the unix tunnels start every process through
+    /// `output_in_place` or `output_within`.
+    #[test]
+    fn the_unix_tunnels_start_no_process_on_an_async_worker() {
+        for (file, source) in [
+            ("tunnel_linux.rs", include_str!("../vpn/tunnel_linux.rs")),
+            ("tunnel_macos.rs", include_str!("../vpn/tunnel_macos.rs")),
+        ] {
+            let source = source.replace('\r', "");
+            // The code before, between and after the test modules.
+            let mut parts = source.split("\n#[cfg(test)]\nmod ");
+            let mut code = vec![parts.next().unwrap()];
+            code.extend(parts.filter_map(|part| part.split_once("\n}\n").map(|(_, after)| after)));
+            let direct: Vec<&str> = code
+                .iter()
+                .flat_map(|part| part.lines())
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .filter(|line| {
+                    [".output()", ".status()", ".spawn()"]
+                        .iter()
+                        .any(|c| line.contains(c))
+                })
+                .collect();
+            assert!(direct.is_empty(), "{file}: {direct:?}");
+            assert!(code.concat().contains(".output_in_place()"), "{file}");
+        }
+    }
+
     /// W1-017's test plan: a hung subprocess is cut off at the limit instead
     /// of pinning the caller for as long as it runs.
     #[cfg(target_os = "windows")]

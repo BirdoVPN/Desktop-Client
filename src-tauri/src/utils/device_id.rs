@@ -247,7 +247,7 @@ pub fn get() -> String {
 /// the end of a session whose deletion's answer was lost, never on a plain
 /// sign-out (see the module docs). Never fails; problems are logged.
 pub fn rotate() {
-    STORE.rotate();
+    crate::utils::in_place(|| STORE.rotate());
     tracing::info!("Device identifier rotated");
 }
 

@@ -35,6 +35,9 @@ export function formatBytes(bytes: number): string {
 /** One "GB" of a data cap: the backend sends `bandwidthLimitGb × 1_073_741_824`. */
 const CAP_BYTES_PER_GB = 1024 ** 3;
 
+/** What `formatDataCap` says for no cap; MR-3029: shown only with the fair-use note. */
+export const UNLIMITED_DATA = 'Unlimited data';
+
 /**
  * The plan's monthly data cap as the Profile chip shows it: "50 GB / month",
  * or "Unlimited data" when there is none (0, null, or nothing usable).
@@ -46,7 +49,7 @@ const CAP_BYTES_PER_GB = 1024 ** 3;
  * same cap, so one account reads the same number on every screen and client.
  */
 export function formatDataCap(bytes: number | null | undefined): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return 'Unlimited data';
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return UNLIMITED_DATA;
   const gb = bytes / CAP_BYTES_PER_GB;
   return `${Number.isInteger(gb) ? gb : Number(gb.toFixed(1))} GB / month`;
 }
@@ -309,11 +312,10 @@ export interface RustSettings {
   // the whole Rust struct, so any field missing here is silently rewritten to
   // its serde default on every save — which made `false` unrepresentable and
   // force-reset lockdown on each settings write. Add any future Rust
-  // AppSettings field here too, for the same reason.
+  // AppSettings field here too, for the same reason. (Not the retired
+  // `crash_reports_enabled`: the app sends no crash reports, and Rust keeps
+  // that one only to verify files that were signed with it.)
   lockdown_mode: boolean;
-  // Crash reports (opt-in, C-3). Optional on the READ side for the same reason
-  // as dns_filtering: Rust omits the key while it is false.
-  crash_reports_enabled?: boolean;
   // The on-device diagnostic log (MR-808). ON by default, so Rust omits the
   // key while it is TRUE; absent reads as on.
   file_logging_enabled?: boolean;
@@ -367,8 +369,6 @@ export function settingsFromRust(rs: RustSettings): AppSettings {
     quantumProtection: rs.quantum_protection ?? true,
     // Matches the Rust serde default (default_true) for older settings files.
     lockdownMode: rs.lockdown_mode ?? true,
-    // Opt-in; absent (not false) while off, and absent on every pre-opt-in file.
-    crashReportsEnabled: rs.crash_reports_enabled ?? false,
     // On by default; absent (not true) while on (MR-808).
     fileLoggingEnabled: rs.file_logging_enabled ?? true,
   };
@@ -398,10 +398,8 @@ export function settingsToRust(s: AppSettings): RustSettings {
     quantum_protection: s.quantumProtection,
     dns_filtering: s.dnsFiltering,
     lockdown_mode: s.lockdownMode,
-    // Always written, so a full save can never silently drop the user's choice.
-    crash_reports_enabled: s.crashReportsEnabled,
-    // Always written too: its serde default is ON, so leaving it out of a
-    // full save would switch a user's "off" back on (MR-808).
+    // Always written: its serde default is ON, so leaving it out of a full
+    // save would switch a user's "off" back on (MR-808).
     file_logging_enabled: s.fileLoggingEnabled,
   };
 }

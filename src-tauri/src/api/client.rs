@@ -2502,7 +2502,7 @@ impl BirdoApi {
     async fn refresh_and_adopt<F, Fut>(
         &self,
         fly: F,
-        persist: impl FnOnce(&str, Option<&str>),
+        persist: impl FnOnce(&str, Option<&str>) + Send + 'static,
         orphaned: impl FnOnce(Zeroizing<String>),
     ) -> Result<(), ApiError>
     where
@@ -2768,7 +2768,9 @@ impl BirdoApi {
 
     /// Store a refresh's result only if the refresh token it presented is
     /// still this client's, in the lock order of `clear_tokens_if` (access,
-    /// then refresh). `persist` runs under both locks.
+    /// then refresh). `persist` runs under both locks, on the blocking pool
+    /// in line with the other keystore writes (MR-3074): the keystore may
+    /// wait, and no async worker waits with it.
     ///
     /// MR-2016, accepted as it is: a keystore that asks the user first (a
     /// locked Secret Service keyring on Linux) holds every authenticated
@@ -2784,17 +2786,26 @@ impl BirdoApi {
         presented: &str,
         access: String,
         rotated: Option<String>,
-        persist: impl FnOnce(&str, Option<&str>),
+        persist: impl FnOnce(&str, Option<&str>) + Send + 'static,
     ) -> bool {
         let mut access_slot = self.access_token.write().await;
         let mut refresh_slot = self.refresh_token.write().await;
         if refresh_slot.as_ref().map(|t| t.as_str()) != Some(presented) {
             return false;
         }
-        persist(&access, rotated.as_deref());
-        *access_slot = Some(Zeroizing::new(access));
-        if let Some(rotated) = rotated {
-            *refresh_slot = Some(Zeroizing::new(rotated));
+        let access = Zeroizing::new(access);
+        let rotated = rotated.map(Zeroizing::new);
+        // In memory before the wait: the presented token is consumed, and a
+        // caller that went away during the wait must not leave it here.
+        *access_slot = Some(access.clone());
+        if rotated.is_some() {
+            *refresh_slot = rotated.clone();
+        }
+        let persisted = crate::storage::credentials::written(move || {
+            persist(&access, rotated.as_ref().map(|t| t.as_str()))
+        });
+        if let Err(e) = persisted.await {
+            tracing::error!("Could not persist the refreshed tokens ({e})");
         }
         true
     }
@@ -3403,7 +3414,7 @@ mod send_failed_tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(crate::api::cert_pin::tls_provider());
         let Ok(versions) = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
         else {
@@ -3552,6 +3563,9 @@ mod send_failed_tests {
 #[cfg(test)]
 mod token_restore_tests {
     use super::BirdoApi;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     async fn refresh_in_memory(api: &BirdoApi) -> Option<String> {
         api.refresh_token
@@ -3610,10 +3624,6 @@ mod token_restore_tests {
     /// presents the token the first one is consuming.
     #[tokio::test]
     async fn a_refresh_outlives_a_caller_that_gave_up_on_it() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let stored = Arc::new(AtomicBool::new(false));
         let (server, answer) = tokio::sync::oneshot::channel::<()>();
@@ -3712,7 +3722,9 @@ mod token_restore_tests {
             .expect("the access token is persisted");
         assert!(refresh_at < access_at, "P469-L2: refresh token first");
         const CREDS: &str = include_str!("../storage/credentials.rs");
-        let store_tokens = &CREDS[CREDS.find("pub fn store_tokens(").expect("store_tokens")..];
+        let store_tokens = &CREDS[CREDS
+            .find("pub async fn store_tokens(")
+            .expect("store_tokens")..];
         let store_tokens =
             &store_tokens[..store_tokens.find("\n    }").expect("end of store_tokens")];
         assert!(
@@ -3746,41 +3758,80 @@ mod token_restore_tests {
     #[tokio::test]
     async fn a_refresh_is_adopted_only_by_the_session_that_asked() {
         let api = BirdoApi::new();
-        let mut persisted = Vec::new();
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keystore = || {
+            let persisted = Arc::clone(&persisted);
+            move |a: &str, r: Option<&str>| {
+                let pair = (a.to_owned(), r.map(str::to_owned));
+                persisted.lock().unwrap().push(pair);
+            }
+        };
 
         // Signed out while the refresh ran.
         assert!(
-            !api.adopt_refreshed("r1", "a2".into(), Some("r2".into()), |a, r| {
-                persisted.push((a.to_owned(), r.map(str::to_owned)))
-            })
-            .await
+            !api.adopt_refreshed("r1", "a2".into(), Some("r2".into()), keystore())
+                .await
         );
         assert!(!api.is_authenticated().await);
 
         // Another account signed in meanwhile.
         api.set_tokens("b-access".into(), "b-refresh".into()).await;
         assert!(
-            !api.adopt_refreshed("r1", "a2".into(), Some("r2".into()), |a, r| {
-                persisted.push((a.to_owned(), r.map(str::to_owned)))
-            })
-            .await
+            !api.adopt_refreshed("r1", "a2".into(), Some("r2".into()), keystore())
+                .await
         );
         assert_eq!(api.access_token_value().await.as_deref(), Some("b-access"));
         assert!(
-            persisted.is_empty(),
+            persisted.lock().unwrap().is_empty(),
             "a dropped refresh reached the keystore"
         );
 
         // Still the session that asked.
         api.set_tokens("a1".into(), "r1".into()).await;
         assert!(
-            api.adopt_refreshed("r1", "a2".into(), Some("r2".into()), |a, r| {
-                persisted.push((a.to_owned(), r.map(str::to_owned)))
-            })
-            .await
+            api.adopt_refreshed("r1", "a2".into(), Some("r2".into()), keystore())
+                .await
         );
         assert_eq!(api.access_token_value().await.as_deref(), Some("a2"));
-        assert_eq!(persisted, vec![("a2".to_owned(), Some("r2".to_owned()))]);
+        assert_eq!(
+            *persisted.lock().unwrap(),
+            vec![("a2".to_owned(), Some("r2".to_owned()))]
+        );
+    }
+
+    /// MR-3074: a keystore that waits (it asks the user first) holds no async
+    /// worker while a refresh is stored. This test's runtime has ONE worker,
+    /// and the keystore waits for a task only that worker can run: called
+    /// inline, as it was, it waited out its time. Until the keystore has
+    /// answered, the token locks stay held, so a Sign Out's clear comes after.
+    #[tokio::test]
+    async fn a_keystore_that_waits_holds_no_async_worker() {
+        let api = BirdoApi::new();
+        api.set_tokens("a1".into(), "r1".into()).await;
+        let answered = Arc::new(AtomicBool::new(false));
+        let (answer, question) = std::sync::mpsc::channel();
+        let user = tokio::spawn({
+            let api = api.clone();
+            async move {
+                let held = api.access_token.try_read().is_err();
+                answer.send(held).unwrap();
+            }
+        });
+        let adopted = api
+            .adopt_refreshed("r1", "a2".into(), None, {
+                let answered = Arc::clone(&answered);
+                move |_, _| {
+                    let held = question.recv_timeout(Duration::from_secs(10));
+                    answered.store(held == Ok(true), Ordering::SeqCst);
+                }
+            })
+            .await;
+        assert!(adopted);
+        user.await.unwrap();
+        assert!(
+            answered.load(Ordering::SeqCst),
+            "the keystore held the async worker, or the token lock was let go before it answered"
+        );
     }
 
     #[tokio::test]

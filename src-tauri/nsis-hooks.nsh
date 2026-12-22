@@ -84,12 +84,26 @@ FunctionEnd
 !define MUI_CUSTOMFUNCTION_GUIINIT BirdoAdoptLegacyRecord
 !define MUI_CUSTOMFUNCTION_ABORT BirdoForgetAdoptedRecord
 
+; MR-3026: where NSIS_HOOK_PREINSTALL keeps what a failed in-app update must do
+; (birdo_update_failed there). Empty before that hook, and once it has run.
+Var BirdoUpdateFailed
+; The installed exe's, xray's and wintun's sizes and times before this install
+; changed anything (BirdoAppStamp). Empty: there was no exe, or the old version
+; may be incomplete.
+Var BirdoOldApp
+
 ; REVIEW-WIN2-014: a FAILED install — not a cancel — must forget the adopted
 ; record too: the template's "BirdoVPN is running" abort after
 ; NSIS_HOOK_PREINSTALL, a WebView2 abort, a file error. .onUserAbort covers
 ; only Cancel, and the template defines no .onInstFailed.
+;
+; MR-3026: and start BirdoVPN again, if an in-app update closed it. A silent
+; install gets here at once; one with a window, only when the user closes it.
 Function .onInstFailed
   Call BirdoForgetAdoptedRecord
+  ${If} $BirdoUpdateFailed != ""
+    Call $BirdoUpdateFailed
+  ${EndIf}
 FunctionEnd
 
 ; The installer language MUI keeps beside the old publisher's record, for the
@@ -126,6 +140,10 @@ FunctionEnd
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 !macroend
 
+; The main exe's name, for the functions below: they are parsed before the
+; template defines MAINBINARYNAME (NSIS_HOOK_PREINSTALL checks that they match).
+!define BIRDO_MAIN_EXE "birdo-vpn-desktop.exe"
+
 ; MR-2606: delete the file named on the stack, retrying while it is held.
 ; NSIS_HOOK_PREUNINSTALL calls it for the main exe, which it has just run
 ; twice and which the template deletes straight after the hook, once, with a
@@ -159,7 +177,7 @@ Function un.BirdoDeleteWhenFree
     IntOp $1 $1 + 1
     IntCmp $1 120 birdo_delete_gave_up
     IntCmp $1 1 0 birdo_delete_wait birdo_delete_wait
-    DetailPrint "Waiting for ${MAINBINARYNAME}.exe to be released..."
+    DetailPrint "Waiting for ${BIRDO_MAIN_EXE} to be released..."
   birdo_delete_wait:
     Sleep 250
     Goto birdo_delete_try
@@ -389,6 +407,14 @@ FunctionEnd
 !define BIRDO_LEGACY_UPGRADE_VALUE "LegacyUpgradePending"
 !define BIRDO_LAST_PRE_TRUST_VERSION "1.4.47"
 
+; MR-3026: the note of an in-app update that did not go in: the version it was
+; to install. The app takes it at its next start (utils/protected_dir.rs,
+; take_failed_update), and only with it puts back the VPN session that the
+; update ended, in the version the user already had. An install that succeeds
+; deletes it, and so does the uninstaller. Only an administrator can write
+; there.
+!define BIRDO_UPDATE_FAILED_VALUE "UpdateFailed"
+
 Var BirdoPriorChecked
 Var BirdoLegacyUpgrade
 
@@ -425,6 +451,295 @@ Function BirdoNotePriorInstall
   Pop $0
 FunctionEnd
 
+; ── MR-3027: wait for a program that has the exe open ──────────────────────
+;
+; Right after NSIS_HOOK_PREINSTALL the template's CheckIfAppIsRunning asks
+; Restart Manager which programs have the installed exe open. If one of them is
+; a program that this installer may not close (a scanner, for example), the
+; template stops the install at once: exit code 2, with nothing said in a
+; silent install. It asks only once, so a program that has the file for a
+; moment is enough. CI saw four upgrades stop within a quarter of a second with
+; that code. This is the most likely cause, not a proven one: the logs named
+; neither the step nor a program.
+;
+; So this waits first, while such a program has the exe: 250 ms between two
+; looks, 30 s at most for the whole install (it can wait in two places, over an
+; MSI-era install). "Such a program" is one that Restart Manager says it cannot
+; close, for any of its four reasons: no permission, another Windows session, a
+; critical process, a critical service. On the first the template gives up
+; without trying; on the others it tries, and gives up when that fails. A
+; program that can be closed, BirdoVPN itself in the usual case, is left to the
+; template, which closes it as before. (BirdoVPN open in another user's Windows
+; session is the second reason: it is waited for too.) With nothing to wait for
+; it costs one question to Restart Manager, and no wait.
+;
+; After 30 s the hook carries on, and the template's check stops the install as
+; it always did. Over an MSI-era install that is before the MSI is removed, so
+; the old version stays.
+;
+; An in-app update has closed BirdoVPN before it gets here: its VPN and its
+; kill switch are off for as long as this waits.
+;
+; What it waited for is shown in the details, and kept in HKLM\SOFTWARE\BirdoVPN
+; LastInstallWait, because a silent install shows no details and no install
+; keeps them: the time (UTC), the next step, the wait, the program's name and
+; the outcome, of the last install that had to wait (one that did not wait
+; leaves it alone, unless it was an in-app update that failed: MR-3026 adds what
+; it did next). Only an administrator can write there. The uninstaller deletes
+; it, or, if it had to wait in vain itself, leaves its own line there (MR-3050).
+!define BIRDO_INSTALL_WAIT_VALUE "LastInstallWait"
+!define BIRDO_INSTALL_WAIT_MAX_MS 30000
+; sizeof(RM_PROCESS_INFO): the process id and its start time (12 bytes), the
+; program's name (256 characters), a service's name (64), four 32-bit fields.
+!define BIRDO_RM_PROCESS_INFO_SIZE 668
+; Restart Manager's reasons why a program cannot be closed: no permission (1),
+; another session (2), a critical process (4), a critical service (8). Not 16,
+; which means this installer itself.
+!define BIRDO_RM_CANNOT_CLOSE 15
+; Who has the file, when Restart Manager gives no name.
+!define BIRDO_RM_NO_NAME "another program"
+
+Var BirdoInstallWait
+Var BirdoInstallWaitedMs ; by this install so far: both waits share one limit
+
+; MR-3050: the uninstaller asks the same question, once, and stops in the same
+; way, so it waits too. NSIS wants its functions to have names of their own: the
+; three functions below are written once, in a macro, and compiled for both.
+!macro BIRDO_EXE_WAIT_FUNCTIONS un
+; Stack in: a file. Stack out: the names of the programs that have it open, if
+; one of them cannot be closed; else "".
+Function ${un}BirdoExeHolders
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $5 ""
+  !insertmacro RestartManager_StartSession $1
+  ${If} $1 != ""
+    ; The macro leaves its result in $0.
+    !insertmacro RestartManager_RegisterFile $1 $0
+    ${If} $0 == 0
+      ; The template's own question: how many programs, and may they be closed.
+      System::Call 'RSTRTMGR::RmGetList(i r1, *i .r2, *i 0, p 0, *i .r3) i .r0'
+      ${If} $0 == ${ERROR_MORE_DATA}
+        IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}
+        ${If} $3 <> 0
+          ; The same question again, now with room for the names. It may have
+          ; another answer by now. Nobody: the file was released in between, so
+          ; it is free. One more program: then say so without a name, and the
+          ; next look decides.
+          StrCpy $5 "${BIRDO_RM_NO_NAME}"
+          IntOp $3 $2 * ${BIRDO_RM_PROCESS_INFO_SIZE}
+          System::Alloc $3
+          Pop $4
+          ${If} $4 <> 0
+            System::Call 'RSTRTMGR::RmGetList(i r1, *i .r3, *i r2r2, p r4, *i .r3) i .r0'
+            ${If} $0 == 0
+              StrCpy $5 ""
+              StrCpy $3 $4
+              ${DoWhile} $2 > 0
+                System::Call '*$3(i, i, i, &w256 .r0)'
+                ${If} $0 == ""
+                  StrCpy $0 "${BIRDO_RM_NO_NAME}"
+                ${EndIf}
+                ${If} $5 != ""
+                  StrCpy $5 "$5, "
+                ${EndIf}
+                StrCpy $5 "$5$0"
+                IntOp $3 $3 + ${BIRDO_RM_PROCESS_INFO_SIZE}
+                IntOp $2 $2 - 1
+              ${Loop}
+            ${EndIf}
+            System::Free $4
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    !insertmacro RestartManager_EndSession $1
+  ${EndIf}
+  StrCpy $0 $5
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: what the install does next, for the log. Stack out: "" if the exe is
+; free, else who still has it open after the whole wait.
+Function ${un}BirdoWaitForExe
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  StrCpy $6 ""
+  ${If} ${FileExists} "$INSTDIR\${BIRDO_MAIN_EXE}"
+    StrCpy $5 ""
+    ; $2: what this install has waited so far, an earlier wait included. $3: the
+    ; same, counted as 250 ms a look. It only matters if the clock cannot be read.
+    IntOp $3 $BirdoInstallWaitedMs + 0
+    System::Call 'kernel32::GetTickCount() i .r1'
+    IntOp $1 $1 - $3
+    ${Do}
+      Push "$INSTDIR\${BIRDO_MAIN_EXE}"
+      Call ${un}BirdoExeHolders
+      Pop $4
+      System::Call 'kernel32::GetTickCount() i .r2'
+      IntOp $2 $2 - $1
+      ${If} $2 < $3
+        StrCpy $2 $3
+      ${EndIf}
+      ${If} $4 == ""
+      ${OrIf} $2 >= ${BIRDO_INSTALL_WAIT_MAX_MS}
+        ${ExitDo}
+      ${EndIf}
+      ${If} $5 == ""
+        DetailPrint "Waiting for $4 to release ${BIRDO_MAIN_EXE}..."
+      ${EndIf}
+      ; A look without a name does not replace the name that an earlier one had.
+      ${If} $5 == ""
+      ${OrIf} $4 != "${BIRDO_RM_NO_NAME}"
+        StrCpy $5 $4
+      ${EndIf}
+      IntOp $3 $3 + 250
+      Sleep 250
+    ${Loop}
+    ; $4: who has it now. $5: who had it at the looks before this one, if there
+    ; were any. Both empty: it was free at once, and there is nothing to log.
+    ${If} "$4$5" != ""
+      IntOp $1 $2 - $BirdoInstallWaitedMs
+      StrCpy $BirdoInstallWaitedMs $2
+      ${If} $4 == ""
+        StrCpy $4 "released"
+      ${Else}
+        ${If} $5 == ""
+        ${OrIf} $4 != "${BIRDO_RM_NO_NAME}"
+          StrCpy $5 $4
+        ${EndIf}
+        StrCpy $6 $4
+        StrCpy $4 "still held"
+      ${EndIf}
+      Push "before $0: waited $1 ms for $5 ($4)"
+      Call ${un}BirdoLogInstallWait
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $6
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: a line for the details and for LastInstallWait. One install can have
+; more than one: it can wait twice (over an MSI-era install), and a failed in-app
+; update says what it did next (MR-3026). Then the value holds them all.
+Function ${un}BirdoLogInstallWait
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  DetailPrint $0
+  ; LS: the system time, UTC. Day, month, year, weekday, hour, minute, second.
+  ${GetTime} "" "LS" $1 $2 $3 $4 $5 $6 $7
+  StrCpy $0 "$3-$2-$1 $5:$6:$7 UTC $0"
+  ${If} $BirdoInstallWait != ""
+    StrCpy $0 "$BirdoInstallWait; $0"
+  ${EndIf}
+  StrCpy $BirdoInstallWait $0
+  WriteRegStr HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}" $0
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+!macroend
+!insertmacro BIRDO_EXE_WAIT_FUNCTIONS ""
+!insertmacro BIRDO_EXE_WAIT_FUNCTIONS "un."
+
+; MR-3026: Stack in: a file. Stack out: its size and last-write time, or "" if
+; there is none. A half-written file, and a new one, differ from the old one in
+; this. (Size first; a WIN32_FILE_ATTRIBUTE_DATA is 36 bytes. It needs no access
+; to the file itself, so a program that holds it does not matter.)
+Function BirdoFileStamp
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  System::Alloc 36
+  Pop $1
+  System::Call 'kernel32::GetFileAttributesExW(w r0, i 0, p r1) i .r0'
+  ${If} $0 = 1
+    System::Call '*$1(i, l, l, l .r2, i .r3, i .r0)'
+    StrCpy $0 "$3:$0 $2"
+  ${Else}
+    StrCpy $0 ""
+  ${EndIf}
+  System::Free $1
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; MR-3026: Stack out: the stamps of the installed files that run, the exe, xray
+; and wintun, or "" if there is no exe. All three, because an install can stop
+; between them: "Ignore" on a file that could not be written keeps the old one,
+; and "Abort" on a later one then leaves files of two versions.
+Function BirdoAppStamp
+  Push $0
+  Push $1
+  Push "$INSTDIR\${BIRDO_MAIN_EXE}"
+  Call BirdoFileStamp
+  Pop $0
+  ${If} $0 != ""
+    Push "$INSTDIR\resources\xray.exe"
+    Call BirdoFileStamp
+    Pop $1
+    StrCpy $0 "$0, $1"
+    Push "$INSTDIR\resources\wintun.dll"
+    Call BirdoFileStamp
+    Pop $1
+    StrCpy $0 "$0, $1"
+  ${EndIf}
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; MR-3026: the step before $INSTDIR changes, for NSIS_HOOK_PREINSTALL. Waits for
+; the exe (MR-3027). If it is still held, the template's check would stop the
+; install now, and its window would keep the user waiting: an in-app update has
+; closed BirdoVPN, the VPN and the kill switch with it, and .onInstFailed runs
+; only when that window is closed. So an in-app update starts BirdoVPN again and
+; stops here, before the window says so. Every other install goes on to the
+; template's check, as before.
+!macro BIRDO_WAIT_FOR_EXE next
+  Push "${next}"
+  Call BirdoWaitForExe
+  Pop $0
+  ${If} $0 != ""
+  ${AndIf} $UpdateMode = 1
+    Call :birdo_update_failed
+    Abort "BirdoVPN was not updated: ${BIRDO_MAIN_EXE} is still open in another program ($0)."
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; The literals above must be the template's, or the adoption writes a key
   ; nothing reads: fail the build instead (REVIEW-WIN2-017: the parent key
@@ -441,6 +756,88 @@ FunctionEnd
   !if "${INSTALLMODE}" != "perMachine"
     !error "nsis-hooks.nsh: the machine records are written to HKLM; installMode must be perMachine"
   !endif
+  !if "${BIRDO_MAIN_EXE}" != "${MAINBINARYNAME}.exe"
+    !error "nsis-hooks.nsh: BIRDO_MAIN_EXE is not <mainBinaryName>.exe"
+  !endif
+
+  ; MR-3026: what a failed in-app update must do, once: leave the note for the
+  ; app, and start the installed BirdoVPN again. It is code of this section,
+  ; called by its address, because .onInstFailed is parsed before the template
+  ; has defined any of the names used here.
+  ;
+  ; It starts only the version that this install found, and only while its exe,
+  ; xray and wintun are still exactly as they were: not a half-written one, not
+  ; the new one of an install that stopped later, not a mix of both, and none once
+  ; the old MSI is being removed. Then the note is all it leaves, and the app says
+  ; so when the user opens it. Nothing here makes the app try the update again:
+  ; that takes a click (session/updater.ts).
+  ;
+  ; If BirdoVPN is running by now, it leaves no note and starts nothing. The user
+  ; can open it while this waits, or before closing the installer's window. It
+  ; has then started without the note and dropped the session that the update
+  ; ended. A second start would only be turned away, and the note would wait for
+  ; a later start, which has nothing to do with this update. "Running" means
+  ; running in this Windows session: there BirdoVPN's single-instance plugin
+  ; holds a mutex named "<bundle id>-sim" (tauri-plugin-single-instance; its
+  ; version is pinned in src-tauri/src/vpn/mod.rs). A program that only has the
+  ; file open holds none, nor does a process that only has the exe's name, and
+  ; BirdoVPN in another session holds it in that session's own namespace. If
+  ; Windows refuses access to the mutex, it is there all the same.
+  ;
+  ; What it did is the last line of LastInstallWait, in all three cases.
+  ;
+  ; Only for an in-app update that asked for the restart (/UPDATE and /R, as the
+  ; updater passes them): after an administrator's own silent run nothing is
+  ; started. It is the template's own call after a successful update
+  ; (.onInstSuccess), with the arguments that BirdoVPN was running with, so a
+  ; failed update starts BirdoVPN exactly as a successful one does. (The call
+  ; tries the signed-in user's own rights first. BirdoVPN needs an
+  ; administrator's, so Windows refuses that, and the plugin then starts it
+  ; with this installer's, as it does after every update.)
+  ; scripts/ci/check-generated-nsis.sh compares the two calls.
+  Goto birdo_update_failed_end
+  birdo_update_failed:
+    StrCpy $BirdoUpdateFailed ""
+    Push $R0
+    ${GetOptions} $CMDLINE "/R" $R0
+    ${IfNot} ${Errors}
+    ${AndIf} $UpdateMode = 1
+      ; 0x00100000: SYNCHRONIZE, the least a handle can ask for. ?e: the last
+      ; error, 5 for access denied.
+      Push $R1
+      System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${BUNDLEID}-sim") p .R0 ?e'
+      Pop $R1
+      ${If} $R0 P<> 0
+        System::Call 'kernel32::CloseHandle(p R0)'
+        StrCpy $R1 "running"
+      ${ElseIf} $R1 = 5
+        StrCpy $R1 "running"
+      ${EndIf}
+      ${If} $R1 == "running"
+        StrCpy $R0 "BirdoVPN is already running"
+      ${Else}
+        WriteRegStr HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}" "${VERSION}"
+        Call BirdoAppStamp
+        Pop $R0
+        ${If} $R0 != ""
+        ${AndIf} $R0 == $BirdoOldApp
+          DetailPrint "The update was not installed. Starting BirdoVPN again..."
+          ${GetOptions} $CMDLINE "/ARGS" $R0
+          nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+          Pop $R0
+          StrCpy $R0 "starting BirdoVPN gave $R0 (0: started)"
+        ${Else}
+          StrCpy $R0 "BirdoVPN not started, its files are not as they were"
+        ${EndIf}
+      ${EndIf}
+      Pop $R1
+      Push "after the failed update: $R0"
+      Call BirdoLogInstallWait
+    ${EndIf}
+    Pop $R0
+    Return
+  birdo_update_failed_end:
+
   ; The template already created the folder it had chosen (SetOutPath before
   ; this hook); the adoption may move $INSTDIR to the old install's.
   StrCpy $BirdoOutPathBeforeAdoption $INSTDIR
@@ -453,6 +850,11 @@ FunctionEnd
     RMDir $BirdoOutPathBeforeAdoption
   ${EndIf}
 
+  ; MR-3026: $INSTDIR is final, and nothing in it has been changed yet.
+  Call BirdoAppStamp
+  Pop $BirdoOldApp
+  GetLabelAddress $BirdoUpdateFailed birdo_update_failed
+
   ; WIN2-012 (above): an MSI-era install goes before any file of ours is
   ; laid down. When there is none (the usual case), this is a no-op.
   Push 0
@@ -462,8 +864,14 @@ FunctionEnd
     ; R1: an MSI-era install is from long before #287.
     StrCpy $BirdoLegacyUpgrade 1
     ; Its exe sits at our exe's path. Stop it the way the template does right
-    ; after this hook, so that msiexec finds nothing in use.
+    ; after this hook, so that msiexec finds nothing in use. MR-3027: wait for
+    ; the exe first. If it is still held after that, this stops the install
+    ; here, with the MSI still in place.
+    !insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI"
     !insertmacro BIRDO_STOP_APP_IF_RUNNING
+    ; MR-3026: from here on the old version may be incomplete, even where its exe
+    ; is still there: do not start it again.
+    StrCpy $BirdoOldApp ""
     ; Not from inside the folder that the MSI's uninstall may remove.
     SetOutPath $TEMP
     Push 1
@@ -477,9 +885,16 @@ FunctionEnd
       StrCpy $WixMode 1
     ${EndIf}
   ${EndIf}
+
+  ; MR-3027 (above): last, because the template's check comes right after this.
+  !insertmacro BIRDO_WAIT_FOR_EXE "copying the files"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; MR-3026: this install went in, so a note of an earlier one that did not is
+  ; out of date, and nothing after this may leave one.
+  StrCpy $BirdoUpdateFailed ""
+  DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}"
   ; Installed: the record lives under the new publisher. The old one is
   ; MIRRORED, not dropped (REVIEW-WIN2-013): a rollback to 1.4.45 or older —
   ; whose installer reads only that key to find this install for its forced
@@ -516,6 +931,19 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; MR-3050: the check in the macro below asks once which programs have the exe
+  ; open, and if one of them cannot be closed it stops the uninstall: exit code 2,
+  ; with nothing said in a silent one. So wait for such a program first, 30 s at
+  ; most, as an install does (MR-3027, above). If it still has the exe then, the
+  ; check stops the uninstall as before. Nothing has been changed by then, and
+  ; LastInstallWait says which program it was.
+  Push "uninstalling"
+  Call un.BirdoWaitForExe
+  ; Its answer, who still has the exe, is not needed here: the check asks again.
+  ; Exch and Pop take it off the stack and leave $0 as it was.
+  Exch $0
+  Pop $0
+
   ; REVIEW-WIN2-008: stop a running BirdoVPN FIRST. The template does it only
   ; AFTER this hook, so the reconcile below used to run beside a live
   ; session: it deleted the routes the session had just journaled (the
@@ -623,6 +1051,8 @@ FunctionEnd
   ; puts it back: BirdoNotePriorInstall read it first.)
   ${If} $UpdateMode <> 1
     DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_LEGACY_UPGRADE_VALUE}"
+    DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}"
+    DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}"
   ${EndIf}
 
   ; D-23 (audit 2026-09-29): "Delete the application data".

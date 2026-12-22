@@ -5,12 +5,12 @@
   "_merge_order": "upstream_commit_on_main is MEASURED by scripts/stamp-cert-pins-provenance.py (git merge-base --is-ancestor against birdo-shared origin/main) and cannot be written by hand without check 1 catching it on any checkout that has ../birdo-shared. While it is false, check 1b FAILS on every run, including CI: the consumer PR that vendors an unmerged SSOT branch stays red until the SSOT PR merges and this copy is re-vendored and re-stamped from main. That is the merge order, made mechanical.",
   "upstream_repo": "BirdoVPN/birdo-shared",
   "upstream_path": "cert-pins.json",
-  "upstream_commit": "9c64a059356fb41a059485a57840816890a24350",
-  "upstream_branch": "(no local branch contains it)",
-  "upstream_subject": "cert-pins: birdo.app served by an ACM advanced certificate from Google Trust Services (MR-1862) (#22)",
+  "upstream_commit": "f59fd23acb8a2f12ca6c9142c46cd10af193c26f",
+  "upstream_branch": "HEAD",
+  "upstream_subject": "cert-pins: say which older Let's Encrypt pins stay (#45)",
   "upstream_commit_on_main": true,
-  "upstream_main_ref": "origin/main@9c64a059356f",
+  "upstream_main_ref": "origin/main@f59fd23acb8a",
   "upstream_main_fetched": true,
-  "vendored_on": "2026-10-20",
-  "canonical_sha256": "7d4c5cf9efd3a98c1716a4b7e3fe003cd5a316447ef466268d0afb1f972fc5f2"
+  "vendored_on": "2026-12-22",
+  "canonical_sha256": "b34e4923ff20f51e79798c2876cfb03f83da79d5d27265e5fce55dfdcfbeff3c"
 }

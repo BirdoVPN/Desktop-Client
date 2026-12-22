@@ -6,10 +6,11 @@
 > - **Every release:** one `SHA256SUMS.txt` over all installers and packages, plus
 >   one Sigstore bundle (`SHA256SUMS.txt.sigstore`) signing it. There are no
 >   per-file `.sigstore` bundles any more. Verify: [VERIFICATION.md](./VERIFICATION.md).
-> - **macOS (Tauri DMG/app):** **unsigned and un-notarised.** There is no Apple
->   Developer account, so the job always takes the unsigned path. Gatekeeper
->   will warn. Signing and notarising it, or no longer shipping it, is an open
->   owner decision (audit D-22).
+> - **macOS (Tauri DMG/app):** **ad hoc signature, not notarised** (from 1.4.57,
+>   MR-3178). There is no Apple Developer ID for this app, so the signature names
+>   nobody and Gatekeeper warns. It covers the whole bundle, and the release build
+>   fails if it does not verify. Up to 1.4.56 nothing signed the bundle: macOS
+>   could call the Apple silicon app damaged and not open it at all.
 > - **Linux:** covered by the checksums file and its Sigstore bundle only.
 > - **PGP:** no release artefact is PGP-signed.
 >
@@ -24,7 +25,7 @@ and none of them stands in for another:
 
 | Signature | Over | Checked by |
 |---|---|---|
-| **Authenticode** (Azure Trusted Signing) | the Windows installer and the binaries it installs (`BirdoVPN.exe`, `xray.exe`) | Windows itself, at download and at the UAC prompt |
+| **Authenticode** (Azure Trusted Signing) | the Windows installer and the binaries it installs (`birdo-vpn-desktop.exe`, `xray.exe`) | Windows itself, at download and at the UAC prompt |
 | **Tauri updater signature** (`.sig`, minisign) | each updater bundle: the Windows setup `.exe`, the macOS `.app.tar.gz` (Linux ships the `.deb` only, which apt/dpkg upgrades: no updater bundle) | the installed app, against `plugins.updater.pubkey`, before it installs an update |
 | **Sigstore** (cosign keyless) | **one** file, `SHA256SUMS.txt`, which lists every release asset except the `.sig` files | anyone, by hand: [VERIFICATION.md](./VERIFICATION.md) |
 
@@ -46,11 +47,12 @@ licence), anyone can tie a download to the workflow run that built it.
 
 ```
 Push tag v* → release.yml (test gate first)
-  → Windows: xray.exe signed (Authenticode) → Tauri build signs BirdoVPN.exe
+  → Windows: xray.exe signed (Authenticode) → Tauri build signs birdo-vpn-desktop.exe
              and the NSIS installer (Authenticode) → updater .sig (minisign)
   → Linux:   Tauri build → .deb (no AppImage since the owner decision of 2026-10-28;
              no updater bundle)
-  → macOS:   Tauri build, unsigned and un-notarised → DMGs + .app.tar.gz → updater .sig
+  → macOS:   Tauri build; the bundler signs the .app ad hoc, then makes the DMG and
+             the .app.tar.gz from it → codesign --verify on the app in each → updater .sig
   → release job: every updater .sig verified against plugins.updater.pubkey
                  (tauri.conf.json); any mismatch and nothing is published
     → SHA256SUMS.txt over every asset except the .sig files
@@ -99,7 +101,7 @@ started in that window is blocked, even one Smart App Control would otherwise
 let run. This fails closed on purpose: the kill switch opens no path outside
 the tunnel for Windows' own lookups.
 
-- Released BirdoVPN builds are Authenticode-signed (`BirdoVPN.exe`,
+- Released BirdoVPN builds are Authenticode-signed (`birdo-vpn-desktop.exe`,
   `xray.exe`, the installer), so they are not affected, and neither is any
   other signed program.
 - A program that is blocked while BirdoVPN shows Protected, or with BirdoVPN
@@ -113,10 +115,19 @@ the tunnel for Windows' own lookups.
 
 ### macOS Gatekeeper
 
-The macOS build is unsigned and un-notarised, so macOS users will see a
-Gatekeeper warning. To bypass:
-1. Right-click -> Open -> "Open" (first launch only)
-2. Or: System Settings -> Privacy & Security -> "Open Anyway"
+The macOS build has an ad hoc signature and is not notarised, so macOS cannot name
+a developer and warns at the first start. To allow the app:
+1. Open it once and close the warning.
+2. System Settings -> Privacy & Security -> scroll down to Security -> "Open Anyway".
+   The button is there for about an hour after step 1.
+3. Confirm with the login password.
+
+Apple's own description: [Safely open apps on your Mac](https://support.apple.com/en-us/102445)
+and [Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/mh40616/mac).
+
+If macOS says instead that the app **is damaged**, the signature is missing or
+broken. That was so for the Apple silicon DMG up to 1.4.56; take a newer release.
+The gate `scripts/ci/verify-macos-signature.sh` keeps it from coming back.
 
 If macOS code signing (Apple Developer ID) becomes needed, it goes into the
 macOS job of `release.yml`; the Sigstore step is unchanged by it.
@@ -178,7 +189,7 @@ Each release includes:
 |------|---------|
 | `BirdoVPN_X.Y.Z_Windows_x64-setup.exe` (+ `.sig`) | NSIS installer, Authenticode-signed (+ updater signature) |
 | `BirdoVPN_X.Y.Z_Linux_amd64.deb` | Linux package (Debian/Ubuntu); no AppImage since the owner decision of 2026-10-28 (1.4.50 was the last) |
-| `BirdoVPN_X.Y.Z_macOS_{aarch64,x64}.dmg` | DMG installers (macOS, unsigned and un-notarised) |
+| `BirdoVPN_X.Y.Z_macOS_{aarch64,x64}.dmg` | DMG installers (macOS; ad hoc signature, not notarised) |
 | `BirdoVPN-macos-{arm64,x64}.app.tar.gz` (+ `.sig`) | macOS updater bundles (+ updater signature) |
 | `SHA256SUMS.txt` | Checksums for every asset above except the `.sig` files |
 | `SHA256SUMS.txt.sigstore` | Sigstore bundle signing `SHA256SUMS.txt` |

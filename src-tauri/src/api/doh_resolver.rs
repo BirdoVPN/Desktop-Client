@@ -32,8 +32,9 @@
 //!      which is the case that looks most like an attack. It is also, far more
 //!      often, a stale pin set (what happened to dns.google, a former provider),
 //!      and with a single provider failing closed would brick the control plane
-//!      every time Cloudflare's chain moves. That case is reported to Sentry
-//!      from `vpn::doh` so it cannot be silent.
+//!      every time Cloudflare's chain moves. `vpn::doh` writes that case to the
+//!      on-device log as an error, naming the provider; nothing leaves the
+//!      device.
 //!   3. A poisoned IP obtained through the fallback cannot mount a MITM: the
 //!      `BirdoApi` client still enforces CA-chain SPKI certificate pinning
 //!      (see `super::cert_pin`) during the TLS handshake, so a forged

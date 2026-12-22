@@ -226,8 +226,9 @@ pub async fn login(
         Ok(crate::api::pow::Registered::Done(result)) => match result {
             LoginResult::Success { tokens, .. } => {
                 // Store tokens in Windows Credential Manager for persistence
-                if let Err(e) =
-                    credentials.store_tokens(&tokens.access_token, &tokens.refresh_token)
+                if let Err(e) = credentials
+                    .store_tokens(&tokens.access_token, &tokens.refresh_token)
+                    .await
                 {
                     tracing::warn!(
                         "Failed to persist credentials to Windows Credential Manager: {}",
@@ -332,7 +333,7 @@ pub async fn logout(
     }
 
     // Clear local credentials
-    credentials.clear_tokens().map_err(|e| {
+    credentials.clear_tokens().await.map_err(|e| {
         IpcError::unknown(format!(
             "Failed to clear credentials: {}",
             crate::utils::redact::sanitize_error(&e.to_string())
@@ -536,7 +537,7 @@ pub async fn delete_account(
     // Clear all local credentials after successful server-side deletion,
     // including any key file an older build left (same hygiene as logout —
     // doubly so for a GDPR deletion) and the device identifier (C-8).
-    let _ = credentials.clear_tokens();
+    let _ = credentials.clear_tokens().await;
     crate::vpn::birdo_pq::purge_legacy_keypair_files();
     crate::vpn::birdo_pq::record_disabled();
     crate::utils::device_id::rotate();
@@ -947,7 +948,7 @@ pub async fn get_auth_state(
     credentials: State<'_, CredentialStore>,
     api: State<'_, BirdoApi>,
 ) -> Result<AuthState, IpcError> {
-    match credentials.get_tokens() {
+    match credentials.get_tokens().await {
         Ok(tokens) => {
             // W1-028: only when memory holds no session. A session in memory
             // may carry a ROTATED refresh token the keystore does not have
@@ -1096,8 +1097,9 @@ pub async fn verify_2fa(
                 };
 
                 // Persist tokens to Windows Credential Manager
-                if let Err(e) =
-                    credentials.store_tokens(&tokens.access_token, &tokens.refresh_token)
+                if let Err(e) = credentials
+                    .store_tokens(&tokens.access_token, &tokens.refresh_token)
+                    .await
                 {
                     tracing::warn!("Failed to persist credentials after 2FA: {}", e);
                 }
@@ -1126,7 +1128,9 @@ pub async fn verify_2fa(
             tracing::warn!("2FA verification failed: {}", e);
             Ok(LoginResponse {
                 success: false,
-                message: Some(format!("2FA verification failed: {}", e)),
+                message: Some(crate::utils::redact::for_ipc(format!(
+                    "2FA verification failed: {e}"
+                ))),
                 user: None,
                 requires_two_factor: true,
                 challenge_token: Some(request.challenge_token),
@@ -1277,8 +1281,9 @@ pub async fn register_anonymous(
         Ok(crate::api::pow::Registered::Cancelled) => Ok(cancelled_response()),
         Ok(crate::api::pow::Registered::Done(result)) if result.ok => {
             if let Some(ref tokens) = result.tokens {
-                if let Err(e) =
-                    credentials.store_tokens(&tokens.access_token, &tokens.refresh_token)
+                if let Err(e) = credentials
+                    .store_tokens(&tokens.access_token, &tokens.refresh_token)
+                    .await
                 {
                     tracing::warn!("Failed to persist new anonymous credentials: {}", e);
                 }
@@ -1426,7 +1431,7 @@ pub async fn rotate_anonymous_number_prepare(
     if current.len() != 24 {
         return Ok(RotationStep::refused("bad_number"));
     }
-    if let Ok(tokens) = credentials.get_tokens() {
+    if let Ok(tokens) = credentials.get_tokens().await {
         api.restore_tokens_if_absent(tokens.access_token.clone(), tokens.refresh_token.clone())
             .await;
     }
@@ -1474,7 +1479,7 @@ pub async fn rotate_anonymous_number_confirm(
     if digits.len() != 24 {
         return Ok(RotationStep::refused("mismatch"));
     }
-    if let Ok(tokens) = credentials.get_tokens() {
+    if let Ok(tokens) = credentials.get_tokens().await {
         api.restore_tokens_if_absent(tokens.access_token.clone(), tokens.refresh_token.clone())
             .await;
     }
@@ -1488,8 +1493,9 @@ pub async fn rotate_anonymous_number_confirm(
     match api.rotate_number_confirm(&body).await {
         Ok(response) if response.ok => {
             if let Some(ref tokens) = response.tokens {
-                if let Err(e) =
-                    credentials.store_tokens(&tokens.access_token, &tokens.refresh_token)
+                if let Err(e) = credentials
+                    .store_tokens(&tokens.access_token, &tokens.refresh_token)
+                    .await
                 {
                     tracing::warn!(
                         "Failed to persist the credentials after a replacement: {}",
@@ -1598,8 +1604,9 @@ pub async fn login_anonymous(
             }
             if result.ok {
                 if let Some(ref tokens) = result.tokens {
-                    if let Err(e) =
-                        credentials.store_tokens(&tokens.access_token, &tokens.refresh_token)
+                    if let Err(e) = credentials
+                        .store_tokens(&tokens.access_token, &tokens.refresh_token)
+                        .await
                     {
                         tracing::warn!("Failed to persist anonymous credentials: {}", e);
                     }

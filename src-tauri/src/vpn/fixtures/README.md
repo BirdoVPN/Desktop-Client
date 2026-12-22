@@ -62,8 +62,11 @@ mistake would still agree.
   and expected results from
   `gen-val/json-files/ML-KEM-{keyGen,encapDecap}-FIPS203/internalProjection.json`
   at usnistgov/ACVP-Server `c719d09ba78c58c8a2083f0967c23fafb2e088bc`
-  (2026-12-01, RELEASE/v1.1.0.44).
+  (2026-12-01, tag `v1.1.0.44`; "RELEASE/v1.1.0.44" is its commit message).
 - The script refuses upstream files whose sha256 is not the one it pins.
+- It also refuses an upstream test that lacks a field it keeps, and names the
+  field and the tcId. It never writes the test without the field. CI runs its
+  self-test, `scripts/test_extract_acvp_ml_kem_1024.py`.
 - The test pins the fixture's own sha256 (of its LF bytes), every group's
   size, and each key check's valid/invalid split. An edited or emptied fixture
   fails.

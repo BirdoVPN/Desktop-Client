@@ -3,7 +3,10 @@
 
 [advisories]
 # In v2 vulnerabilities are always denied; this lists advisories we've reviewed
-# and consciously accept (with justification + a review-by date).
+# and consciously accept, with the justification in a comment and the date in the
+# entry's `reason`, on the same line as its `id`: `expires YYYY-MM-DDTHH:MMZ`.
+# From that minute on scripts/ci/check-deny-ignore-expiry.sh fails the
+# cargo-deny workflow, which also runs every Monday (MR-3049).
 #
 # Empty from 2026-10-21 to 2026-12-05. RUSTSEC-2026-0194 / -0195 (quick-xml)
 # were accepted here while tauri-plugin-notification -> notify-rust ->
@@ -12,6 +15,10 @@
 # tauri-winrt-notification 0.8.1, which no longer uses quick-xml, so the only
 # quick-xml left is plist's fixed 0.42 and the ignores were dropped: a
 # vulnerable quick-xml coming back now fails this check.
+#
+# RUSTSEC-2026-0649 / -0650 / -0659 (serde_json 1.0.154) were accepted here
+# until 2026-12-14T03:08Z while the fix sat in the 7-day dependency cooldown
+# (MR-2964). serde_json 1.0.157 fixes all three, so they are gone (MR-2974).
 ignore = [
     # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend gives wrong scalar
     # multiplications on attacker-chosen Edwards / Ristretto points. Our only
@@ -24,9 +31,9 @@ ignore = [
     # ed25519-dalek in Cargo.lock. The fix is curve25519-dalek >=5.1 only (no
     # 4.x release); x25519-dalek 2.x needs ^4 and boringtun 0.7.1 needs
     # x25519-dalek ^2.0.1, so nothing on our side can move it today.
-    # Review-by: 2027-03-01 - remove when x25519-dalek moves to
-    # curve25519-dalek >=5.1.
-    "RUSTSEC-2026-0620",
+    # Remove when x25519-dalek moves to curve25519-dalek >=5.1. If it has not by
+    # the date below, read the advisory again before the date is moved.
+    { id = "RUSTSEC-2026-0620", reason = "no 4.x fix, and only the AVX-512 backend of a nightly build is affected; expires 2027-03-01T00:00Z" },
 ]
 # v2: `unmaintained` is a scope enum, not a severity. We gate on vulnerabilities
 # (always denied) and yanked crates; unmaintained advisories are not enforced

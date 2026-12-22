@@ -33,6 +33,7 @@ import {
   SettingsToggle,
   SettingsValueRow,
 } from '@/components/settings/SettingsRows';
+import { AdminOwnedSettingsNote } from '@/components/settings/AdminOwnedSettingsNote';
 import { useAppStore } from '@/store/app-store';
 import { isValidMtu } from '@/utils/helpers';
 import { white, status, brand } from '@/lib/birdo-theme';
@@ -118,6 +119,7 @@ export function VpnSettings() {
 
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-1 px-4 pb-8 pt-2">
+          <AdminOwnedSettingsNote />
           {/* ── SECURITY ──────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Security" />
 

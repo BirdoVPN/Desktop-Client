@@ -16,6 +16,8 @@ on:
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "rust-toolchain.toml"
+      - "scripts/ci/check-deny-ignore-expiry.sh"
+      - "scripts/ci/check-deny-ignore-expiry.tests.sh"
       - ".github/workflows/cargo-deny.yml"
   push:
     branches: [main]
@@ -24,6 +26,8 @@ on:
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "rust-toolchain.toml"
+      - "scripts/ci/check-deny-ignore-expiry.sh"
+      - "scripts/ci/check-deny-ignore-expiry.tests.sh"
       - ".github/workflows/cargo-deny.yml"
   workflow_dispatch:
 
@@ -63,7 +67,7 @@ jobs:
       # `cargo install --locked cargo-deny` compiling the latest release from
       # source on every run (most of the old 2.4-minute median).
       - name: Install cargo-deny
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-deny@0.20.2
 
@@ -72,3 +76,16 @@ jobs:
       # Cargo.lock describes - the one CI tests and the release ships.
       - name: cargo deny check
         run: cargo deny --locked check advisories bans licenses sources
+
+      # MR-3049: an accepted advisory carries its end in deny.toml (`expires
+      # YYYY-MM-DDTHH:MMZ` in the entry's reason), and cargo-deny does not read
+      # it. From that minute on this step is red and names the entry; the
+      # Monday run sees it without a change to the repo. Runs after a red
+      # `cargo deny check` too, so one does not hide the other.
+      - name: No accepted advisory is past its date
+        if: ${{ !cancelled() }}
+        run: bash ../scripts/ci/check-deny-ignore-expiry.sh deny.toml
+
+      - name: Expiry check's own tests
+        if: ${{ !cancelled() }}
+        run: bash ../scripts/ci/check-deny-ignore-expiry.tests.sh

@@ -404,7 +404,7 @@ pub async fn install_update(app: AppHandle) -> Result<bool, UpdateFailure> {
     // from, made BEFORE the teardown so a machine where it cannot be made
     // keeps its session; a launch from the user's %TEMP% is never the fallback.
     #[cfg(windows)]
-    let updates_dir = match crate::utils::protected_dir::fresh_updates_dir() {
+    let updates_dir = match crate::utils::in_place(crate::utils::protected_dir::fresh_updates_dir) {
         Ok(dir) => dir,
         Err(e) => {
             // L6: nothing has been recorded or torn down yet, so there is no
@@ -448,7 +448,7 @@ pub async fn install_update(app: AppHandle) -> Result<bool, UpdateFailure> {
             #[cfg(not(windows))]
             crate::commands::clipboard::clear_on_exit()
         },
-        || update.install(bundle),
+        || crate::utils::in_place(|| update.install(bundle)),
     )
     .await;
     if let Err(e) = installed {
@@ -644,7 +644,7 @@ mod tests {
         let body = &body[..body.find("\n}").unwrap()];
         let download = body.find(".download(").expect("download");
         let folder = body
-            .find("protected_dir::fresh_updates_dir()")
+            .find("protected_dir::fresh_updates_dir")
             .expect("fresh_updates_dir");
         let sequence = body
             .find("end_session_then_install(")
@@ -703,7 +703,9 @@ mod tests {
         let claim = body
             .find("InstallGuard::take(&INSTALLING)")
             .expect("the single-flight claim");
-        let folder = body.find("fresh_updates_dir()").expect("fresh_updates_dir");
+        let folder = body
+            .find("protected_dir::fresh_updates_dir")
+            .expect("fresh_updates_dir");
         assert!(
             claim < folder,
             "the flag is taken before the installer folder"

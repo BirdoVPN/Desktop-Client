@@ -18,9 +18,9 @@ two-hierarchy host these checks were built against, so rather than lose
 PRE_OUTAGE and the cases around it, its last shape is kept as a frozen
 fixture: a byte-identical copy of birdo-shared's
 scripts/fixtures/retired-dns-google.json, in third_party/ because check 2's
-sweep and check 2c both skip that directory (it holds GTS Root R4 and WE1,
-which are live birdo.app pins; WR2, GTS Root R1 and WE2, which the SSOT now
-retires everywhere; and the six never-shipped siblings). BASE = the committed
+sweep and check 2c both skip that directory (it holds GTS Root R4, GTS Root R1
+and WE1, which are live birdo.app pins; WR2 and WE2, which the SSOT retires
+everywhere; and the six never-shipped siblings). BASE = the committed
 SSOT as it was BEFORE that retirement: the fixture's host and its six
 host-scoped records put back, and the unscoped records the retirement added
 for that host's own pins taken out again, exactly as birdo-shared's own tests
@@ -38,7 +38,10 @@ were deleted from `DOH_PROVIDERS` on this branch and every check went green
 while all six were still written out, hash by hash, in a `#[cfg(test)]`
 block in the same file. Check 2 strips comments before it compares, so it
 could not see them; check 2c reads raw text, and that fixture is what
-proves it does.
+proves it does. Since 2026-12-11 two of those six, WE1 and WR1, are in
+`DOH_PROVIDERS` again - for cloudflare-dns.com, as dormant CT-logged
+issuers, not for dns.google - so the R1 cases use WR3, and the R2 cases run
+on R2_DOC, which names a dns.google-only pin file (see check 2c below).
 
 The second most important is CROSS_SIGNED_ROOT: Google serves its roots
 cross-signed (subject "GTS Root R1", issuer "GlobalSign Root CA"; measured
@@ -92,6 +95,19 @@ BASE["hosts"]["dns.google"] = copy.deepcopy(_FIXTURE["host"])
 BASE["_removed"] = [r for r in BASE["_removed"]
                     if r.get("host") is not None or r.get("hash") not in _FIXTURE_HASHES]
 BASE["_removed"] = BASE["_removed"] + copy.deepcopy(_FIXTURE["_removed"])
+# 2026-12-11: cloudflare-dns.com pins GTS WE1 and WR1 (dormant, CT-logged
+# issuers) in src-tauri/src/vpn/doh.rs - the file the fixture names as
+# dns.google's pin site. Check 2c's R2 keys on that file, so the fixture's
+# dns.google-scoped records for those two hashes would fail the committed
+# tree for pins that are correct there. BASE drops them (birdo-shared's S5 is
+# host-scoped and keeps them); R2 keeps its failing case on R2_DOC below.
+_CF_PINNED = {p["hash"] for p in COMMITTED["hosts"]["cloudflare-dns.com"]["pins"]}
+_DROPPED_FOR_CF = [r for r in BASE["_removed"]
+                   if r.get("host") == "dns.google" and r.get("hash") in _CF_PINNED]
+assert sorted(r["was_labelled"][:3] for r in _DROPPED_FOR_CF) == ["WE1", "WR1"], (
+    "expected exactly the WE1 and WR1 records to be pinned for cloudflare-dns.com; "
+    "the SSOT changed shape - rewrite this rather than widening it")
+BASE["_removed"] = [r for r in BASE["_removed"] if r not in _DROPPED_FOR_CF]
 
 # A fixed "today" so a waiver fixture with review_by 2099 never expires and one
 # with review_by 2025 is always in the past, whatever the runner's clock says.
@@ -121,8 +137,25 @@ WR2 = pin("dns.google", lineage="gts-r1", role="active-intermediate")
 R1 = pin("dns.google", lineage="gts-r1", role="active-root")
 WE2 = pin("dns.google", lineage="gts-r4", role="active-intermediate")
 R4 = pin("dns.google", lineage="gts-r4", role="active-root")
-CF_ECC_R2 = pin("cloudflare-dns.com", lineage="sslcom-ecc", role="active-intermediate")
-CF_ROOT = pin("cloudflare-dns.com", lineage="sslcom-ecc", role="dormant-backup")
+# cloudflare-dns.com since 2026-12-18: SSL.com TLS Issuing ECC CA R2 under SSL.com
+# TLS ECC Root CA 2022, root presented (lineage sslcom-ecc-2022). The chain it
+# served until 2026-12-17 (lineage sslcom-ecc) stays pinned, dormant.
+CF_TLS_R2 = pin("cloudflare-dns.com", lineage="sslcom-ecc-2022", role="active-intermediate")
+CF_ROOT_2022 = pin("cloudflare-dns.com", lineage="sslcom-ecc-2022", role="active-root")
+
+
+def labelled(host, label_prefix):
+    """The one pin in `host` whose label starts with `label_prefix`."""
+    found = [copy.deepcopy(p) for p in BASE["hosts"][host]["pins"]
+             if p.get("label", "").startswith(label_prefix)]
+    if len(found) != 1:
+        raise AssertionError("expected exactly one pin in %s labelled %r..., found %d"
+                             % (host, label_prefix, len(found)))
+    return found[0]
+
+
+CF_ECC_R2 = labelled("cloudflare-dns.com", "SSL.com SSL Intermediate CA ECC R2")
+CF_ROOT = labelled("cloudflare-dns.com", "SSL.com Root Certification Authority ECC")
 WE1 = pin("birdo.app", lineage="gts-r4", role="active-intermediate")
 BIRDO_R4 = pin("birdo.app", lineage="gts-r4", role="active-root")
 ISRG_X1 = pin("birdo.app", lineage="isrg-x1", role="dormant-backup", live=False) \
@@ -134,7 +167,8 @@ ISRG_X1 = pin("birdo.app", lineage="isrg-x1", role="dormant-backup", live=False)
 # set must NOT accept"). Not pins, not in the SSOT, so the sweep ignores them.
 LEAF_GOOGLE_R1 = "qW3FYuXf0SK210sV5lcUYE1NGTmBA398Ee6LXLqneUY="
 LEAF_GOOGLE_R4 = "wyib/Zb8QzNvhqZ9QF7LzXCMzYApj7PsLe/ZjlfJzuI="
-LEAF_CLOUDFLARE = "ltQ6aXy3tqpNZKJdnevMD7oR+IsI5rNWbOssFDrl+Ew="
+LEAF_CLOUDFLARE = "LthmteW0BvMC+26+NbWvJcHtEyU7R6ZzwZ0/VLMKU10="
+LEAF_CLOUDFLARE_UNTIL_2026_12_17 = "ltQ6aXy3tqpNZKJdnevMD7oR+IsI5rNWbOssFDrl+Ew="
 LEAF_BIRDO = "nyzbCYB1+JcItoSGtxXfjT7t2Cm023p3pk0NmqGnyYo="
 UNPINNED = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
@@ -245,11 +279,16 @@ def pin_without_lineage(doc):
     return doc
 
 
-def birdo_app_waiver_dropped(doc):
-    """birdo.app presents ONE live lineage today (WE1 + GTS Root R4; the Let's
-    Encrypt pins are dormant). The pin-counting revision graded it 'ok 2 of 8'.
-    Without its dated waiver it must fail."""
-    doc["hosts"]["birdo.app"].pop("_overlap_risk")
+def birdo_app_without_gts_r1(doc):
+    """birdo.app as it was until 2026-12-22, without the waiver it had then: ONE
+    live lineage (WE1 + GTS Root R4; the Let's Encrypt pins are dormant). The
+    pin-counting revision graded it 'ok 2 of 8'. It must fail. The asserts keep
+    the case honest: the two pins it takes out must be there, and no waiver may
+    be left to excuse the result."""
+    b = doc["hosts"]["birdo.app"]
+    kept = [p for p in b["pins"] if p["lineage"] != "gts-r1"]
+    assert len(b["pins"]) - len(kept) == 2 and "_overlap_risk" not in b
+    b["pins"] = kept
     return doc
 
 
@@ -267,16 +306,16 @@ def new_host_single_lineage(doc):
 
 # (name, mutator, expected failed?, substrings that MUST appear, substrings that must NOT)
 LINEAGE_CASES = [
-    ("committed file passes: waived hosts named, no retired host left",
+    ("committed file passes: waived host named, no retired host left",
      committed, False,
-     ["ok    birdo.app: 1 live lineage gts-r4", "KNOWN, ACCEPTED, DATED",
-      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc"],
+     ["ok    birdo.app: 2 live lineages", "KNOWN, ACCEPTED, DATED",
+      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc-2022"],
      ["FAIL", "ok    dns.google", "dns.quad9.net"]),
     ("committed file + the retired dns.google fixture passes (the base every case below mutates)",
      unchanged, False,
      ["ok    dns.google: 2 live lineages", "gts-r1", "gts-r4",
-      "ok    birdo.app: 1 live lineage gts-r4",
-      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc"],
+      "ok    birdo.app: 2 live lineages",
+      "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc-2022"],
      ["FAIL"]),
     ("PRE_OUTAGE: WR2 + R1 live in one lineage + dormant foreign pin, no waiver -> FAIL",
      pre_outage, True,
@@ -286,7 +325,7 @@ LINEAGE_CASES = [
     ("PRE_OUTAGE_BARE: WR2 + R1 only (the reviewer's reproduction) -> FAIL",
      pre_outage_bare, True,
      ["FAIL  dns.google: 1 live lineage gts-r1", "2 of 2 pins presented"],
-     ["satisfies _overlap_rule"]),
+     ["ok    dns.google"]),
     ("pre-outage shape with a dated, accepted waiver passes, and says so",
      pre_outage_waived, False,
      ["ok    dns.google: 1 live lineage gts-r1", "KNOWN, ACCEPTED, DATED", "'test-waiver'"],
@@ -308,8 +347,8 @@ LINEAGE_CASES = [
      no_live_pin, True, ["FAIL  dns.google: NO pin is marked in_live_chain"], []),
     ("pin without a lineage label -> FAIL (a control that cannot run must not pass)",
      pin_without_lineage, True, ["FAIL  dns.google", "lineage label"], []),
-    ("birdo.app without its waiver -> FAIL (one live lineage, WE1 + its own root)",
-     birdo_app_waiver_dropped, True, ["FAIL  birdo.app: 1 live lineage gts-r4"], []),
+    ("birdo.app without its second live lineage -> FAIL (WE1 + its own root)",
+     birdo_app_without_gts_r1, True, ["FAIL  birdo.app: 1 live lineage gts-r4"], []),
     ("a NEW host with intermediate + own root and no waiver -> FAIL (no allow-list to forget)",
      new_host_single_lineage, True, ["FAIL  dns.example: 1 live lineage gts-r1"], []),
 ]
@@ -346,8 +385,18 @@ GOOGLE_R4_CHAIN = [
     # As measured 2026-09-08 from the production hub, 6 of 6 samples.
     row(R4, "CN=GTS Root R4", "CN=GlobalSign Root CA"),
 ]
+# As measured 2026-12-19 from a UK consumer ISP, all four Cloudflare addresses,
+# 16 of 16 handshakes: the root comes CROSS-SIGNED (subject SSL.com TLS ECC Root
+# CA 2022, issuer SecureTrust CA); the self-signed root has the same SPKI.
 CLOUDFLARE_CHAIN = [
-    row(LEAF_CLOUDFLARE, "CN=cloudflare-dns.com", "CN=SSL.com SSL Intermediate CA ECC R2"),
+    row(LEAF_CLOUDFLARE, "CN=cloudflare-dns.com", "CN=SSL.com TLS Issuing ECC CA R2"),
+    row(CF_TLS_R2, "CN=SSL.com TLS Issuing ECC CA R2", "CN=SSL.com TLS ECC Root CA 2022"),
+    row(CF_ROOT_2022, "CN=SSL.com TLS ECC Root CA 2022", "CN=SecureTrust CA"),
+]
+# The two-certificate chain served until 2026-12-17.
+CLOUDFLARE_CHAIN_UNTIL_2026_12_17 = [
+    row(LEAF_CLOUDFLARE_UNTIL_2026_12_17, "CN=cloudflare-dns.com",
+        "CN=SSL.com SSL Intermediate CA ECC R2"),
     row(CF_ECC_R2, "CN=SSL.com SSL Intermediate CA ECC R2",
         "CN=SSL.com Root Certification Authority ECC"),
 ]
@@ -369,10 +418,24 @@ LIVE_CASES = [
      ["ok    dns.google: live chain satisfies pin", "(lineage gts-r4)",
       "NOT OBSERVED from this vantage point: lineage(s) gts-r1"],
      ["FAIL"]),
-    ("cloudflare-dns.com two-certificate chain, SSOT says no root -> ok, nothing unobserved",
+    ("cloudflare-dns.com three-certificate chain (2026-12-19), root cross-signed -> ok, "
+     "nothing unobserved",
      "cloudflare-dns.com", entry("cloudflare-dns.com"), CLOUDFLARE_CHAIN, False,
-     ["ok    cloudflare-dns.com: live chain satisfies pin", "(lineage sslcom-ecc)"],
-     ["FAIL", "NOT OBSERVED", "SHORTENED"]),
+     ["ok    cloudflare-dns.com: live chain satisfies pin", "(lineage sslcom-ecc-2022)"],
+     ["FAIL", "NOT OBSERVED", "SHORTENED", "presented but not pinned", "note:"]),
+    ("cloudflare-dns.com SHORTENED chain: the SSOT says the root is presented, the wire has "
+     "leaf + issuing CA only -> FAIL",
+     "cloudflare-dns.com", entry("cloudflare-dns.com"), CLOUDFLARE_CHAIN[:2], True,
+     ["ok    cloudflare-dns.com: live chain satisfies pin", "(lineage sslcom-ecc-2022)",
+      "FAIL  cloudflare-dns.com", "SHORTENED chain", "no active-root pin"], []),
+    ("the chain served until 2026-12-17 turns up again -> clients still connect (its pins are "
+     "kept) but the flags are stale -> FAIL, re-measure",
+     "cloudflare-dns.com", entry("cloudflare-dns.com"), CLOUDFLARE_CHAIN_UNTIL_2026_12_17, True,
+     ["ok    cloudflare-dns.com: live chain satisfies pin " + CF_ECC_R2["hash"],
+      "(lineage sslcom-ecc)", "FAIL  cloudflare-dns.com: presented pin " + CF_ECC_R2["hash"],
+      "is marked in_live_chain: false", "SHORTENED chain",
+      "NOT OBSERVED from this vantage point: lineage(s) sslcom-ecc-2022"],
+     ["CANNOT CONNECT"]),
     ("birdo.app WE1 chain, root cross-signed -> ok (the other shape the self-signed test failed)",
      "birdo.app", entry("birdo.app"), BIRDO_CHAIN, False,
      ["ok    birdo.app: live chain satisfies pin", "(lineage gts-r4)"], ["FAIL", "SHORTENED"]),
@@ -397,8 +460,9 @@ LIVE_CASES = [
      CLOUDFLARE_CHAIN + [row(CF_ROOT, "CN=SSL.com Root Certification Authority ECC",
                              "CN=SSL.com Root Certification Authority ECC")],
      True, ["ok    cloudflare-dns.com: live chain satisfies pin",
-            "FAIL  cloudflare-dns.com: presented pin", "is marked in_live_chain: false",
-            "presented 3 certificate(s); chain_shape.presented lists 2"], []),
+            "FAIL  cloudflare-dns.com: presented pin " + CF_ROOT["hash"],
+            "is marked in_live_chain: false",
+            "presented 4 certificate(s); chain_shape.presented lists 3"], []),
 ]
 
 
@@ -432,15 +496,30 @@ def tree_with(path, addition):
     return t
 
 
-# WR1: retired for dns.google and live nowhere -> rule R1, forbidden repo-wide.
-WR1 = removed_hash("WR1", host="dns.google")
+# WR3: retired for dns.google and pinned for no host -> rule R1, forbidden
+# repo-wide. (WR1 until 2026-12-11, when cloudflare-dns.com pinned WR1 as a
+# dormant CT-logged issuer: a hash pinned for any host is not R1's.)
+WR3 = removed_hash("WR3", host="dns.google")
+assert WR3 not in {p["hash"] for e in COMMITTED["hosts"].values() for p in e["pins"]}, (
+    "the R1 example must be pinned for no host")
 # WE1: retired for dns.google, still the live birdo.app intermediate -> rule R2,
-# forbidden in the dns.google pin file and required in the birdo.app one.
-WE1_RETIRED = removed_hash("WE1", host="dns.google")
+# forbidden in a file that enforces dns.google and untouched where it is live.
+# Since 2026-12-11 doh.rs also pins WE1 for cloudflare-dns.com, so no real file
+# here enforces dns.google alone: R2_DOC puts the fixture's WE1 record back and
+# has dns.google enforced by DNS_GOOGLE_PINS, a dns.google-only pin file the
+# cases supply.
+WE1_RECORD = next(copy.deepcopy(r) for r in _FIXTURE["_removed"]
+                  if r.get("host") == "dns.google" and r["was_labelled"].startswith("WE1"))
+WE1_RETIRED = WE1_RECORD["hash"]
 WE1_LIVE = pin("birdo.app", lineage="gts-r4", role="active-intermediate")["hash"]
 assert WE1_RETIRED == WE1_LIVE, (
     "this fixture exists because WE1 is retired for dns.google AND live for "
     "birdo.app; if that stops being true, rewrite it rather than deleting it")
+DNS_GOOGLE_PINS = "src-tauri/src/vpn/doh_dns_google.rs"
+R2_DOC = copy.deepcopy(BASE)
+R2_DOC["hosts"]["dns.google"]["enforced_by"] = ["birdo-client-desktop:" + DNS_GOOGLE_PINS]
+R2_DOC["_removed"].append(WE1_RECORD)
+R2_CASES = ("WE1_BACK_IN_A_DNS_GOOGLE_PIN_FILE", "WE1_STAYS_IN_THE_API_FILE")
 
 RETIRED_CASES = [
     # name, files, want_failed, needles, forbidden
@@ -448,7 +527,7 @@ RETIRED_CASES = [
      ["ok    2c: no retired pin survives outside the SSOT"], ["FAIL"]),
 
     ("SIBLING_IN_A_COMMENT",
-     tree_with(DOH_RS, NL + '// kept for reference: "' + WR1 + '"' + NL),
+     tree_with(DOH_RS, NL + '// kept for reference: "' + WR3 + '"' + NL),
      True, ["FAIL  2c: " + DOH_RS, "carries RETIRED pin",
             "Never measured serving dns.google"], []),
 
@@ -457,27 +536,28 @@ RETIRED_CASES = [
     # cannot see this; 2c must.
     ("SIBLING_IN_A_TEST_FIXTURE",
      tree_with(DOH_RS, NL + '#[cfg(test)]' + NL +
-               'const SIBLINGS: &[&str] = &["' + WR1 + '"];' + NL),
+               'const SIBLINGS: &[&str] = &["' + WR3 + '"];' + NL),
      True, ["FAIL  2c: " + DOH_RS, "carries RETIRED pin"], []),
 
     # R1 is repo-wide, not pin-site-scoped: a hash retired outright has no home
     # here at all, including a doc that only quotes it.
     ("SIBLING_IN_A_DOC",
-     tree_with("SECURITY.md", NL + "We used to pin `" + WR1 + "`." + NL),
+     tree_with("SECURITY.md", NL + "We used to pin `" + WR3 + "`." + NL),
      True, ["FAIL  2c: SECURITY.md", "carries RETIRED pin"], []),
 
-    # R2: forbidden in the file the SSOT's enforced_by calls a dns.google pin
-    # site, even though the hash is a live pin somewhere else.
-    ("WE1_BACK_IN_THE_DOH_FILE",
-     tree_with(DOH_RS, NL + '// "' + WE1_RETIRED + '", // WE1' + NL),
-     True, ["FAIL  2c: " + DOH_RS, "retired for dns.google",
+    # R2 (on R2_DOC): forbidden in the file the SSOT's enforced_by calls a
+    # dns.google pin site, even though the hash is a live pin somewhere else.
+    ("WE1_BACK_IN_A_DNS_GOOGLE_PIN_FILE",
+     tree_with(DNS_GOOGLE_PINS, NL + '// "' + WE1_RETIRED + '", // WE1' + NL),
+     True, ["FAIL  2c: " + DNS_GOOGLE_PINS, "retired for dns.google",
             "enforced_by names this file as a dns.google pin site"], []),
 
-    # ...and untouched in the file that pins birdo.app, where it is live. A rule
-    # that simply grepped every _removed hash would brick the API pin set; this
-    # is the case that says it must not.
-    ("WE1_STAYS_IN_THE_API_FILE", TREE, False,
-     ["ok    2c:"], ["FAIL  2c: " + CERT_PIN_RS]),
+    # ...and untouched in the file that pins birdo.app, where it is live, and in
+    # doh.rs, where cloudflare-dns.com pins it. A rule that simply grepped every
+    # _removed hash would brick both pin sets; this is the case that says it
+    # must not.
+    ("WE1_STAYS_IN_THE_API_FILE", tree_with(DNS_GOOGLE_PINS, ""), False,
+     ["ok    2c:"], ["FAIL  2c: " + CERT_PIN_RS, "FAIL  2c: " + DOH_RS]),
 
     # Degrade honestly: an SSOT with nothing retired must say so, not print a
     # green line that reads like coverage.
@@ -538,6 +618,8 @@ def run():
         doc = copy.deepcopy(BASE)
         if name == "NO_RETIRED_RECORDS":
             doc["_removed"] = []
+        elif name in R2_CASES:
+            doc = copy.deepcopy(R2_DOC)
         elif name == "RETIRED_HOST_PIN_IN_A_DOC":
             doc = copy.deepcopy(COMMITTED)
         got_failed, lines = retired.scan(doc, files)

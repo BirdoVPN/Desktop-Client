@@ -1,0 +1,45 @@
+# apt pins for the Linux release build (MR-2359), installed by
+# .github/actions/linux-deps with `pinned: "true"` (release.yml build-linux,
+# linux-packages.yml) on ubuntu-22.04 (jammy) only. apt_preferences(5) format.
+#
+# One stanza per SOURCE package the five build dependencies come from, naming
+# every binary that source builds, so an exact-version dependency between two
+# of them (libgtk-3-dev -> libgtk-3-0 (= ...)) resolves to the pinned pair.
+# Priority 1001 lets apt downgrade a newer copy the runner image already has.
+# A pin that matches nothing is ignored by apt; linux-deps therefore checks the
+# installed version of each of the five against this file and fails on any
+# difference.
+#
+# The versions are those of the Ubuntu archive snapshot named by SNAPSHOT in
+# .github/actions/linux-deps/action.yml, which linux-deps adds as an apt source
+# so a pinned version stays installable after the live archive supersedes it.
+# To move them: pick a new snapshot (YYYYMMDDTHHMMSSZ, at least 7 days old),
+# read each source's version from
+# https://snapshot.ubuntu.com/ubuntu/<SNAPSHOT>/dists/jammy{,-updates,-security}/{main,universe}/binary-amd64/Packages.gz
+# (the newest of the three pockets), and change SNAPSHOT and these versions in
+# one commit.
+
+# Source webkit2gtk (universe): libwebkit2gtk-4.1-dev
+Package: libwebkit2gtk-4.1-dev libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-dev libjavascriptcoregtk-4.1-0 gir1.2-webkit2-4.1 gir1.2-javascriptcoregtk-4.1 libwebkit2gtk-4.0-37 libwebkit2gtk-4.0-dev libjavascriptcoregtk-4.0-18 libjavascriptcoregtk-4.0-dev libjavascriptcoregtk-4.0-bin gir1.2-webkit2-4.0 gir1.2-javascriptcoregtk-4.0 libwebkitgtk-6.0-4 libwebkitgtk-6.0-dev libjavascriptcoregtk-6.0-1 libjavascriptcoregtk-6.0-dev gir1.2-webkit-6.0 gir1.2-javascriptcoregtk-6.0 webkit2gtk-driver
+Pin: version 2.50.4-0ubuntu0.22.04.1
+Pin-Priority: 1001
+
+# Source gtk+3.0 (main): libgtk-3-dev
+Package: libgtk-3-dev libgtk-3-0 libgtk-3-common libgtk-3-bin gir1.2-gtk-3.0 libgail-3-0 libgail-3-dev gtk-update-icon-cache
+Pin: version 3.24.33-1ubuntu2.2
+Pin-Priority: 1001
+
+# Source librsvg (main): librsvg2-dev
+Package: librsvg2-dev librsvg2-2 librsvg2-common librsvg2-bin gir1.2-rsvg-2.0
+Pin: version 2.52.5+dfsg-3ubuntu0.2
+Pin-Priority: 1001
+
+# Source libayatana-appindicator (main): libayatana-appindicator3-dev
+Package: libayatana-appindicator3-dev libayatana-appindicator3-1 gir1.2-ayatanaappindicator3-0.1
+Pin: version 0.5.90-7ubuntu2
+Pin-Priority: 1001
+
+# Source patchelf (universe): patchelf
+Package: patchelf
+Pin: version 0.14.3-1
+Pin-Priority: 1001

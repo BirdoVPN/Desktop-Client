@@ -41,7 +41,7 @@ pub async fn get_servers(
     // W1-028: only when memory holds no session. This used to overwrite the
     // in-memory tokens from the keystore on EVERY server-list refresh, which
     // can put a consumed refresh token back mid-rotation.
-    if let Ok(tokens) = credentials.get_tokens() {
+    if let Ok(tokens) = credentials.get_tokens().await {
         api.restore_tokens_if_absent(tokens.access_token.clone(), tokens.refresh_token.clone())
             .await;
     } else {

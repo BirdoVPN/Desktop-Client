@@ -123,7 +123,7 @@ jobs:
           fetch-depth: 0 # the gate compares with the base's lockfile
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           package-manager-cache: false
@@ -403,6 +403,15 @@ jobs:
         if: needs.changes.outputs.code != 'false' && matrix.os == 'linux'
         run: bash scripts/ci/check-pq-features.tests.sh
 
+      # ACVP-EXTRACT-MISSING-FIELD-FAILS: the extractor that cuts the ACVP
+      # fixture (scripts/extract-acvp-ml-kem-1024.py) refuses an upstream test
+      # that lacks a field the fixture keeps, rather than writing the test
+      # without it. Synthetic upstream files only: nothing is downloaded. Linux
+      # only, as the PQ gate: the answer is host-independent.
+      - name: Self-test - the ACVP extractor refuses a vector set with a kept field missing
+        if: needs.changes.outputs.code != 'false' && matrix.os == 'linux'
+        run: python3 -I scripts/test_extract_acvp_ml_kem_1024.py
+
       # Clippy on the Linux/macOS cfg code (tunnel_linux.rs, tunnel_macos.rs,
       # ...), which the Windows rust-lint job never compiles, with the
       # MSRV-gated lints keyed off Cargo.toml's rust-version. Clippy is a
@@ -454,7 +463,9 @@ jobs:
           # and start() refuses while one runs). macOS: dns_journal_restore_tests
           # (restore_services_pass, interpret_dns_query, dns_write_verified),
           # utun_fd_tests (the utun socket is close-on-exec, checked
-          # unprivileged) and owned_route_tests (MR-2088: a route is deleted
+          # unprivileged), utun_write_tests (MR-805: a packet the utun refuses
+          # or takes only a part of is not counted as received, run on a pipe)
+          # and owned_route_tests (MR-2088: a route is deleted
           # with the qualifiers it was added with, only while `route -n get`
           # shows it is still ours, and a collision is taken over only from a
           # utun that no longer exists). Both: log_retention::tests,
@@ -478,7 +489,9 @@ jobs:
           # and MR-654's app_data_removal::tests (--with-app-data removes the
           # account's folders and keystore entries without following a planted
           # link, and the .deb's postrm removes the same folders), a #[cfg(unix)]
-          # module. AUD-DESK-16: and clipboard::tests, whose
+          # module. MR-3170: and quit_signals::tests (a closed Terminal, Ctrl+C
+          # and a plain `kill` run the quit that removes the kill switch's
+          # block), #[cfg(unix)] too. AUD-DESK-16: and clipboard::tests, whose
           # off_windows_the_ui_copies (off Windows the copy command does nothing
           # natively and the UI copies) is #[cfg(not(target_os = "windows"))]; and
           # webview2::tests, whose symlinked-dump-folder refusal is the
@@ -489,6 +502,12 @@ jobs:
           # ran them, so an ml-kem move was proven on x86_64 Windows alone.
           # Here they also run on aarch64 macOS, where keccak's FEAT_SHA3 backend
           # is compiled in and selected at compile time (see birdo_pq.rs).
+          # DESKTOP-MACOS-CI-ACVP-FILTER: and, on macOS, birdo_pq::acvp, NIST's
+          # ACVP ML-KEM-1024 vectors (MR-1432: keyGen, encapsulation,
+          # decapsulation and both key checks). birdo_pq_acvp.rs is a child
+          # module of birdo_pq, not of its tests module, so `birdo_pq::tests`
+          # never matched it, and only the Windows job ran them. Here they run
+          # on that same aarch64 path. The Linux leg is x86_64, as Windows is.
           # AUD-DESK-08: and hostname_relay_tests (session.rs), whose
           # apply_relay_permit has a macOS/Linux half the Windows job compiles
           # out: a host-name relay is refused before the permit moves.
@@ -498,14 +517,14 @@ jobs:
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
           # Space-separated: libtest
           # runs every test matching ANY of the filters after `--`.
-          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
+          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
           # The cfg-gated file those tests live in.
           SRC: ${{ matrix.os == 'macos' && 'src/vpn/tunnel_macos.rs' || 'src/vpn/tunnel_linux.rs' }}
           # Every test module in $SRC that some step of THIS job executes -
           # FILTER plus the root-only steps further down (ipv6, the netns
           # teardown tests), whose tests are #[ignore]d and so cannot run in
           # the loop above.
-          COVERED: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests' || 'configure_ipv6_tests dns_hold_tests ipv6_leak_block_tests netns_teardown_tests owned_route_tests resolv_conf_restore_tests tun_read_tests' }}
+          COVERED: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests' || 'configure_ipv6_tests dns_hold_tests ipv6_leak_block_tests netns_teardown_tests owned_route_tests resolv_conf_restore_tests tun_read_tests' }}
         run: |
           set -euo pipefail
           # $FILTER/$COVERED are space-separated lists; split them explicitly
@@ -655,6 +674,11 @@ jobs:
       # on 443 may get out (github.com and its CDN included), and IPv6 permits
       # no 443 at all. The chains are NEVER hooked into OUTPUT/INPUT/FORWARD,
       # so the runner's own traffic is untouched (the test asserts that too).
+      #
+      # MR-3170: and what an ended app leaves there. That test hooks the block
+      # for real, in a network namespace that it makes for itself: after a
+      # `kill -9` the block holds and the next start removes it; after the
+      # SIGHUP of a closed Terminal the app removes it itself.
       - name: Kill-switch chain build test (Linux, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri
@@ -672,6 +696,17 @@ jobs:
           # still exits 0.
           if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
             echo "::error::iptables_chain_tests did not run"
+            exit 1
+          fi
+          test=a_killed_run_stays_blocked_and_a_signalled_one_cleans_up
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib "$test" -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::$test failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE "^test [a-z0-9_:]*::$test" <<<"$out"; then
+            echo "::error::$test did not run"
             exit 1
           fi
 
@@ -789,8 +824,8 @@ jobs:
   # two cannot drift) must really build. It is also a clippy input: clippy's
   # MSRV-gated lints key off it, so a fictional value silently changes which
   # lints fire. Nothing compiled at it until 2026-10-06, when it said 1.85
-  # while the locked graph already needed 1.88 (time 0.3.53, sentry 0.49,
-  # plist 1.10, darling 0.23, serde_with 3.22). `cargo check` only. Every leg
+  # while the locked graph already needed 1.88 (time 0.3.53, plist 1.10,
+  # darling 0.23, serde_with 3.22). `cargo check` only. Every leg
   # is cached (main writes, PRs read); see the cache step.
   msrv:
     name: MSRV check (${{ matrix.os }})
@@ -899,7 +934,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1008,7 +1043,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1086,7 +1121,7 @@ jobs:
   # the published v1.4.45 artifacts when the gate was written.
   xray-gate-selftest-unix:
     name: Bundled-xray gate self-test (${{ matrix.os }})
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
@@ -1108,6 +1143,25 @@ jobs:
 
       - name: Run the gate against fake packages (pass + must-fail scenarios)
         run: bash scripts/ci/verify-bundled-xray.tests.sh
+
+      # MR-3178: release.yml's other post-bundle gate on the Mac packages, the
+      # signature (scripts/ci/verify-macos-signature.sh). On macOS the locked
+      # Tauri CLI packs a tiny program with this repo's tauri.conf.json, so a
+      # change that loses the signature fails here and not on release day.
+      - name: Setup Node.js
+        if: matrix.os == 'macos'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (the locked @tauri-apps/cli)
+        if: matrix.os == 'macos'
+        run: npm ci
+
+      - name: Run the Mac signature gate (pass + must-fail scenarios)
+        run: bash scripts/ci/verify-macos-signature.tests.sh
 
   # MR-2072 (AUD-DESK-21): release.yml's release job verifies every updater
   # .sig against tauri.conf.json's updater pubkey before it publishes
@@ -1131,7 +1185,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1168,7 +1222,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm

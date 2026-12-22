@@ -16,7 +16,6 @@ import { UpdateRequired, type RequiredUpdate } from '@/components/UpdateRequired
 import { VpnSessionController } from '@/session/controller';
 import { endSession } from '@/session/session';
 import { checkForUpdates } from '@/session/updater';
-import { saveConsentCrashChoice } from '@/session/settings-persist';
 import { applyWindowPlacement } from '@/lib/window-placement';
 import { installBrowserShortcutGuard } from '@/lib/keyboard';
 import { motion as motionTokens } from '@/lib/birdo-theme';
@@ -45,16 +44,12 @@ async function windowIsVisible(): Promise<boolean> {
 }
 
 function App() {
-  const { isAuthenticated, hasAcceptedConsent, hadCrashReportsOn, setAuthenticated, setLoading, setUserEmail, setAccount, acceptConsent, windowCorner, pushed, onConnectTab } =
+  const { isAuthenticated, hasAcceptedConsent, setAuthenticated, setLoading, setUserEmail, setAccount, acceptConsent, windowCorner, pushed, onConnectTab } =
     useAppStore(
       useShallow((s) => ({
         isAuthenticated: s.isAuthenticated,
         // The CURRENT text (D7): an older acceptance shows the screen again.
         hasAcceptedConsent: hasCurrentConsent(s.acceptedConsentVersion),
-        // The crash-report toggle starts OFF on every consent, a re-consent
-        // included (owner decision 2026-10-28, MR-1516). A re-consenting user
-        // who had reports on is told so on the toggle (WIN2-026).
-        hadCrashReportsOn: s.acceptedConsentVersion > 0 && s.settings.crashReportsEnabled,
         setAuthenticated: s.setAuthenticated,
         setLoading: s.setLoading,
         setUserEmail: s.setUserEmail,
@@ -346,18 +341,6 @@ function App() {
   }, [handleDeepLinkUrl]);
 
   // ── Consent handlers ──────────────────────────────────────────
-  // The crash-report choice goes straight to Rust through the dedicated
-  // command, and a refusal is reported like any other settings write
-  // (`saveConsentCrashChoice`, which never throws). The consent is accepted
-  // only once that command has answered (MR-1516, review of #364): accepting
-  // records it in Rust (the effect above), which opens the crash-report
-  // gate, and until the choice is applied the opt-in an earlier consent
-  // stored still holds there. An opt-out is applied even when its save is
-  // refused (`settings::write_crash_choice`).
-  const handleAcceptConsent = (crashReportsEnabled: boolean) => {
-    void saveConsentCrashChoice(crashReportsEnabled).then(() => acceptConsent());
-  };
-
   const handleDeclineConsent = async () => {
     try {
       await exit(0);
@@ -420,11 +403,8 @@ function App() {
   } else if (!hasAcceptedConsent) {
     screenKey = 'consent';
     screen = (
-      <ConsentScreen
-        onAccept={handleAcceptConsent}
-        onDecline={handleDeclineConsent}
-        hadCrashReportsOn={hadCrashReportsOn}
-      />
+      // Accepting also records it in Rust (the effect above).
+      <ConsentScreen onAccept={acceptConsent} onDecline={handleDeclineConsent} />
     );
   } else if (isAuthenticated) {
     screenKey = 'appshell';

@@ -4,8 +4,8 @@
  *
  * Sections in the canonical order (P1-parity "Settings names and help text"):
  * Appearance (window position) · Privacy & Security (Kill Switch, Always-on
- * Kill Switch, Quantum Protection, Hide App Contents, Crash Reports, Save
- * Diagnostic Logs, Delete Logs Now) ·
+ * Kill Switch, Quantum Protection, Hide App Contents, Save Diagnostic Logs,
+ * Delete Logs Now) ·
  * Connection (Auto-Connect, Launch at Login, Start Minimized) · Notifications ·
  * VPN (VPN Settings, Custom DNS Servers, Port Forwarding, Kill Switch
  * Exceptions) · Speed Test · About. The desktop-only rows sit where mobile
@@ -46,7 +46,6 @@ import {
   Info,
   Gauge,
   BadgeCheck,
-  Bug,
   ScrollText,
   Trash2,
   Scale,
@@ -70,6 +69,7 @@ import {
   SettingsSectionHeader,
   SettingsToggle,
 } from './settings/SettingsRows';
+import { AdminOwnedSettingsNote } from './settings/AdminOwnedSettingsNote';
 import { UpdateChecker } from './UpdateChecker';
 import { brand, status as statusTokens, white } from '@/lib/birdo-theme';
 import { persistSettings, setKillSwitch, showSaveFailure } from '@/session/settings-persist';
@@ -119,13 +119,6 @@ export const KILL_SWITCH_DISABLE_BODY =
 export const MACOS_IPV6_NOTE =
   "On macOS, IPv6 is blocked while you're connected, so your real address can't leak over it. " +
   "Sites that only work over IPv6 won't load until you disconnect.";
-
-/**
- * The one line under Crash Reports, the owner's wording (2026-11-07), the
- * same as mobile's `settings_crash_reports_desc`. The full disclosure is on
- * the consent screen, where the choice is first made.
- */
-export const CRASH_REPORTS_LINE = 'Sends crash and error reports to Sentry. Off by default.';
 
 /**
  * MR-808: "Delete Logs Now" asks first, and the confirmation says what goes
@@ -258,21 +251,6 @@ export function Settings() {
     await persistSettings({ autostart: value });
   }, []);
 
-  // ── Crash reports (opt-in; dedicated command, applied live) ────────────────
-  const handleCrashReports = useCallback(async (value: boolean) => {
-    const { updateSettings } = useAppStore.getState();
-    updateSettings({ crashReportsEnabled: value });
-    try {
-      await invoke('set_crash_reports_enabled', { enabled: value });
-    } catch (e) {
-      // Not persisted: show the state Rust actually has, and say why. That is
-      // OFF in both directions: a save that fails leaves reports off
-      // (`write_crash_choice`, MR-1516), an opt-out's included.
-      updateSettings({ crashReportsEnabled: false });
-      showSaveFailure(e, "Couldn't change crash reporting. Please try again.");
-    }
-  }, []);
-
   // ── Hide App Contents (the biometric cover) ─────────────────────────────
   const handleBiometric = useCallback(async (value: boolean) => {
     setBiometricError(null);
@@ -309,6 +287,7 @@ export function Settings() {
       {/* Transparent so the App-level PixelCanvas backdrop shows through. */}
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-3 px-5 pb-8 pt-4">
+          <AdminOwnedSettingsNote />
           {/* ── APPEARANCE ─────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Appearance" />
           <SettingsCard padding="14px">
@@ -393,20 +372,8 @@ export function Settings() {
               )}
             </>
           )}
-          {/* Crash reports are OPT-IN (audit C-3). The dedicated command
-              persists the one field and applies it live in both directions.
-              One line under it, the owner's (2026-11-07), as on mobile. */}
-          <SettingsToggle
-            icon={Bug}
-            iconColor={white.w60}
-            title="Crash Reports"
-            warning={CRASH_REPORTS_LINE}
-            checked={settings.crashReportsEnabled}
-            onCheckedChange={handleCrashReports}
-          />
-          {/* MR-808: the log kept on this device, which Crash Reports above
-              (network, opt-in) is not. Saved like any setting and applied
-              live by Rust, in both directions. */}
+          {/* MR-808: the log kept on this device. Saved like any setting and
+              applied live by Rust, in both directions. */}
           <SettingsToggle
             icon={ScrollText}
             iconColor={white.w60}
