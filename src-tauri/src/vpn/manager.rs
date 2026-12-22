@@ -1545,6 +1545,21 @@ impl VpnManager {
         }
     }
 
+    /// MR-3225: has the live tunnel's packet path lost its adapter (see
+    /// `WireGuardSession::adapter_lost`)? False with no tunnel, or when the
+    /// tunnel lock is not free in time: the mark stays, and the next look
+    /// reads it.
+    #[cfg(target_os = "windows")]
+    pub async fn adapter_lost(&self) -> bool {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => match guard.as_ref() {
+                Some(tunnel) => tunnel.adapter_lost().await,
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
     /// Forget unanswered handshakes sent before a resume.
     #[cfg(target_os = "windows")]
     pub async fn restart_response_watch(&self) {

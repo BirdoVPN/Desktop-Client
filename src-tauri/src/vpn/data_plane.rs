@@ -27,6 +27,12 @@
 //!   only periodic wake-up left: 4 per second while idle.
 //!
 //! Failures are counted, not logged per packet (W1-019): see [`ErrorSummary`].
+//!
+//! An adapter that goes away (disabled, removed, its driver reset) ends the
+//! Wintun session for good: the send thread's read fails and the thread ends,
+//! and every write is refused. Both are reported to the session
+//! ([`report_adapter_lost`], MR-3225), and the reconnect loop rebuilds the
+//! tunnel — nothing here can open a new session under a live one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -55,6 +61,32 @@ const JOIN_CAP: Duration = Duration::from_secs(3);
 /// Wintun hands out packets up to 64 KiB; the send thread's sealing buffer
 /// takes the largest plus WireGuard's framing, allocated once per thread.
 const MAX_SEALED: usize = u16::MAX as usize + WIREGUARD_OVERHEAD;
+
+/// `ERROR_HANDLE_EOF`: Wintun's answer to a read or a write once its adapter
+/// is terminating (`wintun.h`, `WintunReceivePacket` and
+/// `WintunAllocateSendPacket`). The session does not recover from it, also
+/// not when the adapter is enabled again.
+const ERROR_HANDLE_EOF: i32 = 38;
+
+/// MR-3225: does this Wintun error say that the adapter is gone, rather than
+/// that its ring is full for a moment (`ERROR_BUFFER_OVERFLOW`)?
+fn adapter_terminating(e: &wintun::Error) -> bool {
+    matches!(e, wintun::Error::Io(io) if io.raw_os_error() == Some(ERROR_HANDLE_EOF))
+}
+
+/// MR-3225: the packet path lost its adapter
+/// (`WireGuardSession::mark_adapter_lost`). The first report is logged and
+/// wakes the reconnect loop at once, which declares the tunnel dead and
+/// rebuilds it behind the kill switch's block (MR-3226).
+fn report_adapter_lost(wg: &WireGuardSession, why: &str) {
+    if wg.mark_adapter_lost() {
+        tracing::warn!(
+            "The tunnel adapter is gone ({}) — asking the reconnect loop to rebuild the tunnel",
+            why
+        );
+        super::network_events::wake();
+    }
+}
 
 /// Byte and packet counters shared with `WintunTunnel::get_stats`.
 #[derive(Clone)]
@@ -169,6 +201,13 @@ impl DataPlane {
                     // Signalled on every exit, a panic included.
                     let _exited = ExitSignal(Some(tx_done));
                     send_loop(&session, &wg, &running, &counters, &runtime);
+                    // MR-3225: an exit nobody asked for. `signal()` clears
+                    // `running` before it wakes this thread, so the thread
+                    // ended on its own: its read failed, and nothing takes
+                    // packets off the adapter any more.
+                    if running.load(Ordering::SeqCst) {
+                        report_adapter_lost(&wg, "the send thread ended");
+                    }
                 })
                 .map_err(|e| format!("Failed to start the tunnel send thread: {}", e))?
         };
@@ -423,7 +462,13 @@ async fn receive_loop(
                             .fetch_add(data.len() as u64, Ordering::Relaxed);
                         counters.packets_received.fetch_add(1, Ordering::Relaxed);
                         if let Err(e) = write_to_adapter(&session, data) {
-                            if let Some(line) = adapter_failures.note(Instant::now(), &e) {
+                            // MR-3225: after `signal()` a refusal is our own
+                            // stop, never a lost adapter (as for the send
+                            // thread's `running`).
+                            if e.adapter_gone && !*shutdown.borrow() {
+                                report_adapter_lost(&wg, "a write was refused");
+                            }
+                            if let Some(line) = adapter_failures.note(Instant::now(), &e.message) {
                                 tracing::warn!("{}", line);
                             }
                         }
@@ -450,12 +495,25 @@ async fn receive_loop(
     tracing::debug!("Tunnel receive task ended");
 }
 
+/// Why a decrypted packet did not reach the adapter.
+struct WriteFailure {
+    message: String,
+    /// The adapter is going away ([`adapter_terminating`]), not just full.
+    adapter_gone: bool,
+}
+
 /// Copy one decrypted packet into the Wintun send ring.
-fn write_to_adapter(session: &Arc<Session>, data: &[u8]) -> Result<(), String> {
-    let len = u16::try_from(data.len()).map_err(|_| "packet larger than 64 KiB".to_string())?;
+fn write_to_adapter(session: &Arc<Session>, data: &[u8]) -> Result<(), WriteFailure> {
+    let len = u16::try_from(data.len()).map_err(|_| WriteFailure {
+        message: "packet larger than 64 KiB".to_string(),
+        adapter_gone: false,
+    })?;
     let mut packet = session
         .allocate_send_packet(len)
-        .map_err(|e| format!("the adapter ring is full or gone ({})", e))?;
+        .map_err(|e| WriteFailure {
+            adapter_gone: adapter_terminating(&e),
+            message: format!("the adapter ring is full or gone ({})", e),
+        })?;
     packet.bytes_mut().copy_from_slice(data);
     session.send_packet(packet);
     Ok(())
@@ -593,6 +651,91 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
             last += at + needle.len();
         }
+    }
+
+    /// MR-3225: of what Wintun refuses a write with, only `ERROR_HANDLE_EOF`
+    /// (os error 38, "adapter is terminating", what SMOKE-WIN 1.4.57 r1
+    /// logged after the adapter was disabled) means the adapter is gone. A
+    /// full ring (`ERROR_BUFFER_OVERFLOW`) is a moment's back-pressure, and is
+    /// counted as before.
+    #[test]
+    fn only_end_of_file_means_the_adapter_is_gone() {
+        let os = |code| wintun::Error::Io(std::io::Error::from_raw_os_error(code));
+        assert!(adapter_terminating(&os(ERROR_HANDLE_EOF)));
+        assert!(
+            os(ERROR_HANDLE_EOF).to_string().contains("(os error 38)"),
+            "{}",
+            os(ERROR_HANDLE_EOF)
+        );
+        // ERROR_BUFFER_OVERFLOW, ERROR_INVALID_DATA, ERROR_ACCESS_DENIED.
+        for code in [111, 13, 5] {
+            assert!(!adapter_terminating(&os(code)), "os error {code}");
+        }
+        assert!(!adapter_terminating(&wintun::Error::ShuttingDown));
+        assert!(!adapter_terminating(&wintun::Error::String(
+            "Reached the end of the file. (os error 38)".into()
+        )));
+    }
+
+    /// MR-3225: a DataPlane needs a live Wintun session (see below), so the
+    /// two reports are pinned at the source. The send thread reports an exit
+    /// it was not asked for, and the receive task a write refused with
+    /// end-of-file while it was not asked to stop: `signal()` clears
+    /// `running` and raises `shutdown` before it wakes the session, so a stop
+    /// never reads as a lost adapter, joined or not. (Nor can our own
+    /// teardown close the adapter under them: their `Arc<Session>` holds it.)
+    /// The first report wakes the reconnect loop; the next ones do nothing.
+    #[test]
+    fn both_halves_report_a_lost_adapter_and_a_stop_is_not_one() {
+        fn in_order(haystack: &str, needles: &[&str]) {
+            let mut last = 0;
+            for needle in needles {
+                let at = haystack[last..]
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
+                last += at + needle.len();
+            }
+        }
+        let src = include_str!("data_plane.rs").replace('\r', "");
+        let span = |head: &str, end: &str| -> String {
+            let rest = &src[src.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+            rest[..rest.find(end).unwrap_or_else(|| panic!("end of `{head}`"))].to_string()
+        };
+        in_order(
+            &span("pub(super) fn start(", "\n    }\n"),
+            &[
+                "let _exited = ExitSignal(Some(tx_done));",
+                "send_loop(&session, &wg, &running, &counters, &runtime);",
+                "if running.load(Ordering::SeqCst) {",
+                "report_adapter_lost(&wg, \"the send thread ended\");",
+            ],
+        );
+        in_order(
+            &span("fn signal(&self) {", "\n    }\n"),
+            &[
+                "self.running.store(false",
+                "self.shutdown.send(true)",
+                "self.session.shutdown()",
+            ],
+        );
+        in_order(
+            &span("async fn receive_loop(", "/// Why a decrypted packet"),
+            &[
+                "if let Err(e) = write_to_adapter(&session, data) {",
+                "if e.adapter_gone && !*shutdown.borrow() {",
+                "report_adapter_lost(&wg, \"a write was refused\");",
+                "adapter_failures.note(Instant::now(), &e.message)",
+            ],
+        );
+        assert!(span("fn write_to_adapter(", "\n}\n")
+            .contains("adapter_gone: adapter_terminating(&e),"));
+        in_order(
+            &span("fn report_adapter_lost(", "\n}\n"),
+            &[
+                "if wg.mark_adapter_lost() {",
+                "super::network_events::wake();",
+            ],
+        );
     }
 
     /// The sealing buffer takes any packet Wintun can hand out, plus framing.
