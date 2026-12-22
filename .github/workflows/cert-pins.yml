@@ -80,8 +80,10 @@ on:
       - 'scripts/cert_pins_live_chain.py'
       - 'scripts/cert_pins_retired.py'
       - 'scripts/cert_pins_shipped_roots.py'
+      - 'scripts/repo_files.py'
       - 'scripts/test_check_cert_pins.py'
       - 'scripts/test_cert_pins_shipped_roots.py'
+      - 'scripts/test_repo_files.py'
       - 'third_party/released-cert-pins.json'
       - 'scripts/cert_pins_released.py'
       - 'scripts/test_cert_pins_released.py'
@@ -153,6 +155,11 @@ jobs:
       - name: test_cert_pins_shipped_roots.py (check 3s against known-bad fixtures)
         if: success() || failure()
         run: python3 scripts/test_cert_pins_shipped_roots.py
+      # The list of files that checks 2 and 2c read: tracked files and new ones,
+      # no ignored one, and an error instead of an empty list.
+      - name: test_repo_files.py (the list of files that checks 2 and 2c read)
+        if: success() || failure()
+        run: python3 scripts/test_repo_files.py
       # The roots the app ships, built as the daily check 3s builds them: the
       # locked webpki-roots crate (its Cargo.lock checksum verified), every
       # trust anchor read and matched to its certificate. A webpki-roots bump
