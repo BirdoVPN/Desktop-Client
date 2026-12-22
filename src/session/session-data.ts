@@ -80,10 +80,20 @@ interface RustSubscription {
   devicesUsed?: number;
   devicesLimit?: number;
   bandwidthLimit?: number | null;
+  // MR-2396 (web #1185, #1220): null or absent from an older server.
+  nextBillingDate?: string | null;
+  cancelAtPeriodEnd?: boolean | null;
+  renews?: boolean | null;
+  creditDays?: number | null;
+  accessUntil?: string | null;
   expires_at?: string | null;
   devices_used?: number;
   devices_limit?: number;
   bandwidth_limit?: number | null;
+  next_billing_date?: string | null;
+  cancel_at_period_end?: boolean | null;
+  credit_days?: number | null;
+  access_until?: string | null;
 }
 
 /**
@@ -105,8 +115,15 @@ export function loadSubscription(force = false): Promise<void> {
       useAppStore.getState().setAccount({
         plan: sub?.plan ? sub.plan.toUpperCase() : 'RECON',
         status:
-          status === 'active' || status === 'expired' || status === 'cancelled' ? status : 'unknown',
+          status === 'active' || status === 'trialing' || status === 'expired' || status === 'cancelled'
+            ? status
+            : 'unknown',
         expiresAt: sub?.expiresAt ?? sub?.expires_at ?? null,
+        nextBillingDate: sub?.nextBillingDate ?? sub?.next_billing_date ?? null,
+        cancelAtPeriodEnd: sub?.cancelAtPeriodEnd ?? sub?.cancel_at_period_end ?? null,
+        renews: sub?.renews ?? null,
+        creditDays: sub?.creditDays ?? sub?.credit_days ?? null,
+        accessUntil: sub?.accessUntil ?? sub?.access_until ?? null,
         activeDevices: sub?.devicesUsed ?? sub?.devices_used ?? 0,
         maxDevices: sub?.devicesLimit ?? sub?.devices_limit ?? 1,
         // The backend no longer reports usage here; the Limit tab reads it
