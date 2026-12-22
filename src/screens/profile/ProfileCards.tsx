@@ -6,13 +6,16 @@ import { useState } from 'react';
 import { CircleAlert, Check, Copy, Eye, EyeOff, KeyRound, Shield, ShieldAlert, Star } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { BirdoCard } from '@/components/birdo';
+import { FairUseNote } from '@/components/FairUseNote';
 import { brand, hairline, status as statusTokens, surface, white } from '@/lib/birdo-theme';
 import { copySensitive } from '@/lib/clipboard';
+import { accountDevices } from '@/lib/fair-use';
 import { planGradient, planName, planRank } from '@/lib/plan';
 import { findLiveServer } from '@/session/vpn-actions';
 import { useAppStore, type LoadStatus } from '@/store/app-store';
 import { selectDisplayState } from '@/store/selectors';
 import {
+  UNLIMITED_DATA,
   formatAccountNumber,
   formatDataCap,
   formatDate,
@@ -403,11 +406,15 @@ export function SubscriptionCard({
     accessUntil,
   });
 
+  const dataCap = formatDataCap(bandwidthLimit);
   const chips = [
     `${maxDevices} device${maxDevices === 1 ? '' : 's'}`,
-    formatDataCap(bandwidthLimit),
+    dataCap,
     ...(paid ? ['Premium servers'] : []),
   ];
+  // MR-3029: "Unlimited data" always carries the fair-use note, with the
+  // account's own device limit.
+  const unlimited = dataCap === UNLIMITED_DATA;
 
   return (
     <BirdoCard cornerRadius={20} padding="18px">
@@ -456,6 +463,7 @@ export function SubscriptionCard({
             </span>
           ))}
         </div>
+        {unlimited && <FairUseNote devices={accountDevices(maxDevices, plan)} />}
       </div>
     </BirdoCard>
   );
