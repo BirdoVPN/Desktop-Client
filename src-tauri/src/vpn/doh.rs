@@ -27,13 +27,17 @@
 //! pins are checked over the path WebPKI VERIFIED, leaf to trust anchor
 //! (`api::cert_pin::VerifiedPathPins`, shared with the API verifier), so an
 //! intermediate pin needs the server to SEND that intermediate, and a root
-//! pin needs the path to END at that root, sent or not. `cloudflare-dns.com`
-//! sends a shortened chain — leaf + intermediate, no root (measured
+//! pin needs the path to END at that root, sent or not. Since 2026-12-18
+//! `cloudflare-dns.com` sends leaf + SSL.com TLS Issuing ECC CA R2 + SSL.com
+//! TLS ECC Root CA 2022, the root as a cross-certificate from SecureTrust CA
+//! (measured 2026-12-19 from a UK consumer ISP over every published IPv4
+//! address), and its path ends at SSL.com TLS ECC Root CA 2022: of its 10
+//! pins, that intermediate and that root match today, and they are ONE
+//! lineage. A re-issue under that root still matches. Until 2026-12-17 it
+//! sent leaf + SSL.com SSL Intermediate CA ECC R2 and no root (measured
 //! 2026-09-06 and again 2026-09-08 from a UK consumer ISP and from the
-//! production hub, over every published IPv4 address and, from the hub,
-//! IPv6) — whose path ends at SSL.com Root Certification Authority ECC: of
-//! its 8 pins, the intermediate and that root match today, and they are ONE
-//! lineage. A re-issue under that root still matches. Since 2026-12-11 the
+//! production hub), whose path ended at SSL.com Root Certification Authority
+//! ECC; both of those pins are kept. Since 2026-12-11 the
 //! set also pins the issuers Certificate Transparency shows Cloudflare
 //! holding certificates from for this name (GTS WE1 + GTS Root R4, GTS WR1,
 //! SSL.com RSA SSL subCA + its root), none of them in today's chain, so a
@@ -194,9 +198,17 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
         Ipv4Addr::new(1, 1, 1, 1),
         Ipv4Addr::new(1, 0, 0, 1),
     ],
-    // Chain: cloudflare-dns.com → SSL.com SSL Intermediate CA ECC R2 — and
-    // nothing else: Cloudflare sends a SHORTENED chain, leaf + intermediate,
-    // NO root. The SSOT records it measured 2026-09-06 from a UK consumer
+    // Chain since 2026-12-18: cloudflare-dns.com → SSL.com TLS Issuing ECC
+    // CA R2 → SSL.com TLS ECC Root CA 2022, the last a cross-certificate
+    // from SecureTrust CA (the self-signed root has the same key). Measured
+    // 2026-12-19 over 1.1.1.1, 1.0.0.1, 104.16.248.249 and 104.16.249.249
+    // under default, TLS 1.2-only, ECDSA-only and RSA-only offers: 16 of 16
+    // the same. That hierarchy is its own lineage (sslcom-ecc-2022); its
+    // intermediate and root head the list below.
+    //
+    // Chain until then: cloudflare-dns.com → SSL.com SSL Intermediate CA ECC
+    // R2 — and nothing else: Cloudflare sent a SHORTENED chain, leaf +
+    // intermediate, NO root. The SSOT records it measured 2026-09-06 from a UK consumer
     // ISP, the production hub and a GitHub runner in Azure westus2 under
     // default, RSA-only and ECDSA-only offers (chain_shape.vantages). It
     // was re-measured 2026-09-08 from the UK ISP and the production hub
@@ -209,11 +221,13 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     // hijacks, hence dialling by address.
     //
     // SINGLE POINT OF FAILURE — ONE live lineage. The intermediate matches,
-    // and so does the SSL.com root: it is not sent, but the pins are checked
-    // over the verified path, which ends at it. The two are one lineage. A
-    // re-issue of the intermediate under the same SSL.com root still
-    // matches. The legacy DigiCert anchor is dormant (webpki-roots 1.0.9
-    // dropped that root, so no path can end there).
+    // and so does SSL.com TLS ECC Root CA 2022: the pins are checked over
+    // the verified path, which ends at it whether or not it is sent. The two
+    // are one lineage. A re-issue of the intermediate under the same root
+    // still matches. The previous lineage (SSL.com SSL Intermediate CA ECC
+    // R2 under SSL.com Root Certification Authority ECC) is kept, dormant,
+    // and so is the legacy DigiCert anchor (webpki-roots 1.0.9 dropped that
+    // root, so no path can end there).
     //
     // From 2026-12-11 the set also pins the issuing CAs of the other
     // certificates Certificate Transparency shows Cloudflare holding for this
@@ -232,10 +246,19 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     // birdo-shared stays, and scripts/check-cert-pins.sh check 2b fails on
     // the day it lapses, is dropped, or stops matching reality.
     pins: &[
-        // SSL.com SSL Intermediate CA ECC R2 (presented intermediate)
+        // SSL.com TLS Issuing ECC CA R2 (presented intermediate since
+        // 2026-12-18)
+        "NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
+        // SSL.com TLS ECC Root CA 2022 (its root: presented as a
+        // cross-certificate from SecureTrust CA, and the self-signed root has
+        // the same key, so it matches whichever anchor the path ends at)
+        "G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=",
+        // SSL.com SSL Intermediate CA ECC R2 (the presented intermediate until
+        // 2026-12-17; no longer sent, kept: never remove a pin a server may
+        // still present somewhere)
         "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=",
-        // SSL.com Root Certification Authority ECC (trust anchor, not sent;
-        // matches through the verified path)
+        // SSL.com Root Certification Authority ECC (trust anchor of that
+        // chain, not sent; matches through the verified path)
         "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
         // DigiCert High Assurance EV Root CA — Cloudflare's legacy anchor,
         // kept as migration overlap and to match the Android pin set.
@@ -799,17 +822,60 @@ mod tests {
     /// having measured it.
     const MEASURED_CHAINS: &[(&str, &str, &str, &[&str])] = &[(
         "cloudflare-dns.com",
+        "sslcom-ecc-2022",
+        "2026-12-19 (SSOT chain_shape.vantages): 1.1.1.1 / 1.0.0.1 / \
+             104.16.248.249 / 104.16.249.249 from a UK consumer ISP, default, \
+             TLS 1.2-only, ECDSA-only and RSA-only offers — THREE certificates, \
+             the root cross-signed by SecureTrust CA, 16 of 16 the same",
+        &[
+            "LthmteW0BvMC+26+NbWvJcHtEyU7R6ZzwZ0/VLMKU10=", // leaf (rotates)
+            "NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=", // SSL.com TLS Issuing ECC CA R2
+            "G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=", // SSL.com TLS ECC Root CA 2022
+        ],
+    )];
+
+    /// Chains a provider USED to send and no measured vantage sees any more,
+    /// in the same shape as `MEASURED_CHAINS`. Their pins are kept (a pin is
+    /// not removed while a server may still present its chain somewhere), so
+    /// the pin set must still accept every one of them. They are kept apart
+    /// from `MEASURED_CHAINS` because they say nothing about live lineages:
+    /// the SSOT marks their pins dormant, and the tests below hold the live
+    /// flags against today's chains only.
+    const PREVIOUSLY_MEASURED_CHAINS: &[(&str, &str, &str, &[&str])] = &[(
+        "cloudflare-dns.com",
         "sslcom-ecc",
-        "2026-09-06 (SSOT chain_shape.vantages) and again 2026-09-08: \
+        "2026-09-06 (SSOT chain_shape.vantages), 2026-09-08 and 2026-12-11: \
              1.1.1.1 / 1.0.0.1 / 104.16.248.249 / 104.16.249.249 from a UK \
              consumer ISP and from the production hub (plus 2606:4700:4700::1111 \
              from the hub), default, RSA-only and TLS 1.2-only offers — TWO \
-             certificates, NO root, every time",
+             certificates, NO root, every time; sent until 2026-12-17",
         &[
             "ltQ6aXy3tqpNZKJdnevMD7oR+IsI5rNWbOssFDrl+Ew=", // leaf (rotates)
-            "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=", // SSL.com ECC R2
+            "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=", // SSL.com SSL Intermediate CA ECC R2
         ],
     )];
+
+    /// A chain a provider sent before still authenticates: its pins stayed
+    /// when the provider moved. Removing one of them fails here, not in the
+    /// field, where a server may still present that chain.
+    #[test]
+    fn previously_measured_chains_are_still_accepted() {
+        for (host, lineage, provenance, chain) in PREVIOUSLY_MEASURED_CHAINS {
+            let pins =
+                pins_for_host(host).unwrap_or_else(|| panic!("{host} has no pin set any more"));
+            let owned: Vec<String> = chain.iter().map(|c| (*c).to_string()).collect();
+            assert!(
+                chain_satisfies_pins(&owned, pins),
+                "{host}: the {lineage} chain measured {provenance} matches NO pin \
+                 any more — a pin of a chain the provider served was removed"
+            );
+            assert!(
+                !chain_satisfies_pins(&owned[..1], pins),
+                "{host}: the LEAF certificate satisfies a pin — leaf pinning \
+                 self-disables on every renewal"
+            );
+        }
+    }
 
     /// Which distinct lineages, among the chains measured for `host`, does
     /// `pins` accept? Sorted, deduplicated.
@@ -894,16 +960,18 @@ mod tests {
         // None means it is)
         const EXPECTED: &[(&str, &[&str], Option<&str>)] = &[(
             "cloudflare-dns.com",
-            &["sslcom-ecc"],
+            &["sslcom-ecc-2022"],
             Some(
-                "Cloudflare sends leaf + SSL.com intermediate and NO root from \
-                 every address and vantage measured. The SSL.com root pin \
-                 matches only as the anchor of the verified path, the same \
-                 lineage, and the legacy DigiCert anchor is dormant. The \
-                 CT-logged GTS and SSL.com RSA issuers are pinned but not in \
-                 any measured chain, so no second lineage has been measured. \
-                 A move to a root outside the pin set takes this provider \
-                 dark. Waived, dated, in birdo-shared/cert-pins.json.",
+                "Cloudflare sends leaf + SSL.com TLS Issuing ECC CA R2 + SSL.com \
+                 TLS ECC Root CA 2022 (cross-signed) from every address measured \
+                 on 2026-12-19. The intermediate and the root are one lineage. \
+                 The chain it sent until 2026-12-17 stays pinned but is no \
+                 longer measured (PREVIOUSLY_MEASURED_CHAINS), and the legacy \
+                 DigiCert anchor is dormant. The CT-logged GTS and SSL.com RSA \
+                 issuers are pinned but not in any measured chain, so no second \
+                 lineage has been measured. A move to a root outside the pin set \
+                 takes this provider dark. Waived, dated, in \
+                 birdo-shared/cert-pins.json.",
             ),
         )];
 
@@ -1110,24 +1178,41 @@ mod tests {
         }
     }
 
-    /// cloudflare-dns.com sends leaf + SSL.com SSL Intermediate CA ECC R2 and
-    /// no root, so the WebPKI step (which runs before the pin check) can only
-    /// pass if SSL.com Root Certification Authority ECC is a webpki-roots
-    /// trust anchor. A webpki-roots bump that drops it would take the
-    /// control-plane DoH dark, so it fails here instead. (The dormant DigiCert
-    /// High Assurance EV pin is deliberately NOT asserted: webpki-roots 1.0.9
-    /// dropped that root, so that pin can no longer be satisfied at all.)
+    /// The WebPKI step runs before the pin check, so a cloudflare-dns.com
+    /// chain passes only if its path ends at a webpki-roots trust anchor.
+    /// Since 2026-12-18 that anchor is SSL.com TLS ECC Root CA 2022 (the
+    /// server also sends it, cross-signed by SecureTrust CA; the store's
+    /// self-signed copy has the same key). The chain sent until 2026-12-17
+    /// ended at SSL.com Root Certification Authority ECC, and its pins are
+    /// kept, so that anchor must stay too. A webpki-roots bump that drops
+    /// either would take the control-plane DoH dark on that chain, so it
+    /// fails here instead. (The dormant DigiCert High Assurance EV pin is
+    /// deliberately NOT asserted: webpki-roots 1.0.9 dropped that root, so
+    /// that pin can no longer be satisfied at all.)
     #[test]
     fn the_live_cloudflare_anchor_is_in_the_webpki_root_store() {
-        const SSL_COM_ROOT_ECC: &str = "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=";
+        const ANCHORS: &[(&str, &str)] = &[
+            (
+                "G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=",
+                "SSL.com TLS ECC Root CA 2022",
+            ),
+            (
+                "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+                "SSL.com Root Certification Authority ECC",
+            ),
+        ];
         let cloudflare = pins_for_host("cloudflare-dns.com").expect("cloudflare pins");
-        assert!(cloudflare.contains(&SSL_COM_ROOT_ECC));
-        assert!(
-            crate::api::cert_pin::webpki_root_spki_pins()
-                .iter()
-                .any(|r| r == SSL_COM_ROOT_ECC),
-            "SSL.com Root Certification Authority ECC is no longer a webpki-roots trust anchor"
-        );
+        let store = crate::api::cert_pin::webpki_root_spki_pins();
+        for &(spki, name) in ANCHORS {
+            assert!(
+                cloudflare.contains(&spki),
+                "{name} is not pinned for cloudflare-dns.com"
+            );
+            assert!(
+                store.iter().any(|r| r == spki),
+                "{name} is no longer a webpki-roots trust anchor"
+            );
+        }
     }
 
     // TEST-ONLY verified-path fixtures, shared with api/cert_pin.rs (see
@@ -1142,21 +1227,41 @@ mod tests {
     const CLOUDFLARE_LEAF: &[u8] =
         include_bytes!("../api/testdata/real-cloudflare-dns-com-leaf-20261211.der");
     const SSL_COM_ECC_R2: &[u8] = include_bytes!("../api/testdata/real-sslcom-ecc-r2.der");
+    // The real cloudflare-dns.com chain as it was sent on 2026-12-19, leaf
+    // first (public certificates): the leaf, SSL.com TLS Issuing ECC CA R2,
+    // and SSL.com TLS ECC Root CA 2022 cross-signed by SecureTrust CA.
+    const CLOUDFLARE_LEAF_20261219: &[u8] =
+        include_bytes!("../api/testdata/real-cloudflare-dns-com-leaf-20261219.der");
+    const SSL_COM_TLS_ISSUING_ECC_R2: &[u8] =
+        include_bytes!("../api/testdata/real-sslcom-tls-issuing-ecc-r2.der");
+    const SSL_COM_TLS_ECC_ROOT_2022_CROSS: &[u8] =
+        include_bytes!("../api/testdata/real-sslcom-tls-ecc-root-2022-cross-securetrust.der");
 
     /// The DoH verifier, all its steps, for cloudflare-dns.com over `roots`,
     /// for the chain `leaf` then `sent`, at 2026-12-01T00:00:00Z (every
-    /// certificate above was valid then). The refusal comes back as text,
-    /// the only form the DoH client reads it in.
+    /// certificate of the 2026-12-11 chain was valid then). The refusal comes
+    /// back as text, the only form the DoH client reads it in.
     fn verify_cloudflare(
         roots: RootCertStore,
         leaf: &'static [u8],
         sent: &[&'static [u8]],
     ) -> Result<(), String> {
+        verify_cloudflare_at(roots, leaf, sent, 1_796_083_200)
+    }
+
+    /// `verify_cloudflare` at `unix_secs` instead: the 2026-12-19 leaf is
+    /// not valid before 2026-12-16.
+    fn verify_cloudflare_at(
+        roots: RootCertStore,
+        leaf: &'static [u8],
+        sent: &[&'static [u8]],
+        unix_secs: u64,
+    ) -> Result<(), String> {
         let provider = Arc::new(tls_provider());
         let sent: Vec<CertificateDer<'static>> =
             sent.iter().copied().map(CertificateDer::from).collect();
         let host = ServerName::try_from("cloudflare-dns.com").expect("a DNS name");
-        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_796_083_200));
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(unix_secs));
         doh_verifier(roots, &provider)
             .verify_server_cert(&CertificateDer::from(leaf), &sent, &host, &[], now)
             .map(|_| ())
@@ -1193,15 +1298,63 @@ mod tests {
         );
     }
 
-    /// POSITIVE: the live chain, leaf -> SSL.com SSL Intermediate CA ECC R2,
-    /// verifies to SSL.com Root Certification Authority ECC with the pinned
-    /// intermediate on the path.
+    /// POSITIVE: the chain sent until 2026-12-17, leaf -> SSL.com SSL
+    /// Intermediate CA ECC R2, still verifies to SSL.com Root Certification
+    /// Authority ECC with the pinned intermediate on the path: its pins are
+    /// kept.
     #[test]
-    fn the_live_cloudflare_chain_is_accepted() {
+    fn the_cloudflare_chain_sent_until_2026_12_17_is_still_accepted() {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         assert_eq!(
             verify_cloudflare(roots, CLOUDFLARE_LEAF, &[SSL_COM_ECC_R2]),
+            Ok(())
+        );
+    }
+
+    /// POSITIVE: the live chain, leaf -> SSL.com TLS Issuing ECC CA R2 ->
+    /// SSL.com TLS ECC Root CA 2022 (cross-signed by SecureTrust CA), as sent
+    /// on 2026-12-19, verifies against the shipped roots at
+    /// 2026-12-19T00:00:00Z with the pinned intermediate on the path; so does
+    /// the same chain without the root, since the path ends at the store's
+    /// copy of it. The fixtures are the certificates the pins hash.
+    #[test]
+    fn the_live_cloudflare_chain_is_accepted() {
+        const AT_2026_12_19: u64 = 1_797_638_400;
+        let pins = pins_for_host("cloudflare-dns.com").expect("cloudflare pins");
+        for (der, want) in [
+            (
+                SSL_COM_TLS_ISSUING_ECC_R2,
+                "NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
+            ),
+            (
+                SSL_COM_TLS_ECC_ROOT_2022_CROSS,
+                "G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=",
+            ),
+        ] {
+            let got = crate::api::cert_pin::spki_sha256_b64(&CertificateDer::from(der))
+                .expect("a real certificate parses");
+            assert_eq!(got, want);
+            assert!(pins.contains(&want), "{want} is not pinned");
+        }
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        assert_eq!(
+            verify_cloudflare_at(
+                roots.clone(),
+                CLOUDFLARE_LEAF_20261219,
+                &[SSL_COM_TLS_ISSUING_ECC_R2, SSL_COM_TLS_ECC_ROOT_2022_CROSS],
+                AT_2026_12_19,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_cloudflare_at(
+                roots,
+                CLOUDFLARE_LEAF_20261219,
+                &[SSL_COM_TLS_ISSUING_ECC_R2],
+                AT_2026_12_19,
+            ),
             Ok(())
         );
     }
