@@ -15,11 +15,11 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import {
-  parseResumeTarget,
+  parseUpdateResume,
   parseVpnStatus,
   pickBestServer,
   toIpcError,
-  type ResumeTarget,
+  type UpdateResume,
 } from '@/lib/ipc';
 import { isSilentError } from '@/lib/errors';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
@@ -310,14 +310,31 @@ async function connectUnattended(): Promise<boolean> {
 /** MR-1861: shown while the session an update ended comes back. */
 export const RESUME_AFTER_UPDATE_COPY = 'Reconnecting after the update…';
 
+/** MR-3026: the same, when the installer could not finish and started the old version again. */
+export const RESUME_AFTER_FAILED_UPDATE_COPY = "The update wasn't installed. Reconnecting…";
+
+/** MR-3026: the last update did not go in. The resume above, if any, replaces it. */
+export const UPDATE_NOT_INSTALLED_COPY =
+  "The update wasn't installed. You can try again in Settings.";
+
+/** MR-3026: once per run at most; a failed read says nothing. */
+export async function takeFailedUpdate(): Promise<boolean> {
+  try {
+    return (await invoke('take_failed_update')) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The session an update ended (Rust's `commands::update_resume`): only on the
- * first start of the new version, only if the user was connected when the
+ * first start of the new version (or of the old one, after an update that
+ * failed), only if the user was connected when the
  * update began, and only once. Null for nothing, or a failed read.
  */
-export async function takeUpdateResume(): Promise<ResumeTarget | null> {
+export async function takeUpdateResume(): Promise<UpdateResume | null> {
   try {
-    return parseResumeTarget(await invoke('take_update_resume'));
+    return parseUpdateResume(await invoke('take_update_resume'));
   } catch {
     return null;
   }
@@ -350,8 +367,9 @@ export const RESUME_ROUTE_GONE_COPY =
  * handshake (MR-2514): it may move by the recorded origin, a user's pick only
  * within its country, and what it lands on is recorded (`recordConnected`).
  */
-export async function resumeAfterUpdate(target: ResumeTarget): Promise<boolean> {
+export async function resumeAfterUpdate({ target, updateFailed }: UpdateResume): Promise<boolean> {
   const s = useAppStore.getState();
+  const text = updateFailed ? RESUME_AFTER_FAILED_UPDATE_COPY : RESUME_AFTER_UPDATE_COPY;
   const listed = s.servers.length > 0;
   const live = (id: string) => usable(s.servers.find((srv) => srv.id === id));
   if (target.kind === 'multiHop') {
@@ -359,7 +377,7 @@ export async function resumeAfterUpdate(target: ResumeTarget): Promise<boolean> 
       s.showNotice({ text: RESUME_ROUTE_GONE_COPY, tone: 'danger' });
       return false;
     }
-    s.showNotice({ text: RESUME_AFTER_UPDATE_COPY, tone: 'info' });
+    s.showNotice({ text, tone: 'info' });
     return connectMultiHop(target.entryId, target.exitId);
   }
   const server = s.servers.find((srv) => srv.id === target.serverId);
@@ -367,7 +385,7 @@ export async function resumeAfterUpdate(target: ResumeTarget): Promise<boolean> 
     s.showNotice({ text: RESUME_SERVER_GONE_COPY, tone: 'danger' });
     return false;
   }
-  s.showNotice({ text: RESUME_AFTER_UPDATE_COPY, tone: 'info' });
+  s.showNotice({ text, tone: 'info' });
   // The same server, so whoever chose it still has (MR-2492).
   const origin: SelectionOrigin = s.lastServerId === target.serverId ? s.lastServerOrigin : 'user';
   if (usable(server)) return connectToServer(server, origin);

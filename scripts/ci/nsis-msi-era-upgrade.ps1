@@ -42,6 +42,15 @@
 #   MR-3050: then our uninstaller, in phase E, with the exe held in the same way:
 #   for longer than its 30 s, it stops with everything still installed, and the
 #   same value says why; for a few seconds, it waits and removes everything.
+#   MR-3026: phase E's stopped upgrade runs as the in-app updater runs it, so the
+#   installer starts the old version again and leaves the note UpdateFailed in
+#   the same key; the next upgrade that goes in deletes it. If the exe or
+#   xray.exe changes during the wait, the note is all it leaves: a version that
+#   may be half-written is not started. If BirdoVPN is running in this Windows
+#   session by then (the user opened it), it leaves no note either; BirdoVPN
+#   under another account in another session, or a process that only has its
+#   name, does not count. Phase F's runs as an administrator's
+#   silent install: no restart and no note.
 # R1, in every phase: an upgrade of a pre-#287 install (1.4.47 or older, or
 #   MSI-era) leaves the legacy-upgrade marker HKLM\SOFTWARE\BirdoVPN
 #   LegacyUpgradePending = 1 for the app's first start (nsis-install-smoke.ps1
@@ -71,6 +80,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Msi,
     [Parameter(Mandatory = $true)][string]$Previous,
     [string]$MainBinaryName = 'birdo-vpn-desktop',
+    # MR-3026: tauri.conf.json's identifier; the single-instance mutex is "<it>-sim".
+    [string]$BundleId = 'uk.birdo.vpn.desktop',
     [int]$TimeoutSec = 180, # per wait
     # MR-3027: how long the exe is held. The long one must outlast the hook's
     # 30 s plus the installer's start; the short one, the installer's start.
@@ -174,6 +185,12 @@ $waitValue = 'LastInstallWait'                                # nsis-hooks.nsh B
 function Get-InstallWait {
     $p = Get-ItemProperty -LiteralPath $stateKey -Name $waitValue -ErrorAction SilentlyContinue
     if ($p) { return $p.$waitValue }
+    return $null
+}
+$failedValue = 'UpdateFailed'                                 # nsis-hooks.nsh BIRDO_UPDATE_FAILED_VALUE
+function Get-FailedUpdateNote {
+    $p = Get-ItemProperty -LiteralPath $stateKey -Name $failedValue -ErrorAction SilentlyContinue
+    if ($p) { return $p.$failedValue }
     return $null
 }
 $work = Join-Path $env:RUNNER_TEMP 'msi-era'
@@ -311,7 +328,7 @@ function Assert-Clean([string]$when) {
     foreach ($t in $traces) {
         if (Test-Path -LiteralPath $t) { Fail "$t exists ($when)" }
     }
-    $left = Get-BirdoEntries
+    $left = @(Get-BirdoEntries)
     if ($left.Count -ne 0) { Show-Entries $when; Fail "$($left.Count) BirdoVPN Apps & features entries exist ($when)" }
     $installDir = (Get-ItemProperty -LiteralPath $hkcuRecord -ErrorAction SilentlyContinue).InstallDir
     if ($installDir) { Fail "$hkcuRecord InstallDir is still '$installDir' ($when): the MSI's record" }
@@ -428,7 +445,7 @@ function Assert-Upgraded([string]$code) {
 
     Step 'exactly one BirdoVPN entry: ours'
     Show-Entries 'after the upgrade'
-    $mine = Get-ProductEntries
+    $mine = @(Get-ProductEntries)
     if ($mine.Count -ne 1) { Fail "$($mine.Count) BirdoVPN entries (want 1)" }
     $e = $mine[0]
     if ($e.Key -ne $product -or $e.Publisher -cne $publisher -or $e.DisplayVersion -ne $version) {
@@ -450,7 +467,7 @@ function Assert-Upgraded([string]$code) {
     $rc = Invoke-Bounded $msiexec @('/x', $code, '/qn', '/norestart') 'msiexec /x'
     if ($rc -ne 1605) { Fail "msiexec /x $code exited $rc, expected 1605 (ERROR_UNKNOWN_PRODUCT)" }
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "$exe is gone after msiexec /x" }
-    if ((Get-ProductEntries).Count -ne 1) { Fail 'the entry count changed after msiexec /x' }
+    if (@(Get-ProductEntries).Count -ne 1) { Fail 'the entry count changed after msiexec /x' }
     Write-Host "   msiexec /x $code -> 1605; $exe still there"
 }
 
@@ -650,7 +667,7 @@ Step "v1.4.46 over it, silently: $(Split-Path -Leaf $Previous) /S"
 $rc = Invoke-Bounded $Previous @('/S') 'the v1.4.46 installer'
 if ($rc -ne 0) { Fail "the v1.4.46 installer exited $rc" }
 Show-Entries 'after v1.4.46'
-$both = Get-ProductEntries
+$both = @(Get-ProductEntries)
 if ($both.Count -ne 2 -or (Get-ProductState $code) -ne 5) {
     Fail "expected v1.4.46 to leave the MSI installed beside it, two entries (WIN2-012 as shipped); found $($both.Count), MSI state $(Get-ProductState $code)"
 }
@@ -676,7 +693,7 @@ $prior = @(Get-ProductEntries)
 if ($prior.Count -ne 1 -or $prior[0].DisplayVersion -ne '1.4.46') { Show-Entries 'after v1.4.46'; Fail 'expected one v1.4.46 entry' }
 Assert-NoLegacyMarker 'after installing v1.4.46'
 Invoke-Upgrade @('/S')
-if ((Get-ProductEntries)[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "the entry does not say $version after the upgrade" }
+if (@(Get-ProductEntries)[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "the entry does not say $version after the upgrade" }
 Assert-LegacyMarker 'after the silent upgrade over v1.4.46 (read in NSIS_HOOK_PREINSTALL)'
 # D6c LOW: the uninstaller's --reconcile-and-exit must NOT consume the marker
 # (it used to), so running it now leaves the marker in place — which is what
@@ -705,7 +722,7 @@ $rc = Invoke-Bounded $Installer @('/S') 'this build (first install)'
 if ($rc -ne 0) { Fail "the installer exited $rc" }
 Assert-NoLegacyMarker 'after a fresh install of this build'
 Invoke-Upgrade @('/S')
-if ((Get-ProductEntries)[0].DisplayVersion -ne $version) { Show-Entries 'after the same-version reinstall'; Fail "the entry does not say $version" }
+if (@(Get-ProductEntries)[0].DisplayVersion -ne $version) { Show-Entries 'after the same-version reinstall'; Fail "the entry does not say $version" }
 Assert-NoLegacyMarker 'after reinstalling the same post-#287 version (no window re-opened)'
 Invoke-OurUninstall
 Assert-Clean 'after phase D'
@@ -716,7 +733,7 @@ Assert-Clean 'after phase D'
 # the hook waits for. It ends by itself, after a time of its own.
 $holderScript = Join-Path $work 'mr3027-holder.ps1'
 Set-Content -LiteralPath $holderScript -Value @'
-param([string]$Path, [int]$Seconds, [string]$Ready)
+param([string]$Path, [int]$Seconds, [string]$Ready, [int]$ChangeAfter, [string]$Change)
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace BirdoCi -Name Holder -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);'
 $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new('D:(D;;0x1;;;WD)(A;;0x1fffff;;;WD)')
@@ -726,15 +743,20 @@ $me = [System.Diagnostics.Process]::GetCurrentProcess()
 if (-not [BirdoCi.Holder]::SetKernelObjectSecurity($me.Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 $file = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
 Set-Content -LiteralPath $Ready -Value $PID
-Start-Sleep -Seconds $Seconds
+if ($ChangeAfter) {
+    Start-Sleep -Seconds $ChangeAfter
+    [System.IO.File]::SetLastWriteTimeUtc($Change, [DateTime]::UtcNow)
+}
+Start-Sleep -Seconds ($Seconds - $ChangeAfter)
 $file.Dispose()
 '@
 $script:exeHolder = $null
-function Start-ExeHolder([int]$seconds) {
+# $changeAfter: give $change a new time after so many seconds (0: never).
+function Start-ExeHolder([int]$seconds, [int]$changeAfter = 0, [string]$change = $exe) {
     $ready = Join-Path $work 'mr3027-ready.txt'
     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -ArgumentList @(
-        '-NoProfile', '-NonInteractive', '-File', "`"$holderScript`"", '-Path', "`"$exe`"", '-Seconds', "$seconds", '-Ready', "`"$ready`"")
+        '-NoProfile', '-NonInteractive', '-File', "`"$holderScript`"", '-Path', "`"$exe`"", '-Seconds', "$seconds", '-Ready', "`"$ready`"", '-ChangeAfter', "$changeAfter", '-Change', "`"$change`"")
     # Opened before the process refuses to be closed: Stop-ExeHolder needs it.
     $null = $p.Handle
     $script:exeHolder = $p
@@ -757,6 +779,101 @@ function Stop-ExeHolder {
     try { $p.Kill() } catch { Write-Host "   could not stop the process that holds the exe (it ends by itself): $_" }
     if (-not $p.WaitForExit(($LongHoldSec + 30) * 1000)) { Write-Host '   the process that holds the exe did not end' }
 }
+# MR-3026: "BirdoVPN is running" is what the installer asks: the mutex
+# "<identifier>-sim" that the single-instance plugin holds in the user's session.
+# The stand-ins hold it, or have only the app's name; they end by themselves, or
+# at once when the stop file is there.
+Add-Type -Namespace BirdoCi -Name Desktop -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetShellWindow();'
+$mutexScript = Join-Path $work 'mr3026-mutex.ps1'
+Set-Content -LiteralPath $mutexScript -Encoding ascii -Value @'
+param([string]$Name, [int]$Seconds, [string]$Ready, [string]$Named, [string]$Stop)
+$ErrorActionPreference = 'Stop'
+$other = $null
+if ($Named) { $other = Start-Process -FilePath $Named -ArgumentList @('-n', "$Seconds", '127.0.0.1') -WindowStyle Hidden -PassThru }
+$m = New-Object System.Threading.Mutex($true, $Name)
+$line = '{0} {1}' -f $PID, (Get-Process -Id $PID).SessionId
+if ($other) { $line += ' {0} {1}' -f $other.Id, (Get-Process -Id $other.Id).SessionId }
+Set-Content -LiteralPath $Ready -Value $line
+$until = [DateTime]::UtcNow.AddSeconds($Seconds)
+while ([DateTime]::UtcNow -lt $until -and -not ($Stop -and (Test-Path -LiteralPath $Stop))) { Start-Sleep -Milliseconds 200 }
+if ($other -and -not $other.HasExited) { $other.Kill() }
+$m.ReleaseMutex()
+$m.Dispose()
+'@
+# Whether this session sees the mutex. Access denied: it is there.
+function Test-AppMutex {
+    $m = $null
+    try {
+        if ([System.Threading.Mutex]::TryOpenExisting("$BundleId-sim", [ref]$m)) { $m.Dispose(); return $true }
+        return $false
+    } catch [System.UnauthorizedAccessException] { return $true }
+}
+$script:appStandIn = $null
+function Start-AppStandIn([int]$seconds) {
+    $ready = Join-Path $work 'mr3026-ready.txt'
+    Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+    if (Test-AppMutex) { Fail "the mutex $BundleId-sim is there before the stand-in: this run would prove nothing" }
+    $p = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden -PassThru -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-File', "`"$mutexScript`"", '-Name', "$BundleId-sim", '-Seconds', "$seconds", '-Ready', "`"$ready`"")
+    $null = $p.Handle
+    $script:appStandIn = $p
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $ready) -and -not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (-not (Test-Path -LiteralPath $ready)) { Fail 'the stand-in for a running BirdoVPN did not start' }
+    if (-not (Test-AppMutex)) { Fail "this session does not see the stand-in's mutex $BundleId-sim: this runner cannot model a running BirdoVPN" }
+    return $p
+}
+# Ends the stand-in now, if it still runs. Also on every failure (Test-HeldExe).
+function Stop-AppStandIn {
+    $p = $script:appStandIn
+    $script:appStandIn = $null
+    if ($null -eq $p -or $p.HasExited) { return }
+    $p.Kill()
+    $null = $p.WaitForExit(10000)
+}
+# Under SYSTEM, by a scheduled task: one process that holds the mutex, and
+# Windows' ping under the app's name. Both run in SYSTEM's session, not in this
+# job's. If they ran in this job's session they would be a running BirdoVPN
+# here, and the step could not show what it is for: then it fails, it does not
+# skip.
+$systemTask = 'BirdoCi-RunningElsewhere'
+$systemStop = Join-Path $work 'mr3026-system-stop.txt'
+$script:systemPids = @()
+function Start-SystemStandIns([int]$seconds) {
+    $ready = Join-Path $work 'mr3026-system.txt'
+    Remove-Item -LiteralPath $ready, $systemStop -Force -ErrorAction SilentlyContinue
+    if (Test-AppMutex) { Fail "the mutex $BundleId-sim is there before the stand-ins: this run would prove nothing" }
+    $named = Join-Path $work "system\$MainBinaryName.exe"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $named) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $named -Force
+    $action = New-ScheduledTaskAction -Execute (Get-Process -Id $PID).Path -Argument (
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$mutexScript`" -Name `"$BundleId-sim`" -Seconds $seconds -Ready `"$ready`" -Named `"$named`" -Stop `"$systemStop`"")
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $systemTask -Action $action -Principal $principal -Force | Out-Null
+    Start-ScheduledTask -TaskName $systemTask
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $ready) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if (-not (Test-Path -LiteralPath $ready)) { Fail 'the stand-ins under SYSTEM did not start' }
+    $f = @(-split (Get-Content -LiteralPath $ready -TotalCount 1))
+    if ($f.Count -ne 4) { Fail "the stand-ins under SYSTEM wrote '$f', expected two process ids with their sessions" }
+    $script:systemPids = @([int]$f[0], [int]$f[2])
+    $mine = (Get-Process -Id $PID).SessionId
+    Write-Host "   under SYSTEM: the mutex in session $($f[1]) (pid $($f[0])), $MainBinaryName.exe in session $($f[3]) (pid $($f[2])); this job runs in session $mine"
+    if ([int]$f[1] -eq $mine -or [int]$f[3] -eq $mine) { Fail "SYSTEM runs in this job's session ($mine): this runner cannot show that BirdoVPN of another session does not count" }
+    if (Test-AppMutex) { Fail "this session sees the mutex of the stand-in under SYSTEM: this runner cannot show that BirdoVPN of another session does not count" }
+}
+function Test-SystemStandIns { return @($script:systemPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -eq 2 }
+# Ends both, and the task. Also on every failure (Test-HeldExe).
+function Stop-SystemStandIns {
+    if (-not (Get-ScheduledTask -TaskName $systemTask -ErrorAction SilentlyContinue)) { return }
+    Set-Content -LiteralPath $systemStop -Value 'stop'
+    foreach ($id in $script:systemPids) { Wait-Process -Id $id -Timeout 30 -ErrorAction SilentlyContinue }
+    $left = @($script:systemPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+    $script:systemPids = @()
+    Stop-ScheduledTask -TaskName $systemTask -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $systemTask -Confirm:$false
+    if ($left.Count -ne 0) { Fail "the stand-ins under SYSTEM did not end: pid $($left -join ', ')" }
+}
 # One line of LastInstallWait: the time, the next step, the wait, who, the outcome.
 function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [int]$minMs) {
     if ($value -notmatch "^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC before $step`: waited (\d+) ms for [^;]+ \($outcome\)$") {
@@ -765,19 +882,66 @@ function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [in
     if ([int]$Matches[1] -lt $minMs) { Fail "the installer waited $($Matches[1]) ms, expected at least $minMs" }
     Write-Host "   $waitValue = $value"
 }
+# MR-3026: whether the installer started the app again. Its /ARGS are
+# --reconcile-and-exit here, so the app logs one line and ends: no window, no
+# network (see the header).
+$appLog = Join-Path $env:APPDATA 'BirdoVPN\logs\birdo.log'
+function Clear-AppLog { if (Test-Path -LiteralPath $appLog) { Remove-Item -LiteralPath $appLog -Force } }
+function Test-AppStarted([int]$withinSec) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($withinSec)
+    do {
+        if ((Test-Path -LiteralPath $appLog) -and (Select-String -LiteralPath $appLog -SimpleMatch -Pattern '--reconcile-and-exit done' -Quiet)) { return $true }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $false
+}
+# The second line that a failed in-app update adds to LastInstallWait, after the
+# wait's: what the installer did about the app. $value: both lines.
+$startedAgain = 'starting BirdoVPN gave 0 (0: started)'
+function Assert-AfterFailedUpdate([string]$value, [string]$want) {
+    $lines = @($value -split '; ')
+    if ($lines.Count -ne 2 -or $lines[1] -notmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC after the failed update: (.+)$') {
+        Fail "$waitValue is '$value', expected a second line that says what the installer did after the failed update"
+    }
+    $did = $Matches[1]
+    Write-Host "   after the failed update: $did"
+    if ($did -ceq $want) { return }
+    # The plugin starts the app through the desktop shell: without one it cannot.
+    if ($want -ceq $startedAgain -and [BirdoCi.Desktop]::GetShellWindow() -eq [IntPtr]::Zero) {
+        Fail "the installer could not start the old version again ($did), and this runner has no desktop shell: that is the runner, not the installer"
+    }
+    Fail "after the failed update the installer says '$did', expected '$want'"
+}
 # $step: what the install does next where it waits. $code: the MSI, if any.
-function Test-HeldExe([string]$step, [string]$code) {
+# $inApp: the upgrade that is stopped runs as the in-app updater runs it, but
+# silently (a window would wait for a click).
+function Test-HeldExe([string]$step, [string]$code, [bool]$inApp) {
+    $inAppArguments = @('/S', '/R', '/UPDATE', '/ARGS', '--reconcile-and-exit')
     try {
         Step "the exe held for $LongHoldSec s: the upgrade stops, and changes nothing"
         $before = @(Get-InstallSnapshot)
+        if ($null -ne (Get-FailedUpdateNote)) { Fail "$stateKey $failedValue is there before the upgrade" }
+        Clear-AppLog
         $p = Start-ExeHolder $LongHoldSec
-        $run = Start-Upgrade @('/S')
+        $run = Start-Upgrade $(if ($inApp) { $inAppArguments } else { @('/S') })
         $held = -not $p.HasExited
         Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
         if (-not $held) { Fail "the holder had ended before the installer did: this run proves nothing (raise -LongHoldSec)" }
         if ($run.ExitCode -ne 2) { Fail "the installer exited $($run.ExitCode) with the exe held, expected 2 (stopped by the installer)" }
         # Written only by an installer that could not close the holder.
-        Assert-InstallWait $run.Wait $step 'still held' 30000
+        Assert-InstallWait ($run.Wait -split '; ')[0] $step 'still held' 30000
+        $note = Get-FailedUpdateNote
+        if ($inApp) {
+            Assert-AfterFailedUpdate $run.Wait $startedAgain
+            if (-not (Test-AppStarted 30)) { Fail "the installer did not start the old version again (no --reconcile-and-exit line in $appLog)" }
+            if ($note -ne $version) { Fail "$stateKey $failedValue is '$note', expected $version" }
+            Write-Host "   the installer started the old version again; $failedValue = $note"
+        } else {
+            if ($run.Wait -match '; ') { Fail "$waitValue is '$($run.Wait)', expected only the wait" }
+            if (Test-AppStarted 5) { Fail 'the installer started the app after an administrator''s silent install' }
+            if ($null -ne $note) { Fail "$stateKey $failedValue = $note after an administrator's silent install" }
+            Write-Host "   not started again, and no $failedValue"
+        }
         $damage = @(Get-UpgradeDamage $before)
         if ($damage.Count -ne 0) { $damage | ForEach-Object { Write-Host "   $_" }; Fail 'the stopped upgrade did not leave the old version as it was' }
         if ($code) {
@@ -787,14 +951,87 @@ function Test-HeldExe([string]$step, [string]$code) {
         Write-Host '   every file and entry as before; the old version starts'
         Stop-ExeHolder
 
+        if ($inApp) {
+            # MR-3026: BirdoVPN is running by the time the installer gives up,
+            # as when the user opened it during the wait. The stand-in holds the
+            # app's mutex in this session, and nothing else: not the exe.
+            Step 'BirdoVPN is already running when the update fails: no second start, and no note'
+            Remove-ItemProperty -LiteralPath $stateKey -Name $failedValue
+            Clear-AppLog
+            $null = Start-ExeHolder $LongHoldSec
+            $running = Start-AppStandIn ($LongHoldSec + 30)
+            $run = Start-Upgrade $inAppArguments
+            $still = -not $running.HasExited
+            Stop-AppStandIn
+            Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+            if ($run.ExitCode -ne 2 -or -not $still) { Fail "the installer exited $($run.ExitCode) (expected 2), the stand-in still ran: $still (expected True): this run proves nothing" }
+            Assert-InstallWait ($run.Wait -split '; ')[0] $step 'still held' 30000
+            Assert-AfterFailedUpdate $run.Wait 'BirdoVPN is already running'
+            if (Test-AppStarted 5) { Fail 'the installer started BirdoVPN although it was running' }
+            $note = Get-FailedUpdateNote
+            if ($null -ne $note) { Fail "$stateKey $failedValue = $note although BirdoVPN was running" }
+            Write-Host "   not started again, and no $failedValue"
+            Stop-ExeHolder
+
+            # MR-3026: only BirdoVPN in this Windows session counts. Under SYSTEM,
+            # in another session, one stand-in holds the app's mutex and one has
+            # the app's name: the old version is started again all the same.
+            Step 'BirdoVPN in another session, and a process with its name: the old version still starts again'
+            Remove-ItemProperty -LiteralPath $stateKey -Name $failedValue -ErrorAction SilentlyContinue
+            Clear-AppLog
+            $null = Start-ExeHolder $LongHoldSec
+            Start-SystemStandIns ($LongHoldSec + 30)
+            $run = Start-Upgrade $inAppArguments
+            $still = Test-SystemStandIns
+            Stop-SystemStandIns
+            Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+            if ($run.ExitCode -ne 2 -or -not $still) { Fail "the installer exited $($run.ExitCode) (expected 2), the stand-ins under SYSTEM still ran: $still (expected True): this run proves nothing" }
+            Assert-InstallWait ($run.Wait -split '; ')[0] $step 'still held' 30000
+            Assert-AfterFailedUpdate $run.Wait $startedAgain
+            if (-not (Test-AppStarted 30)) { Fail "the installer did not start the old version again (no --reconcile-and-exit line in $appLog), although BirdoVPN ran only in another session" }
+            $note = Get-FailedUpdateNote
+            if ($note -ne $version) { Fail "$stateKey $failedValue is '$note', expected $version" }
+            Write-Host "   started again; $failedValue = $note"
+            Stop-ExeHolder
+
+            # MR-3026: only the version that the installer found may be started,
+            # not a half-written one. Here the holder gives one file a new time
+            # during the wait, as a write that was cut off does. Its bytes stay,
+            # so the app would start (the last check): the installer must be what
+            # refuses.
+            foreach ($file in @($exe, (Join-Path $instDir 'resources\xray.exe'))) {
+                Step "$(Split-Path -Leaf $file) changed while the installer waited: the old version is not started again"
+                $timeBefore = (Get-Item -LiteralPath $file).LastWriteTimeUtc
+                Remove-ItemProperty -LiteralPath $stateKey -Name $failedValue -ErrorAction SilentlyContinue
+                Clear-AppLog
+                $null = Start-ExeHolder $LongHoldSec 15 $file
+                $run = Start-Upgrade $inAppArguments
+                $changed = (Get-Item -LiteralPath $file).LastWriteTimeUtc -ne $timeBefore
+                Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
+                if ($run.ExitCode -ne 2 -or -not $changed) { Fail "the installer exited $($run.ExitCode) (expected 2), the file's time changed: $changed (expected True): this run proves nothing" }
+                Assert-InstallWait ($run.Wait -split '; ')[0] $step 'still held' 30000
+                Assert-AfterFailedUpdate $run.Wait 'BirdoVPN not started, its files are not as they were'
+                if (Test-AppStarted 5) { Fail 'the installer started a version that had changed since it found it' }
+                $note = Get-FailedUpdateNote
+                if ($note -ne $version) { Fail "$stateKey $failedValue is '$note', expected $version" }
+                $rc = Invoke-Bounded $exe @('--reconcile-and-exit') 'the old version (--reconcile-and-exit)'
+                if ($rc -ne 0 -or -not (Test-AppStarted 5)) { Fail "the old version does not start at all (exit $rc): this run proves nothing" }
+                Write-Host "   not started again, although it can be; $failedValue = $note"
+                Stop-ExeHolder
+            }
+        }
+
         Step "the exe held for $ShortHoldSec s: the upgrade waits, and goes through"
         $null = Start-ExeHolder $ShortHoldSec
         $run = Start-Upgrade @('/S')
         Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
         if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although the exe was released after $ShortHoldSec s ($waitValue`: $($run.Wait))" }
         Assert-InstallWait $run.Wait $step 'released' 1000
+        if ($null -ne (Get-FailedUpdateNote)) { Fail "$stateKey $failedValue is still there after an upgrade that went in" }
     } finally {
         Stop-ExeHolder
+        Stop-AppStandIn
+        Stop-SystemStandIns
     }
 }
 
@@ -835,7 +1072,7 @@ Assert-Clean 'before phase E'
 Step "v1.4.46, silently: $(Split-Path -Leaf $Previous) /S"
 $rc = Invoke-Bounded $Previous @('/S') 'the v1.4.46 installer'
 if ($rc -ne 0) { Fail "the v1.4.46 installer exited $rc" }
-Test-HeldExe 'copying the files' ''
+Test-HeldExe 'copying the files' '' $true
 $entries = @(Get-ProductEntries)
 if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
 Test-HeldUninstall
@@ -845,7 +1082,7 @@ Assert-Clean 'after phase E'
 Write-Host ''
 Write-Host '== Phase F: MSI-era install, its exe held by a program the installer may not close -> this build (MR-3027)'
 Install-MsiEra $code
-Test-HeldExe 'removing the old MSI' $code
+Test-HeldExe 'removing the old MSI' $code $false
 Assert-Upgraded $code
 Invoke-OurUninstall
 Assert-Clean 'after phase F'
@@ -857,5 +1094,5 @@ if ($script:copiesSeen -eq 0) { Fail 'no uninstaller copy was seen running from 
 Write-Host "   $($script:copiesSeen) uninstaller copies seen by where they ran from, every one matched by $copyPattern"
 
 Write-Host ''
-Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed'
+Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed, and after a failed in-app update the old version starts again'
 exit 0

@@ -382,6 +382,20 @@ export function parseResumeTarget(raw: unknown): ResumeTarget | null {
   return null;
 }
 
+/** `take_update_resume`'s answer: the session, and whether the update went in (MR-3026). */
+export interface UpdateResume {
+  target: ResumeTarget;
+  /** The installer could not finish: this is the old version again. */
+  updateFailed: boolean;
+}
+
+/** Null for nothing to resume. Only a plain `true` is a failed update. */
+export function parseUpdateResume(raw: unknown): UpdateResume | null {
+  const target = parseResumeTarget(raw);
+  if (!target) return null;
+  return { target, updateFailed: isObj(raw) && pick(raw, 'updateFailed', 'update_failed') === true };
+}
+
 // ── Servers ────────────────────────────────────────────────────────────────
 
 /**
