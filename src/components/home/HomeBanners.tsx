@@ -13,7 +13,9 @@ import { CircleAlert, TriangleAlert, ShieldAlert, type LucideIcon } from 'lucide
 import { useShallow } from 'zustand/react/shallow';
 import { giveUpMessage, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { status } from '@/lib/birdo-theme';
+import { MacAdminNotice } from '@/components/MacAdminNotice';
 import { useAppStore } from '@/store/app-store';
+import { isMacPlatform } from '@/utils/helpers';
 
 const ACTION_LABEL: Record<Exclude<ErrorAction, null | 'update' | 'sign_in'>, string> = {
   appeal: 'Ask for a review',
@@ -70,7 +72,9 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
 
   return (
     <>
-      {isAdmin === false && (
+      {/* On a Mac this names the way: the Terminal command (MR-3179). */}
+      <MacAdminNotice />
+      {isAdmin === false && !isMacPlatform() && (
         <BannerRow
           icon={ShieldAlert}
           tone="warning"

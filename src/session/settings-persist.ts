@@ -216,21 +216,25 @@ async function trySave(
 
 /**
  * The notice for a settings write Rust refused. `settings_unverified` (review
- * of #222) says what happened and offers the reset; anything else shows
- * `fallback`. Shared by every screen that writes settings.
+ * of #222) says what happened and offers the reset; `settings_admin_owned`
+ * says whose the settings are, and there is nothing to reset; anything else
+ * shows `fallback`. Shared by every screen that writes settings.
  */
 export function showSaveFailure(e: unknown, fallback: string): void {
   const err = toIpcError(e);
-  useAppStore.getState().showNotice(
-    err.code === 'settings_unverified'
-      ? {
-          text: errorCopy(err).message,
-          tone: 'danger',
-          actionLabel: 'Reset settings',
-          onAction: askToResetSettings,
-        }
-      : { text: fallback, tone: 'danger' },
-  );
+  const { showNotice } = useAppStore.getState();
+  if (err.code === 'settings_unverified') {
+    showNotice({
+      text: errorCopy(err).message,
+      tone: 'danger',
+      actionLabel: 'Reset settings',
+      onAction: askToResetSettings,
+    });
+  } else if (err.code === 'settings_admin_owned') {
+    showNotice({ text: errorCopy(err).message, tone: 'danger' });
+  } else {
+    showNotice({ text: fallback, tone: 'danger' });
+  }
 }
 
 const RESET_DONE_COPY = 'Your settings were reset to their defaults.';

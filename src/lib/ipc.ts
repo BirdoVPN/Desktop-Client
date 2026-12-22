@@ -53,6 +53,7 @@ export type IpcErrorCode =
   | 'cancelled'
   | 'server_error'
   | 'settings_unverified'
+  | 'settings_admin_owned'
   | 'client_attestation_required'
   | 'consent_required'
   | 'account_restricted'
@@ -97,6 +98,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'cancelled',
   'server_error',
   'settings_unverified',
+  'settings_admin_owned',
   'client_attestation_required',
   'consent_required',
   'account_restricted',
