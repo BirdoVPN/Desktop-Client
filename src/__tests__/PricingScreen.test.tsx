@@ -132,7 +132,7 @@ describe('Pricing renders the server price feed (MR-132 / MR-630 / MR-1767 / MR-
     expect(text()).not.toMatch(/£3\.99|£9\.99/);
   });
 
-  it('a paid plan the server caps shows its cap instead of "Unlimited bandwidth"', () => {
+  it('a paid plan the server caps shows its cap instead of "Unlimited data"', () => {
     mockStoreState.planPrices = { OPERATIVE: plan(3.99, 38, 'GBP', 200) };
     const { container } = render(<Pricing />);
     const text = container.textContent ?? '';
@@ -140,8 +140,11 @@ describe('Pricing renders the server price feed (MR-132 / MR-630 / MR-1767 / MR-
     // MR-2030: Sovereign (the fallback, unlimited) says its own cap now; it
     // used to inherit Operative's 200 GB through "Everything in Operative".
     expect(text.indexOf('200 GB monthly bandwidth')).toBeLessThan(text.indexOf('Everything in Operative'));
-    expect(text.indexOf('Everything in Operative')).toBeLessThan(text.indexOf('Unlimited bandwidth'));
-    expect(text.match(/Unlimited bandwidth/g)).toHaveLength(1);
+    // MR-3029: "Unlimited" with the fair-use note, Sovereign's own device count.
+    const unlimited = 'Unlimited data (fair use; up to 5 devices; some ports blocked, see Terms)';
+    expect(text.indexOf('Everything in Operative')).toBeLessThan(text.indexOf(unlimited));
+    expect(text.match(/Unlimited data/g)).toHaveLength(1);
+    expect(text).not.toMatch(/Unlimited bandwidth/);
   });
 
   it('without `plans` (older server, offline, failed fetch) it shows the fallback, free cap 50 GB', async () => {
@@ -149,7 +152,9 @@ describe('Pricing renders the server price feed (MR-132 / MR-630 / MR-1767 / MR-
     const text = () => container.textContent ?? '';
     expect(text()).toContain('50 GB monthly bandwidth');
     expect(text()).not.toMatch(/\b10 ?GB/);
-    expect(text()).toContain('Unlimited bandwidth');
+    // MR-3029: Operative's line, with the fair-use note of its card (Sovereign has "Everything in Operative").
+    expect(text()).toContain('Unlimited data (fair use; up to 3 devices; some ports blocked, see Terms)');
+    expect(text()).not.toMatch(/Unlimited bandwidth/);
     expect(screen.getByText('£38')).toBeInTheDocument();
     expect(screen.getByText('£99')).toBeInTheDocument();
     expect(screen.getByText('Save up to 20%')).toBeInTheDocument();
@@ -165,7 +170,7 @@ describe('Pricing renders the server price feed (MR-132 / MR-630 / MR-1767 / MR-
     const intro = () => screen.getByText(/^Upgrade for /).textContent;
     const { unmount } = render(<Pricing />);
     expect(intro()).toBe(
-      'Upgrade for unlimited bandwidth, every server location and more devices. Billing is managed securely on the web.',
+      'Upgrade for unlimited data (fair use; up to 3 devices; some ports blocked, see Terms), every server location and more devices. Billing is managed securely on the web.',
     );
     unmount();
     mockStoreState.planPrices = { OPERATIVE: plan(3.99, 38, 'GBP', 500), SOVEREIGN: plan(9.99, 99, 'GBP', 2000) };
