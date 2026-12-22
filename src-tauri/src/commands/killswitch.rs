@@ -971,7 +971,10 @@ fn disarmed(lifted: Result<(), String>, blocking: impl FnOnce() -> bool) -> Resu
             Err(e)
         }
         Err(e) => {
-            tracing::warn!("Block lifted, but the kill switch's cleanup failed: {}", e);
+            tracing::warn!(
+                "No block is known to be held, but the kill switch's cleanup failed: {}",
+                e
+            );
             Err(e)
         }
     }
@@ -1607,7 +1610,8 @@ pub(crate) mod iptables_watchdog {
 static PF: tokio::sync::Mutex<PfState> = tokio::sync::Mutex::const_new(PfState::new());
 
 /// `PfState::enforcing` for the lock-free status probe: pf is running our
-/// block-all, or cannot be read (which counts as still blocking).
+/// block-all, or cannot be read (which counts as still blocking, except in a
+/// start without root that holds nothing: MR-3239).
 #[cfg(target_os = "macos")]
 static PF_BLOCKING: AtomicBool = AtomicBool::new(false);
 
@@ -1692,6 +1696,9 @@ struct Pfctl;
 
 #[cfg(target_os = "macos")]
 impl Pf for Pfctl {
+    fn is_root(&self) -> bool {
+        crate::utils::elevation::is_elevated()
+    }
     fn info(&self) -> Result<String, String> {
         pfctl(&["-s", "info"])
     }
@@ -2407,6 +2414,13 @@ async fn pf_deactivate_blocking() -> Result<(), String> {
                  lift retries; `sudo pfctl -f /etc/pf.conf` clears it manually.",
                 e
             ),
+            Err(e) if e.starts_with(pf_policy::PF_UNCHECKED) => {
+                tracing::warn!("macOS pf kill switch: {}", e);
+                static HINT: std::sync::Once = std::sync::Once::new();
+                HINT.call_once(|| {
+                    tracing::warn!("`sudo pfctl -s rules` shows whether pf holds a block")
+                });
+            }
             Err(e) => tracing::warn!(
                 "macOS pf kill switch lifted, but its fallback ruleset did not apply cleanly: {}",
                 e
@@ -3779,6 +3793,20 @@ mod tests {
         );
         assert!(code.contains("crate::utils::blocking_on(&PF, |pf| {"));
         assert!(code.matches("on_pf(").count() >= 12);
+    }
+
+    /// MR-3239: `PfState` learns from the real `Pf` whether this process may
+    /// ask pf at all. Only macOS compiles it, so its text is read here.
+    #[test]
+    fn the_real_pf_asks_the_process_for_its_rights() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let pfctl = fn_body(non_test(&source), "impl Pf for Pfctl {");
+        assert!(
+            pfctl.contains(
+                "fn is_root(&self) -> bool {\n        crate::utils::elevation::is_elevated()\n    }"
+            ),
+            "{pfctl}"
+        );
     }
 
     /// The wiring the Windows job cannot run: the Linux block starts the
