@@ -2275,11 +2275,17 @@ mod types_serialization_tests {
             "devicesUsed": 1, "devicesLimit": 5, "bandwidthLimit": null
         }"#;
         let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
-        assert_eq!(status.next_billing_date.as_deref(), Some("2030-01-31T12:00:00.000Z"));
+        assert_eq!(
+            status.next_billing_date.as_deref(),
+            Some("2030-01-31T12:00:00.000Z")
+        );
         assert_eq!(status.cancel_at_period_end, Some(false));
         assert_eq!(status.renews, Some(true));
         assert_eq!(status.credit_days, Some(10));
-        assert_eq!(status.access_until.as_deref(), Some("2030-02-10T12:00:00.000Z"));
+        assert_eq!(
+            status.access_until.as_deref(),
+            Some("2030-02-10T12:00:00.000Z")
+        );
 
         let out = serde_json::to_value(&status).unwrap();
         assert_eq!(out["nextBillingDate"], "2030-01-31T12:00:00.000Z");
