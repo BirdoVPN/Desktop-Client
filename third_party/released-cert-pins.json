@@ -1,0 +1,219 @@
+{
+  "_comment": "The certificate pins of every released desktop version that is still in use, read from the release tags by scripts/cert_pins_released.py, which holds the live certificate chains against them every day (.github/workflows/cert-pins.yml). Change `in_use` by hand; after that, and after a release, run `python3 scripts/cert_pins_released.py --write`. Each entry of `lists` is one distinct list of pins. Each version names its tag, the tag's commit, and the lists each of its pin files carries. Two names for one file are alternatives that the app tries in turn.",
+  "in_use": {
+    "desktop": {
+      "from": "1.4.45",
+      "why": "The service accepts desktop versions from 1.4.45 on (the support floor since 2026-10-01); an older one is told to update and cannot connect. Every release tag from there on counts, also one whose release page is gone: an installed app stays. Raise `from` when the floor is raised, never before."
+    }
+  },
+  "known": [
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.57",
+      "file": "src-tauri/src/api/cert_pin.rs",
+      "host": "birdo.app",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-05",
+      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-22). GTS Root R1 and WR1 join the pin list in the next releases. Reviewed 2026-12-22."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.55",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "ct:7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from SSL.com RSA SSL subCA (from 2026-01-15, until 2027-01-15) that this list does not pin; not served to the apps on 2026-12-22. Reviewed 2026-12-22."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.56",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "ct:NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from SSL.com TLS Issuing ECC CA R2 (from 2026-12-16, until 2027-07-02) that this list does not pin; served since 2026-12-21 (the live entry covers it). Reviewed 2026-12-22."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.55",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "ct:kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from WE1 (from 2026-11-04, until 2027-02-02) that this list does not pin; not served to the apps on 2026-12-22. Reviewed 2026-12-22."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.55",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-05",
+      "why": "Logged certificate from WR1 (from 2026-11-04, until 2027-02-02) that this list does not pin; not served to the apps on 2026-12-22. Reviewed 2026-12-22."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.56",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "live",
+      "since": "2026-12-21",
+      "review_by": "2027-01-22",
+      "why": "Released before the provider's chain changed on 2026-12-21; an installed app keeps the list of its release. Ends when the version floor passes these versions."
+    }
+  ],
+  "parents": [
+    {
+      "key": "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+      "name": "Let's Encrypt YE1",
+      "parent": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "parent_name": "ISRG Root YE",
+      "source": "http://ye1.i.lencr.org/ (DER sha256 a2372d06431e9716365eeed47ec020351497d182fcc038e457e58168a03cac07, also crt.sh 21202439416), valid 2025-09-03 to 2028-09-02; openssl verify OK under Root YE (crt.sh 20878464462), 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2028-09-02) of a2372d06",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+      "name": "Let's Encrypt YE2",
+      "parent": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "parent_name": "ISRG Root YE",
+      "source": "http://ye2.i.lencr.org/ (DER sha256 97658de8c68dfa98ace1e5028a63d54a1aae911b3e21471076c6850cd08cbab4), valid 2025-09-03 to 2028-09-02; the issuer of Cloudflare's Let's Encrypt backup certificate for birdo.app (crt.sh 29819271173, expired 2026-11-29); openssl verify OK under Root YE (crt.sh 20878464462), 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2028-09-02) of 97658de8",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+      "name": "Let's Encrypt YE3",
+      "parent": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "parent_name": "ISRG Root YE",
+      "source": "http://ye3.i.lencr.org/ (DER sha256 82bcfc482cc19f71e6f98f4a027616ebda6d47096d408b336160d1c0ef8b995a), valid 2025-09-03 to 2028-09-02; openssl verify OK under Root YE (crt.sh 20878464462), 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2028-09-02) of 82bcfc48",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "name": "ISRG Root YE",
+      "parent": "diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=",
+      "parent_name": "ISRG Root X2",
+      "source": "the cross-signs crt.sh 20878422864 (DER sha256 2d7b5b429f80c0f0a032a0051f696a0f8d0b98980e71f6f244eac6367bc4c917, 2025-09-03 to 2032-09-02) and crt.sh 26318342272 (= http://ye.i.lencr.org/, DER sha256 0fc0901cca2bae9e9fdbb02d50d02f1094f7b36672086991b9e897626dc485f0, 2026-05-13 to 2032-09-02), issued by ISRG Root X2; openssl verify of YE1, YE2 and YE3 OK under X2 through either, 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2032-09-02) of 2d7b5b42 and 0fc0901c",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "y7xVm0TVJNahMr2sZydE2jQH8SquXV9yLF9seROHHHU=",
+      "name": "Let's Encrypt E7",
+      "parent": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "parent_name": "ISRG Root X1",
+      "source": "http://e7.i.lencr.org/ (DER sha256 aeb1fd7410e83bc96f5da3c6a7c2c1bb836d1fa5cb86e708515890e428a8770b), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of aeb1fd74",
+      "review_by": "2027-03-12"
+    },
+    {
+      "key": "iFvwVyJSxnQdyaUvUERIf+8qk7gRze3612JMwoO3zdU=",
+      "name": "Let's Encrypt E8",
+      "parent": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "parent_name": "ISRG Root X1",
+      "source": "http://e8.i.lencr.org/ (DER sha256 83624fd338c8d9b023c18a67cb7a9c0519da43d11775b4c6cbdad45c3d997c52), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of 83624fd3",
+      "review_by": "2027-03-12"
+    },
+    {
+      "key": "8UQKm3bh5B5TpMtGEym/Yze0GXJr5RPkLhnxxpHF1LI=",
+      "name": "Let's Encrypt E9",
+      "parent": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "parent_name": "ISRG Root X1",
+      "source": "http://e9.i.lencr.org/ (DER sha256 fde88f2d4f8913d3dc1664d5f8de51e07fe2abfed93b45acad5a29bfebaa23fb), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of fde88f2d",
+      "review_by": "2027-03-12"
+    }
+  ],
+  "verified_path_from": {
+    "desktop": "1.4.56"
+  },
+  "lists": {
+    "birdo.app #1": {
+      "host": "birdo.app",
+      "pins": [
+        "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+        "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+        "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
+        "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
+        "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
+        "bdrBhpj38ffhxpubzkINl0rG+UyossdhcBYj+Zx2fcc=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c="
+      ]
+    },
+    "cloudflare-dns.com #1": {
+      "host": "cloudflare-dns.com",
+      "pins": [
+        "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+        "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
+      ]
+    },
+    "dns.google #1": {
+      "host": "dns.google",
+      "pins": [
+        "YPtHaftLw6/0vnc2BnNKGF54xiCA28WFcccjkA4ypCM=",
+        "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "vh78KSg1Ry4NaqGDV10w/cTb9VH3BQUZoCWNa93W/EY="
+      ]
+    },
+    "dns.quad9.net #1": {
+      "host": "dns.quad9.net",
+      "pins": [
+        "qBRjZmOmkSNJL0p70zek7odSIzqs/muR4Jk9xYyCP+E=",
+        "uUwZgwDOxcBXrQcntwu+kYFpkiVkOaezL0WYEZ3anJc="
+      ]
+    },
+    "cloudflare-dns.com #2": {
+      "host": "cloudflare-dns.com",
+      "pins": [
+        "0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=",
+        "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+        "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+        "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
+      ]
+    },
+    "cloudflare-dns.com #3": {
+      "host": "cloudflare-dns.com",
+      "pins": [
+        "0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=",
+        "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+        "G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=",
+        "NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
+        "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+        "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
+      ]
+    }
+  },
+  "versions": [
+    {"app": "desktop", "version": "1.4.45", "tag": "v1.4.45", "commit": "e7e40b609575af94c29d4357f210cd3c9f488b7c", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1", "dns.google #1", "dns.quad9.net #1"]}},
+    {"app": "desktop", "version": "1.4.46", "tag": "v1.4.46", "commit": "c0c89cd0991956d777669455dcca9e00ffebdf3a", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.48", "tag": "v1.4.48", "commit": "8ac88e60ab7a310ffa9b880f5a92a1acd0104dce", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.49", "tag": "v1.4.49", "commit": "eefd40b7615ab7a1eec6a956e3648439d55d71d8", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.50", "tag": "v1.4.50", "commit": "6726ae27bd378bf4e17dd3f682e4d3338da83709", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.51", "tag": "v1.4.51", "commit": "5d3941b968d3320cac3758841e9fef2c81d86404", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.52", "tag": "v1.4.52", "commit": "a99f7d0915ba0d8400fd725c0670319799909027", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.53", "tag": "v1.4.53", "commit": "3a41dd6285c1c8d20164966789cff68e8a2756ff", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.54", "tag": "v1.4.54", "commit": "18573ddac3731d5028ee84227f66ce8eb522c451", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.55", "tag": "v1.4.55", "commit": "5095e1bb1396829985b5114ce3349a93fdc9ac90", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
+    {"app": "desktop", "version": "1.4.56", "tag": "v1.4.56", "commit": "af5623235e12cb0a605f0316db6e6009685c2bd1", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #2"]}},
+    {"app": "desktop", "version": "1.4.57", "tag": "v1.4.57", "commit": "ddb13bb6206a17c8f9a9b2f1b49e1057986bbb1c", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #3"]}}
+  ]
+}
