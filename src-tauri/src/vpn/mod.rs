@@ -2217,7 +2217,14 @@ pub mod dns_journal {
                     "${EndIf}",
                 ],
             );
-            assert_eq!(HOOKS.matches("WriteRegDWORD").count(), 1);
+            // Written in that one place. The hooks' only other flag is the one
+            // that asks the app to speak (an_old_msi_that_stays_is_said).
+            let dword = r#"WriteRegDWORD HKLM "${BIRDO_STATE_KEY}""#;
+            for flag in ["LEGACY_UPGRADE", "OLD_VERSION_NOTICE"] {
+                let write = format!(r#"{dword} "${{BIRDO_{flag}_VALUE}}" 1"#);
+                assert_eq!(HOOKS.matches(&write).count(), 1, "{write}");
+            }
+            assert_eq!(HOOKS.matches("WriteRegDWORD").count(), 2);
             in_order(
                 hook_macro("NSIS_HOOK_POSTUNINSTALL"),
                 &[
@@ -2581,9 +2588,9 @@ pub mod dns_journal {
                     "MsiQueryProductStateW",
                     "${If} $1 = -1",
                     r#"DeleteRegKey HKLM "${BIRDO_UNINSTALL_ROOT}\$0""#,
-                    // Only an installed product is uninstalled, its code quoted.
+                    // Only an installed product is uninstalled.
                     "${ElseIf} $1 = 5",
-                    r#"msiexec.exe" /x "$0" /qn /norestart"#,
+                    "Call BirdoMsiexecRemove",
                     "${ElseIf} $1 == 3010",
                     "StrCpy $BirdoMsiEraRemoved 1",
                     "SetRebootFlag true",
@@ -2592,6 +2599,10 @@ pub mod dns_journal {
                     "Leaving $0 alone",
                 ],
             );
+            // Its code quoted, and nowhere else in the hooks.
+            let ask = hook_function("BirdoMsiexecRemove");
+            assert!(ask.contains(r#"msiexec.exe" /x "$0" /qn /norestart"#));
+            assert_eq!(HOOKS.matches(r#"msiexec.exe" /x"#).count(), 1);
             // After a 3010, a GUI install's finish page offers the restart in
             // place of the template's "Create desktop shortcut" checkbox, and
             // the MSI took its own shortcut with it: the hook makes it, with
@@ -2612,6 +2623,90 @@ pub mod dns_journal {
             assert!(
                 !HOOKS.contains(r#""UninstallString""#),
                 "the entry's own command is never run"
+            );
+        }
+
+        /// An old MSI that msiexec cannot remove is said, never passed over as
+        /// a plain success. Its entry goes without msiexec only where Windows
+        /// has lost its own copy of that MSI, and only if the entry's folder is
+        /// this install's. Behaviour, with real MSIs:
+        /// scripts/ci/nsis-msi-era-upgrade.ps1.
+        #[test]
+        fn an_old_msi_that_stays_is_said() {
+            // Asked again only while another installation runs, within the
+            // time that this install's waits share.
+            in_order(
+                hook_function("BirdoMsiexecRemove"),
+                &[
+                    "ExecWait",
+                    "${If} $1 != 1618",
+                    "${ExitDo}",
+                    "${If} $3 >= ${BIRDO_INSTALL_WAIT_MAX_MS}",
+                    "${ExitDo}",
+                    "Sleep ${BIRDO_MSI_BUSY_RETRY_MS}",
+                    "${Loop}",
+                ],
+            );
+            in_order(
+                hook_function("BirdoRemoveMsiEraEntry"),
+                &[
+                    "Call BirdoMsiexecRemove",
+                    "${ElseIf} $1 == 1612",
+                    "${OrIf} $1 == 1619",
+                    "${OrIf} $1 == 1620",
+                    "Call BirdoDropGoneMsiEntry",
+                    "${ElseIf} $1 == 1618",
+                    // Whatever is still listed at the end is kept, with why.
+                    r#""DisplayName""#,
+                    r#"StrCpy $BirdoOldVersionLeft "$BirdoOldVersionLeft$0 $2""#,
+                ],
+            );
+            in_order(
+                hook_function("BirdoDropGoneMsiEntry"),
+                &[
+                    r#""InstallLocation""#,
+                    "Call BirdoLongPath",
+                    "Push $INSTDIR",
+                    "Call BirdoLongPath",
+                    r#"${If} $1 != """#,
+                    "${AndIf} $1 == $2",
+                    r#"DeleteRegKey HKLM "${BIRDO_UNINSTALL_ROOT}\$0""#,
+                    "${Else}",
+                ],
+            );
+            let drop_record =
+                r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_LEFT_VALUE}""#;
+            let drop_notice =
+                r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_NOTICE_VALUE}""#;
+            // Recorded, then said in the way the install can be heard: the app
+            // after an update of its own, the exit code of a silent or passive
+            // install, else a message.
+            in_order(
+                hook_macro("NSIS_HOOK_POSTINSTALL"),
+                &[
+                    r#"${If} $BirdoOldVersionLeft != """#,
+                    r#""${BIRDO_OLD_VERSION_LEFT_VALUE}" $BirdoOldVersionLeft"#,
+                    "${If} $UpdateMode = 1",
+                    r#""${BIRDO_OLD_VERSION_NOTICE_VALUE}" 1"#,
+                    "${If} ${Silent}",
+                    "${OrIf} $PassiveMode = 1",
+                    "SetErrorLevel 3",
+                    "${ElseIf} $UpdateMode <> 1",
+                    "MessageBox MB_OK|MB_ICONEXCLAMATION `${BIRDO_OLD_VERSION_LEFT_TEXT}`",
+                    "${Else}",
+                    drop_record,
+                    drop_notice,
+                    "${EndIf}",
+                ],
+            );
+            in_order(
+                hook_macro("NSIS_HOOK_POSTUNINSTALL"),
+                &[
+                    "${If} $UpdateMode <> 1",
+                    drop_record,
+                    drop_notice,
+                    "${EndIf}",
+                ],
             );
         }
 
