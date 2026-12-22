@@ -260,11 +260,23 @@ function AccountNumberRow({ accountNumber }: { accountNumber: string }) {
 
 // ── Subscription summary ─────────────────────────────────────────────────
 
-interface SubscriptionCardProps {
+/** What the plan's date line reads (MR-2396): the account's plan and its dates. */
+export interface PlanDates {
   plan: string | null;
-  planStatus: LoadStatus;
-  accountStatus: 'active' | 'expired' | 'cancelled' | 'unknown';
+  accountStatus: 'active' | 'trialing' | 'expired' | 'cancelled' | 'unknown';
+  /** When access ends, credit included (`/auth/me`'s `expiresAt`). */
   expiresAt: string | null;
+  /** The next charge while a card subscription renews; otherwise the plan's end. */
+  nextBillingDate?: string | null;
+  cancelAtPeriodEnd?: boolean | null;
+  /** `false`: nothing is charged at that date. Absent counts as renewing. */
+  renews?: boolean | null;
+  creditDays?: number | null;
+  accessUntil?: string | null;
+}
+
+interface SubscriptionCardProps extends PlanDates {
+  planStatus: LoadStatus;
   maxDevices: number;
   /** The monthly cap in BYTES (`/auth/me`), 0 = none; see `formatDataCap`. */
   bandwidthLimit: number;
@@ -283,11 +295,61 @@ export function isPastDate(raw: string | null | undefined, now: number = Date.no
   return Number.isFinite(t) && t < now;
 }
 
+/**
+ * MR-2396 (owner 2026-12-13, "mirror the website"): the line under the plan's
+ * name, and the credit line under it, as the website's billing page words
+ * them (birdo-web app/dashboard/subscription/page.tsx, with `endsWithoutCharge`
+ * from lib/plan-date.ts). Twin of Android's `planLine` (Mobile #755).
+ *
+ * `expiresAt` is when access ends, credit included: later than the next
+ * charge by the credit days, so "Renews <expiresAt>" named the wrong day. It
+ * is the date only for an older server that sends no `nextBillingDate`, and
+ * that answer reads as it did before.
+ */
+export function planDateLine(p: PlanDates, now: number = Date.now()): { subtitle: string; credit: string | null } {
+  const isActive = p.accountStatus === 'active' || p.accountStatus === 'trialing';
+  const paid = (planRank(p.plan) ?? 0) >= 1;
+  // MR-2260: the free plan never renews (the server's period for it is a
+  // monthly metering window).
+  if (!paid) return { subtitle: 'Free tier — upgrade for premium', credit: null };
+
+  const days = p.creditDays ?? 0;
+  const credit =
+    days > 0
+      ? days === 1
+        ? '1 more day from vouchers, referrals or grants is kept for after your card subscription ends.'
+        : `${days} more days from vouchers, referrals or grants are kept for after your card subscription ends.`
+      : null;
+
+  // A date already behind us is never shown.
+  const date = isPastDate(p.nextBillingDate, now) ? null : formatDate(p.nextBillingDate);
+  if (date) {
+    // Set to end, or nothing charges for it (a voucher, referral, grant or
+    // crypto plan): access just ends. "Renews" would be a lie.
+    const endsWithoutCharge = p.cancelAtPeriodEnd === true || (isActive && p.renews === false);
+    const label = endsWithoutCharge ? 'Access until' : isActive ? 'Renews' : 'Expires';
+    return { subtitle: `${label} ${date}`, credit };
+  }
+  // The charge date has gone, and the credit still gives access.
+  const until = isPastDate(p.accessUntil, now) ? null : formatDate(p.accessUntil);
+  if (until) return { subtitle: `Access until ${until}`, credit };
+  // A server older than web PR 1185 sends no nextBillingDate: the line as
+  // before, from expiresAt. Only an active plan "Renews".
+  const ends = p.nextBillingDate == null && !isPastDate(p.expiresAt, now) ? formatDate(p.expiresAt) : null;
+  if (ends) return { subtitle: `${isActive ? 'Renews' : 'Access until'} ${ends}`, credit };
+  return { subtitle: isActive ? 'Active subscription' : 'Free tier — upgrade for premium', credit };
+}
+
 export function SubscriptionCard({
   plan,
   planStatus,
   accountStatus,
   expiresAt,
+  nextBillingDate,
+  cancelAtPeriodEnd,
+  renews,
+  creditDays,
+  accessUntil,
   maxDevices,
   bandwidthLimit,
   onRetry,
@@ -328,23 +390,18 @@ export function SubscriptionCard({
     );
   }
 
-  const isActive = accountStatus === 'active';
+  const isActive = accountStatus === 'active' || accountStatus === 'trialing';
   const paid = (planRank(plan) ?? 0) >= 1;
-  // MR-2260: the free plan never renews (the server's period for it is a
-  // monthly metering window), and a date already behind us is never shown.
-  const ends = paid && !isPastDate(expiresAt) ? formatDate(expiresAt) : null;
-
-  // Three-way (mirrors mobile): only an ACTIVE sub "Renews"; a cancelled or
-  // expired one with an end date shows "Access until" (calling it "Renews"
-  // would be a lie).
-  const subtitle =
-    ends && isActive
-      ? `Renews ${ends}`
-      : ends
-        ? `Access until ${ends}`
-        : isActive
-          ? paid ? 'Active subscription' : 'Free tier — upgrade for premium'
-          : 'Free tier — upgrade for premium';
+  const { subtitle, credit } = planDateLine({
+    plan,
+    accountStatus,
+    expiresAt,
+    nextBillingDate,
+    cancelAtPeriodEnd,
+    renews,
+    creditDays,
+    accessUntil,
+  });
 
   const chips = [
     `${maxDevices} device${maxDevices === 1 ? '' : 's'}`,
@@ -380,6 +437,13 @@ export function SubscriptionCard({
             {isActive ? 'ACTIVE' : 'INACTIVE'}
           </span>
         </div>
+
+        {/* MR-2396, as the website: credit on a card subscription runs after it ends. */}
+        {credit && (
+          <p className="text-[12px]" style={{ color: white.w60 }}>
+            {credit}
+          </p>
+        )}
 
         <div className="flex flex-wrap gap-2">
           {chips.map((label) => (

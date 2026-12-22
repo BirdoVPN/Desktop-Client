@@ -946,6 +946,8 @@ trait PathSignals {
     /// Now, for the stall rule: read after the awaits that gathered the
     /// signals, not at the start of the look.
     fn now(&self) -> Instant;
+    /// The packet path lost its adapter (MR-3225).
+    async fn adapter_lost(&self) -> bool;
     async fn packet_path_progress(&self) -> Option<Instant>;
     async fn send_health(&self) -> Option<super::wireguard_new::SendHealth>;
     async fn repath(&self, path: PhysicalRoute) -> Result<bool, String>;
@@ -960,6 +962,10 @@ trait PathSignals {
 impl PathSignals for VpnManager {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    async fn adapter_lost(&self) -> bool {
+        VpnManager::adapter_lost(self).await
     }
 
     async fn packet_path_progress(&self) -> Option<Instant> {
@@ -1023,15 +1029,17 @@ async fn reprove_after_resume<S: PathSignals>(
 }
 
 /// The rules that judge the packet path itself, in the order a look applies
-/// them (Windows): the stall rule, the send-path rule, the fast dead-path
-/// rule. `Some` is the look's verdict; `None` leaves it to the handshake-age
-/// backstop. `rebuilt`: this look already rebuilt the relay socket (a roam, a
-/// resume, the link's return).
+/// them (Windows): the adapter rule, the stall rule, the send-path rule, the
+/// fast dead-path rule. `Some` is the look's verdict; `None` leaves it to the
+/// handshake-age backstop. `rebuilt`: this look already rebuilt the relay
+/// socket (a roam, a resume, the link's return).
 ///
-/// The stall rule comes first (MR-1408): a packet path that stopped running
-/// stops the retransmits the fast rule counts with it, and whatever the fast
-/// rule or the send-path rule reads beside a stalled path, the cause is the
-/// stall — re-dialled at once, with no old-key probe
+/// The adapter rule comes first (MR-3225): it reads a fact, not a sign, and
+/// nothing the later rules could do — a rebuilt socket, a handshake — brings
+/// the adapter back. The stall rule comes next (MR-1408): a packet path that
+/// stopped running stops the retransmits the fast rule counts with it, and
+/// whatever the fast rule or the send-path rule reads beside a stalled path,
+/// the cause is the stall — re-dialled at once, with no old-key probe
 /// (`reconnect_policy::asks_the_old_key`).
 #[cfg(target_os = "windows")]
 async fn judge_packet_path<S: PathSignals>(
@@ -1042,6 +1050,24 @@ async fn judge_packet_path<S: PathSignals>(
     rebuilt: bool,
     now: Instant,
 ) -> Option<Liveness> {
+    // MR-3225: the packet path lost its adapter (disabled, removed, its
+    // driver reset; `data_plane::report_adapter_lost`). The send thread has
+    // ended, so nothing leaves through the tunnel, and every packet the relay
+    // sends is refused by the adapter. None of the rules below sees it: the
+    // receive task still ticks, the relay socket still sends, and the relay
+    // still answers — so the 150 s nudge kept the 180 s backstop from ever
+    // coming due. The Wintun session, the tunnel address and the /1 routes
+    // went with the adapter, and only a re-dial rebuilds them: the teardown
+    // puts the kill switch's block up first, in every kill-switch mode
+    // (MR-3226). It is this client's packet path that stopped, not the node,
+    // so it is a stall — re-dialled at once with no old-key probe, and slowed
+    // down by the stall rule's own limit if it keeps coming back (WIN3-007).
+    // Dead on the first look: there is no sleep to tell it from.
+    if signals.adapter_lost().await {
+        tracing::warn!("The tunnel adapter is gone — declaring the tunnel dead");
+        return Some(Liveness::Dead(DropCause::PacketPathStalled));
+    }
+
     // WIN-FIX-3 P0: the packet path itself stopped running. Nothing it
     // carries gets through, the relay's answers included, and boringtun's
     // retransmits (what the fast rule below counts) stop with it — the
@@ -1364,8 +1390,8 @@ impl ReconnectLoop {
             vm.force_handshake().await;
         }
 
-        // The packet path's own rules (Windows), in their order: the stall
-        // rule, the send-path rule, the fast dead-path rule.
+        // The packet path's own rules (Windows), in their order: the adapter
+        // rule, the stall rule, the send-path rule, the fast dead-path rule.
         #[cfg(target_os = "windows")]
         if let Some(dead) = judge_packet_path(vm.as_ref(), session, route, link, rebuilt, now).await
         {
@@ -3094,6 +3120,95 @@ mod tests {
         );
     }
 
+    /// MR-3226 (with MR-3225): a tunnel declared dead is rebuilt behind the
+    /// block, also with lockdown off (the reactive kill switch:
+    /// `holds_block_while_connected()` reads the lockdown setting on Windows).
+    /// The teardown's engage comes before the dead tunnel is torn down; the
+    /// dial engages again before the re-dial builds the new adapter, address
+    /// and /1 routes; nothing on the way releases it; and the only release is
+    /// the Recovered arm's, for lockdown off, once the new tunnel reads
+    /// Connected. (The policy's TearDown → Dial → Recovered for the adapter's
+    /// cause is driven in `reconnect_policy`:
+    /// `a_stalled_packet_path_redials_at_once_and_never_trips_the_breaker`.)
+    #[test]
+    fn a_dead_tunnel_is_rebuilt_behind_the_block_with_lockdown_off() {
+        fn in_order(haystack: &str, needles: &[&str]) {
+            let mut last = 0;
+            for needle in needles {
+                let at = haystack[last..]
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
+                last += at + needle.len();
+            }
+        }
+        fn span<'a>(code: &'a str, from: &str, to: &str) -> &'a str {
+            let rest = &code[code.find(from).unwrap_or_else(|| panic!("`{from}`"))..];
+            &rest[..rest
+                .find(to)
+                .unwrap_or_else(|| panic!("`{to}` after `{from}`"))]
+        }
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let code = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let between = |from: &str, to: &str| span(code, from, to);
+
+        let teardown = between("Action::TearDown { cause } => {", "Action::PauseOffline");
+        in_order(
+            teardown,
+            &[
+                "let engaged = killswitch::activate_killswitch().await;",
+                "return held;",
+                ".disconnect_to(ConnectionState::Reconnecting {",
+                "Flow::Again",
+            ],
+        );
+        let dial = between("async fn dial(", "\n    }\n");
+        in_order(
+            dial,
+            &[
+                "if let Err(e) = killswitch::activate_killswitch().await {",
+                "return Flow::Continue;",
+                "match self.redial(epoch).await {",
+            ],
+        );
+        let redial = between("async fn redial(&self, epoch: u64)", "\n    }\n");
+        let leave = between("async fn leave_the_server(", "\n    }\n");
+        for (name, body) in [
+            ("the teardown", teardown),
+            ("the dial", dial),
+            ("the re-dial", redial),
+            ("the move", leave),
+        ] {
+            assert!(!body.contains("deactivate"), "{name} releases the block");
+        }
+
+        let recovered = between("Action::Recovered => {", "Action::TearDown");
+        in_order(
+            recovered,
+            &[
+                "if !killswitch::holds_block_while_connected() {",
+                "killswitch::deactivate_killswitch().await;",
+                "self.heartbeat(now).await",
+            ],
+        );
+        let give_up = between("async fn give_up(", "\n    }\n");
+        assert_eq!(
+            code.matches("deactivate_killswitch()").count(),
+            recovered.matches("deactivate_killswitch()").count()
+                + give_up.matches("deactivate_killswitch()").count(),
+            "a release outside the Recovered arm and the give-up"
+        );
+
+        let killswitch = include_str!("../commands/killswitch.rs").replace('\r', "");
+        let holds = &killswitch[killswitch
+            .find("pub fn holds_block_while_connected() -> bool {")
+            .expect("holds_block_while_connected")..];
+        let holds = &holds[..holds.find("\n}\n").expect("end of fn")];
+        in_order(
+            holds,
+            &["#[cfg(target_os = \"windows\")]", "wfp::is_lockdown_mode()"],
+        );
+    }
+
     /// MR-2071, the hold driven by an injected engage result (no firewall is
     /// touched): an engage that failed with nothing blocking holds the dead
     /// tunnel — the step ends there, reading `Reconnecting` with the kill
@@ -4079,6 +4194,8 @@ mod packet_path_rule_tests {
         calls: Mutex<Vec<&'static str>>,
         /// `repath` fails.
         repath_fails: AtomicBool,
+        /// The packet path lost its adapter (MR-3225).
+        adapter_gone: AtomicBool,
     }
 
     impl Tunnel {
@@ -4091,6 +4208,10 @@ mod packet_path_rule_tests {
     impl PathSignals for Tunnel {
         fn now(&self) -> Instant {
             tokio::time::Instant::now().into_std()
+        }
+
+        async fn adapter_lost(&self) -> bool {
+            self.adapter_gone.load(Ordering::SeqCst)
         }
 
         async fn packet_path_progress(&self) -> Option<Instant> {
@@ -4340,5 +4461,63 @@ mod packet_path_rule_tests {
             PATH_GONE
         );
         assert_eq!(tunnel.repaths.load(Ordering::SeqCst), 1);
+    }
+
+    /// MR-3225, SMOKE-WIN 1.4.57 r1: the Wintun adapter is disabled under a
+    /// live tunnel. The receive task goes on ticking, the relay socket goes on
+    /// sending and the relay goes on answering, so every other rule reads the
+    /// path healthy — the look before the loss is the control. The lost
+    /// adapter is a stall on the FIRST look (no second look to confirm, there
+    /// is no sleep to tell it from), and the look touches nothing on the way:
+    /// no socket rebuild, no handshake.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_adapter_is_dead_at_once_while_everything_else_reads_healthy() {
+        let tunnel = Tunnel::default();
+        let mut session = SessionWatch::default();
+        tunnel.ticks();
+        assert_eq!(look(&tunnel, &mut session, LinkState::Online).await, None);
+
+        tunnel.adapter_gone.store(true, Ordering::SeqCst);
+        advance(Duration::from_millis(250)).await;
+        tunnel.ticks();
+        assert_eq!(
+            look(&tunnel, &mut session, LinkState::Online).await,
+            STALLED
+        );
+        assert_eq!(tunnel.repaths.load(Ordering::SeqCst), 0);
+        assert!(tunnel.calls.lock().unwrap().is_empty(), "the look acted");
+    }
+
+    /// MR-3225: whatever else the look finds beside a lost adapter, the cause
+    /// is the adapter. Refused sends are not rebuilt in place (a new socket
+    /// brings no adapter back), and an unresponsive relay does not make it a
+    /// stale handshake, which would ask the old key before the re-dial and
+    /// count toward the breaker. Not even with no route off the machine: the
+    /// policy renames that cause `NetworkLost`, the rule does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_adapter_wins_over_every_other_rule() {
+        let tunnel = Tunnel::default();
+        let mut session = SessionWatch::default();
+        tunnel.ticks();
+        *tunnel.sends.lock().unwrap() = SendHealth {
+            failing_since: Some(tunnel.now()),
+            failures: SEND_PATH_MIN_FAILURES,
+            last_code: Some(10051),
+        };
+        tunnel.unresponsive.store(true, Ordering::SeqCst);
+        tunnel.adapter_gone.store(true, Ordering::SeqCst);
+        advance(SEND_PATH_BROKEN_AFTER).await;
+        tunnel.ticks();
+        for link in [LinkState::Online, LinkState::Offline, LinkState::Returned] {
+            assert_eq!(look(&tunnel, &mut session, link).await, STALLED, "{link:?}");
+        }
+        assert_eq!(
+            tunnel.repaths.load(Ordering::SeqCst),
+            0,
+            "a rebuild in place"
+        );
+        assert!(!reconnect_policy::asks_the_old_key(
+            DropCause::PacketPathStalled
+        ));
     }
 }

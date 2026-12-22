@@ -113,9 +113,19 @@ fn events() -> &'static watch::Sender<u64> {
     EVENTS.get_or_init(|| watch::channel(0).0)
 }
 
-/// Wakes on every (debounced) default-route change and every resume.
+/// Wakes on every (debounced) default-route change and every resume, and on
+/// [`wake`].
 pub fn subscribe() -> watch::Receiver<u64> {
     events().subscribe()
+}
+
+/// Wake every subscriber now (MR-3225). The Windows packet path calls it
+/// when it loses its adapter: none of the OS sources here reports that (only
+/// default routes and resumes are watched), and the reconnect loop must not
+/// wait for its next health tick while the tunnel's routes are gone.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn wake() {
+    events().send_modify(|n| *n = n.wrapping_add(1));
 }
 
 /// How many times the machine has resumed from sleep since start-up.

@@ -457,6 +457,7 @@ const FRONTEND_COMMANDS = [
   'get_required_update',
   // The session an update ended, resumed once (MR-1861)
   'take_update_resume',
+  'take_failed_update',
   // A-M50: the Linux new-version notice (GitHub Releases), and its release-page opener
   'check_linux_release',
   'open_linux_release_page',

@@ -48,6 +48,16 @@
 //! or anything after the hour drops it, and a reinstall of another version
 //! within the hour resumes the session, as an update would.
 //!
+//! MR-3026, Windows: an in-app update the installer could not finish ends the
+//! app all the same, and the installer then starts the OLD version again. It
+//! leaves a note that says so (`protected_dir::take_failed_update`, in a key
+//! only an administrator can write). With that note, and only with it, this
+//! start of the SAME version counts as the update's too, and the session comes
+//! back; the age limit, the signature and the one use are as above. A crash, a
+//! shutdown or a Quit leaves no note. The note is used once, whatever the
+//! record says, and the UI tells the user that the update was not installed
+//! ([`take_failed_update`]).
+//!
 //! The UI takes it once ([`take_update_resume`]) from the session controller,
 //! which exists only signed in and past the consent screen: this never signs
 //! anyone in, and never reaches the API before consent (D7). It connects with
@@ -180,10 +190,11 @@ fn verifies(signed: &SignedRecord, keys: &[Vec<u8>]) -> bool {
 
 impl Record {
     /// Whether a start of `version` at `now` may act on it: the app was
-    /// updated since, and not long ago. A record from the future (the clock
-    /// moved back) is not trusted either.
-    fn resumable(&self, version: &str, now: i64) -> bool {
-        self.version != version && (0..=MAX_AGE_SECS).contains(&now.saturating_sub(self.written_at))
+    /// updated since, or the update failed (MR-3026), and not long ago. A
+    /// record from the future (the clock moved back) is not trusted either.
+    fn resumable(&self, version: &str, now: i64, update_failed: bool) -> bool {
+        (self.version != version || update_failed)
+            && (0..=MAX_AGE_SECS).contains(&now.saturating_sub(self.written_at))
     }
 }
 
@@ -206,6 +217,10 @@ struct ResumeStore {
     /// The last session ended for another reason than an update, and no new
     /// one is on record yet: nothing may be recorded.
     ended_by_choice: AtomicBool,
+    /// MR-3026: this run follows an in-app update that did not go in.
+    update_failed: AtomicBool,
+    /// The same, until the UI has told the user.
+    failure_untold: AtomicBool,
 }
 
 impl ResumeStore {
@@ -216,6 +231,8 @@ impl ResumeStore {
             legacy_marker,
             pending: Mutex::new(None),
             ended_by_choice: AtomicBool::new(false),
+            update_failed: AtomicBool::new(false),
+            failure_untold: AtomicBool::new(false),
         }
     }
 
@@ -247,7 +264,16 @@ impl ResumeStore {
         }
     }
 
-    fn load(&self, version: &str, now: i64) {
+    /// `failed_update`: the version an in-app update could not install, when the
+    /// installer left that note (MR-3026). A note that names THIS version is
+    /// ignored: the update went in after all, as far as the app goes.
+    fn load(&self, failed_update: Option<&str>, version: &str, now: i64) {
+        let update_failed = failed_update.is_some_and(|target| target != version);
+        self.update_failed.store(update_failed, Ordering::SeqCst);
+        self.failure_untold.store(update_failed, Ordering::SeqCst);
+        if update_failed {
+            tracing::warn!("The last in-app update was not installed (the installer's note)");
+        }
         let found = self.dir.as_ref().and_then(|dir| self.read_once(dir));
         // LOW 3 (#287 review): close the one-time unsigned-record window on the
         // FIRST start whether or not a 1.4.47 record was found (the genuine one
@@ -258,7 +284,7 @@ impl ResumeStore {
         let mut pending = self.pending();
         *pending = None;
         match found {
-            Some(record) if record.resumable(version, now) => {
+            Some(record) if record.resumable(version, now, update_failed) => {
                 tracing::info!("Started after an update that ended a VPN session — resuming it");
                 *pending = Some(record);
             }
@@ -286,7 +312,9 @@ impl ResumeStore {
 
     fn take(&self, version: &str, now: i64) -> Option<ResumeTarget> {
         let record = self.pending().take()?;
-        record.resumable(version, now).then_some(record.target)
+        record
+            .resumable(version, now, self.update_failed.load(Ordering::SeqCst))
+            .then_some(record.target)
     }
 
     fn discard(&self) {
@@ -581,9 +609,15 @@ fn os_session_ending() -> bool {
 }
 
 /// `main.rs`, in `setup()`: read (and delete) the record, keep it for the UI if
-/// it is from an update.
+/// it is from an update. Here too, for the same reason — past the
+/// single-instance check, once per run — the installer's note of a failed
+/// update is taken (MR-3026).
 pub fn load_at_start() {
-    STORE.load(VERSION, now());
+    #[cfg(windows)]
+    let failed_update = crate::utils::protected_dir::take_failed_update();
+    #[cfg(not(windows))]
+    let failed_update: Option<String> = None;
+    STORE.load(failed_update.as_deref(), VERSION, now());
 }
 
 /// Every end of a session but an update's (`session::end_session`), an
@@ -599,13 +633,35 @@ pub fn session_started() {
     STORE.session_started();
 }
 
+/// What [`take_update_resume`] sends. `parseUpdateResume` in `src/lib/ipc.ts`
+/// reads this shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateResume {
+    #[serde(flatten)]
+    target: ResumeTarget,
+    /// MR-3026: the update did not go in; this is the old version.
+    update_failed: bool,
+}
+
+/// MR-3026: whether the last in-app update did not go in and the user has not
+/// been told yet. True once per run at most.
+#[tauri::command]
+pub fn take_failed_update() -> bool {
+    STORE.failure_untold.swap(false, Ordering::SeqCst)
+}
+
 /// The session the update ended, once: on the first start of the new version,
-/// within [`MAX_AGE_SECS`] of the update. The session controller asks once the
+/// or of the old one after a failed update (MR-3026), within [`MAX_AGE_SECS`]
+/// of the update. The session controller asks once the
 /// settings and the server list are in (signed in, consent given), unless the
 /// user has connected or disconnected first.
 #[tauri::command]
-pub fn take_update_resume() -> Option<ResumeTarget> {
-    STORE.take(VERSION, now())
+pub fn take_update_resume() -> Option<UpdateResume> {
+    STORE.take(VERSION, now()).map(|target| UpdateResume {
+        target,
+        update_failed: STORE.update_failed.load(Ordering::SeqCst),
+    })
 }
 
 #[cfg(test)]
@@ -668,14 +724,14 @@ mod tests {
         assert!(path.exists());
 
         let next = store(&dir);
-        next.load("1.4.48", T + 90);
+        next.load(None, "1.4.48", T + 90);
         assert!(!path.exists(), "the record is deleted when it is read");
         assert_eq!(next.take("1.4.48", T + 95), Some(single("node-7")));
         assert_eq!(next.take("1.4.48", T + 96), None, "taken once");
 
         // A second start finds nothing.
         let again = store(&dir);
-        again.load("1.4.48", T + 120);
+        again.load(None, "1.4.48", T + 120);
         assert_eq!(again.take("1.4.48", T + 121), None);
     }
 
@@ -686,9 +742,100 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         store(&dir).record(single("node-7"), "1.4.47", T);
         let next = store(&dir);
-        next.load("1.4.47", T + 10);
+        next.load(None, "1.4.47", T + 10);
         assert!(!dir.path().join(FILE_NAME).exists());
         assert_eq!(next.take("1.4.47", T + 11), None);
+    }
+
+    /// MR-3026: an in-app update that did not go in started the old version
+    /// again. The installer's note says so, and the session comes back, once.
+    #[test]
+    fn a_start_of_the_same_version_after_a_failed_update_resumes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        store(&dir).record(single("node-7"), "1.4.57", T);
+        let next = store(&dir);
+        next.load(Some("1.4.58"), "1.4.57", T + 40);
+        assert!(!dir.path().join(FILE_NAME).exists());
+        assert!(next.failure_untold.load(Ordering::SeqCst));
+        assert_eq!(next.take("1.4.57", T + 41), Some(single("node-7")));
+        assert_eq!(next.take("1.4.57", T + 42), None, "taken once");
+
+        // The note is gone by then: the next start of this version is a crash's
+        // or a shutdown's, and drops the record.
+        store(&dir).record(single("node-7"), "1.4.57", T + 100);
+        let after = store(&dir);
+        after.load(None, "1.4.57", T + 110);
+        assert_eq!(after.take("1.4.57", T + 111), None);
+        assert!(!after.failure_untold.load(Ordering::SeqCst));
+    }
+
+    /// MR-3026: the note opens nothing else. A user who had disconnected before
+    /// the update has no record and stays disconnected (but is told), and the
+    /// age limit and the signature hold as ever.
+    #[test]
+    fn a_failed_update_lifts_only_the_version_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = store(&dir);
+        none.load(Some("1.4.58"), "1.4.57", T);
+        assert_eq!(none.take("1.4.57", T + 1), None);
+        assert!(none.failure_untold.load(Ordering::SeqCst));
+
+        store(&dir).record(single("node-7"), "1.4.57", T);
+        let late = store(&dir);
+        late.load(Some("1.4.58"), "1.4.57", T + MAX_AGE_SECS + 1);
+        assert_eq!(late.take("1.4.57", T + MAX_AGE_SECS + 2), None);
+
+        store(&dir).record(single("node-7"), "1.4.57", T);
+        let slow = store(&dir);
+        slow.load(Some("1.4.58"), "1.4.57", T + 5);
+        assert_eq!(slow.take("1.4.57", T + MAX_AGE_SECS + 1), None);
+
+        let planted = signed_bytes(record_ver(single("node-7"), "1.4.57"), *OTHER);
+        fs::write(dir.path().join(FILE_NAME), planted).unwrap();
+        let unsigned = store(&dir);
+        unsigned.load(Some("1.4.58"), "1.4.57", T + 5);
+        assert_eq!(unsigned.take("1.4.57", T + 6), None);
+    }
+
+    /// MR-3026: the installer stopped after it had replaced the exe, so the
+    /// version it names is the one running: an update like any other, and no
+    /// word of a failure.
+    #[test]
+    fn a_note_that_names_this_version_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        store(&dir).record(single("node-7"), "1.4.57", T);
+        let next = store(&dir);
+        next.load(Some("1.4.58"), "1.4.58", T + 40);
+        assert!(!next.failure_untold.load(Ordering::SeqCst));
+        assert_eq!(next.take("1.4.58", T + 41), Some(single("node-7")));
+    }
+
+    /// MR-3026: the shape `parseUpdateResume` reads.
+    #[test]
+    fn the_wire_shape_says_whether_the_update_failed() {
+        let wire = |target, update_failed| {
+            serde_json::to_value(UpdateResume {
+                target,
+                update_failed,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            wire(single("node-7"), true),
+            serde_json::json!({ "kind": "singleHop", "serverId": "node-7", "updateFailed": true })
+        );
+        assert_eq!(
+            wire(
+                ResumeTarget::MultiHop {
+                    entry_id: "a".into(),
+                    exit_id: "b".into()
+                },
+                false
+            ),
+            serde_json::json!({
+                "kind": "multiHop", "entryId": "a", "exitId": "b", "updateFailed": false
+            })
+        );
     }
 
     /// A stale record never connects anyone: older than an hour at start, or
@@ -698,24 +845,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         store(&dir).record(single("node-7"), "1.4.47", T);
         let late = store(&dir);
-        late.load("1.4.48", T + MAX_AGE_SECS + 1);
+        late.load(None, "1.4.48", T + MAX_AGE_SECS + 1);
         assert!(!dir.path().join(FILE_NAME).exists());
         assert_eq!(late.take("1.4.48", T + MAX_AGE_SECS + 2), None);
 
         store(&dir).record(single("node-7"), "1.4.47", T);
         let slow = store(&dir);
-        slow.load("1.4.48", T + MAX_AGE_SECS - 5);
+        slow.load(None, "1.4.48", T + MAX_AGE_SECS - 5);
         assert_eq!(slow.take("1.4.48", T + MAX_AGE_SECS + 1), None);
 
         store(&dir).record(single("node-7"), "1.4.47", T + 600);
         let skewed = store(&dir);
-        skewed.load("1.4.48", T);
+        skewed.load(None, "1.4.48", T);
         assert_eq!(skewed.take("1.4.48", T + 1), None);
 
         // At the limit it still counts.
         store(&dir).record(single("node-7"), "1.4.47", T);
         let edge = store(&dir);
-        edge.load("1.4.48", T + MAX_AGE_SECS);
+        edge.load(None, "1.4.48", T + MAX_AGE_SECS);
         assert_eq!(
             edge.take("1.4.48", T + MAX_AGE_SECS),
             Some(single("node-7"))
@@ -732,12 +879,12 @@ mod tests {
         s.discard();
         assert!(!dir.path().join(FILE_NAME).exists());
         let next = store(&dir);
-        next.load("1.4.48", T + 5);
+        next.load(None, "1.4.48", T + 5);
         assert_eq!(next.take("1.4.48", T + 6), None);
 
         store(&dir).record(single("node-7"), "1.4.47", T);
         let found = store(&dir);
-        found.load("1.4.48", T + 5);
+        found.load(None, "1.4.48", T + 5);
         found.discard();
         assert_eq!(found.take("1.4.48", T + 6), None);
     }
@@ -759,7 +906,7 @@ mod tests {
         s.record(single("node-8"), "1.4.47", T + 60);
         assert!(path.exists());
         let next = store(&dir);
-        next.load("1.4.48", T + 90);
+        next.load(None, "1.4.48", T + 90);
         assert_eq!(next.take("1.4.48", T + 91), Some(single("node-8")));
     }
 
@@ -775,7 +922,7 @@ mod tests {
         padded.resize(MAX_RECORD_BYTES as usize + 1, b' ');
         fs::write(&path, &padded).unwrap();
         let s = store(&dir);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert!(!path.exists());
         assert_eq!(s.take("1.4.48", T + 6), None);
 
@@ -783,7 +930,7 @@ mod tests {
         padded.truncate(MAX_RECORD_BYTES as usize);
         fs::write(&path, &padded).unwrap();
         let s = store(&dir);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert_eq!(s.take("1.4.48", T + 6), Some(single("node-7")));
     }
 
@@ -794,7 +941,7 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         fs::write(&path, b"{\"version\":").unwrap();
         let s = store(&dir);
-        s.load("1.4.48", T);
+        s.load(None, "1.4.48", T);
         assert!(!path.exists());
         assert_eq!(s.take("1.4.48", T), None);
     }
@@ -815,7 +962,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec![FILE_NAME.to_string()]);
         let next = store(&dir);
-        next.load("1.4.48", T + 40);
+        next.load(None, "1.4.48", T + 40);
         assert_eq!(next.take("1.4.48", T + 41), Some(multi));
     }
 
@@ -850,7 +997,7 @@ mod tests {
             let path = dir.path().join(FILE_NAME);
             fs::write(&path, &bytes).unwrap();
             let s = store(&dir);
-            s.load("1.4.48", T + 5);
+            s.load(None, "1.4.48", T + 5);
             assert!(!path.exists(), "{what}: not deleted");
             assert_eq!(s.take("1.4.48", T + 6), None, "{what}: resumed");
         }
@@ -875,7 +1022,7 @@ mod tests {
         )
         .unwrap();
 
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert_eq!(
             s.take("1.4.48", T + 6),
             Some(single("node-7")),
@@ -894,7 +1041,7 @@ mod tests {
             keyed(*KEY),
             Some(marker),
         );
-        s2.load("1.4.48", T + 5);
+        s2.load(None, "1.4.48", T + 5);
         assert_eq!(
             s2.take("1.4.48", T + 6),
             None,
@@ -922,7 +1069,7 @@ mod tests {
             keyed(*KEY),
             Some(marker.clone()),
         );
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert_eq!(
             s.take("1.4.48", T + 6),
             None,
@@ -943,7 +1090,7 @@ mod tests {
             keyed(*KEY),
             Some(marker.clone()),
         );
-        s.load("1.4.48", T + MAX_AGE_SECS + 1);
+        s.load(None, "1.4.48", T + MAX_AGE_SECS + 1);
         assert_eq!(
             s.take("1.4.48", T + MAX_AGE_SECS + 2),
             None,
@@ -965,7 +1112,7 @@ mod tests {
             Some(marker.clone()),
         );
         // No record on disk at the first start.
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert!(marker.exists(), "the window is closed on first load");
 
         // A record planted afterwards, even a genuine-looking 1.4.47 one, is
@@ -980,7 +1127,7 @@ mod tests {
             keyed(*KEY),
             Some(marker),
         );
-        s2.load("1.4.48", T + 6);
+        s2.load(None, "1.4.48", T + 6);
         assert_eq!(s2.take("1.4.48", T + 7), None, "the window stays closed");
     }
 
@@ -1005,7 +1152,7 @@ mod tests {
         )
         .unwrap();
         let s = ResumeStore::new(Some(OwnedDir::new(dir.path(), &[])), keyed(*KEY), marker);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert_eq!(
             s.take("1.4.48", T + 6),
             None,
@@ -1033,7 +1180,7 @@ mod tests {
             keyed(*OTHER),
             Some(dir.path().join("marker").join("consumed")),
         );
-        rekeyed.load("1.4.48", T + 5);
+        rekeyed.load(None, "1.4.48", T + 5);
         assert_eq!(rekeyed.take("1.4.48", T + 6), None);
     }
 
@@ -1300,7 +1447,7 @@ mod root_write_tests {
         let victim = dir.path().join("victim");
         std::os::unix::fs::symlink(&victim, &marker).unwrap();
 
-        store(dir.path(), &marker).load("1.4.48", T + 5);
+        store(dir.path(), &marker).load(None, "1.4.48", T + 5);
 
         assert!(
             fs::symlink_metadata(&victim).is_err(),
@@ -1323,7 +1470,7 @@ mod root_write_tests {
         plant_unsigned(dir.path());
 
         let s = store(dir.path(), &marker);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
 
         assert!(
             fs::symlink_metadata(&victim).is_err(),
@@ -1338,7 +1485,7 @@ mod root_write_tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("state").join("consumed");
 
-        store(dir.path(), &marker).load("1.4.48", T + 5);
+        store(dir.path(), &marker).load(None, "1.4.48", T + 5);
 
         assert!(fs::symlink_metadata(&marker).unwrap().is_file());
         assert_eq!(mode(&marker), 0o600);
@@ -1355,7 +1502,7 @@ mod root_write_tests {
         plant_unsigned(dir.path());
 
         let s = store(dir.path(), &marker);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
 
         assert!(fs::symlink_metadata(&marker).is_err());
         assert_eq!(s.take("1.4.48", T + 6), None);
@@ -1378,7 +1525,7 @@ mod root_write_tests {
 
         assert!(marker_present(&marker));
         let s = store(dir.path(), &marker);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert_eq!(s.take("1.4.48", T + 6), None, "the window re-opened");
 
         // Control: nothing at the old name, so nothing is made, and the
@@ -1390,7 +1537,7 @@ mod root_write_tests {
         carry_closed_window(None, &marker);
         assert!(!marker_present(&marker));
         let s = store(dir.path(), &marker);
-        s.load("1.4.48", T + 5);
+        s.load(None, "1.4.48", T + 5);
         assert!(s.take("1.4.48", T + 6).is_some(), "the one-time window");
         assert!(marker_present(&marker));
     }
