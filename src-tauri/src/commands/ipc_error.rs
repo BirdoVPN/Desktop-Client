@@ -95,6 +95,10 @@ pub enum IpcErrorCode {
     /// unreadable), so a save was refused rather than written over it. The UI
     /// offers `reset_settings`.
     SettingsUnverified,
+    /// macOS and Linux: the settings are in a folder a start as root made its
+    /// own, so this start, which is not root, can neither read nor save them.
+    /// The UI says so and offers no reset. Not retryable.
+    SettingsAdminOwned,
     /// The server's attestation policy refused this build (403 `error:
     /// "client_attestation_required"`, MR-1944). It used to read as
     /// `subscription_required`, whose "upgrade your plan" cannot help. The
@@ -156,6 +160,7 @@ impl IpcErrorCode {
                 | IpcErrorCode::EmailNotVerified
                 | IpcErrorCode::PqKeyMismatch
                 | IpcErrorCode::VoucherRefused
+                | IpcErrorCode::SettingsAdminOwned
         )
     }
 
@@ -772,6 +777,7 @@ mod tests {
             (IpcErrorCode::Cancelled, "cancelled"),
             (IpcErrorCode::ServerError, "server_error"),
             (IpcErrorCode::SettingsUnverified, "settings_unverified"),
+            (IpcErrorCode::SettingsAdminOwned, "settings_admin_owned"),
             (
                 IpcErrorCode::ClientAttestationRequired,
                 "client_attestation_required",

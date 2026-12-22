@@ -69,9 +69,25 @@ Disconnect button — that's a clean user disconnect):
 
 - **3a. Detected drop:** disable the Wintun adapter:
   `Disable-NetAdapter -InterfaceDescription "*Wintun*" -Confirm:$false`
-  - EXPECT: Terminal A flips to `BLOCKED/timeout` (kill switch engaged on the
-    next ~5s health tick) — it must **never** print your real ISP IP. Then the
-    client auto-reconnects and the loop resumes showing the **server** IP.
+  - EXPECT: Terminal A flips to `BLOCKED/timeout` — it must **never** print
+    your real ISP IP. Then the client auto-reconnects and the loop resumes
+    showing the **server** IP.
+  - How (MR-3225 / MR-3226, Desktop 1.4.58): a disabled adapter ends the
+    Wintun session for good (`os error 38`). The packet path reports it
+    (`The tunnel adapter is gone (...)` in `birdo.log`), and the reconnect
+    loop is woken at once, not at its next 5 s health tick:
+    `The tunnel adapter is gone — declaring the tunnel dead`, then
+    `Tunnel declared dead (PacketPathStalled)`. The teardown engages the kill
+    switch's block FIRST (in lockdown it is already up), then removes the dead
+    tunnel and re-dials at once (`Auto-reconnect attempt 1 (delay: 0ms)`).
+    The re-dial opens or creates the adapter afresh, with a new session,
+    address, `/1` routes and interface LUID; nothing of the dead tunnel's is
+    reused.
+  - Up to 1.4.57 nothing noticed the dead session: the app said Connected
+    behind the always-on block, with no traffic, until Disconnect, also after
+    the adapter was re-enabled (SMOKE-WIN 1.4.57 r1). The June 2026 watchdog
+    this step was first written for was replaced by the reconnect engine on
+    2026-09-30.
   - While blocked, confirm the block-all filters are live:
     `netsh wfp show state | Select-String 'Birdo'` (expect block-all + the
     server-IP permit).
@@ -132,8 +148,10 @@ in the persisted settings JSON, then connect.
   (including "Permit tunnel interface v4/v6") must be present **the whole time**
   (in reactive mode they're absent in steady state).
 - **3e-3. Zero-window on drop:** run the Terminal-A loop from §3, then force a drop
-  (disable Wintun). EXPECT: traffic is blocked **immediately** (no ~5s window —
-  the block was already active), then reconnects. It must never print your real IP.
+  (disable Wintun). EXPECT: traffic is blocked **immediately** (no window at
+  all — the block was already active), then reconnects: the adapter loss is
+  reported at once and the tunnel is torn down and re-dialled behind the block,
+  as in 3a. It must never print your real IP.
 - **3e-4. Disconnect releases everything:** Disconnect -> real IP returns, no Birdo
   filters remain (`disarm()` -> `wfp::cleanup()`).
 
