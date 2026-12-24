@@ -69,6 +69,11 @@ pub(crate) const EMERGENCY_TEARDOWN_BOUND: std::time::Duration = std::time::Dura
 #[cfg(target_os = "windows")]
 mod tunnel_dns; // netsh DNS reads + their captured-output parsers (Windows only)
 
+// The routes a Windows connect adds for the tunnel scope, as testable data.
+// Compiled into every test build too, so the Linux job runs its tests.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_routes;
+
 // The event-driven Wintun <-> WireGuard packet path (W1-006)
 #[cfg(target_os = "windows")]
 mod data_plane;
@@ -157,8 +162,8 @@ mod tests;
 /// Refuse a server-supplied tunnel scope that leaves part of the address
 /// space OUTSIDE the tunnel.
 ///
-/// The connect response's `allowed_ips` become the routes the client installs
-/// verbatim; everything they do not cover keeps flowing over the physical NIC
+/// The connect response's `allowed_ips` say which routes the client installs;
+/// everything they do not cover keeps flowing over the physical NIC
 /// with the user's real IP while the UI reports Connected. A compromised
 /// backend, a stolen API credential, or a forged connect response could
 /// therefore silently de-anonymise users by shrinking the scope. The backend
@@ -240,6 +245,23 @@ pub fn validate_tunnel_scope(config: &crate::api::types::VpnConfig) -> Result<()
         }
     }
 
+    Ok(())
+}
+
+/// Check the server's tunnel scope and keep it in one spelling.
+///
+/// [`validate_tunnel_scope`] accepts nothing less than the full address space,
+/// so every scope that passes means the same routes. From here on the config
+/// says it one way, which each platform's route code splits into two halves:
+/// `0.0.0.0/0`, and `::/0` when it routes IPv6. Without a tunnel IPv6 address
+/// the client blocks IPv6, and the config names no IPv6 route at all.
+pub(crate) fn settle_scope(config: &mut crate::api::types::VpnConfig) -> Result<(), String> {
+    validate_tunnel_scope(config)?;
+    config.allowed_ips = vec!["0.0.0.0/0".to_string()];
+    config.allowed_ips_v6 = match config.client_ipv6 {
+        Some(_) => vec!["::/0".to_string()],
+        None => Vec::new(),
+    };
     Ok(())
 }
 
