@@ -49,7 +49,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{watch, Mutex as TokioMutex, MutexGuard, RwLock};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 // Platform-specific tunnel implementation
 #[cfg(target_os = "windows")]
@@ -73,6 +73,31 @@ const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// CONNECT-FIX: Maximum time allowed for the entire connect operation
 /// If tunnel creation + start exceeds this, we force-fail to prevent hanging.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The attempt a [`VpnManager::connect`] runs for. An epoch alone is one
+/// without a deadline.
+#[derive(Debug, Clone, Copy)]
+pub struct Attempt {
+    pub epoch: u64,
+    /// The new tunnel is up by then, or the connect fails.
+    pub up_by: Option<Instant>,
+}
+
+impl From<u64> for Attempt {
+    fn from(epoch: u64) -> Self {
+        Self { epoch, up_by: None }
+    }
+}
+
+impl Attempt {
+    /// How long the new tunnel's build may take from now on.
+    fn build_limit(&self) -> Duration {
+        self.up_by.map_or(CONNECT_TIMEOUT, |by| {
+            by.saturating_duration_since(Instant::now())
+                .min(CONNECT_TIMEOUT)
+        })
+    }
+}
 
 /// The connection state. Every variant is set by some path (W1-034 removed the
 /// three that nothing ever wrote: Authenticating, StealthConnecting and
@@ -753,6 +778,9 @@ impl VpnManager {
     /// server switch's hold lets this relay out (MR-2255): Xray dials it
     /// lazily, at the new start()'s handshake, inside the hold.
     ///
+    /// `attempt`: the epoch, and for a server switch when the new tunnel has
+    /// to be up ([`Attempt::up_by`]).
+    ///
     /// SM-002: Uses operation lock to prevent concurrent connect/disconnect
     pub async fn connect(
         &self,
@@ -761,8 +789,10 @@ impl VpnManager {
         label: SessionLabel,
         relay_endpoint: &str,
         local_network_sharing: bool,
-        epoch: u64,
+        attempt: impl Into<Attempt>,
     ) -> Result<(), IpcError> {
+        let attempt = attempt.into();
+        let epoch = attempt.epoch;
         // Only the Unix server-switch hold reads it.
         #[cfg(target_os = "windows")]
         let _ = relay_endpoint;
@@ -1069,7 +1099,8 @@ impl VpnManager {
         // W1-021: and race it against cancellation. A disconnect during the
         // build drops the half-built tunnel at its current await — the SAME
         // unwind the timeout performs, so it needs no new cleanup path.
-        let build = timeout(CONNECT_TIMEOUT, async {
+        let limit = attempt.build_limit();
+        let build = timeout(limit, async {
             let tunnel = PlatformTunnel::create(config, local_network_sharing)
                 .await
                 .map_err(|e| format!("Failed to create tunnel: {}", e))?;
@@ -1216,7 +1247,7 @@ impl VpnManager {
                 if cancelled {
                     tracing::info!("Connect cancelled during the tunnel build");
                 } else {
-                    tracing::error!("Connection timed out after {}s", CONNECT_TIMEOUT.as_secs());
+                    tracing::error!("Connection timed out after {}s", limit.as_secs());
                 }
                 #[cfg(target_os = "windows")]
                 self.release_machine_state_after_failed_connect(transition_gen)
@@ -1231,7 +1262,7 @@ impl VpnManager {
                         IpcErrorCode::AdapterFailed,
                         format!(
                             "Setting up the VPN adapter timed out after {}s.",
-                            CONNECT_TIMEOUT.as_secs()
+                            limit.as_secs()
                         ),
                     ))
                 }
@@ -1608,6 +1639,15 @@ impl VpnManager {
                 None
             }
         }
+    }
+
+    /// The key of the tunnel held right now, or `None` without one. A request
+    /// sent now goes out through that tunnel.
+    pub async fn held_key_id(&self) -> Option<String> {
+        if !self.holds_tunnel().await {
+            return None;
+        }
+        self.get_key_id().await
     }
 
     /// Refresh the byte counters and the latency from the live tunnel.
@@ -2269,6 +2309,37 @@ mod tests {
         assert_eq!(mgr.published().seq, seq);
         assert_eq!(mgr.get_state().await, ConnectionState::Disconnected);
         assert!(!mgr.holds_tunnel().await);
+    }
+
+    /// A key on record without a tunnel is not one a request can ride: the
+    /// tunnel is gone, and the server is asked the ordinary way.
+    #[tokio::test(start_paused = true)]
+    async fn the_held_key_is_the_held_tunnels() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        mgr.stats.write().await.key_id = Some("old".into());
+        assert_eq!(mgr.held_key_id().await, None);
+        // A tunnel slot that is in use counts as held (`holds_tunnel`).
+        let _in_use = mgr.tunnel.write().await;
+        assert_eq!(mgr.held_key_id().await.as_deref(), Some("old"));
+    }
+
+    /// A switch's new tunnel has what is left until its deadline, never more
+    /// than any other connect; a connect without one has what it always had.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_shortens_the_build_and_never_extends_it() {
+        let now = Instant::now();
+        let limit = |up_by| Attempt { epoch: 1, up_by }.build_limit();
+        assert_eq!(Attempt::from(1).build_limit(), CONNECT_TIMEOUT);
+        assert_eq!(
+            limit(Some(now + Duration::from_secs(12))),
+            Duration::from_secs(12)
+        );
+        assert_eq!(limit(Some(now + Duration::from_secs(90))), CONNECT_TIMEOUT);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(limit(Some(now)), Duration::ZERO);
+        let source = include_str!("manager.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests")];
+        assert!(code.contains("let build = timeout(limit, async {"));
     }
 
     /// The UI recognises an auto-reconnect give-up as a `reconnecting` →

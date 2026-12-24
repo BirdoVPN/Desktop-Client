@@ -12,15 +12,18 @@
 //! so none of them can leave a block, a tunnel or an in-flight connect behind
 //! (W1-009, W1-004, contract §3).
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroize;
 
 use crate::api::session_gate::{EndedSession, StoredSession};
-use crate::api::types::{ConnectResponse, MultiHopConnectResponse, VpnConfig, VpnServer};
+use crate::api::types::{
+    ConnectResponse, MultiHopConnectResponse, VpnConfig, VpnServer, UNKNOWN_CURRENT_KEY,
+};
 use crate::api::BirdoApi;
 use crate::commands::ipc_error::{IpcError, IpcErrorCode, TransportFailure};
 use crate::commands::killswitch;
@@ -33,11 +36,11 @@ use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::{ReconnectInfo, SERVER_LIST_TIMEOUT};
 use crate::vpn::birdo_pq::PqSession;
 use crate::vpn::manager::{
-    ConnectPhase, ConnectionState, MultiHopStatus, SessionLabel, VpnManager,
+    Attempt, ConnectPhase, ConnectionState, MultiHopStatus, SessionLabel, VpnManager,
 };
 use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
-use crate::vpn::AutoReconnectService;
+use crate::vpn::{AutoReconnectService, WgPrivateKey};
 
 /// Restore the stored session into the API client if it has none in memory,
 /// or report that the user is not signed in.
@@ -605,6 +608,233 @@ fn fallback_reason_for(
     (!attempted_stealth).then_some(reason)
 }
 
+/// How long after its answer the new tunnel of a switch has to be up. The
+/// server keeps the old tunnel's key next to the new one ([`Answer::rode`]).
+/// After 30 seconds it starts to compare the two, and a new key that nobody
+/// has used by then can be the one it takes back.
+const UP_WITHIN: Duration = Duration::from_secs(26);
+
+/// The part of [`UP_WITHIN`] kept for the change of tunnels itself: a
+/// handshake is tried three times, 16.5 seconds in all.
+const SWAP_SHARE: Duration = Duration::from_secs(18);
+
+/// `work`, or `None` when it is not done by `by`. Without `by` it has the time
+/// it takes.
+async fn in_time<F: Future>(by: Option<Instant>, work: F) -> Option<F::Output> {
+    match by {
+        Some(by) => timeout_at(by, work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
+/// The one slow step before the change of tunnels is the start of the stealth
+/// transport.
+fn stealth_too_slow() -> IpcError {
+    IpcError::new(
+        IpcErrorCode::StealthFailed,
+        "Stealth Mode didn't start in time.",
+    )
+}
+
+/// The server's answer to one connect request.
+struct Answer {
+    response: ConnectResponse,
+    /// The route the server confirmed; `None` for single-hop and a refusal.
+    multi_hop: Option<MultiHopStatus>,
+    /// The private half of the key pair this request named.
+    private_key: WgPrivateKey,
+    /// The key of the tunnel the answered request went out through. The server
+    /// has kept it.
+    rode: Option<String>,
+}
+
+/// How a connect asks the server, apart from the `AppHandle`, so a test can
+/// put a server of its own behind [`ask_server`] (the pattern of
+/// [`DialSteps`]).
+trait AskSteps {
+    /// One request, with a key pair of its own. `riding`: the key of the
+    /// tunnel it goes out through, if there is one.
+    async fn ask(&mut self, riding: Option<&str>) -> Result<Answer, IpcError>;
+    /// Waits, unless the connect is cancelled meanwhile.
+    async fn wait(&mut self, wait: Duration) -> Result<(), IpcError>;
+}
+
+/// Asks the server for the new session.
+///
+/// A switch asks through the tunnel it is about to replace. It names that
+/// tunnel's key (`riding`), so that the server leaves it in place until the
+/// new one is in use. Asked without it, the old tunnel can end before the
+/// answer has come back through it: the switch fails, and the app still shows
+/// a connection that no longer works.
+///
+/// Asked again at most twice, each reason once:
+///   * MR-1639: a refusal the server marks retryable with a wait
+///     (`psk_delivery_unavailable`, `quota_check_unavailable`,
+///     `tunnel_address_unavailable` since MR-2057), after that wait (clamped
+///     at parse). The second request is the first one with a new key pair, so
+///     it cannot go out without the Quantum Protection (or Stealth) the first
+///     one asked for: a PQ connect is retried as a PQ connect or fails,
+///     closed, with the server's error. A Disconnect during the wait cancels
+///     it like any other step.
+///   * The server has no live key under the one named. There is nothing to
+///     keep, so the request goes out once more in the ordinary way.
+///
+/// Every other refusal is the connect's: the server has changed nothing, and
+/// a live session stays ([`fail_connect`]).
+async fn ask_server<S: AskSteps>(
+    steps: &mut S,
+    mut riding: Option<String>,
+) -> Result<Answer, IpcError> {
+    let mut retried = false;
+    loop {
+        let answered = steps.ask(riding.as_deref()).await;
+        match answered {
+            Ok(answer)
+                if riding.is_some()
+                    && answer.response.rebuild_refused.as_deref() == Some(UNKNOWN_CURRENT_KEY) =>
+            {
+                tracing::warn!("The server does not have the old tunnel's key — asking without it");
+                riding = None;
+            }
+            Ok(answer) => {
+                return Ok(Answer {
+                    rode: riding,
+                    ..answer
+                })
+            }
+            Err(error) => match error.server_asked_to_wait().filter(|_| !retried) {
+                Some(wait) => {
+                    retried = true;
+                    tracing::warn!(
+                        "Connect refused as retryable ({}) — asking once more in {}s",
+                        error,
+                        wait.as_secs()
+                    );
+                    steps.wait(wait).await?;
+                }
+                None => return Err(error),
+            },
+        }
+    }
+}
+
+/// The app's [`AskSteps`].
+struct AppAsk<'a> {
+    api: &'a BirdoApi,
+    vm: &'a VpnManager,
+    epoch: u64,
+    target: &'a ConnectTarget,
+    device_name: &'a str,
+    stealth_mode: bool,
+    fallback_reason: Option<&'static str>,
+    quantum_protection: bool,
+    pq_public_key: Option<String>,
+    /// Under the fleet gate already (`attempt`).
+    dns_filtering: bool,
+}
+
+impl AskSteps for AppAsk<'_> {
+    async fn ask(&mut self, riding: Option<&str>) -> Result<Answer, IpcError> {
+        // FIX-1-1: the X25519 keypair is generated here — the private key
+        // never leaves this device. A fresh one per request, so a refused
+        // request's key is never sent again, and a rebuild on the same server
+        // never names the key it replaces. MR-822: it is a `WgPrivateKey`,
+        // moved out with the answer to `vm.connect` and on into the tunnel; a
+        // refused request's key, and every early return before that, drops
+        // it, which wipes it.
+        let (private_key, client_public_key) = generate_wireguard_keypair();
+        let (response, multi_hop) = match self.target {
+            ConnectTarget::SingleHop { server_id, .. } => {
+                let response = self
+                    .vm
+                    .run_cancellable(
+                        self.epoch,
+                        self.api.connect_vpn(
+                            server_id,
+                            self.device_name,
+                            Some(client_public_key),
+                            self.stealth_mode.then_some(true),
+                            self.fallback_reason,
+                            self.quantum_protection.then_some(true),
+                            self.pq_public_key.clone(),
+                            self.dns_filtering,
+                            riding,
+                        ),
+                    )
+                    .await?
+                    .map_err(|e| {
+                        tracing::error!("API call failed: {}", e);
+                        IpcError::from(e)
+                    })?;
+                tracing::info!("API response received: success={}", response.success);
+                (response, None)
+            }
+            ConnectTarget::MultiHop { entry_id, exit_id } => {
+                let response = self
+                    .vm
+                    .run_cancellable(
+                        self.epoch,
+                        self.api.connect_multi_hop(
+                            entry_id,
+                            exit_id,
+                            self.device_name,
+                            &client_public_key,
+                            self.stealth_mode,
+                            self.quantum_protection,
+                            self.pq_public_key.clone(),
+                            self.dns_filtering,
+                            riding,
+                        ),
+                    )
+                    .await?
+                    .map_err(IpcError::from)?;
+                multi_hop_answer(response, entry_id, exit_id)?
+            }
+        };
+        Ok(Answer {
+            response,
+            multi_hop,
+            private_key,
+            rode: None,
+        })
+    }
+
+    async fn wait(&mut self, wait: Duration) -> Result<(), IpcError> {
+        self.vm
+            .run_cancellable(self.epoch, tokio::time::sleep(wait))
+            .await
+    }
+}
+
+/// A Multi-Hop answer as [`ask_server`] reads it: a refusal as it is, a
+/// session only over the route that was asked for.
+fn multi_hop_answer(
+    response: MultiHopConnectResponse,
+    entry_id: &str,
+    exit_id: &str,
+) -> Result<(ConnectResponse, Option<MultiHopStatus>), IpcError> {
+    if !response.success {
+        return Ok((response.into(), None));
+    }
+    let (response, route) = verified_multi_hop_response(response, entry_id, exit_id)?;
+    Ok((response, Some(route)))
+}
+
+/// Gives the old tunnel's key back once the new tunnel carries the traffic,
+/// beside the session it no longer belongs to. The server also takes it back
+/// by itself within a minute, so a failure is only logged.
+fn give_back(app: &AppHandle, old_key: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let api = app.state::<BirdoApi>();
+        match timeout(Duration::from_secs(10), api.disconnect_vpn(&old_key)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::info!("The old tunnel's key was not given back: {}", e),
+            Err(_) => tracing::info!("The old tunnel's key was not given back in time"),
+        }
+    });
+}
+
 /// One full connect attempt: API → stealth/PQ → tunnel → commit.
 async fn attempt(
     app: &AppHandle,
@@ -642,91 +872,31 @@ async fn attempt(
     let pq_pk = pq_session.as_ref().map(PqSession::public_key_b64);
 
     vm.set_phase(ConnectPhase::Authenticating);
-    // MR-1639: a refusal the server marks retryable with a wait
-    // (`psk_delivery_unavailable`, `quota_check_unavailable`,
-    // `tunnel_address_unavailable` since MR-2057) is asked ONCE
-    // more, after that wait (clamped at parse), with the SAME `settings` and
-    // the SAME post-quantum key. Nothing is re-read between the two, so the
-    // second request cannot go out without the Quantum Protection (or
-    // Stealth) the first one asked for: a PQ connect is retried as a PQ
-    // connect or fails, closed, with the server's error. A Disconnect during
-    // the wait cancels it like any other step.
-    let mut retried = false;
-    let (response, multi_hop, dialled_id, private_key) = loop {
-        // FIX-1-1: the X25519 keypair is generated here — the private key
-        // never leaves this device. A fresh one per request, so a refused
-        // request's key is never sent again. MR-822: it is a `WgPrivateKey`,
-        // moved out of this loop to `vm.connect` and on into the tunnel; a
-        // refused request's key, and every early return before that, drops
-        // it, which wipes it.
-        let (private_key, client_public_key) = generate_wireguard_keypair();
-        let asked: Result<(ConnectResponse, Option<MultiHopStatus>, &str), IpcError> = async {
-            match target {
-                ConnectTarget::SingleHop { server_id, .. } => {
-                    let response = vm
-                        .run_cancellable(
-                            ctx.epoch,
-                            api.connect_vpn(
-                                server_id,
-                                &device_name,
-                                Some(client_public_key),
-                                settings.stealth_mode.then_some(true),
-                                fallback_reason,
-                                settings.quantum_protection.then_some(true),
-                                pq_pk.clone(),
-                                dns_filtering,
-                            ),
-                        )
-                        .await?
-                        .map_err(|e| {
-                            tracing::error!("API call failed: {}", e);
-                            IpcError::from(e)
-                        })?;
-                    tracing::info!("API response received: success={}", response.success);
-                    Ok((response, None, server_id.as_str()))
-                }
-                ConnectTarget::MultiHop { entry_id, exit_id } => {
-                    let response = vm
-                        .run_cancellable(
-                            ctx.epoch,
-                            api.connect_multi_hop(
-                                entry_id,
-                                exit_id,
-                                &device_name,
-                                &client_public_key,
-                                settings.stealth_mode,
-                                settings.quantum_protection,
-                                pq_pk.clone(),
-                                dns_filtering,
-                            ),
-                        )
-                        .await?
-                        .map_err(IpcError::from)?;
-                    let (response, route) =
-                        verified_multi_hop_response(response, entry_id, exit_id)?;
-                    Ok((response, Some(route), entry_id.as_str()))
-                }
-            }
-        }
-        .await;
-        match asked {
-            Ok((response, multi_hop, dialled_id)) => {
-                break (response, multi_hop, dialled_id, private_key)
-            }
-            Err(error) => match error.server_asked_to_wait().filter(|_| !retried) {
-                Some(wait) => {
-                    retried = true;
-                    tracing::warn!(
-                        "Connect refused as retryable ({}) — asking once more in {}s",
-                        error,
-                        wait.as_secs()
-                    );
-                    vm.run_cancellable(ctx.epoch, tokio::time::sleep(wait))
-                        .await?;
-                }
-                None => return Err(error),
-            },
-        }
+    // Settings and the post-quantum key are read once, above: every request
+    // of this attempt asks for the same protection ([`ask_server`]).
+    let mut asking = AppAsk {
+        api: &api,
+        vm: &vm,
+        epoch: ctx.epoch,
+        target,
+        device_name: &device_name,
+        stealth_mode: settings.stealth_mode,
+        fallback_reason,
+        quantum_protection: settings.quantum_protection,
+        pq_public_key: pq_pk,
+        dns_filtering,
+    };
+    let Answer {
+        response,
+        multi_hop,
+        private_key,
+        rode,
+    } = ask_server(&mut asking, vm.held_key_id().await).await?;
+    // The server compares the two keys from here on.
+    let up_by = rode.is_some().then(|| Instant::now() + UP_WITHIN);
+    let dialled_id = match target {
+        ConnectTarget::SingleHop { server_id, .. } => server_id.as_str(),
+        ConnectTarget::MultiHop { entry_id, .. } => entry_id.as_str(),
     };
     if !response.success {
         let message = response
@@ -745,23 +915,28 @@ async fn attempt(
     // is up, and never changes what the connect does.
     let device_notice = response.device_notice.clone();
 
-    let prepared = prepare_tunnel(
-        app,
-        &vm,
-        ctx.epoch,
-        response,
-        TunnelRequest {
-            server_id: dialled_id,
-            stealth_mode: settings.stealth_mode,
-            quantum_protection: settings.quantum_protection,
-            pq_session,
-            fallback_reason,
-            custom_dns: settings.custom_dns.clone(),
-            custom_mtu: settings.custom_mtu,
-            custom_port: &settings.custom_port,
-        },
+    // Too slow here, and the switch ends with the old tunnel still held.
+    let prepared = in_time(
+        up_by.map(|by| by - SWAP_SHARE),
+        prepare_tunnel(
+            app,
+            &vm,
+            ctx.epoch,
+            response,
+            TunnelRequest {
+                server_id: dialled_id,
+                stealth_mode: settings.stealth_mode,
+                quantum_protection: settings.quantum_protection,
+                pq_session,
+                fallback_reason,
+                custom_dns: settings.custom_dns.clone(),
+                custom_mtu: settings.custom_mtu,
+                custom_port: &settings.custom_port,
+            },
+        ),
     )
-    .await?;
+    .await
+    .unwrap_or_else(|| Err(stealth_too_slow()))?;
 
     // W1-043: the switch guard engages only NOW, immediately before the old
     // tunnel is torn down. Engaged at the start of the attempt, the reactive
@@ -829,7 +1004,10 @@ async fn attempt(
         label.clone(),
         &prepared.relay_endpoint,
         settings.local_network_sharing,
-        ctx.epoch,
+        Attempt {
+            epoch: ctx.epoch,
+            up_by,
+        },
     )
     .await?;
 
@@ -878,6 +1056,9 @@ async fn attempt(
     .await;
     if let Err(e) = ar.start().await {
         tracing::warn!("Failed to start auto-reconnect: {}", e);
+    }
+    if let Some(old_key) = rode {
+        give_back(app, old_key);
     }
 
     // LOG-001: the chosen node id is connection history — keep it out of the
@@ -977,6 +1158,14 @@ async fn fail_connect(app: &AppHandle, error: IpcError, ctx: &AttemptContext) ->
                         tracing::warn!("Could not put the kept session's relay permit back: {}", e);
                     }
                 }
+            }
+            // A Stealth helper that runs beside a kept DIRECT session was
+            // started for the server this switch gave up on. The status asks
+            // the helper, so it would call the kept connection a Stealth one.
+            // A kept Stealth session has only its own: a start for another
+            // server ends that one first, and then nothing is kept.
+            if ctx.old_stealth_mark.is_none() {
+                app.state::<XrayManager>().stop().await;
             }
             // Its reconnect info is still the old one (the new target is only
             // stored on success), so the loop goes back to guarding it.
@@ -2057,22 +2246,29 @@ mod lifecycle_tests {
     #[test]
     fn both_dial_paths_send_dns_filtering_through_the_fleet_gate() {
         let attempt = body("async fn attempt(");
-        let gated = attempt
-            .find("let dns_filtering = crate::api::client::dns_filtering_with_gate(")
-            .expect("the attempt gates the flag");
-        assert!(attempt[gated..].contains("crate::api::client::dns_filtering_gate_on(),"));
-        let sent = &attempt[gated..];
+        order(
+            attempt,
+            &[
+                "let dns_filtering = crate::api::client::dns_filtering_with_gate(",
+                "crate::api::client::dns_filtering_gate_on(),",
+                "let mut asking = AppAsk {",
+                "        dns_filtering,",
+                "    };",
+                "dns_filtering: settings.dns_filtering,",
+            ],
+        );
         assert_eq!(
-            sent.matches("                                dns_filtering,")
+            attempt.matches("dns_filtering: settings.").count(),
+            1,
+            "only the session on record keeps the ungated preference"
+        );
+        assert_eq!(
+            body("impl AskSteps for AppAsk<'_> {")
+                .matches("self.dns_filtering,")
                 .count(),
             2,
             "connect_vpn and connect_multi_hop both pass the gated flag"
         );
-        assert!(
-            !attempt.contains("                                settings.dns_filtering,"),
-            "no dial path passes the ungated preference"
-        );
-        assert!(attempt.contains("dns_filtering: settings.dns_filtering,"));
     }
 
     /// Round 6 of the review of #222 (P3-1): the dial reads the kill switch
@@ -2143,9 +2339,10 @@ mod lifecycle_tests {
     /// MR-1639: a retryable refusal (`psk_delivery_unavailable`,
     /// `quota_check_unavailable`) is asked once more, after the server's
     /// wait, cancellably. Settings and the post-quantum key are read ONCE,
-    /// before the loop, and both requests are built from them — so the retry
+    /// before the asking, and every request is built from them — so the retry
     /// cannot go out without the Quantum Protection the first one asked for.
-    /// Each request gets a fresh keypair (FIX-1-1).
+    /// Each request gets a fresh keypair (FIX-1-1). How often it asks is
+    /// driven in `switch_tests`.
     #[test]
     fn a_retryable_refusal_is_asked_once_more_with_the_same_protection() {
         let attempt = body("async fn attempt(");
@@ -2154,27 +2351,115 @@ mod lifecycle_tests {
             &[
                 "let settings = apply_vpn_settings(app).await;",
                 "let pq_session = settings.quantum_protection.then(PqSession::begin);",
-                "let mut retried = false;",
-                "loop {",
-                "generate_wireguard_keypair()",
-                "settings.quantum_protection.then_some(true),",
-                "pq_pk.clone(),",
-                "settings.quantum_protection,",
-                "pq_pk.clone(),",
-                "error.server_asked_to_wait().filter(|_| !retried)",
-                "retried = true;",
-                "vm.run_cancellable(ctx.epoch, tokio::time::sleep(wait))",
-                "None => return Err(error),",
+                "let mut asking = AppAsk {",
+                "quantum_protection: settings.quantum_protection,",
+                "pq_public_key: pq_pk,",
+                "ask_server(&mut asking, vm.held_key_id().await).await?;",
                 "prepare_tunnel(",
             ],
         );
-        for once in [
-            "apply_vpn_settings(",
-            "PqSession::begin",
-            "generate_wireguard_keypair()",
-        ] {
+        for once in ["apply_vpn_settings(", "PqSession::begin", "ask_server("] {
             assert_eq!(attempt.matches(once).count(), 1, "{once}");
         }
+        let asking = body("impl AskSteps for AppAsk<'_> {");
+        order(
+            asking,
+            &[
+                "generate_wireguard_keypair()",
+                "self.quantum_protection.then_some(true),",
+                "self.pq_public_key.clone(),",
+                "self.quantum_protection,",
+                "self.pq_public_key.clone(),",
+                ".run_cancellable(self.epoch, tokio::time::sleep(wait))",
+            ],
+        );
+        assert_eq!(asking.matches("generate_wireguard_keypair()").count(), 1);
+        assert!(!attempt.contains("generate_wireguard_keypair()"));
+    }
+
+    /// A switch asks through the old tunnel and names its key, on both
+    /// routes; what follows the answer has a deadline; and the old key goes
+    /// back only after the new session is committed.
+    ///
+    /// Nothing about the block changes with it: neither the asking nor the
+    /// giving back touches the kill switch, and the block goes up where it
+    /// always did, between the answer and the change of tunnels
+    /// (`the_switch_guard_moves_with_the_relay_just_before_the_rebuild`).
+    #[test]
+    fn a_switch_names_the_tunnel_it_asks_through() {
+        order(
+            body("async fn attempt("),
+            &[
+                "ask_server(&mut asking, vm.held_key_id().await)",
+                "rode.is_some().then(|| Instant::now() + UP_WITHIN)",
+                "in_time(",
+                "up_by.map(|by| by - SWAP_SHARE)",
+                "prepare_tunnel(",
+                "apply_relay_permit(",
+                "vm.connect(",
+                "up_by,",
+                "vm.is_current(ctx.epoch)",
+                "release_rebuild_block(ctx.block_engaged)",
+                "ar.start()",
+                "if let Some(old_key) = rode {",
+                "give_back(app, old_key);",
+            ],
+        );
+        let asking = body("impl AskSteps for AppAsk<'_> {");
+        assert_eq!(
+            asking
+                .matches("                            riding,\n")
+                .count(),
+            2
+        );
+        for untouched in [
+            asking,
+            body("async fn ask_server<"),
+            body("fn give_back("),
+            body("async fn in_time<"),
+        ] {
+            assert!(!untouched.contains("killswitch"), "{untouched}");
+            assert!(!untouched.contains("_block("), "{untouched}");
+        }
+        // A check-in names the key on record at that moment. No reconnect loop
+        // runs during a switch (`connect_session_supersedes_and_stops_the_loop_first`),
+        // so none goes out for the old key once that has been given back.
+        let redial = include_str!("../vpn/auto_reconnect.rs").replace('\r', "");
+        order(
+            &redial,
+            &[
+                "let Some(key_id) = self.vpn_manager.get_key_id().await else {",
+                "self.api.heartbeat(&key_id)",
+            ],
+        );
+        let client = include_str!("../api/client.rs").replace('\r', "");
+        for (call, post) in [
+            ("pub async fn connect_vpn(", "self.post_connect_request("),
+            (
+                "pub async fn connect_multi_hop(",
+                "self.post_multi_hop_request(",
+            ),
+        ] {
+            order(&client, &[call, ".riding(riding);", post]);
+        }
+    }
+
+    /// A switch that fails after the new server's Stealth helper has started
+    /// can still keep a direct session. The helper goes before the session
+    /// reads Connected again: the status asks it whether this is Stealth.
+    #[test]
+    fn a_kept_direct_session_does_not_keep_the_new_servers_stealth_helper() {
+        order(
+            body("async fn fail_connect("),
+            &[
+                "FailureOutcome::KeepOldSession => {",
+                "if ctx.old_stealth_mark.is_none() {",
+                "app.state::<XrayManager>().stop().await;",
+                "vm.set_state(ConnectionState::Connected)",
+                "return error;",
+                "FailureOutcome::Error { hold_block } => hold_block,",
+            ],
+        );
     }
 
     /// REVIEW-WIN-012: a command-level `session_expired` ends the session in
@@ -2673,6 +2958,10 @@ mod lifecycle_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "session_switch_tests.rs"]
+mod switch_tests;
 
 /// MR-2514 [DESK-AUTO-RETRY-PARITY]: a user connect's attempts, driven
 /// through `dial` in a scripted world, so the owner's retry rule (2026-11-19,

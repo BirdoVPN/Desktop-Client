@@ -363,6 +363,8 @@ pub(crate) fn build_connect_request(
         pq_client_public_key,
         pq_client_can_decapsulate,
         dns_filtering: dns_filtering_flag(dns_filtering),
+        rebuild: None,
+        current_key_id: None,
         desktop_attest_nonce: attestation.as_ref().map(|a| a.nonce.clone()),
         desktop_attest_kid: attestation.as_ref().map(|a| a.kid.clone()),
         desktop_attest_sig: attestation.as_ref().map(|a| a.signature.clone()),
@@ -400,6 +402,8 @@ pub(crate) fn build_multi_hop_request(
         pq_client_public_key,
         pq_client_can_decapsulate,
         dns_filtering: dns_filtering_flag(dns_filtering),
+        rebuild: None,
+        current_key_id: None,
         desktop_attest_nonce: attestation.as_ref().map(|a| a.nonce.clone()),
         desktop_attest_kid: attestation.as_ref().map(|a| a.kid.clone()),
         desktop_attest_sig: attestation.as_ref().map(|a| a.signature.clone()),
@@ -1961,6 +1965,8 @@ impl BirdoApi {
     /// ADAPTIVE TRANSPORT: `fallback_reason` (see ConnectRequest) asks the
     /// server for the stealth transport on any plan after direct WireGuard
     /// observably failed. None on an ordinary connect.
+    /// `riding`: the key of the tunnel this request goes out through, if there
+    /// is one (`ConnectRequest::rebuild`).
     #[allow(clippy::too_many_arguments)] // mirrors the ConnectRequest wire fields 1:1
     pub async fn connect_vpn(
         &self,
@@ -1972,6 +1978,7 @@ impl BirdoApi {
         quantum_protection: Option<bool>,
         pq_client_public_key: Option<String>,
         dns_filtering: bool,
+        riding: Option<&str>,
     ) -> Result<ConnectResponse, ApiError> {
         let attestation = self.desktop_attestation().await;
         let payload = build_connect_request(
@@ -1984,7 +1991,8 @@ impl BirdoApi {
             pq_client_public_key,
             dns_filtering,
             attestation,
-        );
+        )
+        .riding(riding);
 
         self.post_connect_request(&payload).await
     }
@@ -2262,7 +2270,8 @@ impl BirdoApi {
         self.get(endpoints::vpn::MULTI_HOP_ROUTES, true).await
     }
 
-    /// Connect via multi-hop (entry + exit nodes)
+    /// Connect via multi-hop (entry + exit nodes). `riding` as in
+    /// [`Self::connect_vpn`].
     #[allow(clippy::too_many_arguments)] // mirrors the backend endpoint's parameter surface 1:1
     pub async fn connect_multi_hop(
         &self,
@@ -2274,6 +2283,7 @@ impl BirdoApi {
         quantum_protection: bool,
         pq_client_public_key: Option<String>,
         dns_filtering: bool,
+        riding: Option<&str>,
     ) -> Result<MultiHopConnectResponse, ApiError> {
         let attestation = self.desktop_attestation().await;
         let payload = build_multi_hop_request(
@@ -2286,7 +2296,8 @@ impl BirdoApi {
             pq_client_public_key,
             dns_filtering,
             attestation,
-        );
+        )
+        .riding(riding);
 
         self.post_multi_hop_request(&payload).await
     }
