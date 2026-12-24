@@ -190,6 +190,8 @@ const DELETION_CODES: ReadonlySet<string> = new Set([
   'server_error',
   'cert_pin_failed',
   'tls_intercepted',
+  'request_blocked',
+  'address_blocked',
   'upgrade_required',
 ]);
 

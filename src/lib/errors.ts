@@ -41,6 +41,22 @@ export const TLS_INTERCEPTED_COPY =
   'HTTPS scanning or a work network), so BirdoVPN sent nothing. Turn off HTTPS scanning or try a ' +
   'different network.';
 /**
+ * MR-3169: the network in front of BirdoVPN's API refused the request (a block
+ * or challenge page). Never about the plan: the API was not asked.
+ */
+export const REQUEST_BLOCKED_COPY =
+  'Something between this computer and BirdoVPN refused the connection. Try again in a moment, ' +
+  'or use a different network.';
+/**
+ * MR-3169: the API blocks the address of this network for a while after a
+ * flood. In a hotel or an office everybody shares that address, so it says
+ * that it may be somebody else, and what helps.
+ */
+export const ADDRESS_BLOCKED_COPY =
+  'Too many requests came from this network, so BirdoVPN has blocked its address for a while. ' +
+  'On a shared network, such as a hotel or an office, this can be somebody else. Try again ' +
+  'later, or use a different network.';
+/**
  * MR-2417: the server's BirdoPQ key-confirmation tag did not match the key this
  * app derived, so no tunnel was set up. Before the tag this surfaced as a
  * handshake that never completed, read as "try another location", which no
@@ -228,6 +244,8 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
   // apart from cert_pin_failed (whose first advice is the update) and from
   // every connectivity message.
   tls_intercepted: { message: TLS_INTERCEPTED_COPY, action: 'retry' },
+  request_blocked: { message: REQUEST_BLOCKED_COPY, action: 'retry' },
+  address_blocked: { message: ADDRESS_BLOCKED_COPY, action: 'retry' },
   stealth_failed: { message: STEALTH_FAILED_COPY, action: 'retry' },
   pq_failed: { message: PQ_FAILED_COPY, action: 'open_settings' },
   pq_key_mismatch: { message: PQ_KEY_MISMATCH_COPY, action: 'update' },

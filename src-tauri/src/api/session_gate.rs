@@ -141,8 +141,8 @@ pub(crate) fn stored_session_after(error: &ApiError) -> StoredSession {
 /// here (a 403, a 404, a 5xx as the server sent it) becomes a busy 503 with
 /// the first backoff step's wait: `server_error`, "please try again". Not the
 /// answer as the server sent it:
-/// - a bare 403 reads as `subscription_required` ("Your plan does not include
-///   this"), a hard refusal that stops auto-reconnect;
+/// - an untyped 403 of the API reads as `subscription_required` ("Your plan
+///   does not include this"), a hard refusal that stops auto-reconnect;
 /// - a 404, a bare 503 (`ServerError(503)`) or one with a sentence reads as
 ///   `server_unavailable` ("This server isn't available right now. Try
 ///   another location.", whose action opens the server list).

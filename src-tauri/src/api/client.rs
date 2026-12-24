@@ -2870,6 +2870,9 @@ impl BirdoApi {
     ///     a bare "Access denied". Two exceptions, both for the wait they carry
     ///     (MR-1808): a 429, and a 5xx that names a wait — see
     ///     [`Self::classify_error_response_after`].
+    ///  4. A 403 the API did not write (MR-3169) is `ApiError::Forbidden`,
+    ///     whatever it says: the API was not asked, so its words are not an
+    ///     explanation and no plan was refused.
     ///
     /// The tests' entry point: every response is classified through
     /// [`Self::classify_error_response_after`], which also knows its `Retry-After`.
@@ -2974,6 +2977,19 @@ impl BirdoApi {
                 == Some("email_not_verified")
         {
             return ApiError::EmailNotVerified;
+        }
+        // MR-3169: the API's own block of an address after a flood. Everybody
+        // behind a shared address (a hotel, an office) meets it. A server
+        // that sends no code keeps the mapping by status below.
+        if status == StatusCode::FORBIDDEN
+            && body
+                .as_ref()
+                .and_then(|b| b.details.as_ref())
+                .and_then(|d| d.get("code"))
+                .and_then(|c| c.as_str())
+                == Some("address_blocked")
+        {
+            return ApiError::AddressBlocked;
         }
         match body.as_ref().and_then(|b| b.error.as_deref()) {
             Some("two_factor_required") => return ApiError::TwoFactorRequired(message()),
@@ -3097,6 +3113,17 @@ impl BirdoApi {
             };
         }
 
+        // MR-3169: the API writes `statusCode: 403` and a sentence on each of
+        // its own 403s ([`api_error_message`]). One without them (a block or
+        // challenge page of the network in front of the API, an empty body,
+        // another responder's JSON) is not the API's answer. With a `message`
+        // it used to be `Rejected`, and like the bare one it read as "your
+        // plan does not include this", which ended auto-reconnect at once.
+        // The typed codes above are the API's whatever else the body has.
+        if status == StatusCode::FORBIDDEN && api_error_message(error_text, 403).is_none() {
+            return ApiError::Forbidden;
+        }
+
         if let Some(message) = body.as_ref().and_then(|b| b.message.as_deref()) {
             let message = message.trim();
             if !message.is_empty() {
@@ -3108,7 +3135,6 @@ impl BirdoApi {
         }
 
         match status {
-            StatusCode::FORBIDDEN => ApiError::Forbidden,
             StatusCode::NOT_FOUND => ApiError::NotFound,
             StatusCode::INTERNAL_SERVER_ERROR
             | StatusCode::BAD_GATEWAY

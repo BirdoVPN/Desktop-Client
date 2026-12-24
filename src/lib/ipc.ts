@@ -44,6 +44,10 @@ export type IpcErrorCode =
   | 'step_up_unavailable'
   | 'cert_pin_failed'
   | 'tls_intercepted'
+  // MR-3169: a 403 that did not come from BirdoVPN's API.
+  | 'request_blocked'
+  // MR-3169: the API blocks this network's shared address for a while.
+  | 'address_blocked'
   | 'stealth_failed'
   | 'pq_failed'
   | 'pq_key_mismatch'
@@ -89,6 +93,8 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'step_up_unavailable',
   'cert_pin_failed',
   'tls_intercepted',
+  'request_blocked',
+  'address_blocked',
   'stealth_failed',
   'pq_failed',
   'pq_key_mismatch',

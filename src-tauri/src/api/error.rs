@@ -51,7 +51,9 @@ pub enum ApiError {
     NotAuthenticated,
     /// Authentication failed (401)
     Unauthorized,
-    /// Access denied (403)
+    /// A 403 the API did not write (MR-3169): something in front of it refused
+    /// the request, so it says nothing about the account or its plan. The
+    /// API's own 403s are `Rejected { status: 403, .. }` or a typed variant.
     Forbidden,
     /// Resource not found (404)
     NotFound,
@@ -102,6 +104,10 @@ pub enum ApiError {
     /// right but the e-mail address was never confirmed. A bare 403 would read
     /// as "your plan does not include this".
     EmailNotVerified,
+    /// 403 with `details.code: "address_blocked"` (MR-3169): the API blocks the
+    /// network address this request came from for a while after a flood. It
+    /// says nothing about the account: others share the address.
+    AddressBlocked,
     /// The action needs the account's two-factor code (`error:
     /// "two_factor_required"`, Account API contract item 85). Carries the
     /// backend's sentence.
@@ -294,6 +300,9 @@ impl fmt::Display for ApiError {
             ApiError::NotAuthenticated => write!(f, "Not authenticated"),
             ApiError::Unauthorized => write!(f, "Authentication failed"),
             ApiError::Forbidden => write!(f, "Access denied"),
+            ApiError::AddressBlocked => {
+                write!(f, "The address of this network is blocked for a while")
+            }
             ApiError::NotFound => write!(f, "Not found"),
             ApiError::RateLimited { .. } => write!(f, "Too many requests, please slow down"),
             ApiError::UpgradeRequired(info) => match (&info.message, &info.required_version) {

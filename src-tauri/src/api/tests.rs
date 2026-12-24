@@ -3008,6 +3008,111 @@ mod error_classification_tests {
         ));
     }
 
+    /// MR-3169: only a 403 in the API's own shape is the API's answer, and only
+    /// that one can be about the plan. Every other 403 is the network in front
+    /// of it: `request_blocked`, worth another try. They all used to read as
+    /// "Your plan doesn't include this ... Upgrade to unlock".
+    #[test]
+    fn a_403_the_api_did_not_write_is_not_a_plan_refusal() {
+        use crate::commands::ipc_error::{IpcError, IpcErrorCode};
+        for foreign in [
+            "",
+            "Forbidden",
+            "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>",
+            "<html><head><title>403 Forbidden</title></head><body>cloudflare</body></html>",
+            "error code: 1020",
+            // Other responders' JSON: no `statusCode`, another one's shape, or
+            // another status.
+            r#"{"message":"Forbidden"}"#,
+            r#"{"message":"Upgrade your plan to open this page"}"#,
+            r#"{"error":"forbidden"}"#,
+            r#"{"type":"about:blank","title":"Error 1020: Access denied","status":403,"detail":"The site owner has blocked access based on your browser's signature.","error_code":1020,"cloudflare_error":true}"#,
+            r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#,
+            r#"{"statusCode":"403","message":"Forbidden"}"#,
+            r#"{"statusCode":401,"message":"Forbidden"}"#,
+            r#"{"statusCode":403,"message":"  "}"#,
+            r#"{"statusCode":403}"#,
+            "[403]",
+            "null",
+        ] {
+            let err = BirdoApi::classify_error_response(StatusCode::FORBIDDEN, foreign);
+            assert!(matches!(err, ApiError::Forbidden), "{foreign}: {err:?}");
+            let shown = IpcError::from_api(&err);
+            assert_eq!(shown.code, IpcErrorCode::RequestBlocked, "{foreign}");
+            assert!(
+                shown.retryable && !shown.code.is_hard_refusal(),
+                "{foreign}"
+            );
+            // Its words are never shown: nobody vouches for them.
+            let words = shown.message.to_ascii_lowercase();
+            for wrong in ["plan", "upgrade", "subscription", "signature"] {
+                assert!(!words.contains(wrong), "{foreign}: {}", shown.message);
+            }
+        }
+        // The control: the API's own 403 (birdo-web's GlobalExceptionFilter)
+        // stays what it was, its sentence with it.
+        let own = r#"{"statusCode":403,"message":"Port forwarding requires a Sovereign subscription","error":"Forbidden","timestamp":"2026-12-15T00:00:00.000Z","path":"/vpn/port-forwards"}"#;
+        let err = IpcError::from_api(&BirdoApi::classify_error_response(
+            StatusCode::FORBIDDEN,
+            own,
+        ));
+        assert_eq!(err.code, IpcErrorCode::SubscriptionRequired);
+        assert_eq!(
+            err.message,
+            "Port forwarding requires a Sovereign subscription"
+        );
+        assert!(!err.retryable && err.code.is_hard_refusal());
+        // Only a 403 is looked at this way.
+        assert!(matches!(
+            BirdoApi::classify_error_response(StatusCode::CONFLICT, r#"{"message":"x"}"#),
+            ApiError::Rejected { status: 409, .. }
+        ));
+    }
+
+    /// MR-3169: the API's own block of a (shared) address is told by
+    /// `details.code` on a 403, never by its sentence, and never reads as a
+    /// plan. Without the code (an older server) the 403 reads as before.
+    #[test]
+    fn a_blocked_address_is_told_by_its_code_and_is_not_a_plan_refusal() {
+        use crate::commands::ipc_error::{IpcError, IpcErrorCode};
+        let told = |status: StatusCode, body: &str| {
+            IpcError::from_api(&BirdoApi::classify_error_response(status, body))
+        };
+        for sentence in ["Access denied", "Anything else, in any language", ""] {
+            let body = format!(
+                r#"{{"statusCode":403,"message":"{sentence}","error":"FORBIDDEN","timestamp":"2026-12-15T00:00:00.000Z","path":"/vpn/connect","details":{{"code":"address_blocked"}}}}"#
+            );
+            let err = told(StatusCode::FORBIDDEN, &body);
+            assert_eq!(err.code, IpcErrorCode::AddressBlocked, "{sentence}");
+            assert!(err.retryable && !err.code.is_hard_refusal());
+            assert!(err.message.contains("different network"), "{}", err.message);
+            for wrong in ["plan", "upgrade", "subscription", "denied"] {
+                assert!(
+                    !err.message.to_ascii_lowercase().contains(wrong),
+                    "{}",
+                    err.message
+                );
+            }
+        }
+        // An older server: no code, another code, or one that is no text.
+        for body in [
+            r#"{"statusCode":403,"message":"Access denied","error":"FORBIDDEN"}"#,
+            r#"{"statusCode":403,"message":"Access denied","details":{}}"#,
+            r#"{"statusCode":403,"message":"Access denied","details":{"code":"a_later_code"}}"#,
+            r#"{"statusCode":403,"message":"Access denied","details":{"code":7}}"#,
+        ] {
+            let err = told(StatusCode::FORBIDDEN, body);
+            assert_eq!(err.code, IpcErrorCode::SubscriptionRequired, "{body}");
+            assert_eq!(err.message, "Access denied");
+        }
+        // Only on a 403.
+        let coded = r#"{"statusCode":429,"message":"x","details":{"code":"address_blocked"}}"#;
+        assert_eq!(
+            told(StatusCode::TOO_MANY_REQUESTS, coded).code,
+            IpcErrorCode::RateLimited
+        );
+    }
+
     #[test]
     fn a_blank_message_does_not_shadow_the_status_variant() {
         let err = BirdoApi::classify_error_response(StatusCode::FORBIDDEN, r#"{"message":"   "}"#);
