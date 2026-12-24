@@ -973,29 +973,25 @@ mod gdpr_request_tests {
     }
 
     /// MR-2483, the wiring `delete_account` cannot be driven through without
-    /// a server: the memory is read BEFORE the attempt, a refresh refused
-    /// after it ends as `AlreadyDeleted`, any other refresh failure still
-    /// answers through the session gate, and every answer is concluded
-    /// through `conclude_gdpr_delete`.
+    /// a server: the memory is read BEFORE the attempt, given to it (what a
+    /// refused refresh means then is `send_deletion_tests`'), and every answer
+    /// is concluded through `conclude_gdpr_delete`.
     #[test]
     fn delete_account_reads_the_unreadable_2xx_before_it_sends() {
         const SOURCE: &str = include_str!("client.rs");
         let start = SOURCE.find("pub async fn delete_account(").unwrap();
         let body = &SOURCE[start..];
-        let body = &body[..body.find("\n    }").unwrap()];
+        let body: String = body[..body.find("\n    }").unwrap()]
+            .split_whitespace()
+            .collect();
         let read = body
-            .find("let unconfirmed_before = self.deletion_unconfirmed();")
+            .find("letunconfirmed_before=self.deletion_unconfirmed();")
             .expect("the memory is read");
-        let sent = body.find("self.send_gdpr_delete(").expect("the request");
+        let sent = body
+            .find(".send_deletion(unconfirmed_before,")
+            .expect("the request");
         assert!(read < sent, "read after the attempt that may set it");
-        let squashed: String = body.split_whitespace().collect();
-        // MR-2533: both 401s the API's own.
-        assert!(squashed.contains("GdprDeleteOutcome::SessionExpired{from_api}=>"));
-        assert!(squashed
-            .contains("ifunconfirmed_before&&from_api&&Self::refresh_says_gone(&refused)=>"));
-        assert!(body.contains(".finish_gdpr_delete(GdprDeleteOutcome::AlreadyDeleted)"));
-        assert!(body.contains("session_gate::error_after_failed_refresh(e)"));
-        assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before, outcome)"));
+        assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before,outcome)"));
     }
 
     /// MR-2533, the wiring: the token refresh's answer, and only it, is read

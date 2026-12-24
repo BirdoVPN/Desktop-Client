@@ -4,7 +4,7 @@
 
 use reqwest::{Client, StatusCode};
 use serde::{de::DeserializeOwned, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use std::time::Duration;
@@ -209,6 +209,16 @@ impl GdprDeleteOutcome {
 /// deletion becomes (`ApiError::Parse`, worded `server_error` by the dialog).
 pub(crate) const UNREADABLE_DELETION: &str =
     "an unreadable answer to the deletion; nothing is assumed deleted";
+
+/// Why a deletion, or the request to hold one, was not sent again after an
+/// expired access token ([`BirdoApi::send_deletion`]). `ApiError::Unknown`,
+/// which both dialogs word "Please try again".
+pub(crate) const DELETION_NOT_SENT_AGAIN: &str =
+    "the sign-in changed meanwhile, so the request was not sent again; nothing was deleted";
+
+/// Why the answer to a deletion, or to the request to hold one, is not acted
+/// on: it came after another sign-in ([`BirdoApi::send_deletion`]).
+const DELETION_ANSWERED_LATE: &str = "the answer came after another sign-in, which is kept";
 
 /// MR-2483: the sentence birdo-web `GdprController.deleteData` answers (401)
 /// when it finds no account to check the request against. Its guard admitted
@@ -446,6 +456,9 @@ pub struct BirdoApi {
     /// [`BirdoApi::begin_sign_out`]; cleared by the next sign-in
     /// (`begin_session`).
     signing_out: Arc<AtomicBool>,
+    /// How many sign-ins there have been (`begin_session`). What must not
+    /// carry over to the next one notes it and compares.
+    sign_ins: Arc<AtomicU64>,
 }
 
 /// The ONE builder every control-plane client starts from, so a second client
@@ -617,6 +630,7 @@ impl BirdoApi {
             retry_gate: Arc::default(),
             deletion_unconfirmed: Arc::default(),
             signing_out: Arc::default(),
+            sign_ins: Arc::default(),
         }
     }
 
@@ -647,6 +661,7 @@ impl BirdoApi {
             retry_gate: Arc::clone(&self.retry_gate),
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
             signing_out: Arc::clone(&self.signing_out),
+            sign_ins: Arc::clone(&self.sign_ins),
         })
     }
 
@@ -678,7 +693,25 @@ impl BirdoApi {
         let _refreshing = self.refresh_lock.lock().await;
         self.signing_out.store(false, Ordering::SeqCst);
         self.retry_gate.session_started();
+        // Before its tokens are on file (`token_of`).
+        self.sign_ins.fetch_add(1, Ordering::SeqCst);
         self.set_tokens(access, refresh).await;
+    }
+
+    /// How many sign-ins there have been ([`Self::sign_ins`], the field).
+    pub(crate) fn sign_ins(&self) -> u64 {
+        self.sign_ins.load(Ordering::SeqCst)
+    }
+
+    /// The access token on file, unless somebody has signed in since `sign_ins`
+    /// was read. Compared under the token's lock, and a sign-in counts itself
+    /// before it takes that lock: the token returned is never the next one's.
+    async fn token_of(&self, sign_ins: u64) -> Option<Zeroizing<String>> {
+        let access = self.access_token.read().await;
+        if self.sign_ins() != sign_ins {
+            return None;
+        }
+        access.clone()
     }
 
     /// MR-2613 (D-2; review of #475 and Mobile #666, "a process-wide signing
@@ -1123,9 +1156,9 @@ impl BirdoApi {
     /// the two 401s this route produces apart. JwtAuthGuard answers an expired
     /// access token with a bare "Unauthorized"; the handler's own password check
     /// answers "Incorrect password" / "Password confirmation is required…". The
-    /// first must refresh the token and retry once, exactly as every other call
-    /// does; the second is the answer, and the user has to see it rather than a
-    /// generic "Authentication failed" after a pointless token rotation.
+    /// first must refresh the token and retry once ([`Self::send_deletion`]); the
+    /// second is the answer, and the user has to see it rather than a generic
+    /// "Authentication failed" after a pointless token rotation.
     ///
     /// Tokens are cleared ONLY on a confirmed deletion (a 2xx other than the
     /// hold's 202 whose body says `success: true`, MR-2370): a refused or
@@ -1162,44 +1195,77 @@ impl BirdoApi {
         };
         // MR-2483: read before this attempt, which may set it again.
         let unconfirmed_before = self.deletion_unconfirmed();
-        let token_before = self.access_token_value().await;
-        let outcome = match self.send_gdpr_delete(&body, around_the_tunnel).await? {
-            GdprDeleteOutcome::SessionExpired { from_api } => {
-                {
-                    // Same serialisation as request_with_retry: only refresh if
-                    // nobody else already did while we waited for the lock.
-                    let lock = Arc::clone(&self.refresh_lock).lock_owned().await;
-                    if self.access_token_value().await == token_before {
-                        match self.refresh_detached(lock).await {
-                            Ok(()) => {}
-                            // MR-2483: the session went with the account. The
-                            // session gate has ended it as well (the refresh
-                            // reports itself); this says why. MR-2533: only
-                            // when BOTH 401s are the API's own JSON: a
-                            // responder that is not the API (the one that may
-                            // have sent the unreadable 2xx) answering 401 to
-                            // both ends the session, and says nothing about
-                            // the account.
-                            Err(refused)
-                                if unconfirmed_before
-                                    && from_api
-                                    && Self::refresh_says_gone(&refused) =>
-                            {
-                                return self
-                                    .finish_gdpr_delete(GdprDeleteOutcome::AlreadyDeleted)
-                                    .await;
-                            }
-                            Err(e) => {
-                                return Err(super::session_gate::error_after_failed_refresh(e))
-                            }
-                        }
-                    }
-                }
-                self.send_gdpr_delete(&body, around_the_tunnel).await?
-            }
-            other => other,
-        };
+        let outcome = self
+            .send_deletion(
+                unconfirmed_before,
+                |token| self.send_gdpr_delete(token, &body, around_the_tunnel),
+                |lock| self.refresh_detached(lock),
+            )
+            .await?;
         self.conclude_gdpr_delete(unconfirmed_before, outcome).await
+    }
+
+    /// One press of the button: a deletion, or the request to hold one, sent
+    /// and, when it met an expired access token, sent once more after a
+    /// refresh. `send` does each request with the token it is given and
+    /// `renew` the refresh, so a test can script the server.
+    ///
+    /// It is sent once more only when this call did that refresh itself, and
+    /// with the token that is on file for the same sign-in. When another task
+    /// has changed the token meanwhile, nothing is sent and nothing refreshed:
+    /// the user is asked to try again ([`DELETION_NOT_SENT_AGAIN`]). An answer
+    /// that comes after another sign-in is not acted on.
+    ///
+    /// `unconfirmed_before`, MR-2483: this session's last deletion got a 2xx
+    /// that could not be read.
+    async fn send_deletion<S, SF, R, RF>(
+        &self,
+        unconfirmed_before: bool,
+        send: S,
+        renew: R,
+    ) -> Result<GdprDeleteOutcome, ApiError>
+    where
+        S: Fn(Zeroizing<String>) -> SF,
+        SF: std::future::Future<Output = Result<GdprDeleteOutcome, ApiError>>,
+        R: FnOnce(tokio::sync::OwnedMutexGuard<()>) -> RF,
+        RF: std::future::Future<Output = Result<(), ApiError>>,
+    {
+        let not_again = || ApiError::Unknown(DELETION_NOT_SENT_AGAIN.into());
+        let sign_ins = self.sign_ins();
+        let token = self
+            .token_of(sign_ins)
+            .await
+            .ok_or(ApiError::NotAuthenticated)?;
+        let mut outcome = send(token.clone()).await?;
+        if let GdprDeleteOutcome::SessionExpired { from_api } = outcome {
+            let lock = Arc::clone(&self.refresh_lock).lock_owned().await;
+            if self.token_of(sign_ins).await.as_ref() != Some(&token) {
+                return Err(not_again());
+            }
+            outcome = match renew(lock).await {
+                Ok(()) => {
+                    let renewed = self.token_of(sign_ins).await.ok_or_else(not_again)?;
+                    send(renewed).await?
+                }
+                // MR-2483: the session went with the account. The session gate
+                // has ended it as well (the refresh reports itself); this says
+                // why. MR-2533: only when BOTH 401s are the API's own JSON: a
+                // responder that is not the API (the one that may have sent
+                // the unreadable 2xx) answering 401 to both ends the session,
+                // and says nothing about the account.
+                Err(refused)
+                    if unconfirmed_before && from_api && Self::refresh_says_gone(&refused) =>
+                {
+                    GdprDeleteOutcome::AlreadyDeleted
+                }
+                Err(e) => return Err(super::session_gate::error_after_failed_refresh(e)),
+            };
+        }
+        if self.sign_ins() != sign_ins {
+            tracing::info!("A deletion was answered after another sign-in, which is kept");
+            return Err(ApiError::Unknown(DELETION_ANSWERED_LATE.into()));
+        }
+        Ok(outcome)
     }
 
     /// MR-2483: whether this session's last deletion attempt was answered
@@ -1357,21 +1423,13 @@ impl BirdoApi {
             email_code: None,
             step_up_method: Some("hold"),
         };
-        let token_before = self.access_token_value().await;
-        let outcome = match self.send_gdpr_delete(&body, None).await? {
-            GdprDeleteOutcome::SessionExpired { .. } => {
-                {
-                    let lock = Arc::clone(&self.refresh_lock).lock_owned().await;
-                    if self.access_token_value().await == token_before {
-                        self.refresh_detached(lock)
-                            .await
-                            .map_err(super::session_gate::error_after_failed_refresh)?;
-                    }
-                }
-                self.send_gdpr_delete(&body, None).await?
-            }
-            other => other,
-        };
+        let outcome = self
+            .send_deletion(
+                false,
+                |token| self.send_gdpr_delete(token, &body, None),
+                |lock| self.refresh_detached(lock),
+            )
+            .await?;
         self.finish_deletion_hold(outcome).await
     }
 
@@ -1515,15 +1573,10 @@ impl BirdoApi {
 
     async fn send_gdpr_delete(
         &self,
+        token: Zeroizing<String>,
         body: &DeleteAccountBody<'_>,
         around_the_tunnel: Option<std::net::IpAddr>,
     ) -> Result<GdprDeleteOutcome, ApiError> {
-        let token = self
-            .access_token
-            .read()
-            .await
-            .clone()
-            .ok_or(ApiError::NotAuthenticated)?;
         let around = around_the_tunnel.and_then(|local| match client_around_the_tunnel(local) {
             Ok(client) => Some(client),
             Err(e) => {
@@ -3241,6 +3294,7 @@ impl Clone for BirdoApi {
             retry_gate: Arc::clone(&self.retry_gate),
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
             signing_out: Arc::clone(&self.signing_out),
+            sign_ins: Arc::clone(&self.sign_ins),
         }
     }
 }
@@ -3728,16 +3782,18 @@ mod token_restore_tests {
             let rest = &SOURCE[start..];
             &rest[..rest.find("\n    }").expect("end of fn")]
         };
+        for signature in ["async fn request_with_retry<", "async fn send_deletion<"] {
+            assert!(
+                fn_body(signature).contains("Arc::clone(&self.refresh_lock).lock_owned().await"),
+                "{signature}"
+            );
+        }
         for signature in [
             "async fn request_with_retry<",
             "pub async fn delete_account(",
             "pub async fn request_deletion_hold(",
         ] {
             let body = fn_body(signature);
-            assert!(
-                body.contains("Arc::clone(&self.refresh_lock).lock_owned().await"),
-                "{signature}"
-            );
             assert!(body.contains("self.refresh_detached(lock)"), "{signature}");
         }
         assert!(fn_body("async fn refresh_detached(")
@@ -3944,11 +4000,7 @@ mod token_restore_tests {
             // The fn's own closing brace: the only line in it indented 4.
             &rest[..rest.find("\n    }").expect("end of fn")]
         };
-        for signature in [
-            "async fn request_with_retry<",
-            "pub async fn delete_account(",
-            "pub async fn request_deletion_hold(",
-        ] {
+        for signature in ["async fn request_with_retry<", "async fn send_deletion<"] {
             let body = fn_body(signature);
             assert!(
                 body.contains("session_gate::error_after_failed_refresh"),
@@ -6409,5 +6461,281 @@ mod sign_out_tests {
             flat.contains("Some(&payload), false,"),
             "the refresh token goes without a bearer"
         );
+    }
+}
+
+/// `BirdoApi::send_deletion` with a scripted server: when a deletion, or the
+/// request to hold one, is sent a second time, with which token, and whose
+/// session its answer may end.
+#[cfg(test)]
+mod send_deletion_tests {
+    use super::{
+        ApiError, BirdoApi, DeleteAccountResponse, GdprDeleteOutcome, DELETION_ANSWERED_LATE,
+        DELETION_NOT_SENT_AGAIN,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use tokio::sync::OwnedMutexGuard;
+
+    const EXPIRED: GdprDeleteOutcome = GdprDeleteOutcome::SessionExpired { from_api: true };
+
+    fn deleted() -> GdprDeleteOutcome {
+        let confirmed = DeleteAccountResponse::confirmation(r#"{"success":true}"#);
+        GdprDeleteOutcome::Deleted(confirmed.expect("a confirmation"))
+    }
+
+    async fn signed_in() -> BirdoApi {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh-1".into()).await;
+        api
+    }
+
+    /// The refresh, renewed by the server: the pair is adopted while the
+    /// refresh lock is held, as `refresh_detached` does it.
+    async fn renew(api: &BirdoApi, lock: OwnedMutexGuard<()>) -> Result<(), ApiError> {
+        let rotated = Some("a-refresh-2".to_owned());
+        assert!(
+            api.adopt_refreshed("a-refresh-1", "a2".into(), rotated, |_, _| {})
+                .await
+        );
+        drop(lock);
+        Ok(())
+    }
+
+    /// What a test wants to see: the tokens that went out, in order. What a
+    /// test makes happen meanwhile, it does with the first send only: a wrong
+    /// second one is then sent and seen, and does not wait for a lock.
+    #[derive(Default)]
+    struct Sent(Mutex<Vec<String>>);
+
+    impl Sent {
+        /// Notes `token`; the number of the send, from 1.
+        fn note(&self, token: &str) -> usize {
+            let mut sent = self.0.lock().unwrap();
+            sent.push(token.to_owned());
+            sent.len()
+        }
+
+        fn tokens(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn told(result: Result<GdprDeleteOutcome, ApiError>) -> String {
+        match result {
+            Err(ApiError::Unknown(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The everyday case: an hour has passed, nothing else happened. The token
+    /// is renewed and the deletion goes out again with the renewed one.
+    #[tokio::test]
+    async fn an_expired_token_is_renewed_and_the_deletion_sent_again() {
+        for unconfirmed in [false, true] {
+            let (api, sent) = (signed_in().await, Sent::default());
+            let outcome = api
+                .send_deletion(
+                    unconfirmed,
+                    |token| {
+                        let first = sent.note(&token) == 1;
+                        async move { Ok(if first { EXPIRED } else { deleted() }) }
+                    },
+                    |lock| renew(&api, lock),
+                )
+                .await;
+            assert!(matches!(outcome, Ok(GdprDeleteOutcome::Deleted(_))));
+            assert_eq!(sent.tokens(), ["a1", "a2"]);
+        }
+    }
+
+    /// Somebody signs in between the 401 and the second send, before the
+    /// refresh or right after it: nothing goes out for them, and they stay
+    /// signed in.
+    #[tokio::test]
+    async fn a_deletion_is_not_sent_again_after_another_sign_in() {
+        for unconfirmed in [false, true] {
+            let (api, sent) = (signed_in().await, Sent::default());
+            let refreshed = AtomicU32::new(0);
+            let outcome = api
+                .send_deletion(
+                    unconfirmed,
+                    |token| {
+                        let (first, api) = (sent.note(&token) == 1, &api);
+                        async move {
+                            if first {
+                                api.begin_session("b1".into(), "b-refresh".into()).await;
+                            }
+                            Ok(EXPIRED)
+                        }
+                    },
+                    |_| async {
+                        refreshed.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(told(outcome), DELETION_NOT_SENT_AGAIN);
+            assert_eq!(sent.tokens(), ["a1"], "before the refresh");
+            assert_eq!(refreshed.load(Ordering::SeqCst), 0, "their token renewed");
+            assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+
+            let (api, sent) = (signed_in().await, Sent::default());
+            let outcome = api
+                .send_deletion(
+                    unconfirmed,
+                    |token| {
+                        sent.note(&token);
+                        async { Ok(EXPIRED) }
+                    },
+                    |lock| async {
+                        renew(&api, lock).await?;
+                        api.begin_session("b1".into(), "b-refresh".into()).await;
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(told(outcome), DELETION_NOT_SENT_AGAIN);
+            assert_eq!(sent.tokens(), ["a1"], "after the refresh");
+            assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+        }
+    }
+
+    /// Another request renewed the same session while this one waited: not
+    /// this call's refresh, so the user is asked, and nobody is signed out.
+    /// It is no lost deletion either (MR-2483): nothing was refused.
+    #[tokio::test]
+    async fn a_deletion_is_not_sent_again_after_another_tasks_refresh() {
+        for unconfirmed in [false, true] {
+            let (api, sent) = (signed_in().await, Sent::default());
+            let outcome = api
+                .send_deletion(
+                    unconfirmed,
+                    |token| {
+                        let (first, api) = (sent.note(&token) == 1, &api);
+                        async move {
+                            if first {
+                                let lock = std::sync::Arc::clone(&api.refresh_lock);
+                                renew(api, lock.lock_owned().await).await?;
+                            }
+                            Ok(EXPIRED)
+                        }
+                    },
+                    |_| async {
+                        Err(ApiError::Rejected {
+                            status: 401,
+                            message: "Invalid refresh token".into(),
+                        })
+                    },
+                )
+                .await;
+            assert_eq!(told(outcome), DELETION_NOT_SENT_AGAIN);
+            assert_eq!(sent.tokens(), ["a1"]);
+            assert_eq!(api.access_token_value().await.as_deref(), Some("a2"));
+        }
+    }
+
+    /// MR-2483 / MR-2533, as before: a refused refresh says the account is
+    /// gone only after an unreadable 2xx, and only when both 401s are the
+    /// API's own. Any other refusal is its own error; nothing is sent again.
+    #[tokio::test]
+    async fn a_refused_refresh_says_deleted_only_after_a_lost_answer() {
+        let own = || ApiError::Rejected {
+            status: 401,
+            message: "Invalid refresh token".into(),
+        };
+        for (unconfirmed, from_api, refused, gone) in [
+            (true, true, own(), true),
+            (false, true, own(), false),
+            (true, false, own(), false),
+            (true, true, ApiError::Unauthorized, false),
+            (true, true, ApiError::Network("offline".into()), false),
+        ] {
+            let (api, sent) = (signed_in().await, Sent::default());
+            let case = format!("{unconfirmed} {from_api} {refused:?}");
+            let outcome = api
+                .send_deletion(
+                    unconfirmed,
+                    |token| {
+                        sent.note(&token);
+                        async move { Ok(GdprDeleteOutcome::SessionExpired { from_api }) }
+                    },
+                    |_| async { Err(refused) },
+                )
+                .await;
+            assert_eq!(
+                matches!(outcome, Ok(GdprDeleteOutcome::AlreadyDeleted)),
+                gone,
+                "{case}"
+            );
+            assert_eq!(outcome.is_err(), !gone, "{case}");
+            assert_eq!(sent.tokens(), ["a1"], "{case}");
+        }
+    }
+
+    /// A deletion that is confirmed after somebody else has signed in ends
+    /// nothing of theirs. With nobody signed in since, it is the deletion it
+    /// is, and everything of it is still cleared.
+    #[tokio::test]
+    async fn a_deletion_confirmed_after_another_sign_in_ends_nothing() {
+        let api = signed_in().await;
+        let outcome = api
+            .send_deletion(
+                false,
+                |_| async {
+                    api.begin_session("b1".into(), "b-refresh".into()).await;
+                    Ok(deleted())
+                },
+                |lock| renew(&api, lock),
+            )
+            .await;
+        assert_eq!(told(outcome), DELETION_ANSWERED_LATE);
+        assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+
+        let api = signed_in().await;
+        let outcome = api
+            .send_deletion(
+                false,
+                |_| async {
+                    api.clear_tokens().await;
+                    Ok(deleted())
+                },
+                |lock| renew(&api, lock),
+            )
+            .await;
+        assert!(matches!(outcome, Ok(GdprDeleteOutcome::Deleted(_))));
+    }
+
+    /// The wiring: both go out through `send_deletion` and nowhere else, each
+    /// with the token it is given.
+    #[test]
+    fn every_deletion_goes_through_send_deletion() {
+        const SOURCE: &str = include_str!("client.rs");
+        let code = &SOURCE[..SOURCE.find("mod control_plane_hosts_tests").unwrap()];
+        let fn_body = |signature: &str| {
+            let body = &code[code.find(signature).expect(signature)..];
+            &body[..body.find("\n    }").expect("end of fn")]
+        };
+        for (signature, send) in [
+            (
+                "pub async fn delete_account(",
+                "self.send_deletion(unconfirmed_before,|token|self.send_gdpr_delete(token,&body,around_the_tunnel),",
+            ),
+            (
+                "pub async fn request_deletion_hold(",
+                "self.send_deletion(false,|token|self.send_gdpr_delete(token,&body,None),",
+            ),
+        ] {
+            let body: String = fn_body(signature).split_whitespace().collect();
+            assert!(body.contains(send), "{signature}");
+        }
+        assert_eq!(code.matches(".send_gdpr_delete(").count(), 2);
+        assert!(!fn_body("async fn send_gdpr_delete(").contains("access_token.read()"));
+        let begin = fn_body("async fn begin_session(");
+        let counted = begin
+            .find("self.sign_ins.fetch_add(1, Ordering::SeqCst);")
+            .expect("a sign-in counts itself");
+        let on_file = begin.find("self.set_tokens(").expect("its tokens");
+        assert!(counted < on_file);
     }
 }

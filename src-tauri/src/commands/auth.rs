@@ -1980,6 +1980,26 @@ mod account_boundary_tests {
         }
     }
 
+    /// A deletion, or the request to hold one, that was not sent again after an
+    /// expired access token is something to try again in both dialogs, never an
+    /// expired session: `session_expired` would sign out whoever is signed in.
+    #[test]
+    fn a_deletion_not_sent_again_reaches_the_dialog_as_a_retry() {
+        let not_sent = super::ApiError::Unknown(crate::api::client::DELETION_NOT_SENT_AGAIN.into());
+        for shown in [
+            super::delete_failure_message(&not_sent),
+            super::hold_failure(&not_sent),
+        ] {
+            assert_eq!(shown.code, super::IpcErrorCode::Unknown);
+            assert!(shown.retryable);
+            assert!(
+                shown.message.contains("nothing was deleted"),
+                "{}",
+                shown.message
+            );
+        }
+    }
+
     /// MR-2483 review L1: after an unreadable 2xx, a 404 that is not the
     /// API's own (an HTML page, an empty body, another responder's JSON) is no
     /// deletion. `delete_account` returns it as an error before anything local
