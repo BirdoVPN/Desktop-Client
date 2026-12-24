@@ -33,6 +33,8 @@ import {
   setKillSwitch,
 } from '@/session/settings-persist';
 import { CONSENT_VERSION } from '@/lib/consent';
+import { SERVER_UNREACHABLE_COPY } from '@/lib/errors';
+import { NoticeHost, NOTICE_LONG_MS, NOTICE_MS } from '@/components/NoticeHost';
 import {
   connectToServer,
   switchToServer,
@@ -752,6 +754,122 @@ describe('the one retry on another server (MR-2514)', () => {
     expect(s.lastServerId).toBe('ber');
     // Still the user's: a later move never takes it out of Germany.
     expect(s.lastServerOrigin).toBe('user');
+  });
+});
+
+/**
+ * A switch that failed before the old tunnel was touched keeps the old session
+ * (Rust's `fail_connect`): the state goes `switching`, then `connected` on the
+ * same server, and the command rejects. Nothing said why, and the system
+ * notification read "Protected via" the old server.
+ */
+describe('a switch that failed and kept the old connection', () => {
+  const unreachable = { code: 'server_unreachable', message: '', retryable: true, retry_after_secs: null };
+
+  const onA = {
+    server_id: 'a',
+    connected_at: '2026-12-24T12:00:00+00:00',
+    kill_switch_blocking: false,
+    error: null,
+  };
+
+  const protectedBodies = () =>
+    sendNotification.mock.calls
+      .map(([n]) => n as { title: string; body: string })
+      .filter((n) => n.title === 'Protected')
+      .map((n) => n.body);
+
+  /** Protected on Node a; then `connect_vpn` publishes `after` and rejects with `error`, or resolves. */
+  async function connectedThenSwitch(after: Record<string, unknown>, error: unknown) {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().servers.map((s) => s.id)).toEqual(['a', 'b', 'c']));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, ...onA });
+    // The first connect is news: notifications work in this test.
+    await waitFor(() => expect(useAppStore.getState().currentServer?.id).toBe('a'));
+    expect(protectedBodies()).toEqual(['via Node a']);
+    sendNotification.mockClear();
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd !== 'connect_vpn') return scripted?.(cmd, args, options);
+      emit('vpn-status-changed', { state: 'switching', seq: 6, ...onA });
+      status = { seq: 7, ...onA, ...after };
+      emit('vpn-status-changed', status);
+      if (error) throw error;
+      return true;
+    });
+    const target = useAppStore.getState().servers.find((s) => s.id === 'b')!;
+    return switchToServer(target);
+  }
+
+  it('says why, and which server the traffic still goes through', async () => {
+    await expect(connectedThenSwitch({ state: 'connected' }, unreachable)).resolves.toBe(false);
+    const s = useAppStore.getState();
+    expect(s.notice).toMatchObject({
+      text: `${SERVER_UNREACHABLE_COPY} You're still connected to Node a.`,
+      tone: 'danger',
+    });
+    expect(s.currentServer?.id).toBe('a');
+    expect(s.pendingAction).toBeNull();
+  });
+
+  // With the old server dead, a change of server gets no answer while the state
+  // still reads `connected`. With the network gone it looks the same.
+  it('with no answer it claims neither a dead network nor a living connection', async () => {
+    const unanswered = { ...unreachable, code: 'network_offline' };
+    await expect(connectedThenSwitch({ state: 'connected' }, unanswered)).resolves.toBe(false);
+    const { notice, currentServer } = useAppStore.getState();
+    expect(notice).toMatchObject({
+      text:
+        "BirdoVPN got no answer, so your server wasn't changed. If websites don't load, " +
+        'click Disconnect, then connect to the new server.',
+      tone: 'danger',
+    });
+    expect(notice?.text).not.toMatch(/internet connection|still connected|try again/i);
+    expect(currentServer?.id).toBe('a');
+  });
+
+  it('sends no "Protected via" the server the user wanted to leave', async () => {
+    await connectedThenSwitch({ state: 'connected' }, unreachable);
+    expect(protectedBodies()).toEqual([]);
+  });
+
+  it('a switch that works is still news, and has nothing to explain', async () => {
+    const after = { state: 'connected', server_id: 'b', connected_at: '2026-12-24T12:05:00+00:00' };
+    await expect(connectedThenSwitch(after, null)).resolves.toBe(true);
+    expect(protectedBodies()).toEqual(['via Node b']);
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+
+  // Rust's one retry (MR-2514) may land on the server the user came from.
+  it('a new tunnel to the old server is news too', async () => {
+    const after = { state: 'connected', connected_at: '2026-12-24T12:05:00+00:00' };
+    await expect(connectedThenSwitch(after, null)).resolves.toBe(true);
+    expect(protectedBodies()).toEqual(['via Node a']);
+  });
+
+  it('a switch that ended without a connection leaves the word to the banner', async () => {
+    await expect(connectedThenSwitch({ state: 'error', error: unreachable }, unreachable)).resolves.toBe(false);
+    expect(useAppStore.getState().notice).toBeNull();
+    expect(useAppStore.getState().vpnError?.code).toBe('server_unreachable');
+  });
+
+  it('a session that ended says so on Login, not that it is still connected', async () => {
+    await connectedThenSwitch({ state: 'connected' }, { ...unreachable, code: 'session_expired' });
+    expect(useAppStore.getState().sessionEndedReason).toBe('expired');
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+
+  it('a failure stays long enough to be read', () => {
+    vi.useFakeTimers();
+    render(<NoticeHost />);
+    act(() => void useAppStore.getState().showNotice({ text: 'Failed.', tone: 'danger' }));
+    act(() => void vi.advanceTimersByTime(NOTICE_LONG_MS - 1));
+    expect(useAppStore.getState().notice).not.toBeNull();
+    act(() => void vi.advanceTimersByTime(1));
+    expect(useAppStore.getState().notice).toBeNull();
+    act(() => void useAppStore.getState().showNotice({ text: 'Done.', tone: 'info' }));
+    act(() => void vi.advanceTimersByTime(NOTICE_MS));
+    expect(useAppStore.getState().notice).toBeNull();
   });
 });
 
