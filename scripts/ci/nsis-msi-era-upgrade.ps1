@@ -39,6 +39,10 @@
 #   installed). Held for a few seconds, it only delays the upgrade. Both leave
 #   the wait and the program's name in HKLM\SOFTWARE\BirdoVPN LastInstallWait.
 #   When any other upgrade here fails or had to wait, the log names the program.
+#   In E also let go, and taken again right after the hook found it free: the
+#   upgrade goes through. An installer that asks twice who has the exe, and stops
+#   on the second answer, does not get through that. And open in a program that
+#   can be closed, as BirdoVPN itself can: the upgrade closes it and goes through.
 #   MR-3050: then our uninstaller, in phase E, with the exe held in the same way:
 #   for longer than its 30 s, it stops with everything still installed, and the
 #   same value says why; for a few seconds, it waits and removes everything.
@@ -86,7 +90,11 @@ param(
     # MR-3027: how long the exe is held. The long one must outlast the hook's
     # 30 s plus the installer's start; the short one, the installer's start.
     [int]$LongHoldSec = 60,
-    [int]$ShortHoldSec = 10
+    [int]$ShortHoldSec = 10,
+    # MR-3027: how long the exe is held when it is taken again, and how often that
+    # is tried. Shorter than what the hook has left of its 30 s after the short one.
+    [int]$RetakeSec = 2,
+    [int]$RetakeUpgrades = 3
 )
 
 $ErrorActionPreference = 'Stop'
@@ -733,16 +741,51 @@ Assert-Clean 'after phase D'
 # the hook waits for. It ends by itself, after a time of its own.
 $holderScript = Join-Path $work 'mr3027-holder.ps1'
 Set-Content -LiteralPath $holderScript -Value @'
-param([string]$Path, [int]$Seconds, [string]$Ready, [int]$ChangeAfter, [string]$Change)
+param([string]$Path, [int]$Seconds, [string]$Ready, [int]$ChangeAfter, [string]$Change, [int]$RetakeSec, [string]$StateKey, [int]$Closable)
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace BirdoCi -Name Holder -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);'
 $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new('D:(D;;0x1;;;WD)(A;;0x1fffff;;;WD)')
 $bytes = [byte[]]::new($sd.BinaryLength)
 $sd.GetBinaryForm($bytes, 0)
 $me = [System.Diagnostics.Process]::GetCurrentProcess()
-if (-not [BirdoCi.Holder]::SetKernelObjectSecurity($me.Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+if (-not $Closable -and -not [BirdoCi.Holder]::SetKernelObjectSecurity($me.Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+if ($RetakeSec) {
+    # Swap: lets the file go, waits until a value in the key changes, and opens the
+    # file again at once. The watch starts before the file is free, and everything
+    # has run once before it counts, so that nothing is left to load by then.
+    Add-Type -TypeDefinition @"
+using System; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using System.Threading;
+public static class BirdoRetake {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegOpenKeyExW(IntPtr root, string path, int options, int access, out IntPtr key);
+    [DllImport("advapi32.dll")] static extern int RegNotifyChangeKeyValue(IntPtr key, bool subtree, int filter, IntPtr changed, bool async);
+    static FileStream Open(string path) { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+    public static FileStream Swap(FileStream file, string path, string stateKey, int timeoutMs) {
+        IntPtr key;                                           // HKLM, KEY_NOTIFY | KEY_WOW64_64KEY
+        int rc = RegOpenKeyExW((IntPtr)unchecked((int)0x80000002), stateKey, 0, 0x0110, out key);
+        if (rc != 0) throw new Win32Exception(rc);
+        Thread.CurrentThread.Priority = ThreadPriority.Highest;
+        using (var changed = new ManualResetEvent(false)) {
+            changed.WaitOne(0);                               // 4: REG_NOTIFY_CHANGE_LAST_SET
+            rc = RegNotifyChangeKeyValue(key, false, 4, changed.SafeWaitHandle.DangerousGetHandle(), true);
+            if (rc != 0) throw new Win32Exception(rc);
+            Open(path).Dispose();
+            file.Dispose();
+            if (!changed.WaitOne(timeoutMs)) throw new TimeoutException("nothing changed in " + stateKey);
+            return Open(path);
+        }
+    }
+}
+"@
+}
 $file = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
 Set-Content -LiteralPath $Ready -Value $PID
+if ($RetakeSec) {
+    Start-Sleep -Seconds $Seconds
+    $file = [BirdoRetake]::Swap($file, $Path, $StateKey, 60000)
+    Start-Sleep -Seconds $RetakeSec
+    $file.Dispose()
+    exit 0
+}
 if ($ChangeAfter) {
     Start-Sleep -Seconds $ChangeAfter
     [System.IO.File]::SetLastWriteTimeUtc($Change, [DateTime]::UtcNow)
@@ -752,11 +795,14 @@ $file.Dispose()
 '@
 $script:exeHolder = $null
 # $changeAfter: give $change a new time after so many seconds (0: never).
-function Start-ExeHolder([int]$seconds, [int]$changeAfter = 0, [string]$change = $exe) {
+# $retakeSec: after $seconds, let the exe go, open it again as soon as the installer
+# has written into $stateKey, and keep it for so many seconds (0: do not).
+# $closable: leave out what keeps the installer from closing it.
+function Start-ExeHolder([int]$seconds, [int]$changeAfter = 0, [string]$change = $exe, [int]$retakeSec = 0, [switch]$closable) {
     $ready = Join-Path $work 'mr3027-ready.txt'
     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -ArgumentList @(
-        '-NoProfile', '-NonInteractive', '-File', "`"$holderScript`"", '-Path', "`"$exe`"", '-Seconds', "$seconds", '-Ready', "`"$ready`"", '-ChangeAfter', "$changeAfter", '-Change', "`"$change`"")
+        '-NoProfile', '-NonInteractive', '-File', "`"$holderScript`"", '-Path', "`"$exe`"", '-Seconds', "$seconds", '-Ready', "`"$ready`"", '-ChangeAfter', "$changeAfter", '-Change', "`"$change`"", '-RetakeSec', "$retakeSec", '-StateKey', "`"$($stateKey -replace '^HKLM:\\')`"", '-Closable', "$([int][bool]$closable)")
     # Opened before the process refuses to be closed: Stop-ExeHolder needs it.
     $null = $p.Handle
     $script:exeHolder = $p
@@ -768,6 +814,10 @@ function Start-ExeHolder([int]$seconds, [int]$changeAfter = 0, [string]$change =
     Disable-DebugPrivilege
     $holder = Get-FileHolder $exe
     Write-Host "   the exe is open in: $($holder.Text), for $seconds s"
+    if ($closable) {
+        if (($holder.Reasons -band 15) -or @($holder.Names -match "\(pid $($p.Id)\)$").Count -ne 1) { Fail 'Restart Manager does not report the holder as a program that the installer may close: this runner cannot model it' }
+        return $p
+    }
     if (-not ($holder.Reasons -band 1) -or @($holder.Names -match "\(pid $($p.Id)\)$").Count -ne 1) { Fail 'Restart Manager does not report the holder as a program that the installer may not close: this runner cannot model a held exe' }
     return $p
 }
@@ -1037,12 +1087,59 @@ function Test-HeldExe([string]$step, [string]$code, [bool]$inApp) {
         $run = Start-Upgrade @('/S')
         Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
         if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although the exe was released after $ShortHoldSec s ($waitValue`: $($run.Wait))" }
-        Assert-InstallWait $run.Wait $step 'released' 1000
+        # The first line: the template's check may have had to wait as well.
+        Assert-InstallWait ($run.Wait -split '; ')[0] $step 'released' 1000
         if ($null -ne (Get-FailedUpdateNote)) { Fail "$stateKey $failedValue is still there after an upgrade that went in" }
     } finally {
         Stop-ExeHolder
         Stop-AppStandIn
         Stop-SystemStandIns -Cleanup
+    }
+}
+
+# MR-3027: the exe can be free at the hook's look and taken again before the
+# template's check asks, a moment later. On 2026-12-24 the hook had nothing to wait
+# for, and that check stopped the install; most likely this is why. Here it is no
+# chance: the holder lets the exe go while the hook waits for it, sees the hook
+# write $waitValue, which says that the exe is free, and opens it again at once. An
+# installer that asks twice, and stops on the second answer, stops here. This one
+# waits a second time, before the last check, and goes through.
+function Test-RetakenExe([string]$step) {
+    try {
+        Step "the exe let go, and taken again for $RetakeSec s right after the hook's look: $RetakeUpgrades upgrades all go through"
+        $retaken = 0
+        foreach ($n in 1..$RetakeUpgrades) {
+            $null = Start-ExeHolder $ShortHoldSec -retakeSec $RetakeSec
+            $run = Start-Upgrade @('/S')
+            Write-Host ('   {0}: the installer exited {1} after {2:N1} s; {3}: {4}' -f $n, $run.ExitCode, $run.Seconds, $waitValue, $(if ($run.Wait) { $run.Wait } else { 'none' }))
+            if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although nobody kept the exe (MR-3027)" }
+            $waits = @($run.Wait -split '; ')
+            Assert-InstallWait $waits[0] $step 'released' 1000
+            if ($waits.Count -gt 1) { Assert-InstallWait $waits[1] 'the last check' 'released' 250; $retaken++ }
+            Stop-ExeHolder
+        }
+        # The holder can be too late, now and then. Not every time.
+        if ($retaken -eq 0) { Fail 'the exe was never taken again before the last check: this run proves nothing' }
+        Write-Host "   taken again before the last check in $retaken of $RetakeUpgrades upgrades"
+    } finally {
+        Stop-ExeHolder
+    }
+}
+
+# A program that can be closed, as BirdoVPN itself can: the installer does not wait
+# for it. The template's check closes it, and the upgrade goes through.
+function Test-ClosableExe {
+    try {
+        Step 'the exe open in a program that can be closed: the upgrade closes it, and goes through'
+        $p = Start-ExeHolder $LongHoldSec -closable
+        $run = Start-Upgrade @('/S')
+        $closed = $p.WaitForExit(5000)
+        Write-Host ('   the installer exited {0} after {1:N1} s; {2}: {3}; the program was closed: {4}' -f $run.ExitCode, $run.Seconds, $waitValue, $(if ($run.Wait) { $run.Wait } else { 'none' }), $closed)
+        if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although it could close the program that had the exe open" }
+        if (-not $closed) { Fail 'the program that had the exe open still runs after the upgrade' }
+        if ($run.Seconds -ge $LongHoldSec - 10) { Fail "the upgrade took $($run.Seconds) s: the program may have ended by itself, so this run proves nothing (raise -LongHoldSec)" }
+    } finally {
+        Stop-ExeHolder
     }
 }
 
@@ -1086,6 +1183,8 @@ if ($rc -ne 0) { Fail "the v1.4.46 installer exited $rc" }
 Test-HeldExe 'copying the files' '' $true
 $entries = @(Get-ProductEntries)
 if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
+Test-RetakenExe 'copying the files'
+Test-ClosableExe
 Test-HeldUninstall
 if ($null -ne (Get-InstallWait)) { Fail "$stateKey $waitValue outlived the install" }
 Assert-Clean 'after phase E'

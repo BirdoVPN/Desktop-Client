@@ -2322,7 +2322,15 @@ pub mod dns_journal {
                 &[
                     "RSTRTMGR::RmGetList(",
                     "IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}",
-                    "${If} $3 <> 0",
+                    "${If} $3 = 0",
+                    r#"StrCpy $BirdoExeOpenIn "${BIRDO_RM_NO_NAME}""#,
+                    "${EndIf}",
+                    // Programs that can be closed: named for the log only.
+                    r#"${If} $BirdoExeOpenIn != """#,
+                    "StrCpy $BirdoExeOpenIn $5",
+                    r#"StrCpy $5 """#,
+                    "${EndIf}",
+                    "StrCpy $0 $5",
                 ],
             );
             in_order(
@@ -2356,6 +2364,78 @@ pub mod dns_journal {
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
+        }
+
+        /// MR-3027: one answer decides. The template's check starts with the
+        /// hook's own look, and ends there if nobody has the exe open: a second
+        /// question a moment later could have another answer, and most likely that
+        /// stopped an install in 0.2 s on 2026-12-24. "Nobody" is only what
+        /// Restart Manager said, never a question that failed.
+        /// (nsis-msi-era-upgrade.ps1 takes the exe again right after the first
+        /// look.)
+        #[test]
+        fn the_templates_check_takes_the_hooks_answer() {
+            let holders = hook_function("${un}BirdoExeHolders");
+            in_order(
+                holders,
+                &[
+                    "StrCpy $BirdoExeFree 0",
+                    "RSTRTMGR::RmGetList(",
+                    "${If} $0 == 0",
+                    "StrCpy $BirdoExeFree 1",
+                    "${ElseIf} $0 == ${ERROR_MORE_DATA}",
+                    "RSTRTMGR::RmGetList(",
+                    "${If} $0 == 0",
+                    "${If} $2 = 0",
+                    "StrCpy $BirdoExeFree 1",
+                    "${EndIf}",
+                ],
+            );
+            assert_eq!(HOOKS.matches("StrCpy $BirdoExeFree 1").count(), 2);
+            in_order(
+                hook_function("${un}BirdoLastLook"),
+                &[
+                    "StrCpy $BirdoExeFree 0",
+                    "${If} $BirdoInstallWaitedMs < ${BIRDO_INSTALL_WAIT_MAX_MS}",
+                    "Call ${un}BirdoWaitForExe",
+                    "${EndIf}",
+                ],
+            );
+            in_order(
+                hook_macro("BIRDO_LAST_LOOK"),
+                &[
+                    "!ifdef __UNINSTALL__",
+                    "Call un.BirdoLastLook",
+                    "!else",
+                    "Call BirdoLastLook",
+                    "!endif",
+                    "${If} $BirdoExeFree = 1",
+                    "StrCpy $0 -1",
+                    "${EndIf}",
+                ],
+            );
+            // The hook's own functions keep NSIS's macro: they come first.
+            in_order(
+                HOOKS,
+                &[
+                    r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS """#,
+                    r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS "un.""#,
+                    "!macroundef RestartManager_RegisterFile",
+                    "!macro RestartManager_RegisterFile handle path",
+                ],
+            );
+            in_order(
+                hook_macro("RestartManager_RegisterFile"),
+                &[
+                    r#"!if "${path}" != "$INSTDIR\${BIRDO_MAIN_EXE}""#,
+                    "!error",
+                    "!endif",
+                    "RSTRTMGR::RmRegisterResources(",
+                    "${If} $0 = 0",
+                    "!insertmacro BIRDO_LAST_LOOK",
+                    "${EndIf}",
+                ],
+            );
         }
 
         /// MR-3050: the uninstaller waits with the same functions, and does
@@ -2442,6 +2522,10 @@ pub mod dns_journal {
             in_order(
                 hook_function(".onInstFailed"),
                 &[
+                    // MR-3027: who had the exe, if the installer could close it.
+                    r#"${If} $BirdoExeOpenIn != """#,
+                    r#"Push "at the last check: open in $BirdoExeOpenIn""#,
+                    "Call BirdoLogInstallWait",
                     r#"${If} $BirdoUpdateFailed != """#,
                     "Call $BirdoUpdateFailed",
                 ],
