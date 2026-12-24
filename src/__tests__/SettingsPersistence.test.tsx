@@ -238,10 +238,10 @@ describe("Stealth Mode follows the server's plan-gating table", () => {
   it('a server that keeps it for Sovereign locks it for an Operative user, naming Sovereign', async () => {
     useAppStore.setState({
       planGates: { OPERATIVE: { stealthMode: false }, SOVEREIGN: { stealthMode: true } },
-      settings: { ...defaultSettings, stealthMode: true },
     });
     render(<VpnSettings />);
-    expect(screen.queryByRole('switch', { name: /Stealth Mode/, checked: true })).not.toBeInTheDocument();
+    // Locked while it is off. One that is on: StealthNotInPlan.test.tsx.
+    expect(screen.queryByRole('switch', { name: /Stealth Mode/ })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: /^Stealth Mode\s*Requires Sovereign$/ }));
     expect(useAppStore.getState().navStack).toEqual(['pricing']);
   });

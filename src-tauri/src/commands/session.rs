@@ -30,7 +30,7 @@ use crate::commands::killswitch;
 use crate::commands::vpn::{
     apply_vpn_settings, build_vpn_config, derive_quantum_psk, enforce_requested_protection,
     generate_wireguard_keypair, get_device_name, parse_endpoint_ip, start_stealth_tunnel,
-    transport_fallback_reason,
+    stealth_not_in_plan, transport_fallback_reason,
 };
 use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::{ReconnectInfo, SERVER_LIST_TIMEOUT};
@@ -150,7 +150,9 @@ struct AttemptContext {
     /// fail. Those are the defaults (stealth OFF) when the file could not be
     /// read (`vpn::settings_in_force`). The Adaptive Transport retry is
     /// decided from this, never from a second read of the file
-    /// (`fallback_reason_for`).
+    /// (`fallback_reason_for`). An attempt the server made without Stealth
+    /// Mode, for the plan, goes out direct: `false` from its answer on, so a
+    /// handshake that fails gets the retry of any other direct attempt.
     stealth_mode: bool,
 }
 
@@ -937,6 +939,9 @@ async fn attempt(
     )
     .await
     .unwrap_or_else(|| Err(stealth_too_slow()))?;
+    if prepared.stealth_not_in_plan {
+        ctx.stealth_mode = false;
+    }
 
     // W1-043: the switch guard engages only NOW, immediately before the old
     // tunnel is torn down. Engaged at the start of the attempt, the reactive
@@ -996,6 +1001,7 @@ async fn attempt(
         // MR-2569: published with the server, so the UI records who chose it
         // (the relay retry keeps the connect's origin on the server it moves to).
         origin: target.origin(),
+        stealth_not_in_plan: prepared.stealth_not_in_plan,
     };
     vm.set_phase(ConnectPhase::Handshaking);
     vm.connect(
@@ -1338,6 +1344,9 @@ pub(crate) struct PreparedTunnel {
     pub config: VpnConfig,
     pub server_name: String,
     pub started_stealth: bool,
+    /// Stealth Mode was asked for and this tunnel goes without it, for the
+    /// plan. The session's status says so (`SessionLabel`).
+    pub stealth_not_in_plan: bool,
     /// The address the kill switch must permit: the upstream relay, not the
     /// local Xray proxy when stealth is in use.
     pub relay_endpoint: String,
@@ -1358,6 +1367,7 @@ pub(crate) async fn prepare_tunnel(
     mut request: TunnelRequest<'_>,
 ) -> Result<PreparedTunnel, IpcError> {
     enforce_requested_protection(&response, request.stealth_mode, request.quantum_protection)?;
+    let without_stealth = stealth_not_in_plan(&response, request.stealth_mode);
 
     // ADAPTIVE TRANSPORT: a fallback retry MUST come back with the stealth
     // transport. Direct WireGuard is proven broken on this network, so
@@ -1365,6 +1375,9 @@ pub(crate) async fn prepare_tunnel(
     // failure and report a misleading error.
     if request.fallback_reason.is_some() && !response.stealth_enabled.unwrap_or(false) {
         return Err(IpcError::stealth_not_granted());
+    }
+    if without_stealth {
+        tracing::info!("The plan does not include Stealth Mode: connecting without it");
     }
 
     // AUD-DESK-08 (review of #446): a relay the kill switch could not permit
@@ -1434,6 +1447,7 @@ pub(crate) async fn prepare_tunnel(
         config,
         server_name,
         started_stealth: stealth_endpoint.is_some(),
+        stealth_not_in_plan: without_stealth,
         relay_endpoint,
     })
 }
@@ -2125,6 +2139,68 @@ mod lifecycle_tests {
         assert!(redial.contains("origin: self.origin,"), "{redial}");
         assert!(include_str!("vpn.rs")
             .contains("server_origin: published.server_origin.map(SelectionOrigin::as_str),"));
+    }
+
+    /// A session made without Stealth Mode for the plan says so wherever it was
+    /// dialled from. `prepare_tunnel` decides it once for the connect and the
+    /// re-dial, after the refusals; both publish it with the server; the
+    /// status carries it, and it goes with the session. From the answer on the
+    /// connect counts as a direct one (a handshake that fails gets the retry
+    /// over the stealth transport), and the record keeps the wish.
+    #[test]
+    fn a_session_without_stealth_for_the_plan_says_so_on_both_dial_paths() {
+        order(
+            body("pub(crate) async fn prepare_tunnel("),
+            &[
+                "enforce_requested_protection(&response, request.stealth_mode, request.quantum_protection)?;",
+                "let without_stealth = stealth_not_in_plan(&response, request.stealth_mode);",
+                "return Err(IpcError::stealth_not_granted());",
+                "stealth_not_in_plan: without_stealth,",
+            ],
+        );
+        order(
+            body("async fn attempt("),
+            &[
+                "ctx.stealth_mode = settings.stealth_mode;",
+                "stealth_mode: settings.stealth_mode,",
+                "if prepared.stealth_not_in_plan {",
+                "ctx.stealth_mode = false;",
+                "let label = SessionLabel {",
+                "stealth_not_in_plan: prepared.stealth_not_in_plan,",
+                "vm.connect(",
+                "label.clone(),",
+                "ar.store_last_config(ReconnectInfo {",
+                "stealth_mode: settings.stealth_mode,",
+            ],
+        );
+        let redial = include_str!("../vpn/auto_reconnect.rs");
+        let redial = &redial[redial.find("async fn redial(&self, epoch: u64)").unwrap()..];
+        order(
+            redial,
+            &[
+                "stealth_mode: info.stealth_mode,",
+                "vm.connect(",
+                "stealth_not_in_plan: prepared.stealth_not_in_plan,",
+                "..info.label()",
+                "&prepared.relay_endpoint,",
+            ],
+        );
+        let manager = include_str!("../vpn/manager.rs");
+        order(
+            manager,
+            &[
+                ".write_state_with(ConnectionState::Connected, |p| {",
+                "p.server_id = Some(label.server_id);",
+                "p.stealth_not_in_plan = label.stealth_not_in_plan;",
+            ],
+        );
+        order(
+            manager,
+            &["p.server_id = None;", "p.stealth_not_in_plan = false;"],
+        );
+        assert!(
+            include_str!("vpn.rs").contains("stealth_not_in_plan: published.stealth_not_in_plan,")
+        );
     }
 
     /// Review L5 of #470: the backend not granting the stealth transport is

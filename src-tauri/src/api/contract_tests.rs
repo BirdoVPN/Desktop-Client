@@ -2074,3 +2074,33 @@ fn the_pq_key_confirmation_tag_is_optional_and_read_on_both_dial_paths() {
         );
     }
 }
+
+/// Why a connect came back without the Stealth Mode it asked for, in the
+/// contract's own words. The plan is the one reason it goes on with. A word
+/// the contract gains fails here first, and is refused until it is decided.
+#[test]
+fn only_the_plan_lets_a_connect_go_on_without_stealth_mode() {
+    use super::types::ConnectResponse;
+    use crate::commands::vpn::{enforce_requested_protection, stealth_not_in_plan};
+
+    let contract = def(CONNECT_RESPONSE);
+    assert_eq!(
+        contract["properties"]["stealthUnavailableReason"]["enum"],
+        json!(["entitlement", "unconfigured"])
+    );
+    for (reason, goes_on) in [("entitlement", true), ("unconfigured", false)] {
+        let body = json!({
+            "success": true,
+            "stealthEnabled": false,
+            "stealthUnavailableReason": reason,
+        });
+        assert_valid(CONNECT_RESPONSE, &body);
+        let answer: ConnectResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(stealth_not_in_plan(&answer, true), goes_on, "{reason}");
+        assert_eq!(
+            enforce_requested_protection(&answer, true, false).is_ok(),
+            goes_on,
+            "{reason}"
+        );
+    }
+}

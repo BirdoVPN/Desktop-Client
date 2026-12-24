@@ -269,6 +269,8 @@ export interface AppState {
   liveServerName: string | null;
   liveMultiHop: LiveMultiHop | null;
   stealthActive: boolean;
+  /** Asked for with Stealth Mode, and without it for the plan (`VpnStatus`). */
+  stealthNotInPlan: boolean;
   connectedAt: string | null;
   /**
    * Byte counters, uptime and latency from `get_vpn_stats`, polled only while
@@ -571,6 +573,7 @@ const idleConnection = {
   liveServerName: null,
   liveMultiHop: null,
   stealthActive: false,
+  stealthNotInPlan: false,
   connectedAt: null,
   liveStats: null,
   pendingAction: null,
@@ -669,6 +672,7 @@ export const useAppStore = create<AppState>()(
         if (st.serverName !== s.liveServerName) patch.liveServerName = st.serverName;
         if (!sameRoute(st.multiHop, s.liveMultiHop)) patch.liveMultiHop = st.multiHop;
         if (st.stealthActive !== s.stealthActive) patch.stealthActive = st.stealthActive;
+        if (st.stealthNotInPlan !== s.stealthNotInPlan) patch.stealthNotInPlan = st.stealthNotInPlan;
         if (st.connectedAt !== s.connectedAt) patch.connectedAt = st.connectedAt;
         if (st.dnsDegraded !== undefined && !sameStrings(st.dnsDegraded, s.dnsDegraded)) {
           patch.dnsDegraded = st.dnsDegraded;

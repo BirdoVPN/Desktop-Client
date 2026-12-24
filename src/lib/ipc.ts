@@ -241,6 +241,12 @@ export interface VpnStatus {
   connectedAt: string | null;
   serverName: string | null;
   stealthActive: boolean;
+  /**
+   * This session was asked for with Stealth Mode and runs without it, because
+   * the plan does not include it. Every other reason ends the connect in an
+   * error. Home says it while the switch is on (`selectStealthNotInPlan`).
+   */
+  stealthNotInPlan: boolean;
   quantumActive: boolean;
   /** `undefined` = unknown (older backend), never "fine" — see Dashboard's banner. */
   dnsDegraded: string[] | undefined;
@@ -314,6 +320,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     connectedAt: str(pick(raw, 'connectedAt', 'connected_at')),
     serverName: str(pick(raw, 'serverName', 'server_name')),
     stealthActive: bool(pick(raw, 'stealthActive', 'stealth_active')),
+    stealthNotInPlan: bool(pick(raw, 'stealthNotInPlan', 'stealth_not_in_plan')),
     quantumActive: bool(pick(raw, 'quantumActive', 'quantum_active')),
     dnsDegraded: Array.isArray(degraded)
       ? degraded.filter((d): d is string => typeof d === 'string')

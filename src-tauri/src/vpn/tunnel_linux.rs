@@ -6121,6 +6121,7 @@ mod netns_teardown_tests {
             server_id: name.into(),
             multi_hop: None,
             origin: crate::vpn::relay_retry::SelectionOrigin::User,
+            stealth_not_in_plan: false,
         }
     }
 
