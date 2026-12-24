@@ -406,7 +406,7 @@ def main_cases():
                 f.write(released.dump(doc))
             try:
                 released.LISTS = path
-                released.read_tags = lambda root, in_use: [copy.deepcopy(v)]
+                released.read_tags = lambda root, in_use, origin=None: [copy.deepcopy(v)]
                 released.ask = lambda hosts, offer=(), d=default, r=rsa_only: {h: (r if offer else d) for h in hosts}
                 released.logged = lambda host, get=None, now=None: []
                 with contextlib.redirect_stdout(out):
@@ -433,11 +433,69 @@ def tag_cases():
          failed, True, "\n".join(lines),
          ["FAIL  desktop 1.4.56: what third_party/released-cert-pins.json records is not what tag v1.4.56 carries"])
 
+    failed, lines, versions = released.check_tags([a, b], [a])
+    case("a recorded version whose tag is not in the checkout -> FAIL, saying that the tag is missing",
+         failed, True, "\n".join(lines),
+         ["FAIL  desktop 1.4.56: third_party/released-cert-pins.json records it, but this checkout has no tag v1.4.56"],
+         ["is not what tag"])
+
     new = version("desktop", "1.4.57", {"f": {CF: LIST_AFTER}})
     failed, lines, versions = released.check_tags([a, b], [a, b, new])
     case("a release tag not recorded yet -> checked anyway, with a note to record it",
          failed or [v["version"] for v in versions] != ["1.4.55", "1.4.56", "1.4.57"], False,
          "\n".join(lines), ["note  desktop 1.4.57 is not recorded yet", "--write"])
+
+
+def write_cases():
+    """--write records the tags origin has, not those only this clone has.
+    git() is a stand-in: 1.4.51 is a tag of this clone only."""
+    commit = {"v1.4.45": "a" * 40, "v1.4.50": "b" * 40, "v1.4.51": "c" * 40, "v1.4.53": "d" * 40}
+    tag_object = {tag: sha[::-1].replace(sha[0], "e") for tag, sha in commit.items()}
+    on_origin = ["v1.4.45", "v1.4.50", "v1.4.53"]
+
+    def stand_in(moved=()):
+        def git(repo, *args):
+            if args == ("tag", "--list"):
+                return "".join(tag + "\n" for tag in commit)
+            if args == ("ls-remote", "--tags", "origin"):
+                lines = ["%s\trefs/tags/v1.4.45\n" % commit["v1.4.45"]]  # a tag without its own object: one line
+                for tag in on_origin[1:]:
+                    lines += ["%s\trefs/tags/%s\n" % (tag_object[tag], tag),
+                              "%s\trefs/tags/%s^{}\n" % ("f" * 40 if tag in moved else commit[tag], tag)]
+                return "".join(lines)
+            if args[0] == "rev-parse":
+                return commit[args[1].replace("^{commit}", "")] + "\n"
+            if args[0] == "show":
+                return RUST_DOH if args[1].endswith("doh.rs") else RUST_API
+            raise AssertionError("git %s" % " ".join(args))
+        return git
+
+    def run(argv, moved=()):
+        doc = {"_comment": "test", "in_use": {"desktop": {"from": "1.4.50", "why": "test"}}, "known": [], "versions": []}
+        saved, out = {n: getattr(released, n) for n in ("LISTS", "git", "ask", "logged")}, io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "released-cert-pins.json")
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(released.dump(doc))
+            before = open(path, encoding="utf-8").read()
+            try:
+                released.LISTS, released.git = path, stand_in(moved)
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = released.main(argv)
+            finally:
+                for n, value in saved.items():
+                    setattr(released, n, value)
+            after = open(path, encoding="utf-8").read()
+        return code, out.getvalue(), json.loads(after), after == before
+
+    code, said, written, _ = run(["--write"])
+    got = [(v["version"], v["commit"][0]) for v in written["versions"]]
+    case("--write records every tag origin has from `from` on, with its commit, and no tag that only this clone has",
+         code != 0 or got != [("1.4.50", "b"), ("1.4.53", "d")], False, "%s\nwritten: %s" % (said, got), ["wrote 2 versions"])
+
+    code, said, _, same = run(["--write"], moved=("v1.4.53",))
+    case("--write stops, and leaves the file alone, when a tag names another commit on origin",
+         code != 1 or not same, False, said, ["tag v1.4.53 names another commit in this checkout than on origin"])
 
 
 # ------------------------------------------------------------ reading the files
@@ -569,6 +627,8 @@ def main():
     main_cases()
     print("\n== the recorded lists against the tags ==")
     tag_cases()
+    print("\n== --write ==")
+    write_cases()
     print("\n== reading the pin files ==")
     reader_cases()
     print("\n== the file ==")
