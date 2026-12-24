@@ -18,7 +18,9 @@ We do **not** claim bit-for-bit reproducible installers today. What you can do:
   [Expected outputs](#expected-outputs)), and only these two:
   - every `reference-linux-amd64` line: the release's **reference build**, the Linux
     `.deb` built with no secrets compiled in
-    (see [Rebuild the reference build](#rebuild-the-reference-build-and-compare));
+    (see [Rebuild the reference build](#rebuild-the-reference-build-and-compare)).
+    One exception, up to v1.4.57: the line of `deb/control/md5sums`
+    (see [Known non-determinism](#known-non-determinism));
   - the shipped `linux-amd64` package's `deb/data/` lines, except the binary's.
 
   Every other line identifies our build, but no rebuild can match it: the shipped
@@ -196,7 +198,7 @@ covered by its Sigstore bundle (check them with `docs/VERIFICATION.md` first):
   | `windows-x64` | `birdo-vpn-desktop.exe` as cargo left it in `target/release` (unsigned, before the bundler's per-bundle patch) | **No.** The binary compiles in the attestation key (below), and a SHA-256 covers every byte, so a build without it cannot match it. The line identifies our build. |
   | `linux-amd64` | `birdo-vpn-desktop` from `target/x86_64-unknown-linux-gnu/release`, and every file the shipped `.deb` installs (`deb/data/...`) and its control files (`deb/control/...`) | **Only the `deb/data/` lines other than the binary's.** Not the binary (as `windows-x64`). Not `deb/control/md5sums` (it holds the binary's MD5) or `deb/control/control` (its `Installed-Size` depends on the binary). |
   | `macos-arm64`, `macos-x64` | `birdo-vpn-desktop` from `target/<target>/release` | **No** (as `windows-x64`). |
-  | `reference-linux-amd64` | the same lines as `linux-amd64`, for the **reference build** | **Yes, every line, bit for bit.** The only full rebuild target. |
+  | `reference-linux-amd64` | the same lines as `linux-amd64`, for the **reference build** | **Yes, bit for bit.** The only full rebuild target. Up to v1.4.57 the line of `deb/control/md5sums` can differ (see [Known non-determinism](#known-non-determinism)). |
 
   The `.deb` container itself is not listed: its ar and tar headers are the bundler's.
   Compare payloads.
@@ -220,7 +222,9 @@ build** is `.github/workflows/linux-packages.yml`, which `release.yml` runs for 
 release (job `reference-linux`) and every pull request that can change it runs too: the
 Linux `.deb` built with no secrets at all (no attestation key, a throwaway
 updater key), the pinned packages and the build environment above. Its lines
-(`reference-linux-amd64`) are the target a third-party rebuild hits exactly.
+(`reference-linux-amd64`) are the target a third-party rebuild hits exactly, up to
+v1.4.57 without the line of `deb/control/md5sums`
+([Known non-determinism](#known-non-determinism)).
 
 On Ubuntu 22.04 x86-64, in a fresh clone at the release tag, after the common steps above
 (pinned packages, `npm ci`, `reproducible.sh env`, Xray in `src-tauri/resources/xray` with
@@ -376,9 +380,15 @@ release's lines belong to the snapshot at **that release's tag**.
 
   The system C compiler gets no `-ffile-prefix-map`. So any path that code embeds
   (a `__FILE__` in an assertion, for example) follows the checkout and `CARGO_HOME`
-  paths. The reference lines were made at CI's paths. Whether a build at other paths
-  matches them has not been measured yet; MR-2359's rebuild runs a second build at
-  other paths to find out. `BUILDINFO.txt` records that C toolchain.
+  paths. In the one rebuild so far no such path reached the program: builds in two
+  places, neither of them CI's, gave CI's bytes
+  ([the result](#the-reference-build-of-v1457)). `BUILDINFO.txt` records that C toolchain.
+- **Order of `md5sums` in the `.deb`.** The package carries a list with the MD5 of every
+  installed file, `deb/control/md5sums`. The bundler does not sort it, and its order
+  differed between CI and our rebuild. Up to v1.4.57 our checksum of this list depends on
+  the order, so this one line can differ although every file is the same. If all
+  `deb/data/` lines match, your list can differ from ours only in its order. Later
+  releases sort the list before they take its checksum.
 - **Tauri bundling.** The bundler builds NSIS/DMG/deb containers; file modification
   times and compression can vary (the NSIS toolchain itself is pinned since MR-2359).
   Since Tauri 2.10 the bundler also patches (and on Windows signs) a copy of the binary
@@ -398,10 +408,43 @@ release's lines belong to the snapshot at **that release's tag**.
 
 ## Verification of this page
 
-The Rust crate (`src-tauri`) was built six times with the pinned toolchain on a macOS
-arm64 machine; see the result below.
+The Linux reference build of a release was rebuilt outside CI, and the Rust crate
+(`src-tauri`) was built six times with the pinned toolchain on a macOS arm64 machine; see
+the results below.
 
-### Verification result
+### The reference build of v1.4.57
+
+Rebuilt on 24 December 2026 on a Linux x86-64 server of our own, outside CI, from a
+fresh clone at `v1.4.57` (commit `ddb13bb6206a17c8f9a9b2f1b49e1057986bbb1c`), twice: two
+checkouts and two `CARGO_HOME` folders at paths that differ from each other and from CI's.
+The steps were those of
+[Rebuild the reference build](#rebuild-the-reference-build-and-compare), with one
+difference: the server runs Ubuntu 24.04, so the Ubuntu 22.04 packages (compiler, linker,
+libraries, at the versions in the release's `BUILDINFO.txt`) were unpacked into a folder
+and used as the compiler's `--sysroot` instead of being installed.
+
+Both builds equal 10 of the 11 `reference-linux-amd64` lines of the release's
+`UNSIGNED-SHA256SUMS.txt`, the program included:
+
+| File | SHA-256, published and rebuilt |
+|---|---|
+| `birdo-vpn-desktop` | `4481bed88bc9f83a5812f7738186f39a12e3da730179d45af093533267a9e586` |
+| `deb/control/control` | `9fa437eb1c554a05fefe7bdc2da67733f1be39321370de0fed4ac051d2f881b5` |
+| `deb/control/postrm` | `bf3068a6a33025f4f3cac4e690269ce3c8307792c69b522d91a36a963c61e922` |
+| `deb/data/usr/bin/birdo-vpn-desktop` | `daeccf8f308f71ee1ae2e7be8b7f2a852664a247a177ed7c40ede4b156b182dc` |
+| `deb/data/usr/lib/BirdoVPN/resources/THIRD-PARTY-NOTICES.txt` | `d7348aad47119b6d0a33318fc428ce123fdf6cc302e19c94e530bc4bc068aa54` |
+| `deb/data/usr/lib/BirdoVPN/resources/xray` | `8255dd939c34cf966cc91517b6324dd3c8d0bcf49ffac8beca049a38c46845ed` |
+| `deb/data/usr/share/applications/BirdoVPN.desktop` | `88477139c95b9b5cb3ab6b3d220e51134c4e4230a91f7ba58dc7227fffef31ba` |
+| `deb/data/usr/share/icons/hicolor/128x128/apps/birdo-vpn-desktop.png` | `85199dfd16422fdbdb3fe53c98cbaba1b6c6a057784ce3cfd910ccec830dd16c` |
+| `deb/data/usr/share/icons/hicolor/256x256@2/apps/birdo-vpn-desktop.png` | `dfd56a3b7e7a431e0f4ff988f20cc5179c92a833e1d3c2c3bc6ead5ac6e43f56` |
+| `deb/data/usr/share/icons/hicolor/32x32/apps/birdo-vpn-desktop.png` | `81619441607f3d1ab921dfd07d25b75e36f2754aa1c812e738a71007806dba8a` |
+
+The eleventh line, `deb/control/md5sums`, differs: published `ff19548628098a83cee23079f18ac82fe6e74322f3f762f6047cf8c98d43b425`,
+rebuilt `94cf92210f60af5b48835a26429016af92bed2192b2028ea56b58ac08b31b874`. Both lists hold
+the same seven lines in another order
+([Known non-determinism](#known-non-determinism)).
+
+### The Rust crate on macOS
 
 Rust crate built on macOS 26.5.2 (arm64, Apple M3, Xcode 26.6 command line tools) with rustc 1.96.0
 (`RUSTUP_TOOLCHAIN=1.96.0`), `cargo build --locked --release --bins --features tauri/custom-protocol`
@@ -431,10 +474,10 @@ mismatch and build twice. This was one machine and one OS; it says nothing about
   reference build.
 - Runner images cannot be pinned on GitHub-hosted runners; `BUILDINFO.txt` records them.
 - Containers (`.deb`, NSIS, DMG) are not claimed reproducible; payloads are.
-- A third-party rebuild against a release's `reference-linux-amd64` lines has not been
-  recorded on this page yet (MR-2359 closes when it is).
-- C code built through the `cc` crate (ring, the vendored libdbus) is not
-  path-remapped, and whether that matters at other paths is not measured yet
+- The recorded rebuild of the reference build ([v1.4.57](#the-reference-build-of-v1457))
+  is our own, on another machine. Nobody outside has reported one yet.
+- C code built through the `cc` crate (ring, the vendored libdbus) is not path-remapped.
+  It made no difference in that rebuild, but nothing enforces it
   ([Known non-determinism](#known-non-determinism)).
 - While `snapshot.ubuntu.com` cannot serve the pinned snapshot, no release can publish,
   unless the owner uses the break-glass in
