@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::api::client::{build_connect_request, build_multi_hop_request};
+use crate::api::connections::{counting::plain, NetworkPath, PathClient};
 use crate::api::ApiError;
 
 /// How long the test's app waits for an answer that never comes.
@@ -326,6 +327,34 @@ async fn a_switch_that_does_not_name_its_tunnel_loses_both() {
         assert!(ask_server(&mut device, None).await.is_err());
         assert_eq!(stand_in.book.asked().len(), 1);
         assert!(!stand_in.book.has(OLD));
+    }
+}
+
+/// Connect, then switch at once. The app starts over with new connections
+/// once the tunnel is up (`api::connections`), and the switch names the tunnel
+/// it goes out through.
+#[tokio::test]
+async fn a_switch_right_after_the_connect_gets_its_answer_too() {
+    for (server, exit) in SWITCHES {
+        for named in [true, false] {
+            let path = NetworkPath::new();
+            let client = PathClient::on(&path, plain);
+            let stand_in = StandIn::empty().await;
+
+            let mut device = Device::going_to(&stand_in, "srv-fra", None);
+            device.client = client.current().unwrap();
+            let first = ask_server(&mut device, None).await.unwrap();
+            let old = first.response.key_id.expect("a key");
+            *stand_in.book.tunnel.lock().unwrap() = Some(old.clone());
+            path.changed();
+
+            let mut device = Device::going_to(&stand_in, server, exit);
+            device.client = client.current().unwrap();
+            let switched = ask_server(&mut device, named.then(|| old.clone())).await;
+            assert_eq!(switched.is_ok(), named, "{server} {exit:?}");
+            assert_eq!(stand_in.book.has(&old), named, "{server} {exit:?}");
+            assert_eq!(stand_in.book.asked().len(), 2);
+        }
     }
 }
 
