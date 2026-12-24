@@ -636,6 +636,11 @@ fn every_key_renamed_to_snake_case_is_refused() {
         let required = def_required(def);
         for key in b.keys() {
             let renamed = snake_case(key);
+            if key == "rebuild" {
+                // One word: both spellings are the same.
+                assert_eq!(&renamed, key);
+                continue;
+            }
             assert_ne!(&renamed, key, "{key} has no snake_case form to mutate into");
             let mut m = b.clone();
             let v = m.remove(key).unwrap();
