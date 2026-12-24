@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
+use super::connections::{PathClient, NETWORK_PATH};
 use super::endpoints;
 use super::error::{ApiError, StepUpKind};
 use super::types::*;
@@ -411,8 +412,18 @@ pub(crate) fn build_multi_hop_request(
 /// (`BirdoApi::handle_response_from`).
 type Classify = fn(StatusCode, &str, Option<u64>) -> ApiError;
 
+/// The client a [`BirdoApi`] sends through.
+#[derive(Clone)]
+enum HttpClient {
+    /// The app's own, one for every copy. It starts over when a tunnel comes
+    /// up or goes away (`super::connections`).
+    Shared(PathClient),
+    /// [`BirdoApi::on_fresh_connections`]'s, which keeps none.
+    Fresh(Client),
+}
+
 pub struct BirdoApi {
-    client: Client,
+    client: HttpClient,
     /// F-23 FIX: Tokens wrapped in Zeroizing<String> so old values are securely
     /// wiped from memory when replaced, matching the SensitiveKey treatment
     /// of VPN private keys in wireguard_new.rs.
@@ -591,14 +602,15 @@ struct EmptyBody {}
 impl BirdoApi {
     /// Create a new API client instance
     pub fn new() -> Self {
-        let client = hardened_client_builder()
-            .build()
-            // SEC-C1 FIX: Do NOT fall back to Client::new() — that would
-            // silently downgrade to an unpinned, un-hardened client.
+        let client = PathClient::on(&NETWORK_PATH, || hardened_client_builder().build());
+        // SEC-C1 FIX: Do NOT fall back to Client::new() — that would silently
+        // downgrade to an unpinned, un-hardened client.
+        client
+            .current()
             .expect("Failed to build hardened HTTP client — cannot proceed without TLS safeguards");
 
         Self {
-            client,
+            client: HttpClient::Shared(client),
             access_token: Arc::new(RwLock::new(None)),
             refresh_token: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -628,7 +640,7 @@ impl BirdoApi {
             .build()
             .map_err(|e| ApiError::Unknown(e.to_string()))?;
         Ok(Self {
-            client,
+            client: HttpClient::Fresh(client),
             access_token: Arc::clone(&self.access_token),
             refresh_token: Arc::clone(&self.refresh_token),
             refresh_lock: Arc::clone(&self.refresh_lock),
@@ -769,8 +781,10 @@ impl BirdoApi {
             .map(|t| t.to_string())
     }
 
-    /// Return a clone of the hardened reqwest Client for reuse by other commands.
-    /// This avoids creating secondary un-hardened clients that bypass TLS pinning.
+    /// The hardened reqwest Client for ONE request, sent now, by this API or by
+    /// another command. This avoids creating secondary un-hardened clients that
+    /// bypass TLS pinning. Ask again for the next request: a copy that is kept
+    /// keeps its connections (`super::connections`).
     ///
     /// The auto-updater does not use this client, and is pinned all the same
     /// (P1-dk-updater-unpinned, fixed): tauri-plugin-updater builds its own
@@ -783,8 +797,13 @@ impl BirdoApi {
     /// and the minisign signature decides whether it may run. The plugin's
     /// own unpinned IPC commands are not granted to the webview
     /// (`capabilities/default.json`).
-    pub fn http_client(&self) -> Client {
-        self.client.clone()
+    pub fn http_client(&self) -> Result<Client, ApiError> {
+        match &self.client {
+            HttpClient::Shared(client) => client
+                .current()
+                .map_err(|e| ApiError::Unknown(e.to_string())),
+            HttpClient::Fresh(client) => Ok(client.clone()),
+        }
     }
 
     // ========================================================================
@@ -1465,8 +1484,12 @@ impl BirdoApi {
         &self,
         access_token: &str,
         body: &DeleteAccountBody<'_>,
-    ) -> reqwest::RequestBuilder {
-        Self::gdpr_delete_request_on(&self.client, access_token, body)
+    ) -> Result<reqwest::RequestBuilder, ApiError> {
+        Ok(Self::gdpr_delete_request_on(
+            &self.http_client()?,
+            access_token,
+            body,
+        ))
     }
 
     fn gdpr_delete_request_on(
@@ -1521,12 +1544,12 @@ impl BirdoApi {
                             "The path around the tunnel refused the connection — sending the \
                              deletion through the tunnel"
                         );
-                        self.gdpr_delete_request(token.as_str(), body).send().await
+                        self.gdpr_delete_request(token.as_str(), body)?.send().await
                     }
                     other => other,
                 }
             }
-            None => self.gdpr_delete_request(token.as_str(), body).send().await,
+            None => self.gdpr_delete_request(token.as_str(), body)?.send().await,
         };
         let response = sent.map_err(send_failed)?;
         let status = response.status();
@@ -1780,7 +1803,7 @@ impl BirdoApi {
             .clone()
             .ok_or(ApiError::NotAuthenticated)?;
         let response = self
-            .client
+            .http_client()?
             .post(format!("{}{}", API_BASE_URL, path))
             .header("X-Desktop-Client", DESKTOP_CLIENT_HEADER)
             .bearer_auth(token.as_str())
@@ -2023,7 +2046,7 @@ impl BirdoApi {
     ///
     /// Does not go through `request_with_retry`/`do_request`: those prefix
     /// `API_BASE_URL`, and this endpoint lives on `WEB_BASE_URL` (see the
-    /// constant). It reuses `self.client`, so it keeps the pinned TLS config,
+    /// constant). It reuses `http_client`, so it keeps the pinned TLS config,
     /// the DoH resolver and the timeouts — the one thing a second client must
     /// never quietly drop. Unauthenticated by design: the payload is public and
     /// identical for every user, so a token would buy nothing and would couple a
@@ -2040,7 +2063,12 @@ impl BirdoApi {
     /// version-floor block. See `upgrade_gate::Origin`.
     pub async fn get_client_config(&self) -> Result<ClientConfigResponse, ApiError> {
         let url = format!("{}{}", WEB_BASE_URL, endpoints::config::CLIENT_CONFIG);
-        let response = self.client.get(&url).send().await.map_err(send_failed)?;
+        let response = self
+            .http_client()?
+            .get(&url)
+            .send()
+            .await
+            .map_err(send_failed)?;
         let config: ClientConfigResponse = self
             .handle_response_from(
                 response,
@@ -2399,7 +2427,14 @@ impl BirdoApi {
         // the credential routes is shared (`retry_gate::hold_key`).
         let held = super::retry_gate::hold_key(method, path);
         self.retry_gate.check(&held, std::time::Instant::now())?;
-        let mut request = self.client.request(method.clone(), &url);
+        let token = if auth {
+            let token = self.access_token.read().await.clone();
+            Some(token.ok_or(ApiError::NotAuthenticated)?)
+        } else {
+            None
+        };
+        // Nothing is awaited from here to the send (`http_client`).
+        let mut request = self.http_client()?.request(method.clone(), &url);
 
         if method == reqwest::Method::POST {
             request = request.header("X-Desktop-Client", DESKTOP_CLIENT_HEADER);
@@ -2411,13 +2446,7 @@ impl BirdoApi {
             request = request.json(b);
         }
 
-        if auth {
-            let token = self
-                .access_token
-                .read()
-                .await
-                .clone()
-                .ok_or(ApiError::NotAuthenticated)?;
+        if let Some(token) = &token {
             request = request.bearer_auth(token.as_str());
         }
 
@@ -3310,11 +3339,41 @@ mod around_the_tunnel_tests {
             &fresh.refresh_lock
         ));
 
+        assert!(matches!(fresh.client, super::HttpClient::Fresh(_)));
+
         let source = include_str!("client.rs");
         let fresh = &source[source.find("fn on_fresh_connections(").unwrap()..];
         let fresh = &fresh[..fresh.find("\n    }").unwrap()];
         assert!(fresh.contains("hardened_client_builder()"), "{fresh}");
         assert!(fresh.contains(".pool_max_idle_per_host(0)"), "{fresh}");
+    }
+
+    /// Every copy of the API sends through the one client that starts over
+    /// when a tunnel comes up or goes away.
+    #[test]
+    fn every_copy_starts_over_with_the_network_path() {
+        let api = super::BirdoApi::new();
+        let copy = api.clone();
+        assert!(copy.http_client().is_ok());
+        super::NETWORK_PATH.changed();
+        for api in [&api, &copy] {
+            let super::HttpClient::Shared(client) = &api.client else {
+                panic!("not the shared client");
+            };
+            assert!(!client.is_built(), "it kept its connections");
+        }
+        assert!(api.http_client().is_ok(), "the next request builds it");
+    }
+
+    /// A request takes its client once nothing is left to wait for. One taken
+    /// earlier could be sent after the clients started over.
+    #[test]
+    fn a_request_takes_its_client_last() {
+        let source = include_str!("client.rs");
+        let request = &source[source.find("async fn do_request<").unwrap()..];
+        let taken = &request[request.find("self.http_client()?").unwrap()..];
+        let taken = &taken[..taken.find(".send()").unwrap()];
+        assert!(!taken.contains(".await"), "{taken}");
     }
 
     /// The client around the tunnel is the hardened one, only bound.
