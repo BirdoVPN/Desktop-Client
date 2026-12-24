@@ -150,6 +150,9 @@ enum ServiceDns {
 /// macOS utun tunnel for WireGuard VPN
 pub struct UtunTunnel {
     config: VpnConfig,
+    /// The relay this session reaches, `host:port`: `config.endpoint`, except
+    /// with Stealth ([`with_relay`](Self::with_relay)).
+    relay_endpoint: String,
     running: Arc<AtomicBool>,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
@@ -258,6 +261,7 @@ impl UtunTunnel {
         validate_config(&config)?;
 
         Ok(Self {
+            relay_endpoint: config.endpoint.clone(),
             config,
             running: Arc::new(AtomicBool::new(false)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -273,6 +277,33 @@ impl UtunTunnel {
             owned_routes: OwnedRoutes::default(),
             packet_loop: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// The relay this session reaches when `config.endpoint` is not it. With
+    /// Stealth that endpoint is Xray's port on 127.0.0.1, and this is the
+    /// relay Xray dials. start() keeps this one outside the tunnel's routes.
+    pub fn with_relay(mut self, relay_endpoint: &str) -> Self {
+        self.relay_endpoint = relay_endpoint.to_string();
+        self
+    }
+
+    /// This session's routes. The address that stays outside the tunnel is
+    /// the relay's, not `endpoint_ip` when that is Xray's port on this Mac.
+    async fn route_session(
+        &self,
+        utun_name: &str,
+        endpoint_ip: std::net::IpAddr,
+    ) -> Result<(), String> {
+        let relay_ip =
+            route_journal::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
+        configure_routes(
+            utun_name,
+            &relay_ip.to_string(),
+            &self.config.allowed_ips,
+            self.local_network_sharing,
+            &self.owned_routes,
+        )
+        .await
     }
 
     /// Start the tunnel: create utun device, configure routes/DNS, start packet loop.
@@ -356,15 +387,7 @@ impl UtunTunnel {
         // a half-default already in: each route it added is in owned_routes by
         // then, so the unwind removes exactly those (MR-2088) — never the
         // route that failed this start, which is usually another VPN's.
-        if let Err(e) = configure_routes(
-            &utun_name,
-            &endpoint_ip.to_string(),
-            &self.config.allowed_ips,
-            self.local_network_sharing,
-            &self.owned_routes,
-        )
-        .await
-        {
+        if let Err(e) = self.route_session(&utun_name, endpoint_ip).await {
             self.abandon_utun(&utun_name).await;
             return Err(e);
         }
@@ -2558,6 +2581,69 @@ mod endpoint_route_tests {
         routed.expect("the routes went in");
         assert!(pinned, "precondition: the endpoint route is in");
         assert!(!left, "a dropped tunnel left its endpoint route behind");
+    }
+
+    /// With Stealth the WireGuard endpoint is Xray's port on this Mac, and
+    /// what has to stay outside the tunnel is the relay Xray dials.
+    /// This one's address lies in the range that the session routes into its
+    /// utun, as every relay's lies in 0.0.0.0/0. First what the old start()
+    /// did, with 127.0.0.1 as the address to pin: the way to the relay, which
+    /// every new connection of Xray takes, leads into the tunnel. start()
+    /// itself does not run here: it would take over the runner's name servers
+    /// and its IPv6.
+    ///
+    /// Root-only: it creates a utun, routes TEST-NET-2 into it and pins one
+    /// host of that range.
+    #[tokio::test]
+    #[ignore = "mutates host routing; run as root via --ignored (CI does)"]
+    async fn a_stealth_session_keeps_its_relay_outside_the_tunnel() {
+        let gw = match get_default_gateway() {
+            Ok(g) => g,
+            Err(e) => panic!("no default gateway on this runner: {e}"),
+        };
+        const LOCAL: &str = "127.0.0.1";
+        const RELAY: &str = "198.51.100.9"; // RFC 5737 TEST-NET-2
+        const NET: &str = "198.51.100.0/24"; // the whole of it
+
+        let mut config = drop_test_config();
+        config.endpoint = format!("{LOCAL}:51820");
+        config.allowed_ips = vec![NET.into()];
+        let tunnel = UtunTunnel::create(config, false)
+            .await
+            .expect("a valid config")
+            .with_relay(&format!("{RELAY}:443"));
+        let (ours, fd) = create_utun_device().expect("a utun (root)");
+        configure_utun_address(&ours, "198.18.0.3", &1420).expect("our address");
+        *tunnel.utun_fd.write().await = Some(Arc::new(fd));
+        let _ = cmd("route").args(["-n", "delete", "-host", RELAY]).output();
+
+        let old = OwnedRoutes::default();
+        let old_routed = configure_routes(&ours, LOCAL, &[NET.to_string()], false, &old).await;
+        let old_inside = routed_into("198.51.100.0", "255.255.255.0", &ours);
+        let old_outside = host_route_via(RELAY, &gw);
+        remove_owned_routes(take_owned_routes(&old));
+
+        let routed = tunnel
+            .route_session(&ours, Ipv4Addr::LOCALHOST.into())
+            .await;
+        let inside = routed_into("198.51.100.0", "255.255.255.0", &ours);
+        let outside = host_route_via(RELAY, &gw);
+        drop(tunnel);
+        let left = host_route_via(RELAY, &gw);
+
+        let _ = cmd("route").args(["-n", "delete", "-host", RELAY]).output();
+        old_routed.expect("the old way's routes went in");
+        assert!(
+            old_inside && !old_outside,
+            "with 127.0.0.1 pinned the relay was to follow the range into the tunnel"
+        );
+        routed.expect("the routes went in");
+        assert!(inside, "precondition: the range is routed into the tunnel");
+        assert!(
+            outside,
+            "the relay is routed into the very tunnel that it carries"
+        );
+        assert!(!left, "a dropped tunnel left the relay's route behind");
     }
 }
 

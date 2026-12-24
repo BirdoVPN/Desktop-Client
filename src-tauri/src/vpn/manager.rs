@@ -776,7 +776,8 @@ impl VpnManager {
     /// Stealth, where `config.endpoint` is the local Xray proxy
     /// (`127.0.0.1:<port>`) and this is the upstream relay Xray dials. A
     /// server switch's hold lets this relay out (MR-2255): Xray dials it
-    /// lazily, at the new start()'s handshake, inside the hold.
+    /// lazily, at the new start()'s handshake, inside the hold. And the Unix
+    /// tunnels keep it outside their own routes.
     ///
     /// `attempt`: the epoch, and for a server switch when the new tunnel has
     /// to be up ([`Attempt::up_by`]).
@@ -793,7 +794,7 @@ impl VpnManager {
     ) -> Result<(), IpcError> {
         let attempt = attempt.into();
         let epoch = attempt.epoch;
-        // Only the Unix server-switch hold reads it.
+        // Only the Unix server-switch hold and the Unix tunnels' routes read it.
         #[cfg(target_os = "windows")]
         let _ = relay_endpoint;
         // LOG-001: the chosen node is connection history — keep the name out
@@ -1104,6 +1105,10 @@ impl VpnManager {
             let tunnel = PlatformTunnel::create(config, local_network_sharing)
                 .await
                 .map_err(|e| format!("Failed to create tunnel: {}", e))?;
+            // With Stealth `config.endpoint` is Xray's local port; the host
+            // route has to be the one of the relay that Xray dials.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let tunnel = tunnel.with_relay(relay_endpoint);
             tunnel
                 .start(private_key)
                 .await
@@ -2151,6 +2156,16 @@ mod tests {
         let built = &built[..built.find(".with_ipv4_hold(").expect("its IPv4 half")];
         assert!(built.contains("relay_endpoint,"), "{built}");
         assert!(!built.contains("config.endpoint"), "{built}");
+        // And the same relay for the host route. On Linux a netns test runs
+        // a whole Stealth session
+        // (`a_stealth_session_carries_data_to_a_relay_behind_the_default_route`),
+        // on a Mac a root test runs its routes
+        // (`a_stealth_session_keeps_its_relay_outside_the_tunnel`). Nothing runs
+        // this hand-over or the Mac's start(), so their lines are read here.
+        assert_eq!(body.matches(".with_relay(relay_endpoint)").count(), 1);
+        let mac = include_str!("tunnel_macos.rs");
+        let routed = "self.route_session(&utun_name, endpoint_ip)";
+        assert_eq!(mac.matches(routed).count(), 1);
 
         for (file, source) in [
             ("session.rs", include_str!("../commands/session.rs")),
