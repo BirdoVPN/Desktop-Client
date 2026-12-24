@@ -1,12 +1,22 @@
-# Privileged helper: a design that keeps the GUI unprivileged on macOS and Linux
+# Privileged helper: a design that keeps the GUI unprivileged on Windows, Linux and macOS
 
 > **Status: design for owner approval (MR-2105, AUD-DESK-20), written 2026-12-05.**
+> **Revised 2026-12-24: Windows comes first (MR-681), as Desktop 1.5.0.** The
+> owner decided on 2026-10-07 and 2026-11-13 to split the Windows app, before
+> Linux and macOS. The first version of this document put Windows last. §10
+> is now the design of the first phase. §4 to §9 stay the design for Linux
+> and macOS.
+>
 > No code changes with this document. The register closure for MR-2105 is:
 > - the owner approves a helper design (this document);
 > - it is implemented and shipped in a published Desktop release;
 > - the DMG-signing half follows the recorded MR-1127 decision.
 >
-> Facts are cited from Desktop-Client main `800fe9b`.
+> MR-681 closes with a published Desktop release whose window runs without
+> administrator rights on Windows (§11, phase 1).
+>
+> Facts are cited from Desktop-Client main `800fe9b`; those in §10 from main
+> `9f92fa1`.
 
 ## 1. The problem
 
@@ -20,6 +30,10 @@ compromise is therefore an Administrator/root compromise."
 - The README tells Linux users to start the app with `sudo -E birdo-vpn-desktop`.
 - macOS users start the binary inside the app bundle with `sudo`
   (`docs/UNINSTALL.md`).
+
+Windows has the same design with administrator rights in the place of root:
+`src-tauri/app.manifest` asks for `requireAdministrator`, so the webview runs
+elevated there too. §10 says what is different on Windows.
 
 Running the GUI as root also breaks things that have nothing to do with the
 tunnel. The 2026-11-18 macOS smoke recorded two of them in the register row
@@ -49,12 +63,14 @@ these exists only because the GUI is root. None removes the root webview.
 ## 2. The design in one paragraph
 
 Split the app in two. A small **privileged helper** runs as root, is started
-by the OS service manager (launchd on macOS, systemd on Linux), and owns
-everything that needs root. The **GUI** (Tauri: webview, API client, sign-in,
+by the OS service manager (the Service Control Manager on Windows, systemd on
+Linux, launchd on macOS), and owns everything that needs root or
+administrator rights. The **GUI** (Tauri: webview, API client, sign-in,
 settings, tray) runs as the logged-in user and talks to the helper over a
-local socket. It uses a short list of typed verbs and is checked on every
-connection. The GUI never runs as root again. A compromised webview can then
-ask the helper for those verbs only, not for root.
+local socket (on Windows a named pipe). It uses a short list of typed verbs
+and is checked on every connection. The GUI never runs as root again. A
+compromised webview can then ask the helper for those verbs only, not for
+root.
 
 What the verbs still allow, stated plainly. On Linux, under the polkit default
 in §5 (`allow_active=yes`), ANY process of the user at the active local
@@ -76,13 +92,24 @@ itself, provided the GUI meets §5's Hardened Runtime conditions.
 | DNS | macOS `networksetup` + `dscacheutil`; Linux `/etc/resolv.conf` / `resolvectl` (`vpn/tunnel_linux.rs`, `vpn/dns_hold.rs`) | ✅ | asks for "tunnel DNS" or custom servers (validated IPs only) |
 | Crash recovery state | `/var/db/birdovpn`, `/var/lib/birdovpn` (`utils/root_state.rs`), `vpn/emergency_teardown.rs` | ✅ (already root-only paths; the rules in `root_state.rs` carry over unchanged) | — |
 | Stealth (Xray) | `vpn/xray.rs` spawns the bundled xray | ✅ starts it as its own unit or daemon under an unprivileged identity (§6), and installs the bypass route | sends the stealth config |
-| Sign-in, tokens, API calls, BirdoPQ exchange | `storage/credentials.rs` (keyring), `api/`, `vpn/birdo_pq.rs` | — | ✅ in the **user's** keychain / Secret Service, where keyring was always meant to write |
+| WireGuard and BirdoPQ secrets | `vpn/wireguard_new.rs`, `vpn/birdo_pq.rs` | ✅ makes the keys for each connection, keeps the secret halves and derives the PSK | sees the public halves only |
+| Sign-in, tokens, API calls | `storage/credentials.rs` (keyring), `api/` | — | ✅ in the **user's** keychain / Secret Service, where keyring was always meant to write |
 | `settings.json`, its HMAC key, consent | Tauri's config folder under HOME, written by root (`commands/settings.rs`, `root_state::make_private`) | — | ✅ written by the user who owns the folder; the key can live in the user's keychain again |
 | Updater | Tauri updater (`commands/updater.rs`) | updated in lockstep with the app (§7) | ✅ |
 
-The GUI still does every network call to the Birdo API, holds the session
-tokens and derives the BirdoPQ material. The helper receives a finished
-WireGuard config (keys, PSK, endpoint, allowed IPs, DNS) and applies it.
+The GUI still does every network call to the Birdo API and holds the session
+tokens. The secrets of a connection stay in the helper, on every platform
+(owner decision, 2026-11-13):
+1. the GUI asks the helper for the public keys of a new connection
+   (`prepare_session`, §4);
+2. the GUI sends them to the Birdo API and gets the server's answer;
+3. the GUI passes that answer to the helper (`connect`). The helper derives
+   the PSK itself and applies the config.
+
+So neither the WireGuard key, the ML-KEM secret nor the BirdoPQ PSK ever
+crosses the socket or exists in the process that runs the webview. One secret
+still passes through the GUI: when a connection does without BirdoPQ, the PSK
+is made by the server and comes with its answer.
 
 ## 4. The socket API
 
@@ -91,7 +118,8 @@ One local socket, one request per message (length-prefixed JSON), versioned:
 | Verb | Arguments (all typed, all validated in the helper) |
 |---|---|
 | `hello` | protocol version. A mismatch is refused with both versions, and the GUI tells the user to update |
-| `connect` | WireGuard config, optional stealth config, kill-switch mode, DNS choice, split-tunnel list, multi-hop pair |
+| `prepare_session` | none. The helper makes a new WireGuard key and a new ML-KEM key pair, and returns a session id and the two public keys. The id works once, on this connection only. It needs the same authorization as `connect` |
+| `connect` | session id, the server's WireGuard config with the BirdoPQ answer (or, without BirdoPQ, the server's PSK), optional stealth config, kill-switch mode, DNS choice, split-tunnel list, multi-hop pair |
 | `disconnect` | — |
 | `status` | — (a stream of state changes). The full state (endpoint, assigned address, DNS, kill switch) goes to root and to the uid that holds the active connection. Any other caller, on a live or a lapsed tunnel, needs both the tunnel action and the admin action for it (§5, the ownership rules below). With the tunnel action alone it gets `busy` and the kill-switch mode (`off`, `on` or `persistent`), and nothing more: the endpoint, address and DNS stay hidden. With neither it gets `busy` or `idle` and nothing more |
 | `set_killswitch` | `off` \| `on` \| `persistent` |
@@ -114,8 +142,8 @@ Rules:
 - **A tunnel belongs to the uid that brought it up.** While it is up, a
   state-changing verb from any other uid is refused unless that caller passes
   an admin check:
-  - the verbs are `connect`, `disconnect`, `set_killswitch`,
-    `set_split_tunnel` and `port_forward`;
+  - the verbs are `connect` (with its `prepare_session`), `disconnect`,
+    `set_killswitch`, `set_split_tunnel` and `port_forward`;
   - on Linux the foreign caller needs BOTH polkit actions (§5):
     `app.birdo.vpn.tunnel`, the seat check every caller needs, and
     `app.birdo.vpn.tunnel-other-user`, the admin check. Either one alone is
@@ -159,7 +187,7 @@ Rules:
       for whoever uses the machine next;
     - keeping the owner for good, which would make the next user need admin
       to manage a tunnel nobody logged in is using.
-  - macOS (phase 2) follows the same rule. Its session source is settled
+  - macOS (phase 3) follows the same rule. Its session source is settled
     with the rest of §5's macOS checks.
 
 ## 5. Who may talk to the helper
@@ -436,7 +464,7 @@ tunnel code does today. xray's binary integrity checks
 - The reclaim unit and its binary exist only for this migration. They go in
   the release that drops the "start as root" path (below), once no
   root-owned folders remain to reclaim.
-- On macOS (phase 2) the same split applies. The helper runs no read under a
+- On macOS (phase 3) the same split applies. The helper runs no read under a
   home itself; the read is done by a separate one-shot job of the same
   shape, and the GUI does every write.
 - Sign-in tokens that a root run stored in root's keychain or keyring cannot
@@ -457,7 +485,8 @@ The recorded owner decision (2026-10-01, MR-1127; `release.yml`
   Apple's lookup shows the App Store app is live.
 
 What follows for MR-2105:
-- **Build the Linux helper first** (§5, systemd + polkit). It needs no signing
+- **Build the Linux helper before any macOS one** (§5, systemd + polkit).
+  Windows comes before both (§10). The Linux helper needs no signing
   decision, and the deb is the long-term Linux channel (the AppImage is gone,
   owner decision 2026-10-28).
 - **Do not build the macOS helper for the unsigned DMG.** §5 explains why it
@@ -472,28 +501,185 @@ What follows for MR-2105:
 - Until one of those happens, macOS DMG users keep starting the app with
   `sudo`, as today. The two symptoms in §1 stay known issues.
 
-## 10. Windows (for completeness)
+## 10. Windows: the first phase (MR-681)
 
-MR-681 (a LocalSystem service with an unelevated UI) was folded into MR-2105
-on 2026-11-17. The same split applies:
-- a Windows service owns the tunnel, WFP and DNS (`vpn/wfp*.rs`,
-  `vpn/win_machine_state.rs`);
-- the UI runs as the user and talks over a named pipe, whose DACL plus a
-  check of the client's signed image take polkit's place.
+Owner decisions of 2026-10-07 and 2026-11-13: a full split, on Windows first,
+released as Desktop 1.5.0. A smaller step, moving only the updater out of the
+app, was not chosen: it would leave the webview elevated.
 
-It is not part of this design's first phase. Windows needs a device test
-before any release (MR-681).
+### Today
+- `src-tauri/app.manifest` asks for `requireAdministrator`, because the
+  Wintun adapter is made inside the app's own process.
+- Windows does not start an elevated program from the user's Run key, so
+  launch at login is a scheduled task with the highest rights
+  (`commands/settings.rs`).
+- The updater starts the new installer elevated because the app is
+  (`commands/updater.rs`).
+
+### The service
+- `BirdoVPN`, a Windows service that runs as LocalSystem. The installer
+  creates it (it is already a per-machine installer that runs elevated), and
+  it starts with Windows. The Service Control Manager restarts it after a
+  crash.
+- It owns the Wintun adapter and the WireGuard data plane, WFP
+  (`vpn/wfp.rs`, `vpn/wfp_policy.rs`), DNS and routes, the crash-recovery
+  state (`vpn/win_machine_state.rs`), and the admin-only folder
+  `%ProgramData%\BirdoVPN` (`utils/protected_dir.rs`).
+- It starts xray from an admin-only folder, after the hash check, under a
+  restricted token at low integrity. xray needs loopback and outbound
+  connections only.
+- **With always-on, the block is up before anyone signs in to Windows.** It is
+  the first thing the service does when it starts; the tunnel comes after it.
+  Until the tunnel is up nothing reaches the internet. So with always-on a new
+  Microsoft account cannot be set up at the Windows sign-in screen; the app
+  says so where always-on is switched on.
+- The service holds no sign-in. If the server ends a session while the GUI is
+  closed, the service cannot know why. With always-on it keeps the block up
+  and waits for the GUI: it neither opens the network nor dials for ever.
+- The WFP session stays dynamic, as today: if the service dies, Windows
+  removes the filters. The restart, and the re-arm at boot, shorten that
+  gap. Both gaps are measured before the release (§11). Filters that survive
+  a crash are a separate decision, not part of this phase.
+
+### The pipe
+- `\\.\pipe\BirdoVPN.Control`. The service creates it as the first instance
+  and rejects remote clients. SYSTEM and Administrators have full access. The
+  group INTERACTIVE, the people signed in at this PC, may read and write
+  data, but not add an instance of the pipe: the generic write right includes
+  that, so the rights are named one by one. It is not "Authenticated Users":
+  a service account or a sign-in over the network gets nothing.
+- The pipe carries an explicit medium integrity label that refuses reading
+  and writing from below. So xray, which runs at low integrity, and the
+  sandbox of a browser cannot open it.
+- The verbs, the validation and the ownership rules are those of §4, with
+  these differences:
+
+| §4 (Linux, macOS) | Windows |
+|---|---|
+| polkit or the code signature says who may call | the service reads the caller's process, user SID and session from the pipe, and keeps the process open, so a reused process id cannot pass. The caller's program must be one of ours under Program Files, a folder only an administrator can write to |
+| the owner is a uid; logind says when its last session ends | the owner is a user SID; Windows tells the service when that user's last session ends |
+| the admin check for another user's tunnel is a polkit action | the caller must run elevated. The GUI never does, so it starts our service program through a UAC prompt, for that one request |
+| `reclaim_config_dir` | not needed: the settings folder belongs to the user who ran the app |
+| no update verb | `stage_update` and `install_update` (below) |
+
+- The GUI checks the other end too: the pipe's server process must run as
+  LocalSystem. A program that made a pipe of that name first gets nothing.
+- **What this does not stop**, as in §2: a program that runs as the same user
+  can inject itself into the GUI and send the same verbs. The limit is what a
+  verb can do, not who sends it. No verb takes a path to run, a shell string,
+  a free route or a file to write.
+- Split tunnelling by app needs program paths on Windows. They are the one
+  exception to "no paths" in §4. The service only compares them, and never
+  starts anything there. It must not look for a file with its own rights: a
+  path like `\\server\share\x.exe` would make LocalSystem sign in to a
+  foreign computer with the PC's own account. So:
+  1. before any access to a file, the text of the path is checked. It must
+     start with the drive letter of a local fixed disk. A network path, the
+     `\\?\` and `\\.\` forms and device names are refused;
+  2. the file is opened as the caller (impersonation), never as LocalSystem;
+  3. the final path is read from the open file, after every link and every
+     drive letter that a user made himself, and is checked again: a local
+     fixed disk, an `.exe`, outside the Windows folder.
+- `connect` accepts only a public unicast endpoint, over IPv4 and IPv6 alike.
+  Private, link-local, unique-local, multicast and reserved addresses are
+  refused. An IPv4 address inside an IPv6 one (mapped, NAT64, 6to4, Teredo)
+  is taken out and has to pass the IPv4 rule. Loopback is allowed only for
+  the port that the service itself gave to xray. Whether the peer must
+  also be on a signed Birdo server list is decision 5 (§12), the same as on
+  Linux.
+
+### The GUI
+- The manifest becomes `asInvoker`. The checks of `is_elevated()` become
+  "the service answers".
+- Launch at login becomes a normal Run entry of the user. The installer
+  deletes the scheduled task.
+- With always-on, the GUI starts with Windows, in the tray, for every user of
+  the PC, also when launch at login is off. The block holds for all of them,
+  and someone without internet has to see who is blocking it and how to end
+  it. The service sets one fixed Run entry for the whole PC when always-on is
+  switched on, and removes it when it is switched off.
+- The WFP permit for the Birdo API names the GUI's program as well as the
+  service, because the API calls stay in the GUI.
+- If the service does not answer, the GUI offers "Repair BirdoVPN". That
+  starts our service program from Program Files through one UAC prompt, and it
+  sets the service up again. Nothing is downloaded for it, so no file that
+  the user can write to runs elevated. If the program itself is missing, the
+  GUI asks the user to install again.
+
+### Updates and uninstall
+- 1.4.x to 1.5.0: the updater of 1.4.x starts the 1.5.0 installer as it does
+  today. The installer stops the old app, installs the service, deletes the
+  scheduled task and takes over the state in `%ProgramData%\BirdoVPN`. The
+  settings and the sign-in of the user stay. One exception: a standard user
+  who started 1.4.x with the password of another account has them in that
+  account, and signs in once.
+- Later updates: the GUI downloads the installer and hands the bytes to the
+  service (`stage_update`). The service writes them into its own folder,
+  checks the updater signature with the key built into it, checks the
+  Authenticode signer and that the version is newer, and only then starts the
+  installer (`install_update`). The user sees no UAC prompt.
+  - One update at a time, and at most 64 MiB (the installer has 15 MB today):
+    the service stops reading at the limit, so nobody can fill the disk.
+  - The staged file is deleted when it is refused, when the caller goes away
+    half way, and at every start of the service.
+- Uninstall lifts the block first, then stops and deletes the service, and
+  removes the adapter, DNS and routes. It must never leave a block behind; a
+  test checks it.
+
+### How it gets there
+Small steps, each its own pull request. The first two can ship inside 1.4.x,
+because nobody sees them:
+1. A Rust trait between the commands and the privileged code, with today's
+   code behind it. No change in behaviour; the whole existing suite stays as
+   it is.
+2. The service, the pipe and the verbs, behind a switch that is off.
+3. The turn: manifest, launch at login, installer, updates. This is 1.5.0.
+4. Two releases later, the old elevated path is deleted.
 
 ## 11. Phases and what each one proves
 
 | Phase | Scope | Done when |
 |---|---|---|
 | 0 | This design | the owner approves it (the MR-2105 closure's first clause) |
-| 1 | Linux helper: socket API, polkit actions, systemd sandbox, deb packaging, `reclaim_config_dir`, GUI as the user | a published Desktop release where, on a real Linux machine: the GUI runs unprivileged; connect, disconnect and the kill switch work; the tunnel survives closing the GUI; a second user's process is refused; the MR-1116 Linux run passes |
-| 2 | macOS | closed by the App Store app going live (DMG retired), OR, only after a new owner decision for a signed DMG: §5's launchd design |
-| 3 | Windows service split (MR-681) | its own design and device test |
+| 1 | Windows service (MR-681): §10 | a published Desktop 1.5.0 where, on a real Windows machine: the window runs without administrator rights; connect, disconnect and the kill switch work, also over sleep and a change of network; the tunnel survives closing the app; a second user is refused; the update from 1.4.x works; uninstalling leaves no filter, adapter or service behind; the leak check (`docs/WINDOWS-LEAK-VALIDATION.md`) passes |
+| 2 | Linux helper: socket API, polkit actions, systemd sandbox, deb packaging, `reclaim_config_dir`, GUI as the user | a published Desktop release where, on a real Linux machine: the GUI runs unprivileged; connect, disconnect and the kill switch work; the tunnel survives closing the GUI; a second user's process is refused; the MR-1116 Linux run passes |
+| 3 | macOS | closed by the App Store app going live (DMG retired), OR, only after a new owner decision for a signed DMG: §5's launchd design |
 
-Tests for phase 1:
+Tests for phase 1 (Windows):
+- unit tests that every verb refuses a shell string, an out-of-range value
+  and, outside the split-tunnel list, a path;
+- a fuzz target on the message decoder;
+- `connect` is refused with a session id that is unknown, already used, or
+  from another connection, and no answer of the service holds a secret key;
+- the pipe: a pipe that already exists under the name stops the service with
+  an error; a signed-in user cannot add an instance; the GUI refuses a server
+  that is not LocalSystem; a caller from another program or another user is
+  refused, and so are a service account, a sign-in over the network and a
+  process at low integrity;
+- split tunnelling: a network path, a `\\?\` or `\\.\` form, a device name
+  and a drive that is not a local fixed disk are refused before any access to
+  a file; a link that leads to one of them is refused after it; the file is
+  opened as the caller;
+- `connect`: every kind of address that is not public is refused, over IPv4,
+  over IPv6 and as IPv4 inside IPv6;
+- updates: a wrong updater signature, a wrong signer, an older version, a
+  second update at the same time and a file over the limit are each refused.
+  Nothing is started, and no staged file stays behind, also after a crash of
+  the service;
+- always-on: after a restart of the PC the block is up before anyone signs in
+  to Windows. Two gaps are measured, 20 times each, median and worst: from
+  the network coming up to the block, and from a crash of the service to the
+  block being back. If the worst crash gap is over 3 seconds, the release
+  waits for the owner's decision about filters that survive a crash;
+- an account that ends while the GUI is closed: the block stays, and the
+  service does not dial for ever;
+- a hosted Windows run that installs the service, brings up a loopback
+  tunnel, kills the service, and checks the restart and the filters;
+- the installer test (`nsis-installer.yml`): the update from 1.4.x deletes the
+  scheduled task, and uninstalling leaves no service, filter or adapter;
+- the owner's device test, from a draft release, before it is published.
+
+Tests for phase 2 (Linux):
 - unit tests that every verb refuses a path, a shell string or an
   out-of-range value;
 - authorization tests, with polkit and logind stubbed:
@@ -541,7 +727,12 @@ Tests for phase 1:
 
 ## 12. Decisions for the owner
 
-1. Approve the split (§2-§4) and the Linux-first order (§9).
+Settled on 2026-10-07 and 2026-11-13, not asked again: the full split on
+Windows first, as Desktop 1.5.0; the secrets of a connection stay in the
+helper (§3).
+
+1. Approve the split for Linux and macOS (§2-§4), after Windows and in this
+   order (§9, §11).
 2. Approve the polkit defaults (§5): no password for the local active
    session; admin for a persistent kill switch; admin, on top of the seat
    check, to act on another user's tunnel or read its full status (the seat
@@ -567,7 +758,8 @@ Tests for phase 1:
 
    On macOS the code-signature gate already limits callers to the Birdo GUI
    (given §5's Hardened Runtime conditions), so this choice matters for
-   Linux.
+   Linux. On Windows the 2026-11-13 decision is (a) with strict checks of
+   every value (§10), and (b) looked at again later.
 
-   Reviewer input, not a decision: The review suggests (a) for phase 1, with
-   (b) as a follow-up. The choice stays the owner's.
+   Reviewer input, not a decision: The review suggests (a) for the first
+   Linux release, with (b) as a follow-up. The choice stays the owner's.
