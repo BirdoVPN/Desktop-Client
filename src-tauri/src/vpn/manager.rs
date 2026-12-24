@@ -60,6 +60,7 @@ use super::tunnel_linux::LinuxTunnel as PlatformTunnel;
 use super::tunnel_macos::UtunTunnel as PlatformTunnel;
 
 use super::WgPrivateKey;
+use crate::api::connections::{NetworkPath, NETWORK_PATH};
 use crate::api::types::VpnConfig;
 use crate::commands::ipc_error::{IpcError, IpcErrorCode};
 
@@ -401,6 +402,9 @@ pub struct VpnManager {
     /// (MR-2036). Always the platform's (`vpn::emergency_teardowns`) outside
     /// tests.
     emergency_teardowns: crate::vpn::emergency_teardown::InFlight,
+    /// What the app's own HTTP clients start over with. Always
+    /// [`NETWORK_PATH`] outside tests.
+    network_path: &'static NetworkPath,
 }
 
 /// SM-002: Error type for VPN operations
@@ -477,6 +481,7 @@ impl VpnManager {
             epoch: Arc::new(epoch),
             commit_lock: Arc::new(TokioMutex::new(())),
             emergency_teardowns: crate::vpn::emergency_teardowns(),
+            network_path: &NETWORK_PATH,
         }
     }
 
@@ -979,6 +984,9 @@ impl VpnManager {
                         );
                     }
                 }
+                // Its connections went with it. Requests that are sent while the
+                // new tunnel is built open others.
+                self.network_path.changed();
             }
 
             // MR-782 (review N1): the hold's own install failed, so nothing
@@ -1104,6 +1112,11 @@ impl VpnManager {
             }
         }
 
+        // The app's own requests use new connections from here on, before
+        // `Connected` is published: the first check-in goes out on it at once.
+        // After a failed build too, for what was opened while it ran.
+        self.network_path.changed();
+
         match tunnel_result {
             Some(Ok(Ok(tunnel))) => {
                 if !self.is_current(epoch) {
@@ -1117,6 +1130,7 @@ impl VpnManager {
                     {
                         tracing::warn!("Cancelled tunnel teardown: {}", e);
                     }
+                    self.network_path.changed();
                     #[cfg(target_os = "windows")]
                     self.release_machine_state_after_failed_connect(transition_gen)
                         .await;
@@ -1138,6 +1152,7 @@ impl VpnManager {
                              reporting Connected without one"
                         );
                         let _ = tunnel.stop().await;
+                        self.network_path.changed();
                         #[cfg(target_os = "windows")]
                         self.release_machine_state_after_failed_connect(transition_gen)
                             .await;
@@ -1392,6 +1407,9 @@ impl VpnManager {
                  start retries what it leaves"
             );
         }
+
+        // Connections opened through the tunnel went with it (WIN3-001).
+        self.network_path.changed();
 
         // Update stats with timeout
         match timeout(STATE_LOCK_TIMEOUT, self.stats.write()).await {
@@ -1657,6 +1675,8 @@ impl VpnManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::connections::counting::{plain, Server};
+    use crate::api::connections::PathClient;
     use std::sync::atomic::AtomicUsize;
 
     fn not_blocking() -> BlockProbe {
@@ -1679,6 +1699,25 @@ mod tests {
             server_id: "ams-1".into(),
             multi_hop: None,
             origin: crate::vpn::relay_retry::SelectionOrigin::User,
+        }
+    }
+
+    fn config() -> VpnConfig {
+        VpnConfig {
+            server_id: "ams-1".into(),
+            key_id: "k".into(),
+            public_key: "q".into(),
+            server_public_key: "s".into(),
+            preshared_key: None,
+            endpoint: "203.0.113.1:51820".into(),
+            allowed_ips: vec!["0.0.0.0/0".into()],
+            dns: vec!["10.0.0.1".into()],
+            custom_dns: false,
+            client_ip: "10.0.0.2".into(),
+            client_ipv6: None,
+            allowed_ips_v6: vec![],
+            mtu: 1420,
+            persistent_keepalive: 25,
         }
     }
 
@@ -2215,25 +2254,9 @@ mod tests {
         let stale = mgr.begin_attempt();
         mgr.cancel_in_flight();
         let seq = mgr.published().seq;
-        let config = VpnConfig {
-            server_id: "ams-1".into(),
-            key_id: "k".into(),
-            public_key: "q".into(),
-            server_public_key: "s".into(),
-            preshared_key: None,
-            endpoint: "203.0.113.1:51820".into(),
-            allowed_ips: vec!["0.0.0.0/0".into()],
-            dns: vec!["10.0.0.1".into()],
-            custom_dns: false,
-            client_ip: "10.0.0.2".into(),
-            client_ipv6: None,
-            allowed_ips_v6: vec![],
-            mtu: 1420,
-            persistent_keepalive: 25,
-        };
         let err = mgr
             .connect(
-                config,
+                config(),
                 WgPrivateKey::generate(),
                 label(),
                 "203.0.113.1:51820",
@@ -2385,5 +2408,93 @@ mod tests {
             .expect("the disconnect waited past the cleanup's bound")
             .unwrap();
         assert_eq!(mgr.published().state, ConnectionState::Disconnected);
+    }
+
+    /// Requests after a disconnect go out on new connections, and those only
+    /// once the tunnel is really gone.
+    #[tokio::test]
+    async fn requests_after_a_disconnect_use_new_connections() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(1);
+        static PATH: NetworkPath = NetworkPath::new();
+        let mut mgr = with_cleanups(&RUNNING, Duration::from_secs(10));
+        mgr.network_path = &PATH;
+        mgr.set_state(ConnectionState::Connected).await.unwrap();
+        let server = Server::start().await;
+        let client = PathClient::on(&PATH, plain);
+        server.get(&client, "/").await;
+
+        let disconnect = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.disconnect().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!disconnect.is_finished());
+        server.get(&client, "/").await;
+        assert_eq!(server.opened(), 1, "the tunnel was still coming down");
+
+        RUNNING.store(0, AtomicOrdering::SeqCst);
+        disconnect.await.unwrap().unwrap();
+        server.get(&client, "/").await;
+        assert_eq!(server.opened(), 2, "a connection from before was used");
+    }
+
+    /// And after a connect. The build here is refused before it touches the
+    /// machine, which only Linux does without a machine state to claim first.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_after_a_connect_use_new_connections() {
+        static PATH: NetworkPath = NetworkPath::new();
+        let mut mgr = VpnManager::with_block_probe(not_blocking);
+        mgr.network_path = &PATH;
+        let server = Server::start().await;
+        let client = PathClient::on(&PATH, plain);
+        server.get(&client, "/").await;
+
+        let mut refused = config();
+        refused.client_ip = "not an address".into();
+        mgr.connect(
+            refused,
+            WgPrivateKey::generate(),
+            label(),
+            "203.0.113.1:51820",
+            false,
+            mgr.begin_attempt(),
+        )
+        .await
+        .unwrap_err();
+        server.get(&client, "/").await;
+        assert_eq!(server.opened(), 2, "a connection from before was used");
+    }
+
+    /// A connect starts the clients over once the new tunnel is up and before
+    /// `Connected` is published, whose watchers send at once. Every tunnel
+    /// that is stopped starts them over too, before anything is returned.
+    #[test]
+    fn a_connect_starts_the_clients_over_before_it_says_connected() {
+        const CHANGED: &str = "self.network_path.changed();";
+        let source = include_str!("manager.rs").replace('\r', "");
+        let start = source.find("    pub async fn connect(").expect("connect()");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("connect() has no {needle}"))
+        };
+        let released = at("hold.release().await");
+        assert!(at(".start(private_key)") < released);
+        let changed = released + body[released..].find(CHANGED).expect("the call");
+        assert!(changed < at("match tunnel_result {"));
+        assert!(changed < at("ConnectionState::Connected,"));
+        assert!(std::ptr::eq(VpnManager::new().network_path, &NETWORK_PATH));
+
+        let code = &source[..source.find("\nmod tests {").expect("the tests")];
+        let stops: Vec<&str> = code.split(", tunnel.stop())").skip(1).collect();
+        let unbounded = code.split("= tunnel.stop().await;").skip(1);
+        assert_eq!(stops.len(), 3);
+        for after in stops.into_iter().chain(unbounded) {
+            let changed = after.find(CHANGED).expect("the call after a stop");
+            let returned = after.find("return ").unwrap_or(after.len());
+            assert!(changed < returned, "{}", &after[..returned]);
+        }
     }
 }

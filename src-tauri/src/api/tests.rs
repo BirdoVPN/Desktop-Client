@@ -127,6 +127,7 @@ mod gdpr_request_tests {
                     step_up_method: None,
                 },
             )
+            .expect("a client")
             .build()
             .expect("request builds");
 
@@ -175,6 +176,7 @@ mod gdpr_request_tests {
                         step_up_method: None,
                     },
                 )
+                .expect("a client")
                 .build()
                 .unwrap();
             serde_json::from_slice(request.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
@@ -203,6 +205,7 @@ mod gdpr_request_tests {
                         step_up_method: None,
                     },
                 )
+                .expect("a client")
                 .build()
                 .unwrap();
             serde_json::from_slice(request.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
@@ -1168,6 +1171,7 @@ mod deletion_hold_tests {
                         step_up_method: Some("hold"),
                     },
                 )
+                .expect("a client")
                 .build()
                 .unwrap();
             assert_eq!(request.method(), reqwest::Method::DELETE);
