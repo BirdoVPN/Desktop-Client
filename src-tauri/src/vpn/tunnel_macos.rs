@@ -2607,11 +2607,13 @@ mod endpoint_route_tests {
 
         let mut config = drop_test_config();
         config.endpoint = format!("{LOCAL}:51820");
-        config.allowed_ips = vec![NET.into()];
-        let tunnel = UtunTunnel::create(config, false)
+        let mut tunnel = UtunTunnel::create(config, false)
             .await
             .expect("a valid config")
             .with_relay(&format!("{RELAY}:443"));
+        // create() refuses a config that routes less than 0.0.0.0/0. That much
+        // would take the runner's own traffic, so the range goes in here.
+        tunnel.config.allowed_ips = vec![NET.into()];
         let (ours, fd) = create_utun_device().expect("a utun (root)");
         configure_utun_address(&ours, "198.18.0.3", &1420).expect("our address");
         *tunnel.utun_fd.write().await = Some(Arc::new(fd));
