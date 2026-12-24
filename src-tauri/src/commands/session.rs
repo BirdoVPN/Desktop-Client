@@ -2484,7 +2484,8 @@ mod lifecycle_tests {
         let asking = body("impl AskSteps for AppAsk<'_> {");
         assert_eq!(
             asking
-                .matches("                            riding,\n")
+                .lines()
+                .filter(|l| *l == "                            riding,")
                 .count(),
             2
         );
