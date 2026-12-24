@@ -860,7 +860,9 @@ describe('a switch that failed and kept the old connection', () => {
   });
 
   it('a failure stays long enough to be read', () => {
-    vi.useFakeTimers();
+    // Not the animation frames: a faked frame that never comes would stop
+    // every later animation in this file.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     render(<NoticeHost />);
     act(() => void useAppStore.getState().showNotice({ text: 'Failed.', tone: 'danger' }));
     act(() => void vi.advanceTimersByTime(NOTICE_LONG_MS - 1));
