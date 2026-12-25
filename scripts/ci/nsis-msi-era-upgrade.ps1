@@ -211,67 +211,8 @@ public static extern int MsiQueryProductStateW(string product);
 public static extern uint GetLongPathNameW(string shortPath, System.Text.StringBuilder longPath, uint size);
 '@
 
-# MR-3027: who has a file open, asked the way the installer asks: Restart
-# Manager, and its reasons why one of them cannot be closed (nsis-hooks.nsh,
-# BIRDO_RM_CANNOT_CLOSE; 1 is "no permission").
-Add-Type -Namespace BirdoCi -Name RestartManager -MemberDefinition @'
-[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-public struct ProcessInfo {
-    public uint ProcessId;
-    public uint StartTimeLow;
-    public uint StartTimeHigh;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string AppName;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string ServiceShortName;
-    public int ApplicationType;
-    public uint AppStatus;
-    public uint TSSessionId;
-    public int Restartable;
-}
-[DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
-static extern int RmStartSession(out uint session, int flags, System.Text.StringBuilder key);
-[DllImport("rstrtmgr.dll")]
-static extern int RmEndSession(uint session);
-[DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
-static extern int RmRegisterResources(uint session, uint files, string[] names, uint apps, IntPtr appList, uint services, IntPtr serviceList);
-[DllImport("rstrtmgr.dll")]
-static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] ProcessInfo[] list, out uint reasons);
-// An error is returned as an error, never as "nobody has it open".
-public static int Query(string path, out uint reasons, out ProcessInfo[] list) {
-    uint session, needed, count;
-    reasons = 0;
-    list = new ProcessInfo[0];
-    int rc = RmStartSession(out session, 0, new System.Text.StringBuilder(33));
-    if (rc != 0) return rc;
-    try {
-        rc = RmRegisterResources(session, 1, new string[] { path }, 0, IntPtr.Zero, 0, IntPtr.Zero);
-        for (int i = 0; rc == 0 && i < 5; i++) {
-            count = (uint)list.Length;
-            rc = RmGetList(session, out needed, ref count, count == 0 ? null : list, out reasons);
-            if (rc != 234) { // ERROR_MORE_DATA: try again with room for them
-                System.Array.Resize(ref list, rc == 0 ? (int)count : 0);
-                return rc;
-            }
-            rc = 0;
-            list = new ProcessInfo[needed];
-        }
-        return rc == 0 ? 234 : rc;
-    } finally { RmEndSession(session); }
-}
-'@
-function Get-FileHolder([string]$path) {
-    $reasons = [uint32]0
-    $list = $null
-    $rc = [BirdoCi.RestartManager]::Query($path, [ref]$reasons, [ref]$list)
-    $names = @($list | ForEach-Object { '{0} (pid {1})' -f $_.AppName, $_.ProcessId })
-    [pscustomobject]@{
-        Error   = $rc
-        Names   = $names
-        Reasons = $reasons
-        Text    = if ($rc -ne 0) { "unknown (Restart Manager error $rc)" }
-        elseif ($names.Count -eq 0) { 'nobody' }
-        else { "$($names -join ', '), reboot reasons $reasons" }
-    }
-}
+# Get-FileHolder (who has a file open), and the watcher of the short hold (MR-3224).
+. (Join-Path $PSScriptRoot 'install-wait-watch.ps1')
 function Get-ProductState([string]$code) { return [BirdoCi.Msi]::MsiQueryProductStateW($code) } # 5 installed, -1 unknown
 function Get-LongPath([string]$path) {
     $sb = New-Object System.Text.StringBuilder 1024
@@ -943,6 +884,17 @@ function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [in
     if ([int]$Matches[1] -lt $minMs) { Fail "the installer waited $($Matches[1]) ms, expected at least $minMs" }
     Write-Host "   $waitValue = $value"
 }
+# What a short hold has to leave: the line that says that the installer waited.
+# It was missing once, and nobody knows why (MR-3224). Then what the watcher saw
+# is printed first; the answer stays the same.
+function Assert-ShortHold([string]$value, [string]$step, [string[]]$seen) {
+    if (-not $value) {
+        Write-Host "   no $waitValue. What the watcher saw (MR-3224), UTC:"
+        if ($seen.Count -eq 0) { Write-Host '   | nothing, it did not run' }
+        $seen | ForEach-Object { Write-Host "   | $_" }
+    }
+    Assert-InstallWait $value $step 'released' 1000
+}
 # MR-3026: whether the installer started the app again. Its /ARGS are
 # --reconcile-and-exit here, so the app logs one line and ends: no window, no
 # network (see the header).
@@ -1083,14 +1035,18 @@ function Test-HeldExe([string]$step, [string]$code, [bool]$inApp) {
         }
 
         Step "the exe held for $ShortHoldSec s: the upgrade waits, and goes through"
+        Start-InstallWatch $exe $work
         $null = Start-ExeHolder $ShortHoldSec
         $run = Start-Upgrade @('/S')
+        if (-not $run.Wait) { Start-Sleep -Seconds 2 } # a line that comes late is seen as well
+        $seen = @(Stop-InstallWatch)
         Write-Host ('   the installer exited {0} after {1:N1} s' -f $run.ExitCode, $run.Seconds)
         if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode) although the exe was released after $ShortHoldSec s ($waitValue`: $($run.Wait))" }
         # The first line: the template's check may have had to wait as well.
-        Assert-InstallWait ($run.Wait -split '; ')[0] $step 'released' 1000
+        Assert-ShortHold ($run.Wait -split '; ')[0] $step $seen
         if ($null -ne (Get-FailedUpdateNote)) { Fail "$stateKey $failedValue is still there after an upgrade that went in" }
     } finally {
+        $null = Stop-InstallWatch
         Stop-ExeHolder
         Stop-AppStandIn
         Stop-SystemStandIns -Cleanup
