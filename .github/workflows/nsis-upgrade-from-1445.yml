@@ -1,0 +1,68 @@
+name: Upgrade from 1.4.45
+
+# One look, on a branch of its own that is deleted afterwards: the published
+# 1.4.45 installer, then the published installer of a later version over it, in
+# each of the ways a user can go. What is checked stands at the top of
+# scripts/ci/nsis-upgrade-from-1445.ps1.
+#
+# nsis-installer.yml checks upgrades from 1.4.46 and from the MSI installs on
+# every change. 1.4.45 is the last version with the publisher "Birdo VPN" and
+# with an uninstaller that deletes the launch-at-login task every time, and
+# nothing there goes through the installer's window.
+#
+# No secret, no account, no build: two public files, each checked against its
+# SHA-256 before it is started. Every way has a runner of its own, so nothing
+# has to be cleaned up between two of them.
+
+on:
+  push:
+    branches: ["check/upgrade-from-1445"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-from-1445
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    name: ${{ matrix.way }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [window, window-keep, updater, silent, folder-silent, folder-updater, cancel]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      WAY: ${{ matrix.way }}
+      OLD_VERSION: "1.4.45"
+      NEW_VERSION: "1.4.57"
+      NEW_SHA256: "20c38fc98c6d085c72ac585d14df6933c7f36a79ef76a51ff43304f91d29f600"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch both published installers
+        run: |
+          $dir = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'installers')
+          foreach ($v in @($env:OLD_VERSION, $env:NEW_VERSION)) {
+            $name = "BirdoVPN_${v}_Windows_x64-setup.exe"
+            Invoke-WebRequest -MaximumRetryCount 4 -RetryIntervalSec 10 `
+              -Uri "https://github.com/BirdoVPN/Desktop-Client/releases/download/v$v/$name" `
+              -OutFile (Join-Path $dir.FullName $name)
+          }
+          Get-ChildItem -LiteralPath $dir.FullName | ForEach-Object { '{0,12}  {1}' -f $_.Length, $_.Name }
+
+      - name: Upgrade and check
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'installers'
+          ./scripts/ci/nsis-upgrade-from-1445.ps1 -Way $env:WAY `
+            -Old (Join-Path $dir "BirdoVPN_$($env:OLD_VERSION)_Windows_x64-setup.exe") `
+            -New (Join-Path $dir "BirdoVPN_$($env:NEW_VERSION)_Windows_x64-setup.exe") `
+            -NewVersion $env:NEW_VERSION -NewSha256 $env:NEW_SHA256
+          exit $LASTEXITCODE
