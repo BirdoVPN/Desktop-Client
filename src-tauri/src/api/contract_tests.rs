@@ -61,22 +61,16 @@ const CONNECT: &str = "ConnectRequest";
 const MULTI_HOP: &str = "MultiHopConnectRequest";
 
 /// Contract properties desktop deliberately does NOT send on `/vpn/connect`.
-/// `integrityToken` is Play Integrity (Android only); `rebuild` /
-/// `currentKeyId` are the Mobile-Client #159 zero-blackhole rebuild, which
-/// desktop has not adopted. Listed explicitly so that when the backend adds a
-/// property the key-set test fails and someone DECIDES (send it, or add it
-/// here with a reason) instead of the gap going unnoticed for a release.
-const CONNECT_KNOWN_UNSENT: &[&str] = &["integrityToken", "rebuild", "currentKeyId"];
+/// `integrityToken` is Play Integrity (Android only). Listed explicitly so
+/// that when the backend adds a property the key-set test fails and someone
+/// DECIDES (send it, or add it here with a reason) instead of the gap going
+/// unnoticed for a release.
+const CONNECT_KNOWN_UNSENT: &[&str] = &["integrityToken"];
 
 /// As above for `/vpn/multi-hop/connect`. Adaptive Transport's
 /// `fallbackReason` retry (commands/vpn.rs) only rebuilds single-hop sessions,
 /// so the multi-hop body never carries it.
-const MULTI_HOP_KNOWN_UNSENT: &[&str] = &[
-    "integrityToken",
-    "rebuild",
-    "currentKeyId",
-    "fallbackReason",
-];
+const MULTI_HOP_KNOWN_UNSENT: &[&str] = &["integrityToken", "fallbackReason"];
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -228,9 +222,12 @@ fn snake_case(key: &str) -> String {
     out
 }
 
+/// A key id as the server makes them.
+const LIVE_KEY: &str = "cm9live0key0of0the0old0tunnel";
+
 /// Every field set, through the production builder (so the deviceId /
-/// pqClientCanDecapsulate plumbing is the real one) plus `preferred_region`,
-/// the one field no dial path sets today.
+/// pqClientCanDecapsulate plumbing is the real one), sent through a live
+/// tunnel, plus `preferred_region`, the one field no dial path sets today.
 fn full_connect_request() -> ConnectRequest {
     let mut req = build_connect_request(
         "node-abc",
@@ -242,7 +239,8 @@ fn full_connect_request() -> ConnectRequest {
         Some(real_pq_public_key()),
         true,
         Some(attestation_fixture()),
-    );
+    )
+    .riding(Some(LIVE_KEY));
     req.preferred_region = Some("eu-west".to_string());
     req
 }
@@ -259,6 +257,7 @@ fn full_multi_hop_request() -> MultiHopConnectRequest {
         true,
         Some(attestation_fixture()),
     )
+    .riding(Some(LIVE_KEY))
 }
 
 // ── the vendored file itself ────────────────────────────────────────────────
@@ -349,6 +348,62 @@ fn fully_populated_connect_body_validates() {
 fn fully_populated_multi_hop_body_validates() {
     let b = Value::Object(body(&full_multi_hop_request()));
     assert_valid(MULTI_HOP, &b);
+}
+
+/// A request that goes out through a live tunnel names its key, on both
+/// routes; one that does not is byte for byte what it was.
+#[test]
+fn a_rebuild_names_the_key_it_rides() {
+    let bodies = |riding: Option<&str>| {
+        [
+            body(
+                &build_connect_request("n", "d", None, None, None, None, None, false, None)
+                    .riding(riding),
+            ),
+            body(
+                &build_multi_hop_request("a", "b", "d", "k", false, false, None, false, None)
+                    .riding(riding),
+            ),
+        ]
+    };
+    for sent in bodies(Some(LIVE_KEY)) {
+        assert_eq!(sent["rebuild"], json!(true));
+        assert_eq!(sent["currentKeyId"], json!(LIVE_KEY));
+    }
+    for sent in bodies(None) {
+        assert!(!sent.contains_key("rebuild") && !sent.contains_key("currentKeyId"));
+    }
+}
+
+/// Every reason the server has for not rebuilding is known here. One is
+/// answered with an ordinary request (`commands::session::ask_server`); the
+/// others end the switch, and the old tunnel works on.
+#[test]
+fn every_rebuild_refusal_is_decided() {
+    use super::types::{ConnectResponse, MultiHopConnectResponse, UNKNOWN_CURRENT_KEY};
+    let reasons: BTreeSet<String> = def(CONNECT_RESPONSE)["properties"]["rebuildRefused"]["enum"]
+        .as_array()
+        .expect("$defs/ConnectResponse.rebuildRefused.enum is an array")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let decided = [
+        UNKNOWN_CURRENT_KEY,
+        "device-identity",
+        "lookup-failed",
+        "key-reuse",
+        "same-entry-exit-change",
+    ];
+    assert_eq!(reasons, decided.iter().map(|s| s.to_string()).collect());
+    for reason in decided {
+        let refused = json!({ "success": false, "message": "No.", "rebuildRefused": reason });
+        assert_valid(CONNECT_RESPONSE, &refused);
+        let single: ConnectResponse = serde_json::from_value(refused.clone()).unwrap();
+        let multi: MultiHopConnectResponse = serde_json::from_value(refused).unwrap();
+        for read in [single, multi.into()] {
+            assert_eq!(read.rebuild_refused.as_deref(), Some(reason));
+        }
+    }
 }
 
 /// The minimal bodies the dial paths actually send on a dev build: no
@@ -581,6 +636,11 @@ fn every_key_renamed_to_snake_case_is_refused() {
         let required = def_required(def);
         for key in b.keys() {
             let renamed = snake_case(key);
+            if key == "rebuild" {
+                // One word: both spellings are the same.
+                assert_eq!(&renamed, key);
+                continue;
+            }
             assert_ne!(&renamed, key, "{key} has no snake_case form to mutate into");
             let mut m = b.clone();
             let v = m.remove(key).unwrap();

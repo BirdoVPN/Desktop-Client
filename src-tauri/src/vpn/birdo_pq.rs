@@ -1711,6 +1711,7 @@ mod tests {
             message: None,
             quota_exceeded: false,
             refusal_reason: None,
+            rebuild_refused: None,
             account_restriction: None,
             device_notice: None,
             key_id: None,
