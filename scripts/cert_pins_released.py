@@ -16,6 +16,8 @@ The daily check does three things:
   TAGS  Every recorded list is read again from its tag and must be the same. A
         release tag that is not recorded yet is read and checked as well, with a
         note to run --write, so a new release is covered from its first day.
+        A version that was not built from its tag's commit is named in
+        `built_from` (app, version, commit, why) and is read from that commit.
   LIVE  Every address the apps dial is asked for its chain. Each pin file of a
         version must accept it: one certificate in the chain, as presented, has
         a pinned public key. A file that names several hosts (a DNS provider
@@ -80,15 +82,28 @@ LISTS = os.path.join(ROOT, "third_party", "released-cert-pins.json")
 
 # Pinned host -> the name sent in the handshake, and the addresses the apps dial.
 # The DNS providers are dialled by address, as the apps do: the local resolver
-# can point their names anywhere.
+# can point their names anywhere. Under birdo.app the apps call two names with
+# the same pins, and either could get a certificate of its own: api.birdo.app,
+# and birdo.app for the client settings. The test holds this list against the
+# names in the app's code.
 DIAL = {
-    "birdo.app": ("api.birdo.app", ["api.birdo.app"]),
+    "birdo.app": ("api.birdo.app", ["api.birdo.app", "birdo.app"]),
     "cloudflare-dns.com": ("cloudflare-dns.com", ["1.1.1.1", "1.0.0.1", "104.16.248.249", "104.16.249.249"]),
     "dns.google": ("dns.google", ["8.8.8.8", "8.8.4.4"]),
     "dns.quad9.net": ("dns.quad9.net", ["9.9.9.9", "149.112.112.112"]),
 }
 
 PIN = r"[A-Za-z0-9+/]{43}="
+
+
+def sent(host, address):
+    """The name sent in the handshake with `address`: an address that is a name is called by that name."""
+    return address if re.search("[a-z]", address) else DIAL[host][0]
+
+
+def names_dialled(host, addresses=None):
+    """Every name the apps call for `host`, each once."""
+    return list(dict.fromkeys(sent(host, address) for address in addresses or DIAL[host][1]))
 
 
 # ------------------------------------------------------- reading a tag's files
@@ -160,20 +175,22 @@ def number(version):
     return tuple(int(part) for part in version.split("."))
 
 
-def read_tag(repo, app, version):
-    """One released version as released-cert-pins.json records it."""
+def read_tag(repo, app, version, built=None):
+    """One released version as released-cert-pins.json records it.
+    `built`: the commit it was built from, when that is not its tag's."""
     prefix, files = APPS[app]
     tag = prefix + version
+    source = built or tag
     pins = {}
     for path, reader in files.items():
-        pins[path] = {host: sorted(found) for host, found in reader(git(repo, "show", tag + ":" + path)).items()}
+        pins[path] = {host: sorted(found) for host, found in reader(git(repo, "show", source + ":" + path)).items()}
         if not pins[path] or not all(pins[path].values()):
-            raise Stop("%s: no pins could be read from %s; teach scripts/cert_pins_released.py its new form" % (tag, path))
+            raise Stop("%s: no pins could be read from %s; teach scripts/cert_pins_released.py its new form" % (source, path))
         unknown = set(pins[path]) - set(DIAL)
         if unknown:
-            raise Stop("%s: %s pins %s, and DIAL has no address for it" % (tag, path, ", ".join(sorted(unknown))))
+            raise Stop("%s: %s pins %s, and DIAL has no address for it" % (source, path, ", ".join(sorted(unknown))))
     return {"app": app, "version": version, "tag": tag,
-            "commit": git(repo, "rev-parse", tag + "^{commit}").strip(), "pins": pins}
+            "commit": git(repo, "rev-parse", source + "^{commit}").strip(), "pins": pins}
 
 
 def origin_tags(repo):
@@ -187,20 +204,24 @@ def origin_tags(repo):
     return found
 
 
-def read_tags(repo, in_use, origin=None):
-    """Every released version from the first one in use, read from its tag.
+def read_tags(repo, in_use, origin=None, built_from=()):
+    """Every released version from the first one in use, read from its tag, or
+    from the commit that `built_from` names for it.
     `origin`: what origin_tags() returns; then only the tags it names, and each
     must name the same commit in this checkout."""
-    found = []
+    found, built = [], {(entry["app"], entry["version"]): entry["commit"] for entry in built_from}
     tags = git(repo, "tag", "--list") if origin is None else "\n".join(origin)
     for app, use in in_use.items():
         versions = re.findall(r"^%s(\d+\.\d+\.\d+)$" % re.escape(APPS[app][0]), tags, re.M)
         versions = sorted((v for v in versions if number(v) >= number(use["from"])), key=number)
         if not versions:
             raise Stop("no release tag of %s from %s on is in this checkout; it needs the tags (fetch-depth: 0)" % (app, use["from"]))
-        found += [read_tag(repo, app, version) for version in versions]
+        found += [read_tag(repo, app, version, built.pop((app, version), None)) for version in versions]
+    if built:
+        raise Stop("`built_from` names %s, and no release tag in use has that version"
+                   % ", ".join("%s %s" % which for which in sorted(built)))
     for v in found:
-        if origin is not None and v["commit"] != origin[v["tag"]]:
+        if origin is not None and git(repo, "rev-parse", v["tag"] + "^{commit}").strip() != origin[v["tag"]]:
             raise Stop("tag %s names another commit in this checkout than on origin; look at both before you write the file" % v["tag"])
     return found
 
@@ -216,6 +237,7 @@ def load(path):
         check_known(entry)
     for entry in doc.get("parents", []):
         check_parent(entry)
+    check_built_from(doc.get("built_from", []))
     check_path_from(doc.get("verified_path_from", {}))
     return doc
 
@@ -251,6 +273,21 @@ def check_parent(entry):
         datetime.date.fromisoformat(entry["review_by"])
     except ValueError:
         raise Stop("a `parents` entry has a bad review_by: %s" % json.dumps(entry)) from None
+
+
+BUILT_KEYS = ("app", "version", "commit", "why")
+
+
+def check_built_from(entries):
+    """A `built_from` entry replaces what the tag says, so it must say all of it, once per version."""
+    for entry in entries:
+        if sorted(entry) != sorted(BUILT_KEYS) or not all(isinstance(entry[k], str) and entry[k].strip() for k in BUILT_KEYS):
+            raise Stop("a `built_from` entry needs exactly %s, each a non-empty string: %s" % (", ".join(BUILT_KEYS), json.dumps(entry)))
+        if (entry["app"] not in APPS or not re.fullmatch(r"\d+\.\d+\.\d+", entry["version"])
+                or not re.fullmatch("[0-9a-f]{40}", entry["commit"])):
+            raise Stop("a `built_from` entry names an unknown app, a bad version or no full commit id: %s" % json.dumps(entry))
+    if len({(entry["app"], entry["version"]) for entry in entries}) != len(entries):
+        raise Stop("`built_from` names one version twice")
 
 
 def check_path_from(path_from):
@@ -326,7 +363,7 @@ def dump(doc):
                                                 json.dumps({"host": host, "pins": pins}, indent=2).replace("\n", "\n    ")))
         lines.append("    " + json.dumps(dict(v, pins={file: [names[(host, *pins)] for host, pins in hosts.items()]
                                                        for file, hosts in v["pins"].items()})))
-    head = json.dumps({key: doc[key] for key in ("_comment", "in_use", "known", "parents", "verified_path_from") if key in doc}, indent=2,
+    head = json.dumps({key: doc[key] for key in ("_comment", "in_use", "built_from", "known", "parents", "verified_path_from") if key in doc}, indent=2,
                       ensure_ascii=False)[:-2]
     return '%s,\n  "lists": {\n%s\n  },\n  "versions": [\n%s\n  ]\n}\n' % (head, ",\n".join(lists), ",\n".join(lines))
 
@@ -343,7 +380,7 @@ def check_tags(recorded, tagged):
         elif by_tag[(v["app"], v["tag"])] != v:
             failed = True
             lines.append("FAIL  %s %s: what third_party/released-cert-pins.json records is not what tag %s carries"
-                         % (v["app"], v["version"], v["tag"]))
+                         " (or the commit that `built_from` names for it)" % (v["app"], v["version"], v["tag"]))
     known = {(v["app"], v["tag"]) for v in recorded}
     new = [v for v in tagged if (v["app"], v["tag"]) not in known]
     for v in new:
@@ -391,7 +428,7 @@ def ask(hosts, offer=()):
     """{host: {address: the keys it presents}}"""
     places = [(host, address) for host in hosts for address in DIAL[host][1]]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        chains = list(pool.map(lambda place: presented(DIAL[place[0]][0], place[1], offer), places))
+        chains = list(pool.map(lambda place: presented(sent(*place), place[1], offer), places))
     live = {}
     for (host, address), keys in zip(places, chains):
         live.setdefault(host, {})[address] = keys
@@ -442,8 +479,13 @@ def check_live(versions, live, known=(), today=None):
         for host, pins in json.loads(hosts).items():
             answered = {address: keys for address, keys in live[host].items() if keys}
             misses = [address for address, keys in answered.items() if not set(keys) & set(pins)]
+            silent = set(names_dialled(host, live[host])) - set(names_dialled(host, answered) if answered else ())
             if not answered:
                 verdicts.append((host, "no answer"))
+                states.append("miss")
+            elif silent:  # one name's chain says nothing about the other's
+                verdicts.append((host, "no answer for %s%s" % (
+                    ", ".join(sorted(silent)), "; NO PIN MATCHES at " + ", ".join(misses) if misses else "")))
                 states.append("miss")
             elif misses:
                 entry = known_for(known, group, path, host, "live")
@@ -487,9 +529,17 @@ def b64(hexed):
 
 
 def logged(host, get=ct_get, now=None):
-    """The unexpired certificates CT logs for the name the apps dial for `host`."""
+    """The unexpired certificates CT logs for the names the apps dial for `host`, each once."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    name, found, after = DIAL[host][0], [], None
+    found = {}
+    for name in names_dialled(host):
+        found.update((cert["id"], cert) for cert in logged_for(name, get, now))
+    return list(found.values())
+
+
+def logged_for(name, get, now):
+    """The unexpired certificates CT logs for one name, wildcards included."""
+    found, after = [], None
     for _ in range(CT_PAGES):
         page = get(CT_URL % name + ("&after=%s" % after if after else ""))
         if not isinstance(page, list):
@@ -523,7 +573,7 @@ def check_ct(versions, live, issued, known=(), today=None, more=None, parents=()
             served.update(keys[:1])
             for i, k in enumerate(keys):
                 above.setdefault(k, set()).update(keys[i + 1:])
-    lines = ["      %s: %d unexpired certificates logged" % (DIAL[host][0], len(certs)) for host, certs in issued.items()]
+    lines = ["      %s: %d unexpired certificates logged" % (" and ".join(names_dialled(host)), len(certs)) for host, certs in issued.items()]
     lines += ["      RSA-only, %s at %s: %s" % (host, address, " ".join(keys) or "no answer")
               for host, chains in (more or {}).items() for address, keys in chains.items()]
     if parents:
@@ -569,7 +619,7 @@ def main(argv):
         return 2
     try:
         doc = load(LISTS)
-        tagged = read_tags(ROOT, doc["in_use"], origin_tags(ROOT) if argv else None)
+        tagged = read_tags(ROOT, doc["in_use"], origin_tags(ROOT) if argv else None, doc.get("built_from", []))
         if argv:
             with open(LISTS, "w", encoding="utf-8", newline="\n") as f:
                 f.write(dump(dict(doc, versions=tagged)))

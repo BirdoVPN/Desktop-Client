@@ -640,17 +640,25 @@ fi
 # was written on, where cloudflare-dns.com resolved to an ISP landing page.
 connect_addr() {
   case "$1" in
-    birdo.app)          echo "api.birdo.app:443" ;;
     cloudflare-dns.com) echo "1.1.1.1:443" ;;
     *)                  echo "$1:443" ;;
   esac
 }
-sni_for() { [ "$1" = "birdo.app" ] && echo "api.birdo.app" || echo "$1"; }
+# The names to dial for a pinned host. The apps call two names under birdo.app
+# with the same pins, and either could get a certificate of its own:
+# api.birdo.app, and birdo.app for the client settings.
+names_for() {
+  case "$1" in
+    birdo.app) echo "api.birdo.app birdo.app" ;;
+    *)         echo "$1" ;;
+  esac
+}
 
 HOSTS=$("$PY" -c "import json,sys;print(' '.join(json.load(open(sys.argv[1], encoding='utf-8'))['hosts']))" "$SSOT")
 
-for host in $HOSTS; do
-  addr=$(connect_addr "$host"); sni=$(sni_for "$host")
+PLACES=$(for host in $HOSTS; do for name in $(names_for "$host"); do echo "$host/$name"; done; done)
+for place in $PLACES; do
+  host=${place%%/*}; sni=${place#*/}; addr=$(connect_addr "$sni")
   # Retry a few times. A transient TCP failure to a third-party anycast address
   # is not a pin defect, and a job that goes red for one is a job people learn
   # to ignore — which is expensive on the one check where a red means a
@@ -666,6 +674,7 @@ for host in $HOSTS; do
     continue
   fi
 
+  info "$host at $sni:"
   tmp=$(mktemp -d)
   echo "$chain" | awk -v d="$tmp" '/-----BEGIN CERTIFICATE-----/{n++} n{print > (d "/c" n ".pem")}'
   # One line per presented certificate, in presentation order (leaf first):
