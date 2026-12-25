@@ -1727,6 +1727,7 @@ mod tests {
             persistent_keepalive: None,
             server_node: None,
             stealth_enabled: None,
+            stealth_unavailable_reason: None,
             xray_endpoint: None,
             xray_uuid: None,
             xray_public_key: None,

@@ -226,6 +226,10 @@ pub struct SessionLabel {
     /// after no handshake) under the session's own origin, never as the
     /// client's pick when the user chose the location.
     pub origin: crate::vpn::relay_retry::SelectionOrigin,
+    /// This tunnel was asked for with Stealth Mode and runs without it, for
+    /// the plan (`commands::vpn::stealth_not_in_plan`). What the server
+    /// answered THIS dial, so each dial sets it anew.
+    pub stealth_not_in_plan: bool,
 }
 
 /// The state part of `VpnStatus`, as last published. Read as ONE snapshot so
@@ -248,6 +252,8 @@ pub struct PublishedStatus {
     /// Who chose `server_id` (MR-2569, [`SessionLabel::origin`]).
     pub server_origin: Option<crate::vpn::relay_retry::SelectionOrigin>,
     pub multi_hop: Option<MultiHopStatus>,
+    /// [`SessionLabel::stealth_not_in_plan`] of the session.
+    pub stealth_not_in_plan: bool,
     pub gave_up: Option<GaveUp>,
 }
 
@@ -317,6 +323,7 @@ impl StatusBus {
                 server_id: None,
                 server_origin: None,
                 multi_hop: None,
+                stealth_not_in_plan: false,
                 gave_up: None,
             }),
             tx,
@@ -1215,6 +1222,7 @@ impl VpnManager {
                         p.server_id = Some(label.server_id);
                         p.server_origin = Some(label.origin);
                         p.multi_hop = label.multi_hop;
+                        p.stealth_not_in_plan = label.stealth_not_in_plan;
                     })
                     .await;
 
@@ -1463,6 +1471,7 @@ impl VpnManager {
                 p.server_id = None;
                 p.server_origin = None;
                 p.multi_hop = None;
+                p.stealth_not_in_plan = false;
                 extra(p);
             })
             .await;
@@ -1739,6 +1748,7 @@ mod tests {
             server_id: "ams-1".into(),
             multi_hop: None,
             origin: crate::vpn::relay_retry::SelectionOrigin::User,
+            stealth_not_in_plan: false,
         }
     }
 
@@ -2413,6 +2423,7 @@ mod tests {
                     exit_id: "exit-1".into(),
                     exit_name: "Reykjavik".into(),
                 });
+                p.stealth_not_in_plan = true;
             })
             .await;
         assert_eq!(mgr.published().server_id.as_deref(), Some("exit-1"));
@@ -2425,6 +2436,7 @@ mod tests {
             "MR-2569: who chose goes with the server"
         );
         assert_eq!(p.multi_hop, None);
+        assert!(!p.stealth_not_in_plan);
     }
 
     /// A manager whose disconnect waits on `count` (one cleanup "running"

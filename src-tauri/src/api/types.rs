@@ -1659,6 +1659,13 @@ pub struct ConnectResponse {
     // Stealth Mode (Xray Reality)
     #[serde(default, rename = "stealthEnabled")]
     pub stealth_enabled: Option<bool>,
+    /// With `stealthEnabled: false`: why a connect that asked for Stealth Mode
+    /// was made without it. `entitlement`: the plan does not include it.
+    /// `unconfigured`: this server has none to give. Only the first lets the
+    /// connect go on (`commands::vpn::stealth_not_in_plan`). Read leniently: a
+    /// value that is not a string is absent, and absent is refused.
+    #[serde(default, deserialize_with = "lenient")]
+    pub stealth_unavailable_reason: Option<String>,
     #[serde(default, rename = "xrayEndpoint")]
     pub xray_endpoint: Option<String>,
     #[serde(default, rename = "xrayUuid")]
@@ -1863,6 +1870,10 @@ pub struct MultiHopConnectResponse {
     pub multi_hop: Option<MultiHopInfo>,
     #[serde(default, rename = "stealthEnabled")]
     pub stealth_enabled: Option<bool>,
+    /// See `ConnectResponse::stealth_unavailable_reason`: the Multi-Hop door
+    /// runs the same connect.
+    #[serde(default, deserialize_with = "lenient")]
+    pub stealth_unavailable_reason: Option<String>,
     #[serde(default, rename = "xrayEndpoint")]
     pub xray_endpoint: Option<String>,
     #[serde(default, rename = "xrayUuid")]
@@ -1915,6 +1926,7 @@ impl From<MultiHopConnectResponse> for ConnectResponse {
             persistent_keepalive: response.persistent_keepalive,
             server_node: None,
             stealth_enabled: response.stealth_enabled,
+            stealth_unavailable_reason: response.stealth_unavailable_reason,
             xray_endpoint: response.xray_endpoint,
             xray_uuid: response.xray_uuid,
             xray_public_key: response.xray_public_key,
