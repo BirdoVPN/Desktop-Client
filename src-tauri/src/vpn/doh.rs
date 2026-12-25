@@ -55,7 +55,7 @@
 //! pins" claim here.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -68,6 +68,7 @@ use rustls::{
 use serde::Deserialize;
 
 use crate::api::cert_pin::{tls_provider, PinRejection, VerifiedPathPins};
+use crate::api::connections::{PathClient, NETWORK_PATH};
 
 /// DoH response format (Cloudflare JSON API)
 #[derive(Deserialize)]
@@ -177,7 +178,7 @@ struct DoHProvider {
 /// finds one):
 /// 1. When a provider is MEASURED serving a new lineage, add its
 ///    intermediate+root pins alongside the old ones — in birdo-shared first.
-///    One recorded exception: cloudflare-dns.com's CT-logged issuers, pinned
+///    A recorded exception: cloudflare-dns.com's CT-logged issuers, pinned
 ///    on 2026-12-11 before any was seen served for that name (birdo-shared
 ///    `_selection_rule`).
 /// 2. After the migration is confirmed fleet-wide, remove the old pins in a
@@ -232,14 +233,14 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
     // From 2026-12-11 the set also pins the issuing CAs of the other
     // certificates Certificate Transparency shows Cloudflare holding for this
     // exact name: GTS WE1 + GTS Root R4, GTS WR1 (its root, GTS Root R1, is
-    // retired and not pinned) and SSL.com RSA SSL subCA + SSL.com Root
+    // not pinned here) and SSL.com RSA SSL subCA + SSL.com Root
     // Certification Authority RSA. None of them is in today's chain. A switch
     // to one of those lineages still matches (each root pin matches any
     // verified path that ends at its root, through any intermediate); a move
     // to any other root takes this provider dark with no warning: the exact
     // shape that took dns.google dark in 2026-09, and the reason `>= 2 pins`
     // was never the right test. Those five were pinned before any was seen
-    // served for this host, the one recorded exception to the SSOT's
+    // served for this host, a recorded exception to the SSOT's
     // _selection_rule; each cites its CT entry and the published CA
     // certificate whose key it hashes. None is a MEASURED second lineage for
     // this host, so the explicit, dated `_overlap_risk` waiver in
@@ -273,7 +274,7 @@ const DOH_PROVIDERS: &[DoHProvider] = &[DoHProvider {
         // verified path that ends at this root, through any intermediate.
         "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
         // GTS WR1 — Google Trust Services RSA issuing intermediate. Its
-        // root, GTS Root R1, is retired and not pinned.
+        // root, GTS Root R1, is not pinned for this host.
         "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
         // SSL.com RSA SSL subCA.
         "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
@@ -554,7 +555,7 @@ pub async fn resolve_all_via_doh(hostname: &str) -> Result<Vec<Ipv4Addr>, String
     let mut pinning_failures = 0u32;
 
     for provider in DOH_PROVIDERS {
-        match resolve_single_provider(client, provider, hostname).await {
+        match resolve_single_provider(&client, provider, hostname).await {
             Ok(ips) => {
                 tracing::debug!(
                     "DoH resolved {} via {}",
@@ -611,17 +612,21 @@ pub async fn resolve_all_via_doh(hostname: &str) -> Result<Vec<Ipv4Addr>, String
 ///
 /// PWR-6: previously a fresh `reqwest::Client` (and therefore a fresh TLS
 /// handshake and connection pool) was built on EVERY resolution. Hoisting it also
-/// lets the bootstrap overrides be installed exactly once.
-static DOH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+/// lets the bootstrap overrides be installed in one place. It starts over when
+/// a tunnel comes up or goes away (`api::connections`).
+static DOH_CLIENT: LazyLock<PathClient> =
+    LazyLock::new(|| PathClient::on(&NETWORK_PATH, build_doh_client));
 
-/// Build (once) the DoH client with hardcoded bootstrap addresses for the
-/// provider, so resolving its own hostname never falls back to the system
-/// resolver (see `DoHProvider::bootstrap`).
-fn doh_client() -> Result<&'static reqwest::Client, String> {
-    if let Some(client) = DOH_CLIENT.get() {
-        return Ok(client);
-    }
+fn doh_client() -> Result<reqwest::Client, String> {
+    DOH_CLIENT
+        .current()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
 
+/// Build the DoH client with hardcoded bootstrap addresses for the provider,
+/// so resolving its own hostname never falls back to the system resolver (see
+/// `DoHProvider::bootstrap`).
+fn build_doh_client() -> reqwest::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .https_only(true) // Enforce HTTPS only
@@ -641,15 +646,7 @@ fn doh_client() -> Result<&'static reqwest::Client, String> {
         builder = builder.resolve_to_addrs(provider.host, &addrs);
     }
 
-    let client = builder
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    // A concurrent caller may have won the race; either client is equivalent.
-    let _ = DOH_CLIENT.set(client);
-    DOH_CLIENT
-        .get()
-        .ok_or_else(|| "DoH client unavailable".to_string())
+    builder.build()
 }
 
 /// Internal error type to distinguish pinning failures from network errors
@@ -765,6 +762,15 @@ fn is_private_ip(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The DoH client starts over with the API's.
+    #[test]
+    fn the_doh_client_starts_over_with_the_network_path() {
+        assert!(doh_client().is_ok());
+        NETWORK_PATH.changed();
+        assert!(!DOH_CLIENT.is_built(), "it kept its connections");
+        assert!(doh_client().is_ok(), "the next lookup builds it");
+    }
 
     /// As for the API client (`cert_pin`): the first message to a DoH provider
     /// does not change with a rustls update.

@@ -15,8 +15,8 @@
       "host": "birdo.app",
       "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
       "since": "2026-12-22",
-      "review_by": "2027-01-05",
-      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-22). GTS Root R1 and WR1 join the pin list in the next releases. Reviewed 2026-12-22."
+      "review_by": "2027-01-22",
+      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-25). Versions from 1.4.58 on pin GTS Root R1 and WR1. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-25."
     },
     {
       "app": "desktop",
@@ -38,7 +38,7 @@
       "what": "ct:NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
       "since": "2026-12-22",
       "review_by": "2027-01-22",
-      "why": "Logged certificate from SSL.com TLS Issuing ECC CA R2 (from 2026-12-16, until 2027-07-02) that this list does not pin; served since 2026-12-21 (the live entry covers it). Reviewed 2026-12-22."
+      "why": "Logged certificate from SSL.com TLS Issuing ECC CA R2 (from 2026-12-16, until 2027-07-02) that this list does not pin; served since 2026-12-18 (the live entry covers it). Reviewed 2026-12-22."
     },
     {
       "app": "desktop",
@@ -59,8 +59,8 @@
       "host": "cloudflare-dns.com",
       "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
       "since": "2026-12-22",
-      "review_by": "2027-01-05",
-      "why": "Logged certificate from WR1 (from 2026-11-04, until 2027-02-02) that this list does not pin; not served to the apps on 2026-12-22. Reviewed 2026-12-22."
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from WR1 (from 2026-11-04, until 2027-02-02) that this list does not pin; not served to the apps on 2026-12-25. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-25."
     },
     {
       "app": "desktop",
@@ -69,9 +69,53 @@
       "file": "src-tauri/src/vpn/doh.rs",
       "host": "cloudflare-dns.com",
       "what": "live",
-      "since": "2026-12-21",
+      "since": "2026-12-18",
       "review_by": "2027-01-22",
-      "why": "Released before the provider's chain changed on 2026-12-21; an installed app keeps the list of its release. Ends when the version floor passes these versions."
+      "why": "Released before the provider's chain changed between 2026-12-17 and 2026-12-18; an installed app keeps the list of its release. Ends when the version floor passes these versions."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.57",
+      "file": "src-tauri/src/api/cert_pin.rs",
+      "host": "birdo.app",
+      "what": "ct:LALux7WpkARY21N7EPPZqijs9P2Bo+RQ97hpPADIcnI=",
+      "since": "2026-12-25",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WE6, which Google issues in place of WE1 since December 2026. GTS Root R4 signed WE6, and this list pins that root. Desktop versions before 1.4.56 look only at the certificates the server sends: they accept WE6 while the server also sends GTS Root R4, as it does with WE1. Reviewed 2026-12-25."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.57",
+      "file": "src-tauri/src/api/cert_pin.rs",
+      "host": "birdo.app",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-25",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which Google issues in place of WR1 (RSA), under GTS Root R1. This list pins neither. An RSA certificate is served only to clients that offer no ECDSA key; the apps offer ECDSA. Reviewed 2026-12-25."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.55",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "ct:LALux7WpkARY21N7EPPZqijs9P2Bo+RQ97hpPADIcnI=",
+      "since": "2026-12-25",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WE6, which replaces Google's WE1, for a name whose list pins neither it nor its root; not served to the apps. Reviewed 2026-12-25."
+    },
+    {
+      "app": "desktop",
+      "from": "1.4.45",
+      "to": "1.4.58",
+      "file": "src-tauri/src/vpn/doh.rs",
+      "host": "cloudflare-dns.com",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-25",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which replaces Google's WR1, for a name whose list pins neither it nor its root; not served to the apps. Reviewed 2026-12-25."
     }
   ],
   "parents": [
@@ -130,6 +174,22 @@
       "parent_name": "ISRG Root X1",
       "source": "http://e9.i.lencr.org/ (DER sha256 fde88f2d4f8913d3dc1664d5f8de51e07fe2abfed93b45acad5a29bfebaa23fb), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of fde88f2d",
       "review_by": "2027-03-12"
+    },
+    {
+      "key": "LALux7WpkARY21N7EPPZqijs9P2Bo+RQ97hpPADIcnI=",
+      "name": "Google Trust Services WE6",
+      "parent": "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+      "parent_name": "GTS Root R4",
+      "source": "http://i.pki.goog/we6.crt (DER sha256 924989440a69300e66252eaae1accc72fb2cbafff316077f2afb784c5a41c524), valid 2026-12-15 to 2029-10-24; openssl verify OK under GTS Root R4 (http://i.pki.goog/r4.crt, DER sha256 349dfa4058c5e263123b398ae795573c4e1313c83fe68f93556cd5e8031b3c7d), 2026-12-24; review_by: six months from 2026-12-24, before the notAfter (2029-10-24) of 92498944",
+      "review_by": "2027-06-24"
+    },
+    {
+      "key": "NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "name": "Google Trust Services WR6",
+      "parent": "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+      "parent_name": "GTS Root R1",
+      "source": "http://i.pki.goog/wr6.crt (DER sha256 2b532d353d89c07119a2bf2284b61f81e0e9200b7bc1d6310519b3a9f8f5516a), valid 2026-12-15 to 2029-10-24; openssl verify OK under GTS Root R1 (http://i.pki.goog/r1.crt, DER sha256 d947432abde7b7fa90fc2e6b59101b1280e0e1c7e4e40fa3c6887fff57a7f4cf), 2026-12-24; review_by: six months from 2026-12-24, before the notAfter (2029-10-24) of 2b532d35",
+      "review_by": "2027-06-24"
     }
   ],
   "verified_path_from": {
@@ -208,8 +268,6 @@
     {"app": "desktop", "version": "1.4.48", "tag": "v1.4.48", "commit": "8ac88e60ab7a310ffa9b880f5a92a1acd0104dce", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.49", "tag": "v1.4.49", "commit": "eefd40b7615ab7a1eec6a956e3648439d55d71d8", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.50", "tag": "v1.4.50", "commit": "6726ae27bd378bf4e17dd3f682e4d3338da83709", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
-    {"app": "desktop", "version": "1.4.51", "tag": "v1.4.51", "commit": "5d3941b968d3320cac3758841e9fef2c81d86404", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
-    {"app": "desktop", "version": "1.4.52", "tag": "v1.4.52", "commit": "a99f7d0915ba0d8400fd725c0670319799909027", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.53", "tag": "v1.4.53", "commit": "3a41dd6285c1c8d20164966789cff68e8a2756ff", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.54", "tag": "v1.4.54", "commit": "18573ddac3731d5028ee84227f66ce8eb522c451", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.55", "tag": "v1.4.55", "commit": "5095e1bb1396829985b5114ce3349a93fdc9ac90", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},

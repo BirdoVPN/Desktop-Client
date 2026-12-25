@@ -97,11 +97,25 @@ describe('Limit tab', () => {
     await waitFor(() => expect(callsTo('get_usage_stats')).toHaveLength(2));
   });
 
-  it('an uncapped plan reads "Unlimited data"', async () => {
+  it('an uncapped plan reads "Unlimited data", with the fair-use note (MR-3029)', async () => {
     usage({ bandwidthLimitGb: 0, plan: 'SOVEREIGN' });
     render(<Limit />);
     expect(await screen.findByText('Unlimited data')).toBeInTheDocument();
-    expect(screen.getByText('Your plan has no data cap — use as much as you like.')).toBeInTheDocument();
+    expect(screen.getByText('Your plan has no monthly data cap.')).toBeInTheDocument();
+    // The account's limit is not known yet: the count of its plan's card.
+    expect(
+      screen.getByRole('button', { name: 'Fair use; up to 5 devices; some ports blocked (see Terms)' }),
+    ).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/as much as you like/);
+  });
+
+  it("the fair-use note names the account's own device limit (MR-3029)", async () => {
+    useAppStore.setState({ account: { ...useAppStore.getState().account, plan: 'SOVEREIGN', maxDevices: 10 } });
+    usage({ bandwidthLimitGb: 0, plan: 'SOVEREIGN' });
+    render(<Limit />);
+    expect(
+      await screen.findByRole('button', { name: 'Fair use; up to 10 devices; some ports blocked (see Terms)' }),
+    ).toBeInTheDocument();
   });
 
   it('a capped plan shows the gauge, the freshness line, Refresh, and the upgrade card', async () => {
@@ -114,8 +128,10 @@ describe('Limit tab', () => {
     expect(screen.getByText('Need more data?')).toBeInTheDocument();
     await userEvent.click(await screen.findByRole('button', { name: 'Refresh usage' }));
     await waitFor(() => expect(callsTo('get_usage_stats')).toHaveLength(2));
-    await userEvent.click(screen.getByRole('button', { name: 'Upgrade for unlimited' }));
+    await userEvent.click(screen.getByRole('button', { name: 'View plans' }));
     expect(useAppStore.getState().navStack).toEqual(['pricing']);
+    // MR-3029: a capped plan has no fair-use note: it is not unlimited.
+    expect(screen.queryByRole('button', { name: /^Fair use;/ })).not.toBeInTheDocument();
   });
 
   // Owner 2026-10-21: the Limit tab as on mobile (Android LimitScreen.kt /
@@ -152,10 +168,11 @@ describe('Limit tab', () => {
     expect(screen.getByText('38 GB')).toBeInTheDocument();
     expect(screen.getByText('Oct 31')).toBeInTheDocument();
     expect(screen.getByText('Counts uploads and downloads · Updates about every minute')).toBeInTheDocument();
-    // Mobile's upgrade copy, while the server's plan table says Operative is uncapped.
+    // Mobile's upgrade copy, while the server's plan table says Operative is
+    // uncapped, with the fair-use note of Operative's card (MR-3029).
     expect(
       screen.getByText(
-        'Free accounts include 50 GB per month. Upgrade to Operative for unlimited data on every server.',
+        'Free accounts include 50 GB per month. Upgrade to Operative for unlimited data on every server (fair use; up to 3 devices; some ports blocked, see Terms).',
       ),
     ).toBeInTheDocument();
   });
@@ -257,6 +274,10 @@ describe('Profile', () => {
     for (const chip of ['10 devices', 'Unlimited data', 'Premium servers']) {
       expect(screen.getByText(chip)).toBeInTheDocument();
     }
+    // MR-3029: "Unlimited data" with the fair-use note, the account's own limit.
+    expect(
+      screen.getByRole('button', { name: 'Fair use; up to 10 devices; some ports blocked (see Terms)' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('Manage Subscription')).toBeInTheDocument();
     expect(screen.getByText('Delete Account')).toBeInTheDocument();
   });

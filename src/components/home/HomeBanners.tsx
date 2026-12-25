@@ -7,14 +7,19 @@
  * failed reapply, a revoked session) was nothing: the pill read "Error" and
  * nothing said why (W2-008). It now reads the error Rust attaches to the
  * status, or the one the user's own command returned, mapped by code.
+ *
+ * And a connection without the Stealth Mode that is switched on, because the
+ * plan does not include it (`STEALTH_NOT_IN_PLAN_COPY`).
  */
 import { useId, useState } from 'react';
-import { CircleAlert, TriangleAlert, ShieldAlert, type LucideIcon } from 'lucide-react';
+import { CircleAlert, EyeOff, TriangleAlert, ShieldAlert, type LucideIcon } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { giveUpMessage, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { status } from '@/lib/birdo-theme';
 import { MacAdminNotice } from '@/components/MacAdminNotice';
 import { useAppStore } from '@/store/app-store';
+import { selectStealthNotInPlan } from '@/store/selectors';
+import { persistSettings } from '@/session/settings-persist';
 import { isMacPlatform } from '@/utils/helpers';
 
 const ACTION_LABEL: Record<Exclude<ErrorAction, null | 'update' | 'sign_in'>, string> = {
@@ -43,13 +48,25 @@ interface HomeBannersProps {
  */
 export const DNS_DEGRADED_COPY = "Some DNS settings couldn't be applied, so some websites may not load.";
 
+/** Android's words, and its button (`SessionCopy.STEALTH_NOT_IN_PLAN`). */
+export const STEALTH_NOT_IN_PLAN_COPY =
+  "Stealth Mode isn't included in your plan, so this connection isn't disguised.";
+export const TURN_OFF_STEALTH_LABEL = 'Turn off Stealth';
+
+/**
+ * Turn the saved switch off. No reapply: the session this is about already
+ * runs without Stealth Mode, so a rebuild would change nothing.
+ */
+const turnOffStealth = () => void persistSettings({ stealthMode: false });
+
 export function HomeBanners({ onAction }: HomeBannersProps) {
-  const { isAdmin, dnsDegraded, giveUp, blocking, error } = useAppStore(
+  const { isAdmin, dnsDegraded, giveUp, blocking, stealthNotInPlan, error } = useAppStore(
     useShallow((s) => ({
       isAdmin: s.isAdmin,
       dnsDegraded: s.dnsDegraded,
       giveUp: s.giveUp,
       blocking: s.killSwitchBlocking,
+      stealthNotInPlan: selectStealthNotInPlan(s),
       error: s.vpnError ?? s.commandError,
     })),
   );
@@ -88,6 +105,16 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
           state. One human sentence; Rust's own lines behind Details. */}
       {dnsDegraded.length > 0 && (
         <BannerRow icon={TriangleAlert} tone="warning" text={DNS_DEGRADED_COPY} details={dnsDegraded} />
+      )}
+
+      {stealthNotInPlan && (
+        <BannerRow
+          icon={EyeOff}
+          tone="warning"
+          text={STEALTH_NOT_IN_PLAN_COPY}
+          actionLabel={TURN_OFF_STEALTH_LABEL}
+          onAction={turnOffStealth}
+        />
       )}
 
       {errorText && (
