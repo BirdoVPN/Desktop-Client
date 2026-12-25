@@ -6,8 +6,9 @@
 ; key. The uninstaller must remove that task, or it lingers pointing at a
 ; missing exe and fires a silent failure at every logon.
 ;
-; This file is !included near the top of Tauri's installer.nsi (tauri-bundler
-; 2.10.0, from @tauri-apps/cli 2.12.0), BEFORE the template defines MANUFACTURER,
+; This file is !included near the top of Tauri's installer.nsi (line 36 in
+; tauri-bundler 2.10.0 and 2.10.6, from @tauri-apps/cli 2.12.0 and 2.12.6),
+; BEFORE the template defines MANUFACTURER,
 ; PRODUCTNAME and MANUPRODUCTKEY. Code outside the NSIS_HOOK_* macros is
 ; parsed right here, so it uses its own literals; NSIS_HOOK_PREINSTALL, which
 ; expands later, checks at compile time that they match the template's.
@@ -91,6 +92,10 @@ Var BirdoUpdateFailed
 ; may be incomplete.
 Var BirdoOldApp
 
+; MR-3027: the programs that had the exe open at the last look, if all of them
+; can be closed (BirdoExeHolders). Else empty.
+Var BirdoExeOpenIn
+
 ; REVIEW-WIN2-014: a FAILED install — not a cancel — must forget the adopted
 ; record too: the template's "BirdoVPN is running" abort after
 ; NSIS_HOOK_PREINSTALL, a WebView2 abort, a file error. .onUserAbort covers
@@ -98,8 +103,17 @@ Var BirdoOldApp
 ;
 ; MR-3026: and start BirdoVPN again, if an in-app update closed it. A silent
 ; install gets here at once; one with a window, only when the user closes it.
+;
+; MR-3027: and, before that, say who had the exe at the last look, if it was a
+; program that can be closed. The template's check then closes it or stops the
+; install, and in a silent install it does not say which program it was.
 Function .onInstFailed
   Call BirdoForgetAdoptedRecord
+  ${If} $BirdoExeOpenIn != ""
+    Push "at the last check: open in $BirdoExeOpenIn"
+    Call BirdoLogInstallWait
+    StrCpy $BirdoExeOpenIn ""
+  ${EndIf}
   ${If} $BirdoUpdateFailed != ""
     Call $BirdoUpdateFailed
   ${EndIf}
@@ -457,20 +471,29 @@ FunctionEnd
 ; a program that this installer may not close (a scanner, for example), the
 ; template stops the install at once: exit code 2, with nothing said in a
 ; silent install. It asks only once, so a program that has the file for a
-; moment is enough. CI saw four upgrades stop within a quarter of a second with
-; that code. This is the most likely cause, not a proven one: the logs named
-; neither the step nor a program.
+; moment is enough. CI saw upgrades stop within a quarter of a second with that
+; code. On 2026-12-24 an installer with this wait named the program: "System",
+; Windows itself, which had the exe for 281 ms, about two seconds after an
+; installer had written it.
 ;
 ; So this waits first, while such a program has the exe: 250 ms between two
-; looks, 30 s at most for the whole install (it can wait in two places, over an
-; MSI-era install). "Such a program" is one that Restart Manager says it cannot
-; close, for any of its four reasons: no permission, another Windows session, a
-; critical process, a critical service. On the first the template gives up
-; without trying; on the others it tries, and gives up when that fails. A
-; program that can be closed, BirdoVPN itself in the usual case, is left to the
-; template, which closes it as before. (BirdoVPN open in another user's Windows
-; session is the second reason: it is waited for too.) With nothing to wait for
-; it costs one question to Restart Manager, and no wait.
+; looks, 30 s at most for the whole install, wherever it waits (before the
+; template's check and in it, and over an MSI-era install the same once more).
+; "Such a program" is one that Restart Manager says it cannot close, for any of
+; its four reasons: no permission, another Windows session, a critical process, a
+; critical service. On the first the template gives up without trying; on the
+; others it tries, and gives up when that fails. A program that can be closed,
+; BirdoVPN itself in the usual case, is left to the template, which closes it as
+; before. (BirdoVPN open in another user's Windows session is the second reason:
+; it is waited for too.) With nothing to wait for, each look costs one question to
+; Restart Manager, and no wait.
+;
+; One answer decides. The same day another install had nothing to wait for here,
+; and the template's check stopped it all the same, 0.2 s after its start. That
+; check asks for itself, a moment later. Most likely somebody opened the exe in
+; between; no log says who, so it is not proven. So the template's check starts
+; with this look too (BIRDO_LAST_LOOK, below), and if nobody has the exe open,
+; that is the end of the check.
 ;
 ; After 30 s the hook carries on, and the template's check stops the install as
 ; it always did. Over an MSI-era install that is before the MSI is removed, so
@@ -481,11 +504,14 @@ FunctionEnd
 ;
 ; What it waited for is shown in the details, and kept in HKLM\SOFTWARE\BirdoVPN
 ; LastInstallWait, because a silent install shows no details and no install
-; keeps them: the time (UTC), the next step, the wait, the program's name and
-; the outcome, of the last install that had to wait (one that did not wait
-; leaves it alone, unless it was an in-app update that failed: MR-3026 adds what
-; it did next). Only an administrator can write there. The uninstaller deletes
-; it, or, if it had to wait in vain itself, leaves its own line there (MR-3050).
+; keeps them: the time (UTC), the next step ("the last check" is the template's),
+; the wait, the program's name and the outcome, of the last install that had to
+; wait (one that did not wait leaves it alone, unless it was an in-app update that
+; failed: MR-3026 adds what it did next; or one that failed after a program that
+; can be closed had the exe at the last look). Only an administrator can write
+; there.
+; The uninstaller deletes it, or, if it had to wait in vain itself, leaves its own
+; line there (MR-3050).
 !define BIRDO_INSTALL_WAIT_VALUE "LastInstallWait"
 !define BIRDO_INSTALL_WAIT_MAX_MS 30000
 ; sizeof(RM_PROCESS_INFO): the process id and its start time (12 bytes), the
@@ -499,14 +525,17 @@ FunctionEnd
 !define BIRDO_RM_NO_NAME "another program"
 
 Var BirdoInstallWait
-Var BirdoInstallWaitedMs ; by this install so far: both waits share one limit
+Var BirdoInstallWaitedMs ; by this install so far: all waits share one limit
+Var BirdoExeFree ; 1: at the last look, nobody at all had the exe open
 
 ; MR-3050: the uninstaller asks the same question, once, and stops in the same
 ; way, so it waits too. NSIS wants its functions to have names of their own: the
-; three functions below are written once, in a macro, and compiled for both.
+; four functions below are written once, in a macro, and compiled for both.
 !macro BIRDO_EXE_WAIT_FUNCTIONS un
 ; Stack in: a file. Stack out: the names of the programs that have it open, if
-; one of them cannot be closed; else "".
+; one of them cannot be closed; else "", and if there are any, their names are in
+; $BirdoExeOpenIn. $BirdoExeFree is 1 only if Restart Manager answered "nobody":
+; not if programs that can be closed have the file, and not if it gave no answer.
 Function ${un}BirdoExeHolders
   Exch $0
   Push $1
@@ -515,6 +544,8 @@ Function ${un}BirdoExeHolders
   Push $4
   Push $5
   StrCpy $5 ""
+  StrCpy $BirdoExeFree 0
+  StrCpy $BirdoExeOpenIn ""
   !insertmacro RestartManager_StartSession $1
   ${If} $1 != ""
     ; The macro leaves its result in $0.
@@ -522,37 +553,48 @@ Function ${un}BirdoExeHolders
     ${If} $0 == 0
       ; The template's own question: how many programs, and may they be closed.
       System::Call 'RSTRTMGR::RmGetList(i r1, *i .r2, *i 0, p 0, *i .r3) i .r0'
-      ${If} $0 == ${ERROR_MORE_DATA}
+      ${If} $0 == 0
+        StrCpy $BirdoExeFree 1
+      ${ElseIf} $0 == ${ERROR_MORE_DATA}
         IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}
-        ${If} $3 <> 0
-          ; The same question again, now with room for the names. It may have
-          ; another answer by now. Nobody: the file was released in between, so
-          ; it is free. One more program: then say so without a name, and the
-          ; next look decides.
-          StrCpy $5 "${BIRDO_RM_NO_NAME}"
-          IntOp $3 $2 * ${BIRDO_RM_PROCESS_INFO_SIZE}
-          System::Alloc $3
-          Pop $4
-          ${If} $4 <> 0
-            System::Call 'RSTRTMGR::RmGetList(i r1, *i .r3, *i r2r2, p r4, *i .r3) i .r0'
-            ${If} $0 == 0
-              StrCpy $5 ""
-              StrCpy $3 $4
-              ${DoWhile} $2 > 0
-                System::Call '*$3(i, i, i, &w256 .r0)'
-                ${If} $0 == ""
-                  StrCpy $0 "${BIRDO_RM_NO_NAME}"
-                ${EndIf}
-                ${If} $5 != ""
-                  StrCpy $5 "$5, "
-                ${EndIf}
-                StrCpy $5 "$5$0"
-                IntOp $3 $3 + ${BIRDO_RM_PROCESS_INFO_SIZE}
-                IntOp $2 $2 - 1
-              ${Loop}
+        ${If} $3 = 0
+          ; All of them can be closed. The names below are then only for the log.
+          StrCpy $BirdoExeOpenIn "${BIRDO_RM_NO_NAME}"
+        ${EndIf}
+        ; The same question again, now with room for the names. It may have
+        ; another answer by now. Nobody: the file was released in between, so
+        ; it is free. One more program: then say so without a name, and the
+        ; next look decides.
+        StrCpy $5 "${BIRDO_RM_NO_NAME}"
+        IntOp $3 $2 * ${BIRDO_RM_PROCESS_INFO_SIZE}
+        System::Alloc $3
+        Pop $4
+        ${If} $4 <> 0
+          System::Call 'RSTRTMGR::RmGetList(i r1, *i .r3, *i r2r2, p r4, *i .r3) i .r0'
+          ${If} $0 == 0
+            ${If} $2 = 0
+              StrCpy $BirdoExeFree 1
             ${EndIf}
-            System::Free $4
+            StrCpy $5 ""
+            StrCpy $3 $4
+            ${DoWhile} $2 > 0
+              System::Call '*$3(i, i, i, &w256 .r0)'
+              ${If} $0 == ""
+                StrCpy $0 "${BIRDO_RM_NO_NAME}"
+              ${EndIf}
+              ${If} $5 != ""
+                StrCpy $5 "$5, "
+              ${EndIf}
+              StrCpy $5 "$5$0"
+              IntOp $3 $3 + ${BIRDO_RM_PROCESS_INFO_SIZE}
+              IntOp $2 $2 - 1
+            ${Loop}
           ${EndIf}
+          System::Free $4
+        ${EndIf}
+        ${If} $BirdoExeOpenIn != ""
+          StrCpy $BirdoExeOpenIn $5
+          StrCpy $5 ""
         ${EndIf}
       ${EndIf}
     ${EndIf}
@@ -668,9 +710,58 @@ Function ${un}BirdoLogInstallWait
   Pop $1
   Pop $0
 FunctionEnd
+
+; The look that the template's check starts with (BIRDO_LAST_LOOK, below). It
+; waits as the hook does, for what is left of the 30 s, and answers in
+; $BirdoExeFree. If nothing is left of them, or there is no exe, that stays 0, and
+; the template asks for itself.
+Function ${un}BirdoLastLook
+  StrCpy $BirdoExeFree 0
+  ${If} $BirdoInstallWaitedMs < ${BIRDO_INSTALL_WAIT_MAX_MS}
+    Push "the last check"
+    Call ${un}BirdoWaitForExe
+    ; Who still has the exe is not needed here. Exch and Pop take it off the
+    ; stack and leave $0 as it was.
+    Exch $0
+    Pop $0
+  ${EndIf}
+FunctionEnd
 !macroend
 !insertmacro BIRDO_EXE_WAIT_FUNCTIONS ""
 !insertmacro BIRDO_EXE_WAIT_FUNCTIONS "un."
+
+; MR-3027: the last look, inside the template's check. That check,
+; CheckIfAppIsRunning, names the exe to Restart Manager with NSIS's own macro
+; RestartManager_RegisterFile (Win\RestartManager.nsh, which the template includes
+; before this file), and asks who has it open only if that left 0 in $0. So from
+; here on that macro looks first, and leaves -1 if nobody has the exe. Then the
+; check is over, and there is no second question that could have another answer.
+; If somebody has the exe, the template goes on as before: it closes BirdoVPN, or
+; it stops, after the whole wait.
+;
+; The functions above were compiled with NSIS's own macro. The System::Call is
+; that macro's only line. The look is always about the main exe, so the build
+; fails if the template ever names another file.
+!macro BIRDO_LAST_LOOK
+  !ifdef __UNINSTALL__
+    Call un.BirdoLastLook
+  !else
+    Call BirdoLastLook
+  !endif
+  ${If} $BirdoExeFree = 1
+    StrCpy $0 -1
+  ${EndIf}
+!macroend
+!macroundef RestartManager_RegisterFile
+!macro RestartManager_RegisterFile handle path
+  !if "${path}" != "$INSTDIR\${BIRDO_MAIN_EXE}"
+    !error "nsis-hooks.nsh: the last look is about ${BIRDO_MAIN_EXE}, not about ${path}"
+  !endif
+  System::Call 'RSTRTMGR::RmRegisterResources(i${handle},i1,*ws,i0,p0,i0,p0)i.r0' "${path}"
+  ${If} $0 = 0
+    !insertmacro BIRDO_LAST_LOOK
+  ${EndIf}
+!macroend
 
 ; MR-3026: Stack in: a file. Stack out: its size and last-write time, or "" if
 ; there is none. A half-written file, and a new one, differ from the old one in

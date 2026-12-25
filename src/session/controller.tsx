@@ -342,6 +342,17 @@ function useConnectionNotifications(): void {
       if (!event) return;
       switch (event.kind) {
         case 'protected': {
+          // A switch that failed comes back to the session Rust kept, the same
+          // tunnel (`connectedAt`) to the same server: "Protected via" the old
+          // one read as the answer to the pick. The command's own notice says
+          // why (`noticeKeptSession`). A new tunnel to that server is news.
+          if (
+            next.pendingAction === 'switching' &&
+            next.liveServerId === prev.liveServerId &&
+            next.connectedAt === prev.connectedAt
+          ) {
+            break;
+          }
           // The EXIT is where traffic leaves, so it is the server and IP the
           // user is "via" — for Multi-Hop the entry node was named before
           // (W2-031).

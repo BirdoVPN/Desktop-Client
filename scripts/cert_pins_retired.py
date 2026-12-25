@@ -14,7 +14,8 @@ happened on this branch: the six Google sibling intermediates (WR1/WR3/WR4,
 WE1/WE3/WE4) were dropped from `DOH_PROVIDERS` and every check printed green
 while all six were still written out in a test in the same file.
 
-Two rules, both over the RAW bytes of every text file in the repo:
+Two rules, both over the RAW bytes of every text file in the repo (the list
+comes from scripts/repo_files.py):
 
   R1  GLOBAL RETIREMENT. A hash in the SSOT's `_removed[]` that is not a
       current pin of ANY host must not appear anywhere outside the vendored
@@ -50,6 +51,10 @@ import json
 import os
 import sys
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from repo_files import NotListed, repo_files  # noqa: E402
+
 # Same exclusions as check 2's unregistered-pin sweep, so the two agree about
 # what "this repo" means. third_party/ is skipped wholesale: the vendored SSOT
 # lives there and is the one legitimate home of a retired hash.
@@ -63,18 +68,14 @@ TEXT_EXT = {".rs", ".kt", ".kts", ".java", ".swift", ".xml", ".json", ".m",
 def collect(root):
     """{relative path: text} for every text file the rules apply to."""
     files = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for fn in filenames:
-            if os.path.splitext(fn)[1].lower() not in TEXT_EXT:
-                continue
-            full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            try:
-                with open(full, encoding="utf-8", errors="ignore") as fh:
-                    files[rel] = fh.read()
-            except OSError:
-                continue
+    for rel in repo_files(root, SKIP_DIRS):
+        if os.path.splitext(rel)[1].lower() not in TEXT_EXT:
+            continue
+        try:
+            with open(os.path.join(root, rel), encoding="utf-8", errors="ignore") as fh:
+                files[rel] = fh.read()
+        except OSError:
+            continue
     return files
 
 
@@ -174,7 +175,12 @@ def main(argv):
         return 2
     with open(argv[1], encoding="utf-8") as fh:
         doc = json.load(fh)
-    failed, lines = scan(doc, collect(argv[2]))
+    try:
+        files = collect(argv[2])
+    except NotListed as error:
+        print("FAIL  2c: the files of the repository could not be listed, so nothing was checked: %s" % error)
+        return 1
+    failed, lines = scan(doc, files)
     for line in lines:
         print(line)
     return 1 if failed else 0

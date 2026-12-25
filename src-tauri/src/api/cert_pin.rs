@@ -11,12 +11,15 @@
 //! DoH pin set `vpn/doh.rs` then carried for it went dark there. Do not read
 //! "years" into it.
 //!
-//! What the backups below do and do not buy: the live `birdo.app` chain is ONE
-//! lineage (WE1 and the GTS Root R4 that signed it vanish from the same
-//! handshake together), and the Let's Encrypt pins cover exactly one migration
-//! — to Let's Encrypt via R10/R11/E5/E6 — not a second live path. That is the
-//! position `scripts/check-cert-pins.sh` check 2b holds this host to: it fails
-//! unless the SSOT carries an explicit, dated `_overlap_risk` for `birdo.app`.
+//! What the pins below do and do not buy: two `birdo.app` chains are measured
+//! live, both from Google Trust Services. Every Birdo client gets WE1 <- GTS
+//! Root R4; WR1 <- GTS Root R1 is served to a client that offers RSA only,
+//! and no Birdo client does. So the second one covers a change at Cloudflare,
+//! not a second path in use. The Let's Encrypt pins cover a move to Let's
+//! Encrypt, where Cloudflare's Backup certificate for this name came from.
+//! Nothing here covers any other CA, such as Sectigo or SSL.com.
+//! `scripts/check-cert-pins.sh` check 2b fails this host if fewer than two
+//! lineages are measured live and the SSOT carries no dated `_overlap_risk`.
 //!
 //! Implemented as a custom rustls `ServerCertVerifier` that WRAPS the default
 //! WebPKI verifier: standard validation (chain-to-trusted-root, hostname,
@@ -63,18 +66,20 @@ use sha2::{Digest, Sha256};
 /// trusted root, holds one of these: an intermediate on that path, or the
 /// root it ends at, whether or not the server sends that root (the meaning
 /// Android's OkHttp gives a pin). A certificate the server sends that is on
-/// no verified path does not count. Re-measured against the live
-/// `api.birdo.app` chain 2026-08-22: leaf CN=birdo.app -> WE1 -> GTS Root R4,
-/// so the first two pins below are live and the rest are dormant backups.
+/// no verified path does not count. Measured on `api.birdo.app` 2026-12-22:
+/// leaf -> WE1 -> GTS Root R4 for the offer our clients make, and leaf -> WR1
+/// -> GTS Root R1 for an RSA-only offer. So the first four pins below are
+/// live and the rest are dormant backups.
 ///
 /// A pinned ROOT therefore accepts EVERY chain that verifies to it, through
 /// any intermediate, pinned or not, for EVERY host the API client dials - not
 /// only `birdo.app` names. `rustls_config()` is `PinScope::AllHosts`, so the
 /// pin never looks at the name (WebPKI has already matched it to the leaf),
 /// and the API client follows reqwest's default redirect policy, so that
-/// includes any HTTPS host a response redirects it to. GTS Root R4,
-/// GlobalSign ECC Root CA - R4 and ISRG Root X1 below are all three
-/// webpki-roots trust anchors.
+/// includes any HTTPS host a response redirects it to. GTS Root R4, GTS Root
+/// R1, GlobalSign ECC Root CA - R4 and ISRG Root X1 below are webpki-roots
+/// trust anchors. ISRG Root YE is not: its paths end at ISRG Root X2, which
+/// is a trust anchor and is not pinned.
 const PINNED_SPKI_SHA256: &[&str] = &[
     // Google Trust Services "WE1" intermediate — the cert api.birdo.app chained
     // through when it was last measured (2026-09-08, both vantages). PRIMARY
@@ -86,31 +91,36 @@ const PINNED_SPKI_SHA256: &[&str] = &[
     "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
     // GTS Root R4 — the actual trust anchor in the live chain (2026-06-08).
     "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+    // GTS Root R1 — the trust anchor of the chain Cloudflare serves for
+    // birdo.app to an RSA-only offer (measured 2026-12-22). Until then it was
+    // on the SSOT's retired list, because only dns.google had used it.
+    "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+    // Google Trust Services "WR1" — the RSA issuing intermediate of that chain.
+    "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
     // GlobalSign ECC Root CA - R4 — alternate Google cross-sign anchor (kept for
     // chains that present GlobalSign instead of GTS Root R4; also on Android).
     "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
     // ISRG Root X1 (Let's Encrypt) — cross-CA backup for ONE migration: Google
-    // -> Let's Encrypt via the four issuing intermediates pinned below (also
-    // pinned on Android). It does not cover a migration to any other CA, and
-    // Cloudflare's Universal SSL pool includes SSL.com, which is NOT pinned —
-    // so "cannot brick installed clients", which is what this comment used to
-    // say, is false. A renewal that lands outside these pins bricks every
-    // installed client's API access with no remote recovery path. That risk is
-    // recorded, dated and machine-checked as the SSOT's `_overlap_risk`
-    // "birdo-app-single-live-lineage" (check 2b of scripts/check-cert-pins.sh
-    // fails this host if the waiver is dropped, expires, or stops matching).
+    // -> Let's Encrypt (also pinned on Android). It does not cover a migration
+    // to any other CA, and Cloudflare can also use Sectigo and SSL.com, which
+    // are NOT pinned — so "cannot brick installed clients", which is what this
+    // comment used to say, is false. A renewal that lands outside these pins
+    // bricks every installed client's API access with no remote recovery path.
     //
     // NOTE: a standard Let's Encrypt server chain presents the LEAF + one
-    // ISSUING INTERMEDIATE (R10/R11/E5/E6) — NOT ISRG Root X1 itself. The pin
-    // was then checked against the PRESENTED chain, where the root pin alone
-    // could never match a default LE deployment, so the four current issuing
-    // intermediates are pinned below to make this backup real (computed
-    // 2026-08-18 from https://letsencrypt.org/certs/2024/{r10,r11,e5,e6}.pem).
+    // ISSUING INTERMEDIATE, NOT ISRG Root X1 itself. The pin was first
+    // checked against the PRESENTED chain, where the root pin alone could
+    // never match a default LE deployment, so the four issuing intermediates
+    // of that time are pinned below: R10, R11, E5 and E6 (computed 2026-08-18
+    // from https://letsencrypt.org/certs/2024/{r10,r11,e5,e6}.pem). Let's
+    // Encrypt has retired all four since.
     // The pin is now checked over the VERIFIED path, which ends at the trust
     // anchor, so this root pin on its own accepts every chain that verifies
-    // to ISRG Root X1, through any intermediate. (E5 and E6 are signed by
-    // ISRG Root X2, itself a trust anchor, so their paths normally end there:
-    // for those, only the E5/E6 pins match.)
+    // to ISRG Root X1, through any intermediate. (E5 and E6 exist in two
+    // copies: one signed by ISRG Root X1, one by ISRG Root X2, itself a trust
+    // anchor. On a path that ends at X2, only the E5/E6 pins match. The paths
+    // of YE1, YE2 and YE3 end at X2 too: see their pins at the end of this
+    // list.)
     "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
     // Let's Encrypt R10 (RSA issuing intermediate)
     "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
@@ -120,6 +130,17 @@ const PINNED_SPKI_SHA256: &[&str] = &[
     "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
     // Let's Encrypt E6 (ECDSA issuing intermediate)
     "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+    // Let's Encrypt YE1, YE2 and YE3 (ECDSA issuing intermediates) and ISRG
+    // Root YE, which signed all three. Cloudflare's Backup certificate for
+    // birdo.app, which it deploys by itself after a revocation, came from YE2
+    // (2026-08-31 to 2026-11-29). ISRG Root YE is not a webpki-roots trust
+    // anchor, so a path from these ends at ISRG Root X2, through the copy of
+    // Root YE that X2 signed, and only if the server sends that copy. The pin
+    // on ISRG Root X1 does not match such a path.
+    "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+    "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+    "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+    "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
 ];
 
 /// base64(SHA-256(DER SubjectPublicKeyInfo)) for a certificate.
@@ -769,7 +790,7 @@ mod tests {
     /// webpki-roots store. A root missing from that store fails every chain
     /// that ends at it, pinned or not. So a webpki-roots bump that drops the
     /// anchor the live api.birdo.app chain ends at (birdo.app <- WE1 <- GTS
-    /// Root R4, measured 2026-10-07) would brick every installed client, and
+    /// Root R4, measured 2026-12-22) would brick every installed client, and
     /// nothing else in CI would notice. 1.0.9 dropped 19 roots, among them
     /// GTS Root R2 and three DigiCert roots, so this is not hypothetical.
     #[test]
@@ -778,10 +799,12 @@ mod tests {
         // Self-check of the re-wrapping: the ISRG Root X1 anchor hashes to
         // the pin spki_sha256_b64() extracts from the real certificate.
         assert!(roots.iter().any(|r| r == ISRG_X1_SPKI));
-        // GTS Root R4 (the live anchor) and GlobalSign ECC Root CA - R4 (the
-        // pinned cross-sign backup).
+        // GTS Root R4 (the live anchor), GTS Root R1 (the anchor of the chain
+        // an RSA-only offer gets) and GlobalSign ECC Root CA - R4 (the pinned
+        // cross-sign backup).
         for pin in [
             "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+            GTS_ROOT_R1_SPKI,
             "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
         ] {
             assert!(PINNED_SPKI_SHA256.contains(&pin));
@@ -790,6 +813,11 @@ mod tests {
                 "pinned root {pin} is no longer a webpki-roots trust anchor"
             );
         }
+        // The Let's Encrypt YE pins need ISRG Root X2 in the store: their
+        // paths end there. It is not pinned, and ISRG Root YE is not in it.
+        assert!(roots.iter().any(|r| r == ISRG_X2_SPKI));
+        assert!(!PINNED_SPKI_SHA256.contains(&ISRG_X2_SPKI));
+        assert!(!roots.iter().any(|r| r == ISRG_ROOT_YE_SPKI));
     }
 
     /// Every OTHER host the app's rustls clients dial (all of them validate
@@ -1081,6 +1109,58 @@ mod tests {
     const WE1_SPKI: &str = "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=";
     const GTS_ROOT_R4_SPKI: &str = "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=";
 
+    // The pins added on 2026-12-22, and the certificates they come from, as
+    // each CA publishes them: https://i.pki.goog/{wr1,r1}.crt and
+    // https://letsencrypt.org/certs/gen-y/{int-ye1,int-ye2,int-ye3,root-ye}.der.
+    // ISRG Root YE also exists as a copy signed by ISRG Root X2
+    // (http://ye.i.lencr.org/), which Let's Encrypt's default chain includes.
+    const GTS_WR1: &[u8] = include_bytes!("testdata/real-gts-wr1.der");
+    const GTS_ROOT_R1: &[u8] = include_bytes!("testdata/real-gts-root-r1.der");
+    const LE_YE1: &[u8] = include_bytes!("testdata/real-letsencrypt-ye1.der");
+    const LE_YE2: &[u8] = include_bytes!("testdata/real-letsencrypt-ye2.der");
+    const LE_YE3: &[u8] = include_bytes!("testdata/real-letsencrypt-ye3.der");
+    const ISRG_ROOT_YE: &[u8] = include_bytes!("testdata/real-isrg-root-ye.der");
+    const ISRG_ROOT_YE_CROSS_X2: &[u8] = include_bytes!("testdata/real-isrg-root-ye-cross-x2.der");
+    const WR1_SPKI: &str = "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=";
+    const GTS_ROOT_R1_SPKI: &str = "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=";
+    const YE1_SPKI: &str = "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=";
+    const YE2_SPKI: &str = "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=";
+    const YE3_SPKI: &str = "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=";
+    const ISRG_ROOT_YE_SPKI: &str = "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=";
+    const ISRG_X2_SPKI: &str = "diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=";
+
+    // Real, public leaves as their servers sent them on 2026-12-22.
+    // api.birdo.app under an RSA-only offer (issuer WR1), and two of Let's
+    // Encrypt's own test sites: one from YE2, and one from YR2, an RSA
+    // intermediate nothing here pins, sent with YR2 and the copy of ISRG
+    // Root YR that ISRG Root X1 signed.
+    const BIRDO_APP_RSA_LEAF: &[u8] =
+        include_bytes!("testdata/real-birdo-app-rsa-leaf-20261222.der");
+    const LE_YE2_LEAF: &[u8] =
+        include_bytes!("testdata/real-letsencrypt-test-site-ye2-leaf-20261222.der");
+    const LE_YE2_LEAF_HOST: &str = "valid.ye.test-certs.letsencrypt.org";
+    const LE_YR2_LEAF: &[u8] =
+        include_bytes!("testdata/real-letsencrypt-test-site-yr2-leaf-20261222.der");
+    const LE_YR2_LEAF_HOST: &str = "valid.x1.test-certs.letsencrypt.org";
+    const LE_YR2: &[u8] = include_bytes!("testdata/real-letsencrypt-yr2.der");
+    const ISRG_ROOT_YR_CROSS_X1: &[u8] = include_bytes!("testdata/real-isrg-root-yr-cross-x1.der");
+
+    /// The eight pins every build before the 2026-12-22 additions carries.
+    const PINS_BEFORE_2026_12_22: &[&str] = &[
+        WE1_SPKI,
+        GTS_ROOT_R4_SPKI,
+        "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
+        ISRG_X1_SPKI,
+        "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
+        "bdrBhpj38ffhxpubzkINl0rG+UyossdhcBYj+Zx2fcc=",
+        "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
+        "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+    ];
+
+    /// 2026-12-01T00:00:00Z and 2026-12-23T00:00:00Z.
+    const DEC_1: u64 = 1_796_083_200;
+    const DEC_23: u64 = 1_797_984_000;
+
     fn der(bytes: &'static [u8]) -> CertificateDer<'static> {
         CertificateDer::from(bytes)
     }
@@ -1109,10 +1189,23 @@ mod tests {
         leaf: &'static [u8],
         sent: &[&'static [u8]],
     ) -> Result<(), Option<PinRejection>> {
+        verify_api_at(DEC_1, roots, pins, host, leaf, sent)
+    }
+
+    /// The same at `now` (seconds since the Unix epoch): the leaves of
+    /// 2026-12-22 were not yet valid on 1 December.
+    fn verify_api_at(
+        now: u64,
+        roots: RootCertStore,
+        pins: &'static [&'static str],
+        host: &str,
+        leaf: &'static [u8],
+        sent: &[&'static [u8]],
+    ) -> Result<(), Option<PinRejection>> {
         let provider = Arc::new(tls_provider());
         let verifier = pinning_verifier(roots, PinScope::AllHosts, pins, &provider);
         let sent: Vec<CertificateDer<'static>> = sent.iter().copied().map(der).collect();
-        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_796_083_200));
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now));
         verifier
             .verify_server_cert(&der(leaf), &sent, &name(host), &[], now)
             .map(|_| ())
@@ -1221,6 +1314,149 @@ mod tests {
             ),
             Ok(()),
             "a pinned trust anchor did not count"
+        );
+    }
+
+    /// The pins added on 2026-12-22 are the keys of the certificates their
+    /// CAs publish, each is in the set once, and the older eight are all
+    /// still there: a pin is added, never swapped.
+    #[test]
+    fn the_added_pins_are_their_cas_published_keys() {
+        for (name, cert, pin) in [
+            ("WR1", GTS_WR1, WR1_SPKI),
+            ("GTS Root R1", GTS_ROOT_R1, GTS_ROOT_R1_SPKI),
+            ("YE1", LE_YE1, YE1_SPKI),
+            ("YE2", LE_YE2, YE2_SPKI),
+            ("YE3", LE_YE3, YE3_SPKI),
+            ("ISRG Root YE", ISRG_ROOT_YE, ISRG_ROOT_YE_SPKI),
+            (
+                "ISRG Root YE, signed by X2",
+                ISRG_ROOT_YE_CROSS_X2,
+                ISRG_ROOT_YE_SPKI,
+            ),
+        ] {
+            assert_eq!(spki_sha256_b64(&der(cert)).as_deref(), Some(pin), "{name}");
+            assert_eq!(
+                PINNED_SPKI_SHA256.iter().filter(|p| **p == pin).count(),
+                1,
+                "{name}"
+            );
+            assert!(!PINS_BEFORE_2026_12_22.contains(&pin), "{name}");
+        }
+        for pin in PINS_BEFORE_2026_12_22 {
+            assert!(PINNED_SPKI_SHA256.contains(pin), "{pin} was removed");
+        }
+        assert_eq!(PINNED_SPKI_SHA256.len(), 14);
+    }
+
+    /// The chain Cloudflare serves for birdo.app to an RSA-only offer: leaf
+    /// -> WR1 -> GTS Root R1. Accepted with today's set, on either pin alone,
+    /// and refused by the pin with the older eight.
+    #[test]
+    fn the_rsa_chain_of_birdo_app_is_accepted() {
+        let verify = |pins: &'static [&'static str]| {
+            verify_api_at(
+                DEC_23,
+                mozilla_roots(),
+                pins,
+                "api.birdo.app",
+                BIRDO_APP_RSA_LEAF,
+                &[GTS_WR1],
+            )
+        };
+        assert_eq!(verify(PINNED_SPKI_SHA256), Ok(()));
+        assert_eq!(verify(&[WR1_SPKI]), Ok(()));
+        assert_eq!(verify(&[GTS_ROOT_R1_SPKI]), Ok(()));
+        assert_eq!(
+            verify(PINS_BEFORE_2026_12_22),
+            Err(Some(PinRejection::Mismatch))
+        );
+    }
+
+    /// A Let's Encrypt chain as its servers send it today: leaf -> YE2 ->
+    /// ISRG Root YE as ISRG Root X2 signed it. It ends at ISRG Root X2, which
+    /// is not pinned, so the YE pins are what accepts it: today's set does,
+    /// YE2 or ISRG Root YE alone does, and the older eight are refused.
+    #[test]
+    fn a_lets_encrypt_ye_chain_is_accepted_only_with_the_added_pins() {
+        let verify = |pins: &'static [&'static str]| {
+            verify_api_at(
+                DEC_23,
+                mozilla_roots(),
+                pins,
+                LE_YE2_LEAF_HOST,
+                LE_YE2_LEAF,
+                &[LE_YE2, ISRG_ROOT_YE_CROSS_X2],
+            )
+        };
+        assert_eq!(verify(PINNED_SPKI_SHA256), Ok(()));
+        assert_eq!(verify(&[YE2_SPKI]), Ok(()));
+        assert_eq!(verify(&[ISRG_ROOT_YE_SPKI]), Ok(()));
+        assert_eq!(
+            verify(PINS_BEFORE_2026_12_22),
+            Err(Some(PinRejection::Mismatch))
+        );
+        assert_eq!(verify(&[ISRG_X1_SPKI]), Err(Some(PinRejection::Mismatch)));
+    }
+
+    /// The limit of the YE pins. Without the copy of ISRG Root YE that ISRG
+    /// Root X2 signed, WebPKI has no path to a root in the store and refuses
+    /// before the pin is asked. With ISRG Root YE itself as a root (a
+    /// TEST-ONLY store: webpki-roots does not hold it) the same two
+    /// certificates are accepted.
+    #[test]
+    fn a_ye_chain_without_its_cross_signed_root_needs_root_ye_in_the_store() {
+        let verify = |roots: RootCertStore| {
+            verify_api_at(
+                DEC_23,
+                roots,
+                PINNED_SPKI_SHA256,
+                LE_YE2_LEAF_HOST,
+                LE_YE2_LEAF,
+                &[LE_YE2],
+            )
+        };
+        assert_eq!(verify(mozilla_roots()), Err(None));
+        let mut roots = RootCertStore::empty();
+        assert!(roots.add(der(ISRG_ROOT_YE)).is_ok(), "ISRG Root YE");
+        assert_eq!(verify(roots), Ok(()));
+    }
+
+    /// CONTROL. The pin on ISRG Root X1 covers Let's Encrypt intermediates
+    /// that have no pin of their own, on every path that ends at X1: here
+    /// YR2, as Let's Encrypt serves it. E7, E8 and E9 have no pins for the
+    /// same reason: their issuer URLs serve copies X1 signed. (No E7 leaf
+    /// here: Let's Encrypt no longer issues from E7, and none was found to
+    /// use.) It passes with the older eight pins too, and fails without the
+    /// X1 pin.
+    #[test]
+    fn the_isrg_root_x1_pin_covers_an_unpinned_intermediate() {
+        for cert in [LE_YR2_LEAF, LE_YR2, ISRG_ROOT_YR_CROSS_X1] {
+            let spki = spki_sha256_b64(&der(cert)).expect("a real certificate parses");
+            assert!(!PINNED_SPKI_SHA256.contains(&spki.as_str()));
+        }
+        let verify = |pins: &'static [&'static str]| {
+            verify_api_at(
+                DEC_23,
+                mozilla_roots(),
+                pins,
+                LE_YR2_LEAF_HOST,
+                LE_YR2_LEAF,
+                &[LE_YR2, ISRG_ROOT_YR_CROSS_X1],
+            )
+        };
+        assert_eq!(verify(PINNED_SPKI_SHA256), Ok(()));
+        assert_eq!(verify(PINS_BEFORE_2026_12_22), Ok(()));
+        assert_eq!(
+            verify(&[
+                WE1_SPKI,
+                GTS_ROOT_R4_SPKI,
+                YE1_SPKI,
+                YE2_SPKI,
+                YE3_SPKI,
+                ISRG_ROOT_YE_SPKI,
+            ]),
+            Err(Some(PinRejection::Mismatch))
         );
     }
 

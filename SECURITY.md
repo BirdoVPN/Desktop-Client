@@ -63,10 +63,11 @@ Out of scope (please report to the appropriate vendor/repository):
 This client is built with defence-in-depth:
 
 - **TLS certificate pinning** — API traffic pins the CA-chain SPKI (SHA-256)
-  inside the TLS handshake, layered on top of full WebPKI validation. The live
-  `birdo.app` chain is ONE lineage (an intermediate and the root that signed
-  it); the Let's Encrypt pins beside it are dormant backups that cover one
-  specific migration, not a second live path. `scripts/check-cert-pins.sh`
+  inside the TLS handshake, layered on top of full WebPKI validation. Two
+  `birdo.app` chains are measured live, both from Google Trust Services; our
+  clients get one of them, and the other is served only to a client that offers
+  RSA alone. The Let's Encrypt pins beside them are dormant backups that cover
+  one specific migration, not a second live path. `scripts/check-cert-pins.sh`
   checks every pin set against the vendored SSOT on each PR, fails any pin the
   SSOT has retired that survives anywhere in the tree (comments and test
   fixtures included), and daily checks that the live chain of every pinned host
