@@ -751,8 +751,9 @@ jobs:
       # recovery. MR-2088: teardown leaves an endpoint route it did not add, a
       # start neither takes nor deletes another utun's route at one of its
       # prefixes (TEST-NET-2 through a second utun) and its unwind removes the
-      # endpoint route it pinned, and a dropped tunnel removes it too. Five
-      # tests, all required.
+      # endpoint route it pinned, and a dropped tunnel removes it too. A Stealth
+      # session, whose WireGuard endpoint is a local proxy, keeps the relay that
+      # the proxy dials outside its own routes. Six tests, all required.
       - name: Endpoint-route + route-ownership tests (macOS, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
         working-directory: src-tauri
@@ -764,7 +765,7 @@ jobs:
             exit 1
           }
           echo "$out"
-          if ! grep -qE 'test result: ok\. 5 passed' <<<"$out"; then
+          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
             echo "::error::the macOS endpoint-route root tests did not all run"
             exit 1
           fi
@@ -832,7 +833,9 @@ jobs:
       # was routed there), and a Stealth switch, whose WireGuard endpoint is a
       # local proxy, reaches its upstream relay through the hold (the
       # upstream sits behind a veth pair in a namespace of its own, so the
-      # hold judges it as a real relay). The tests refuse to run outside that
+      # hold judges it as a real relay). A session, with Stealth and without,
+      # carries data there and back to a relay that only the default route
+      # leads to, as every real relay. The tests refuse to run outside that
       # namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
@@ -846,10 +849,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Seventeen tests, all required: an --ignored filter that matches
+          # Nineteen tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 17 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all seventeen tests"
+          if ! grep -qE 'test result: ok\. 19 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all nineteen tests"
             exit 1
           fi
 

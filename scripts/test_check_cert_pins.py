@@ -18,9 +18,9 @@ two-hierarchy host these checks were built against, so rather than lose
 PRE_OUTAGE and the cases around it, its last shape is kept as a frozen
 fixture: a byte-identical copy of birdo-shared's
 scripts/fixtures/retired-dns-google.json, in third_party/ because check 2's
-sweep and check 2c both skip that directory (it holds GTS Root R4 and WE1,
-which are live birdo.app pins; WR2, GTS Root R1 and WE2, which the SSOT now
-retires everywhere; and the six never-shipped siblings). BASE = the committed
+sweep and check 2c both skip that directory (it holds GTS Root R4, GTS Root R1
+and WE1, which are live birdo.app pins; WR2 and WE2, which the SSOT retires
+everywhere; and the six never-shipped siblings). BASE = the committed
 SSOT as it was BEFORE that retirement: the fixture's host and its six
 host-scoped records put back, and the unscoped records the retirement added
 for that host's own pins taken out again, exactly as birdo-shared's own tests
@@ -279,11 +279,16 @@ def pin_without_lineage(doc):
     return doc
 
 
-def birdo_app_waiver_dropped(doc):
-    """birdo.app presents ONE live lineage today (WE1 + GTS Root R4; the Let's
-    Encrypt pins are dormant). The pin-counting revision graded it 'ok 2 of 8'.
-    Without its dated waiver it must fail."""
-    doc["hosts"]["birdo.app"].pop("_overlap_risk")
+def birdo_app_without_gts_r1(doc):
+    """birdo.app as it was until 2026-12-22, without the waiver it had then: ONE
+    live lineage (WE1 + GTS Root R4; the Let's Encrypt pins are dormant). The
+    pin-counting revision graded it 'ok 2 of 8'. It must fail. The asserts keep
+    the case honest: the two pins it takes out must be there, and no waiver may
+    be left to excuse the result."""
+    b = doc["hosts"]["birdo.app"]
+    kept = [p for p in b["pins"] if p["lineage"] != "gts-r1"]
+    assert len(b["pins"]) - len(kept) == 2 and "_overlap_risk" not in b
+    b["pins"] = kept
     return doc
 
 
@@ -301,15 +306,15 @@ def new_host_single_lineage(doc):
 
 # (name, mutator, expected failed?, substrings that MUST appear, substrings that must NOT)
 LINEAGE_CASES = [
-    ("committed file passes: waived hosts named, no retired host left",
+    ("committed file passes: waived host named, no retired host left",
      committed, False,
-     ["ok    birdo.app: 1 live lineage gts-r4", "KNOWN, ACCEPTED, DATED",
+     ["ok    birdo.app: 2 live lineages", "KNOWN, ACCEPTED, DATED",
       "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc-2022"],
      ["FAIL", "ok    dns.google", "dns.quad9.net"]),
     ("committed file + the retired dns.google fixture passes (the base every case below mutates)",
      unchanged, False,
      ["ok    dns.google: 2 live lineages", "gts-r1", "gts-r4",
-      "ok    birdo.app: 1 live lineage gts-r4",
+      "ok    birdo.app: 2 live lineages",
       "ok    cloudflare-dns.com: 1 live lineage sslcom-ecc-2022"],
      ["FAIL"]),
     ("PRE_OUTAGE: WR2 + R1 live in one lineage + dormant foreign pin, no waiver -> FAIL",
@@ -320,7 +325,7 @@ LINEAGE_CASES = [
     ("PRE_OUTAGE_BARE: WR2 + R1 only (the reviewer's reproduction) -> FAIL",
      pre_outage_bare, True,
      ["FAIL  dns.google: 1 live lineage gts-r1", "2 of 2 pins presented"],
-     ["satisfies _overlap_rule"]),
+     ["ok    dns.google"]),
     ("pre-outage shape with a dated, accepted waiver passes, and says so",
      pre_outage_waived, False,
      ["ok    dns.google: 1 live lineage gts-r1", "KNOWN, ACCEPTED, DATED", "'test-waiver'"],
@@ -342,8 +347,8 @@ LINEAGE_CASES = [
      no_live_pin, True, ["FAIL  dns.google: NO pin is marked in_live_chain"], []),
     ("pin without a lineage label -> FAIL (a control that cannot run must not pass)",
      pin_without_lineage, True, ["FAIL  dns.google", "lineage label"], []),
-    ("birdo.app without its waiver -> FAIL (one live lineage, WE1 + its own root)",
-     birdo_app_waiver_dropped, True, ["FAIL  birdo.app: 1 live lineage gts-r4"], []),
+    ("birdo.app without its second live lineage -> FAIL (WE1 + its own root)",
+     birdo_app_without_gts_r1, True, ["FAIL  birdo.app: 1 live lineage gts-r4"], []),
     ("a NEW host with intermediate + own root and no waiver -> FAIL (no allow-list to forget)",
      new_host_single_lineage, True, ["FAIL  dns.example: 1 live lineage gts-r1"], []),
 ]

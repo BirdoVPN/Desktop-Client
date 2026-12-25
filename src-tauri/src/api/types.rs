@@ -1513,6 +1513,16 @@ pub struct ConnectRequest {
     /// preference to the wire is `client::dns_filtering_flag`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_filtering: Option<bool>,
+    /// `Some(true)` on a request that goes out through the tunnel it is about
+    /// to replace (a server switch, a settings change): the server then keeps
+    /// that tunnel's key until the new one is in use. Without it the tunnel
+    /// can end before the answer has come back through it. Set together with
+    /// `current_key_id`, by [`ConnectRequest::riding`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<bool>,
+    /// With `rebuild`: the key of that tunnel, the one key to keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_key_id: Option<String>,
     /// Ed25519 client attestation (`BIRDO-DESKTOP-ATTEST-v1`, see api::attestation).
     /// All five are absent on builds compiled without the signing key, so the
     /// request body is byte-identical to a pre-attestation client.
@@ -1526,6 +1536,16 @@ pub struct ConnectRequest {
     pub desktop_attest_platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_attest_version: Option<String>,
+}
+
+impl ConnectRequest {
+    /// The same request, sent through the live tunnel of `key_id`. `None`:
+    /// there is none, and the body stays as it was.
+    pub(crate) fn riding(mut self, key_id: Option<&str>) -> Self {
+        self.rebuild = key_id.map(|_| true);
+        self.current_key_id = key_id.map(str::to_string);
+        self
+    }
 }
 
 /// Single-use nonce the client signs (`GET /vpn/attestation/nonce`).
@@ -1591,6 +1611,11 @@ pub struct ConnectResponse {
     /// then handled as absent; older servers never send it.
     #[serde(default)]
     pub refusal_reason: Option<String>,
+    /// With `success:false`, to a request with `rebuild`: why the server did
+    /// not rebuild. It has changed nothing then, and the old tunnel works on.
+    /// One value is acted on, [`UNKNOWN_CURRENT_KEY`].
+    #[serde(default)]
+    pub rebuild_refused: Option<String>,
     /// With `refusalReason: "account_restricted"`: when new free-plan
     /// connections are allowed again, and where to ask for a review. Read
     /// leniently: a shape this build does not know is absent, never a failed
@@ -1634,6 +1659,13 @@ pub struct ConnectResponse {
     // Stealth Mode (Xray Reality)
     #[serde(default, rename = "stealthEnabled")]
     pub stealth_enabled: Option<bool>,
+    /// With `stealthEnabled: false`: why a connect that asked for Stealth Mode
+    /// was made without it. `entitlement`: the plan does not include it.
+    /// `unconfigured`: this server has none to give. Only the first lets the
+    /// connect go on (`commands::vpn::stealth_not_in_plan`). Read leniently: a
+    /// value that is not a string is absent, and absent is refused.
+    #[serde(default, deserialize_with = "lenient")]
+    pub stealth_unavailable_reason: Option<String>,
     #[serde(default, rename = "xrayEndpoint")]
     pub xray_endpoint: Option<String>,
     #[serde(default, rename = "xrayUuid")]
@@ -1661,6 +1693,10 @@ pub struct ConnectResponse {
     #[serde(default, rename = "pqKeyConfirmTag")]
     pub pq_key_confirm_tag: ConfirmTagField,
 }
+
+/// `rebuildRefused`: the server has no live key of this device under the
+/// `currentKeyId` it was sent (contract `$defs/ConnectResponse`).
+pub(crate) const UNKNOWN_CURRENT_KEY: &str = "unknown-current-key";
 
 /// MR-2417: `pqKeyConfirmTag` as the server sent it. A missing key and JSON
 /// `null` are the same, `Absent`: an older server, so the derivation is not
@@ -1747,6 +1783,12 @@ pub struct MultiHopConnectRequest {
     /// carry it or a double-VPN session is never shielded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_filtering: Option<bool>,
+    /// See `ConnectRequest::rebuild`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<bool>,
+    /// See `ConnectRequest::current_key_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_key_id: Option<String>,
     /// Ed25519 client attestation — see `ConnectRequest`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_attest_nonce: Option<String>,
@@ -1758,6 +1800,15 @@ pub struct MultiHopConnectRequest {
     pub desktop_attest_platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_attest_version: Option<String>,
+}
+
+impl MultiHopConnectRequest {
+    /// See `ConnectRequest::riding`.
+    pub(crate) fn riding(mut self, key_id: Option<&str>) -> Self {
+        self.rebuild = key_id.map(|_| true);
+        self.current_key_id = key_id.map(str::to_string);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1774,6 +1825,9 @@ pub struct MultiHopConnectResponse {
     /// same vocabulary (entry or exit full, outside the plan, …).
     #[serde(default)]
     pub refusal_reason: Option<String>,
+    /// See `ConnectResponse::rebuild_refused`.
+    #[serde(default)]
+    pub rebuild_refused: Option<String>,
     /// With `refusalReason: "account_restricted"`: when new free-plan
     /// connections are allowed again, and where to ask for a review. Read
     /// leniently: a shape this build does not know is absent, never a failed
@@ -1816,6 +1870,10 @@ pub struct MultiHopConnectResponse {
     pub multi_hop: Option<MultiHopInfo>,
     #[serde(default, rename = "stealthEnabled")]
     pub stealth_enabled: Option<bool>,
+    /// See `ConnectResponse::stealth_unavailable_reason`: the Multi-Hop door
+    /// runs the same connect.
+    #[serde(default, deserialize_with = "lenient")]
+    pub stealth_unavailable_reason: Option<String>,
     #[serde(default, rename = "xrayEndpoint")]
     pub xray_endpoint: Option<String>,
     #[serde(default, rename = "xrayUuid")]
@@ -1850,6 +1908,7 @@ impl From<MultiHopConnectResponse> for ConnectResponse {
             message: response.message,
             quota_exceeded: response.quota_exceeded,
             refusal_reason: response.refusal_reason,
+            rebuild_refused: response.rebuild_refused,
             account_restriction: response.account_restriction,
             device_notice: response.device_notice,
             key_id: response.key_id,
@@ -1867,6 +1926,7 @@ impl From<MultiHopConnectResponse> for ConnectResponse {
             persistent_keepalive: response.persistent_keepalive,
             server_node: None,
             stealth_enabled: response.stealth_enabled,
+            stealth_unavailable_reason: response.stealth_unavailable_reason,
             xray_endpoint: response.xray_endpoint,
             xray_uuid: response.xray_uuid,
             xray_public_key: response.xray_public_key,
