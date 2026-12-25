@@ -9,7 +9,7 @@ the files it was read from. "Still in use" is said there too, per app, with the
 reason (`in_use`).
 
     python3 scripts/cert_pins_released.py           the daily check (cert-pins.yml, job `liveness`)
-    python3 scripts/cert_pins_released.py --write   read the tags again and write the file
+    python3 scripts/cert_pins_released.py --write   read the tags that origin has again and write the file
 
 The daily check does three things:
 
@@ -176,15 +176,32 @@ def read_tag(repo, app, version):
             "commit": git(repo, "rev-parse", tag + "^{commit}").strip(), "pins": pins}
 
 
-def read_tags(repo, in_use):
-    """Every released version from the first one in use, read from its tag."""
+def origin_tags(repo):
+    """{tag: commit} of every tag on origin. A clone can keep tags that origin
+    does not have, e.g. of a draft that was never published: no user has that
+    version, and the daily check's checkout has no such tag."""
+    found = {}
+    for sha, tag, peeled in re.findall(r"^([0-9a-f]{40})\trefs/tags/(.+?)(\^\{\})?$", git(repo, "ls-remote", "--tags", "origin"), re.M):
+        if peeled or tag not in found:  # an annotated tag also has a line with the commit it names
+            found[tag] = sha
+    return found
+
+
+def read_tags(repo, in_use, origin=None):
+    """Every released version from the first one in use, read from its tag.
+    `origin`: what origin_tags() returns; then only the tags it names, and each
+    must name the same commit in this checkout."""
     found = []
+    tags = git(repo, "tag", "--list") if origin is None else "\n".join(origin)
     for app, use in in_use.items():
-        versions = re.findall(r"^%s(\d+\.\d+\.\d+)$" % re.escape(APPS[app][0]), git(repo, "tag", "--list"), re.M)
+        versions = re.findall(r"^%s(\d+\.\d+\.\d+)$" % re.escape(APPS[app][0]), tags, re.M)
         versions = sorted((v for v in versions if number(v) >= number(use["from"])), key=number)
         if not versions:
             raise Stop("no release tag of %s from %s on is in this checkout; it needs the tags (fetch-depth: 0)" % (app, use["from"]))
         found += [read_tag(repo, app, version) for version in versions]
+    for v in found:
+        if origin is not None and v["commit"] != origin[v["tag"]]:
+            raise Stop("tag %s names another commit in this checkout than on origin; look at both before you write the file" % v["tag"])
     return found
 
 
@@ -319,7 +336,11 @@ def check_tags(recorded, tagged):
     failed, lines = False, []
     by_tag = {(v["app"], v["tag"]): v for v in tagged}
     for v in recorded:
-        if by_tag.get((v["app"], v["tag"])) != v:
+        if (v["app"], v["tag"]) not in by_tag:
+            failed = True
+            lines.append("FAIL  %s %s: third_party/released-cert-pins.json records it, but this checkout has no tag %s"
+                         % (v["app"], v["version"], v["tag"]))
+        elif by_tag[(v["app"], v["tag"])] != v:
             failed = True
             lines.append("FAIL  %s %s: what third_party/released-cert-pins.json records is not what tag %s carries"
                          % (v["app"], v["version"], v["tag"]))
@@ -548,7 +569,7 @@ def main(argv):
         return 2
     try:
         doc = load(LISTS)
-        tagged = read_tags(ROOT, doc["in_use"])
+        tagged = read_tags(ROOT, doc["in_use"], origin_tags(ROOT) if argv else None)
         if argv:
             with open(LISTS, "w", encoding="utf-8", newline="\n") as f:
                 f.write(dump(dict(doc, versions=tagged)))

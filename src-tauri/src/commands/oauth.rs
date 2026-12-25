@@ -22,6 +22,7 @@ use crate::storage::CredentialStore;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -257,6 +258,10 @@ async fn serve_callback(
     outcome
 }
 
+/// The number of the browser sign-in started last. An earlier one that comes
+/// back after it gives way.
+static LAST_STARTED: AtomicU64 = AtomicU64::new(0);
+
 /// Start native SSO for `provider` (one of [`SSO_PROVIDERS`]). Blocks (async)
 /// until the browser flow completes, times out, or fails.
 #[tauri::command]
@@ -272,6 +277,8 @@ pub async fn native_oauth_login(
     if !SSO_PROVIDERS.contains(&provider.as_str()) {
         return Err(IpcError::unknown("Unsupported sign-in provider"));
     }
+    let this_one = LAST_STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+    let sign_ins = api.sign_ins();
 
     // 1. Loopback listener on a random free port, for this sign-in only.
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -328,6 +335,17 @@ pub async fn native_oauth_login(
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+
+    // The code is used only if this is still the browser sign-in started last
+    // and nobody has signed in another way since it began. Unused, the code
+    // expires.
+    if LAST_STARTED.load(Ordering::SeqCst) != this_one || api.sign_ins() != sign_ins {
+        tracing::info!("A browser sign-in ended after a later sign-in, which counts");
+        return Err(IpcError::new(
+            IpcErrorCode::Cancelled,
+            "A later sign-in took its place.",
+        ));
     }
 
     // 6. Exchange the handoff code (+ our verifier) for real tokens.
@@ -490,5 +508,30 @@ mod tests {
         assert_eq!(urldecode("%2Fpath%3Fq%3D1"), "/path?q=1");
         // Trailing partial escapes are passed through, not decoded.
         assert_eq!(urldecode("done%2"), "done%2");
+    }
+
+    /// The browser's code is exchanged only for the browser sign-in started
+    /// last, and only if nobody has signed in since it began: both noted before
+    /// the browser opens, compared after its answer and before the exchange.
+    /// Read from the source: the command needs a browser.
+    #[test]
+    fn a_browser_sign_in_gives_way_to_a_later_sign_in() {
+        const SOURCE: &str = include_str!("oauth.rs");
+        let command = &SOURCE[SOURCE
+            .find("pub async fn native_oauth_login(")
+            .expect("the command")..];
+        let command = &command[..command.find("\n}").expect("end of fn")];
+        let at = |what: &str| command.find(what).unwrap_or_else(|| panic!("{what}"));
+        let opened = at("open_in_browser(&app, start_url)");
+        let compared = at(
+            "if LAST_STARTED.load(Ordering::SeqCst) != this_one || api.sign_ins() != sign_ins {",
+        );
+        let exchanged = at("api.native_exchange(");
+        assert!(at("let this_one = LAST_STARTED.fetch_add(1, Ordering::SeqCst) + 1;") < opened);
+        assert!(at("let sign_ins = api.sign_ins();") < opened);
+        assert!(at("outcome.recv()") < compared && compared < exchanged);
+        let given_way = &command[compared..exchanged];
+        assert!(given_way.contains("return Err(IpcError::new("));
+        assert!(given_way.contains("IpcErrorCode::Cancelled"));
     }
 }
