@@ -113,7 +113,7 @@ try {
 
     # 7
     $held = Get-Definition 'Test-HeldExe'
-    $steps = 'Start-InstallWatch $exe $work', '$null = Start-ExeHolder $ShortHoldSec', '$run = Start-Upgrade @(''/S'')', '$seen = @(Stop-InstallWatch)', 'Assert-ShortHold $run.Wait $step $seen'
+    $steps = 'Start-InstallWatch $exe $work', '$null = Start-ExeHolder $ShortHoldSec', '$run = Start-Upgrade @(''/S'')', '$seen = @(Stop-InstallWatch)', 'Assert-ShortHold ($run.Wait -split ''; '')[0] $step $seen'
     $at = @($steps | ForEach-Object { $held.IndexOf($_, [Math]::Max(0, $held.IndexOf('Start-InstallWatch'))) })
     Check 'the upgrade test: watcher, holder, installer, stop, check' ($at -notcontains -1 -and (($at | Sort-Object) -join ' ') -eq ($at -join ' ')) ($at -join ' ')
 } finally {

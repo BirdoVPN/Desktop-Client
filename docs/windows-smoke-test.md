@@ -210,5 +210,5 @@ fails, the fix is a hotfix release, not a settings flip.
 | 3b | Silent black-hole | watchdog reconnects within ~30s |
 | 3c | Clean disconnect | firewall released, real IP returns |
 | 4 | Server switch / resume | clean, no leak |
-| 5 | Stealth + PQ | connects or fails closed (never downgrades) |
+| 5 | Stealth + PQ | connects or fails closed (never downgrades); on a plan without Stealth Mode it connects without it and Home says so |
 | 6 | Signing, no crash reports | signed artifact; no Crash Reports row, no switch at first start |
