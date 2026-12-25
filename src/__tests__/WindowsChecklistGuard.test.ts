@@ -18,6 +18,9 @@
  *    no step and no Results row. The log lines they wait for and the UI labels
  *    they name must exist in the app, and their checks must be able to fail
  *    (W9 lets the filters settle; W15 checks xray only where one runs).
+ *  - A2, B1, B8, W10 (MR-3270): the comparison can pass while connected, B8
+ *    looks for lines a re-dial writes, and nothing is concluded from the server
+ *    nslookup picked or from a relay probe that went into the tunnel.
  *  - LICENCE (MR-1688): the CC BY-NC notice keeps third-party code under its
  *    own licence, naming paths that exist.
  *
@@ -254,6 +257,47 @@ describe('W7, W9, W10 and W15 (MR-671, AUD-DOC-14)', () => {
         from = exit;
       }
     }
+  });
+});
+
+describe('checks that match what the app does (MR-3270)', () => {
+  const step = (id: string) => section(CHECKLIST, id).replace(/\s+/g, ' ');
+
+  it('A2 compares the baseline adapters only, never the tunnel adapter', () => {
+    // While connected `Birdo VPN` has the tunnel resolvers, so a comparison of
+    // every adapter always prints something and B1 could not pass.
+    const a2 = section(CHECKLIST, 'A2');
+    expect(a2).toContain("Where-Object { $_.InterfaceAlias -ne 'Birdo VPN' }");
+    expect(a2).toContain('Where-Object { $_.Guid -ne $own }');
+    expect(a2).toContain('Get-DnsClientServerAddress | Where-Object { $_.InterfaceAlias -in $dns0.InterfaceAlias }');
+    expect(a2).toContain('Get-ChildItem $Ifaces | Where-Object { $_.PSChildName -in $ns0.Guid }');
+    const guid = read('src-tauri/src/vpn/win_machine_state.rs').match(
+      /guid_registry_string\(super::ADAPTER_GUID\),\s*"(\{[0-9A-F-]{36}\})"/,
+    )?.[1];
+    expect(guid).toBeDefined();
+    expect(a2).toContain(`$own  = '${guid}'`);
+    // It cannot show an adapter that stays behind, so these steps ask for it.
+    for (const id of ['B4', 'B9', 'B12', 'W15']) expect(section(CHECKLIST, id), id).toContain("Get-NetAdapter -Name 'Birdo VPN'");
+  });
+
+  it('B1 concludes nothing from the server nslookup picked', () => {
+    expect(step('B1')).toContain('the server it names is not a check');
+    expect(step('B1')).not.toMatch(/`Server:`/);
+  });
+
+  it('B8 looks for lines a re-dial writes', () => {
+    // `API response received` comes from a connect in the app, never from a
+    // re-dial: its absence proves nothing.
+    expect(step('B8')).not.toContain('API response received');
+    const rust = read('src-tauri/src/vpn/auto_reconnect.rs') + read('src-tauri/src/vpn/tunnel.rs');
+    const pattern = section(CHECKLIST, 'B8').match(/^Birdo-LogSince \$m \| Select-String '([^']+)'/m)?.[1] ?? '';
+    expect(pattern.split('|')).toEqual(expect.arrayContaining(['declared dead', 'Auto-reconnect attempt']));
+    for (const line of pattern.split('|')) expect(rust, line).toContain(line);
+    expect(step('B8')).toContain('**no** `Tunnel declared dead` and **no** `Auto-reconnect attempt`');
+  });
+
+  it('W10 uses the relay probe only when the relay is reached on the physical adapter', () => {
+    expect(step('W10')).toMatch(/counts only if `Find-NetRoute` named `\$Phys`\. If it named `Birdo VPN`, write N\/A/);
   });
 });
 

@@ -69,6 +69,11 @@ pub(crate) const EMERGENCY_TEARDOWN_BOUND: std::time::Duration = std::time::Dura
 #[cfg(target_os = "windows")]
 mod tunnel_dns; // netsh DNS reads + their captured-output parsers (Windows only)
 
+// The routes a Windows connect adds for the tunnel scope, as testable data.
+// Compiled into every test build too, so the Linux job runs its tests.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_routes;
+
 // The event-driven Wintun <-> WireGuard packet path (W1-006)
 #[cfg(target_os = "windows")]
 mod data_plane;
@@ -157,8 +162,8 @@ mod tests;
 /// Refuse a server-supplied tunnel scope that leaves part of the address
 /// space OUTSIDE the tunnel.
 ///
-/// The connect response's `allowed_ips` become the routes the client installs
-/// verbatim; everything they do not cover keeps flowing over the physical NIC
+/// The connect response's `allowed_ips` say which routes the client installs;
+/// everything they do not cover keeps flowing over the physical NIC
 /// with the user's real IP while the UI reports Connected. A compromised
 /// backend, a stolen API credential, or a forged connect response could
 /// therefore silently de-anonymise users by shrinking the scope. The backend
@@ -240,6 +245,23 @@ pub fn validate_tunnel_scope(config: &crate::api::types::VpnConfig) -> Result<()
         }
     }
 
+    Ok(())
+}
+
+/// Check the server's tunnel scope and keep it in one spelling.
+///
+/// [`validate_tunnel_scope`] accepts nothing less than the full address space,
+/// so every scope that passes means the same routes. From here on the config
+/// says it one way, which each platform's route code splits into two halves:
+/// `0.0.0.0/0`, and `::/0` when it routes IPv6. Without a tunnel IPv6 address
+/// the client blocks IPv6, and the config names no IPv6 route at all.
+pub(crate) fn settle_scope(config: &mut crate::api::types::VpnConfig) -> Result<(), String> {
+    validate_tunnel_scope(config)?;
+    config.allowed_ips = vec!["0.0.0.0/0".to_string()];
+    config.allowed_ips_v6 = match config.client_ipv6 {
+        Some(_) => vec!["::/0".to_string()],
+        None => Vec::new(),
+    };
     Ok(())
 }
 
@@ -2329,7 +2351,15 @@ pub mod dns_journal {
                 &[
                     "RSTRTMGR::RmGetList(",
                     "IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}",
-                    "${If} $3 <> 0",
+                    "${If} $3 = 0",
+                    r#"StrCpy $BirdoExeOpenIn "${BIRDO_RM_NO_NAME}""#,
+                    "${EndIf}",
+                    // Programs that can be closed: named for the log only.
+                    r#"${If} $BirdoExeOpenIn != """#,
+                    "StrCpy $BirdoExeOpenIn $5",
+                    r#"StrCpy $5 """#,
+                    "${EndIf}",
+                    "StrCpy $0 $5",
                 ],
             );
             in_order(
@@ -2363,6 +2393,81 @@ pub mod dns_journal {
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
+        }
+
+        /// MR-3027: one answer decides. The template's check starts with the
+        /// hook's own look, and ends there if nobody has the exe open: a second
+        /// question a moment later could have another answer, and most likely that
+        /// stopped an install in 0.2 s on 2026-12-24. "Nobody" is only what
+        /// Restart Manager said, never a question that failed.
+        /// (nsis-msi-era-upgrade.ps1 takes the exe again right after the first
+        /// look.)
+        #[test]
+        fn the_templates_check_takes_the_hooks_answer() {
+            let holders = hook_function("${un}BirdoExeHolders");
+            in_order(
+                holders,
+                &[
+                    "StrCpy $BirdoExeFree 0",
+                    "RSTRTMGR::RmGetList(",
+                    "${If} $0 == 0",
+                    "StrCpy $BirdoExeFree 1",
+                    "${ElseIf} $0 == ${ERROR_MORE_DATA}",
+                    "RSTRTMGR::RmGetList(",
+                    "${If} $0 == 0",
+                    "${If} $2 = 0",
+                    "StrCpy $BirdoExeFree 1",
+                    "${EndIf}",
+                ],
+            );
+            assert_eq!(HOOKS.matches("StrCpy $BirdoExeFree 1").count(), 2);
+            in_order(
+                hook_function("${un}BirdoLastLook"),
+                &[
+                    "StrCpy $BirdoExeFree 0",
+                    "${If} $BirdoInstallWaitedMs < ${BIRDO_INSTALL_WAIT_MAX_MS}",
+                    "Call ${un}BirdoWaitForExe",
+                    // No time left: it still looks once itself.
+                    "${ElseIf} ${FileExists}",
+                    "Call ${un}BirdoExeHolders",
+                    "${EndIf}",
+                ],
+            );
+            in_order(
+                hook_macro("BIRDO_LAST_LOOK"),
+                &[
+                    "!ifdef __UNINSTALL__",
+                    "Call un.BirdoLastLook",
+                    "!else",
+                    "Call BirdoLastLook",
+                    "!endif",
+                    "${If} $BirdoExeFree = 1",
+                    "StrCpy $0 -1",
+                    "${EndIf}",
+                ],
+            );
+            // The hook's own functions keep NSIS's macro: they come first.
+            in_order(
+                HOOKS,
+                &[
+                    r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS """#,
+                    r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS "un.""#,
+                    "!macroundef RestartManager_RegisterFile",
+                    "!macro RestartManager_RegisterFile handle path",
+                ],
+            );
+            in_order(
+                hook_macro("RestartManager_RegisterFile"),
+                &[
+                    r#"!if "${path}" != "$INSTDIR\${BIRDO_MAIN_EXE}""#,
+                    "!error",
+                    "!endif",
+                    "RSTRTMGR::RmRegisterResources(",
+                    "${If} $0 = 0",
+                    "!insertmacro BIRDO_LAST_LOOK",
+                    "${EndIf}",
+                ],
+            );
         }
 
         /// MR-3050: the uninstaller waits with the same functions, and does
@@ -2449,6 +2554,10 @@ pub mod dns_journal {
             in_order(
                 hook_function(".onInstFailed"),
                 &[
+                    // MR-3027: who had the exe, if the installer could close it.
+                    r#"${If} $BirdoExeOpenIn != """#,
+                    r#"Push "at the last check: open in $BirdoExeOpenIn""#,
+                    "Call BirdoLogInstallWait",
                     r#"${If} $BirdoUpdateFailed != """#,
                     "Call $BirdoUpdateFailed",
                 ],

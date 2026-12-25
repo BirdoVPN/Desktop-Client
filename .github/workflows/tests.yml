@@ -134,6 +134,73 @@ jobs:
           node --test scripts/ci/lock-age.node-test.mjs
           node scripts/ci/lock-age.mjs --base auto
 
+  # MR-3047: every crate version a change adds to src-tauri/Cargo.lock must be at
+  # least 7 days old on crates.io, the rule lock-age holds for npm. Dependabot's
+  # cooldown covers only Dependabot's own PRs. The gate asks crates.io's API about
+  # the added versions and those with an exception, at most one request a second. A
+  # job of its own, not a step of lock-age: five jobs need lock-age, and a crates.io
+  # outage must not skip them.
+  # All checks needs it. Skipped on a docs-only PR, like the rest.
+  crate-age:
+    name: Crate age - every added crate version is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's Cargo.lock
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate.
+      - name: Crate age (every added crate version is at least 7 days old)
+        run: |
+          node --test scripts/ci/crate-age.node-test.mjs
+          node scripts/ci/crate-age.mjs --base auto
+
+  # MR-3047: every action a change adds to .github, or moves to another commit, must
+  # have been public for at least 7 days: its tag points to the pinned commit, and by
+  # GitHub's own times its release and the commit are 7 days old. Dependabot's
+  # cooldown covers only Dependabot's own PRs. A job of its own, like crate-age.
+  # All checks needs it. Skipped on a docs-only PR, like the rest.
+  action-age:
+    name: Action age - every added action is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's .github
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate. The token only raises GitHub's limit of
+      # requests an hour; the gate asks without it when GitHub refuses it.
+      - name: Action age (every added action is at least 7 days old)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --test scripts/ci/action-age.node-test.mjs
+          node scripts/ci/action-age.mjs --base auto
+
   # rustfmt + clippy, split from the test job so the two run in parallel.
   rust-lint:
     name: Rust lint (Windows) - rustfmt + clippy
@@ -718,8 +785,9 @@ jobs:
       # recovery. MR-2088: teardown leaves an endpoint route it did not add, a
       # start neither takes nor deletes another utun's route at one of its
       # prefixes (TEST-NET-2 through a second utun) and its unwind removes the
-      # endpoint route it pinned, and a dropped tunnel removes it too. Five
-      # tests, all required.
+      # endpoint route it pinned, and a dropped tunnel removes it too. A Stealth
+      # session, whose WireGuard endpoint is a local proxy, keeps the relay that
+      # the proxy dials outside its own routes. Six tests, all required.
       - name: Endpoint-route + route-ownership tests (macOS, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
         working-directory: src-tauri
@@ -731,7 +799,7 @@ jobs:
             exit 1
           }
           echo "$out"
-          if ! grep -qE 'test result: ok\. 5 passed' <<<"$out"; then
+          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
             echo "::error::the macOS endpoint-route root tests did not all run"
             exit 1
           fi
@@ -799,7 +867,9 @@ jobs:
       # was routed there), and a Stealth switch, whose WireGuard endpoint is a
       # local proxy, reaches its upstream relay through the hold (the
       # upstream sits behind a veth pair in a namespace of its own, so the
-      # hold judges it as a real relay). The tests refuse to run outside that
+      # hold judges it as a real relay). A session, with Stealth and without,
+      # carries data there and back to a relay that only the default route
+      # leads to, as every real relay. The tests refuse to run outside that
       # namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
@@ -813,10 +883,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Seventeen tests, all required: an --ignored filter that matches
+          # Nineteen tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 17 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all seventeen tests"
+          if ! grep -qE 'test result: ok\. 19 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all nineteen tests"
             exit 1
           fi
 
@@ -1506,6 +1576,8 @@ jobs:
     needs:
       - changes
       - lock-age
+      - crate-age
+      - action-age
       - rust-lint
       - rust-tests
       - cross-check

@@ -193,6 +193,7 @@ mod tests {
             connected_at: None,
             server_name: None,
             stealth_active: false,
+            stealth_not_in_plan: false,
             quantum_active: false,
             pq_mode: crate::vpn::birdo_pq::PqMode::Disabled,
             dns_degraded: vec![],

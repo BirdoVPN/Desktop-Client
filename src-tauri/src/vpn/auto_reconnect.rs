@@ -104,6 +104,9 @@ impl ReconnectInfo {
             // MR-2569: a re-dial, or a move off a server that left, keeps
             // who chose; the status says so.
             origin: self.origin,
+            // Not a fact of the record: the re-dial fills in what the server
+            // answered it (`redial`).
+            stealth_not_in_plan: false,
         }
     }
 }
@@ -1678,6 +1681,14 @@ impl ReconnectLoop {
             },
         )
         .await?;
+        // A re-dial can go out without the Stealth Mode that its session had:
+        // the plan ended. That session's helper goes first. Left running, it
+        // would read as this one's transport, in the status, in the block's
+        // permit and when it ends. Not once a newer connect has taken over:
+        // the helper may be that one's.
+        if !prepared.started_stealth && vm.is_current(epoch) {
+            app.state::<XrayManager>().stop().await;
+        }
         // The block `dial` engaged is rebuilt around this relay before the
         // handshake (REVIEW-WIN2-001: in lockdown it used to keep naming the
         // relay of the session that died). Only a block in force is rebuilt
@@ -1697,7 +1708,10 @@ impl ReconnectLoop {
         vm.connect(
             prepared.config,
             private_key,
-            info.label(),
+            SessionLabel {
+                stealth_not_in_plan: prepared.stealth_not_in_plan,
+                ..info.label()
+            },
             &prepared.relay_endpoint,
             info.local_network_sharing,
             epoch,
@@ -3300,6 +3314,28 @@ mod tests {
             !redial.contains("&self.api"),
             "nothing in the re-dial uses the pool"
         );
+    }
+
+    /// A re-dial that goes out without Stealth Mode ends the helper of the
+    /// session it replaces, before the permit is rebuilt and the tunnel is up.
+    /// The status asks that helper whether this is Stealth, and its end would
+    /// end a healthy direct tunnel. A newer connect's helper is not touched.
+    #[test]
+    fn a_direct_re_dial_ends_the_helper_of_a_stealth_session() {
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let redial = &source[source.find("async fn redial(&self, epoch: u64)").unwrap()..];
+        let redial = &redial[..redial.find("\n    }\n").unwrap()];
+        let mut from = 0;
+        for step in [
+            "crate::commands::session::prepare_tunnel(",
+            "if !prepared.started_stealth && vm.is_current(epoch) {",
+            "app.state::<XrayManager>().stop().await;",
+            "crate::commands::session::apply_relay_permit(",
+            "vm.connect(",
+        ] {
+            let at = redial[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {redial}"));
+        }
     }
 
     /// WIN3-001: the probe's first request can meet a connection that died

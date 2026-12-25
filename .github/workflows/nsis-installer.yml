@@ -45,6 +45,7 @@ on:
       - ".github/workflows/release.yml" # the Wintun and Xray pins are read from it
       - "scripts/ci/check-generated-nsis*.sh"
       - "scripts/ci/check-nsis-language*.sh"
+      - "scripts/ci/install-wait-watch*.ps1" # the upgrade test's watcher and its self-test
       - "scripts/ci/nsis-install-smoke.ps1"
       - "scripts/ci/nsis-msi-era-upgrade.ps1"
       - "scripts/ci/pin-nsis*.ps1" # pin-nsis.ps1 and its self-test
@@ -65,6 +66,7 @@ on:
       - ".github/workflows/release.yml"
       - "scripts/ci/check-generated-nsis*.sh"
       - "scripts/ci/check-nsis-language*.sh"
+      - "scripts/ci/install-wait-watch*.ps1" # the upgrade test's watcher and its self-test
       - "scripts/ci/nsis-install-smoke.ps1"
       - "scripts/ci/nsis-msi-era-upgrade.ps1"
       - "scripts/ci/pin-nsis*.ps1" # pin-nsis.ps1 and its self-test
@@ -215,6 +217,11 @@ jobs:
       - name: pin-nsis.ps1 self-test
         run: ./scripts/ci/pin-nsis.tests.ps1
 
+      # MR-3224: the check of a short hold stays red without the installer's line
+      # about its wait, whatever the watcher beside it does.
+      - name: install-wait-watch.ps1 self-test
+        run: ./scripts/ci/install-wait-watch.tests.ps1
+
       - name: Pin the bundler's NSIS toolset (SHA-256)
         run: ./scripts/ci/pin-nsis.ps1
 
@@ -318,7 +325,7 @@ jobs:
 
       # Safe on a GitHub-hosted runner for the same reasons as the smoke test
       # (the script says why); refuses to run anywhere else. Phases E and F
-      # hold the installed exe open (MR-3027, MR-3050, MR-3026), about 5 min in
+      # hold the installed exe open (MR-3027, MR-3050, MR-3026), about 6 min in
       # all; G and H keep Windows Installer busy or lose the old MSI (MR-3065),
       # about 2 min more.
       - name: Upgrade over an MSI-era install leaves one entry and no MSI (WIN2-012)

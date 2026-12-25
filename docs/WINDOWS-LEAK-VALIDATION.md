@@ -212,17 +212,26 @@ record you plant.
 
 ```powershell
 function Birdo-Compare {
+  $own  = '{000B1BD0-0000-0001-0000-0000B1BD0B1D}'  # the app's adapter always has this GUID
+  $dns0 = @(Import-Clixml "$Base\dns.xml" | Where-Object { $_.InterfaceAlias -ne 'Birdo VPN' })
+  $ns0  = @(Import-Clixml "$Base\nameserver.xml" | Where-Object { $_.Guid -ne $own })
   $line = { "$($_.InterfaceAlias)|$($_.AddressFamily)|$($_.ServerAddresses -join ',')" }
-  Compare-Object (Import-Clixml "$Base\dns.xml" | ForEach-Object $line) `
-                 (Get-DnsClientServerAddress | ForEach-Object $line)
-  Compare-Object (Import-Clixml "$Base\nameserver.xml" | ForEach-Object { "$($_.Guid)|$($_.NameServer)" }) `
-                 (Get-ChildItem $Ifaces | ForEach-Object { "$($_.PSChildName)|$((Get-ItemProperty $_.PSPath).NameServer)" })
+  Compare-Object @($dns0 | ForEach-Object $line) `
+                 @(Get-DnsClientServerAddress | Where-Object { $_.InterfaceAlias -in $dns0.InterfaceAlias } | ForEach-Object $line)
+  Compare-Object @($ns0 | ForEach-Object { "$($_.Guid)|$($_.NameServer)" }) `
+                 @(Get-ChildItem $Ifaces | Where-Object { $_.PSChildName -in $ns0.Guid } |
+                   ForEach-Object { "$($_.PSChildName)|$((Get-ItemProperty $_.PSPath).NameServer)" })
 }
 Birdo-Compare
 ```
 
-**Pass:** no output. The adapters' DNS is exactly the baseline, including
-every static `NameServer`.
+**Pass:** no output. The DNS of every adapter in the baseline is unchanged,
+including every static `NameServer`.
+
+`Birdo-Compare` leaves out `Birdo VPN`, which has the tunnel resolvers while
+connected, and any adapter that was not there at A1, such as a USB tether
+plugged in for B8. So it does not show a tunnel adapter that stays behind: B4,
+B9, B12 and W15 look for that themselves.
 
 ---
 
@@ -316,9 +325,11 @@ Birdo-Compare
   here). It is not parked any more.
 - The first two `Resolve-DnsName` answer. The `-Server 8.8.8.8` one and the
   `-TcpOnly` one **fail** (any error); an answer is a FAIL.
-- `nslookup example.com` answers, and its `Server:` / `Address:` lines name the
-  tunnel resolver. `nslookup example.com 8.8.8.8` prints `DNS request timed out`
-  and no address.
+- `nslookup example.com 8.8.8.8` prints `DNS request timed out` and no address
+  for `example.com`. Without a server, nslookup picks one by its own adapter
+  order: `nslookup example.com` either answers, or times out because it picked
+  the physical adapter's resolver, which the DNS guard blocks. Both are right,
+  and the server it names is not a check.
 - Port 853 shows `TcpTestSucceeded : False`.
 - `Find-NetRoute` resolves the tunnel resolver to `Birdo VPN` (W1-040).
 - The tunnel address has `PrefixLength 32`.
@@ -520,7 +531,7 @@ $m = Birdo-LogMark
 $udpBefore = Get-NetUDPEndpoint -OwningProcess (Get-Process birdo-vpn-desktop).Id | Select-Object -ExpandProperty LocalPort
 $ipBefore  = (Get-NetIPAddress -InterfaceAlias 'Birdo VPN' -AddressFamily IPv4).IPAddress
 # now plug in the Ethernet / switch the Wi-Fi network, wait 15 s
-Birdo-LogSince $m | Select-String 'Default route moved|Tunnel moved to|In-place roam|API response received|declared dead'
+Birdo-LogSince $m | Select-String 'Default route moved|Tunnel moved to|In-place roam|declared dead|Auto-reconnect attempt'
 Get-NetUDPEndpoint -OwningProcess (Get-Process birdo-vpn-desktop).Id | Select-Object -ExpandProperty LocalPort
 (Get-NetIPAddress -InterfaceAlias 'Birdo VPN' -AddressFamily IPv4).IPAddress
 Get-NetRoute -DestinationPrefix "$Relay/32" | Select-Object NextHop, InterfaceAlias
@@ -530,8 +541,8 @@ Get-NetRoute -DestinationPrefix "$Relay/32" | Select-Object NextHop, InterfaceAl
 
 - The log shows `Default route moved — the tunnel followed it; re-proving the
   path` and `Tunnel moved to the new network path (N route(s))`.
-- There is **no** `API response received` (no new `/vpn/connect`) and no
-  `declared dead`.
+- There is **no** `Tunnel declared dead` and **no** `Auto-reconnect attempt`:
+  the session was not re-dialled (no new `/vpn/connect`).
 - The WireGuard UDP port changed, and the tunnel address did not.
 - The relay route now points at the new gateway and interface.
 - `ping` lost at most a few replies.
@@ -584,6 +595,9 @@ Birdo-Compare
 
 - `route print -4 | Select-String $Relay` is empty.
 - `Birdo-Compare` is empty.
+- Record whether `Get-NetAdapter -Name 'Birdo VPN' -ErrorAction SilentlyContinue`
+  still lists the adapter. The uninstaller leaves the Wintun adapter alone, so
+  this is not a FAIL.
 - `Test-Path $Jrnl` is `False`: the uninstaller's reconcile put everything
   back and dropped the record. The uninstaller never removes
   `%ProgramData%\BirdoVPN` itself (other accounts' settings keys and the
@@ -642,13 +656,14 @@ Disconnect, then quit from the tray, and run:
 ```powershell
 Birdo-Filters
 Birdo-Compare
+Get-NetAdapter -Name 'Birdo VPN' -ErrorAction SilentlyContinue
 route print -4 | Out-File "$Base\routes-after.txt"; Compare-Object (Get-Content "$Base\routes.txt") (Get-Content "$Base\routes-after.txt")
 Test-Path $Jrnl
 ```
 
 **Pass:** no `Birdo:` filter, `Birdo-Compare` is empty, and there is no
 journal. The route comparison shows no difference beyond ones the OS made on
-its own.
+its own. Record whether `Birdo VPN` is still listed.
 **Then W7, W9, W10 and W15.** Keep the dead-man's switch armed until W15 ends.
 
 ### The Windows release checks W7, W9, W10 and W15
@@ -804,7 +819,9 @@ Resolve-DnsName example.com -DnsOnly -Server 8.8.8.8 -QuickTimeout
   session is xray's `127.0.0.1`.
 - `TcpTestSucceeded` is `False`. The port is open (xray holds a connection to
   it), so this is the stealth permit's app scoping: only xray.exe may reach
-  the relay.
+  the relay. This counts only if `Find-NetRoute` named `$Phys`. If it named
+  `Birdo VPN`, write N/A: the probe went into the tunnel, and either answer
+  says nothing about the permit.
 - The `ip=` is the relay's exit address, not the line's own. The default
   resolution works and the 8.8.8.8 query fails.
 
