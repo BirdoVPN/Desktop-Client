@@ -233,7 +233,8 @@ FunctionEnd
 ; So each such entry goes before any file is laid down:
 ;   - Windows Installer reports the product installed (state 5): run
 ;     `msiexec /x "{ProductCode}" /qn`. The files it deletes are the old
-;     version's; ours are written right after. A running BirdoVPN is stopped
+;     version's; ours are written right after. When msiexec cannot remove it,
+;     see MR-3065 below. A running BirdoVPN is stopped
 ;     first (BIRDO_STOP_APP_IF_RUNNING), so none of its files is in use. That
 ;     check only covers $INSTDIR: an MSI installed into a custom folder is not
 ;     stopped first, which is the template's own blind spot, and msiexec then
@@ -257,6 +258,96 @@ FunctionEnd
 !define MUI_FINISHPAGE_REBOOTLATER_DEFAULT
 
 Var BirdoMsiEraRemoved
+
+; ── MR-3065: an old MSI that cannot be removed is said, not passed over ──────
+;
+; msiexec can fail to remove the MSI-era install. Until MR-3065 the install then
+; carried on and ended as a success, and Windows listed BirdoVPN twice: removing
+; the old entry later deletes this install's files, birdo:// and the desktop
+; shortcut (WIN2-012, above). Now, by msiexec's answer:
+;   - 1618, another installation is running: msiexec is asked again every 2 s,
+;     within the 30 s that this install's waits share (MR-3027,
+;     BirdoInstallWaitedMs). The wait is logged as the others are.
+;   - 1612, 1619, 1620: Windows cannot open its own copy of the old MSI, so no
+;     removal can ever work, from here or from Apps & features. Only its entry
+;     goes, with the "Uninstall BirdoVPN.lnk" (msiexec /x) in the install
+;     folder, and only if the entry's folder is this install's (compared as
+;     long paths: the MSI wrote the short form). The files are this install's.
+;   - Anything else (1603, still busy after the wait, msiexec did not start, a
+;     state that is left alone, a folder that is not ours): the entry stays.
+; The install itself goes on either way: a damaged MSI must not block every
+; later update, and every later install tries the removal again. But it no
+; longer ends as a plain success. Once the files are in (NSIS_HOOK_POSTINSTALL),
+; each entry still there is recorded in HKLM\SOFTWARE\BirdoVPN OldVersionLeft
+; ("{ProductCode} why", "; " between two), and the user is told:
+;   - an install with its window: a message, after the files are copied;
+;   - an in-app update (/UPDATE): no message box, which would hold up the
+;     restart of the app and its VPN. OldVersionLeftNotice = 1 asks the app to
+;     show the text once, at its next start (commands/update_resume.rs);
+;   - a silent or passive install: exit code 3 instead of 0.
+; An install that leaves no such entry deletes both values, and so does the
+; uninstaller. Only an administrator can write there.
+!define BIRDO_OLD_VERSION_LEFT_VALUE "OldVersionLeft"
+!define BIRDO_OLD_VERSION_NOTICE_VALUE "OldVersionLeftNotice"
+!define BIRDO_MSI_BUSY_RETRY_MS 2000
+; The app's own text is OLD_VERSION_LEFT_COPY in src/components/OldVersionLeftDialog.tsx:
+; the same, but for its last sentence. Backticks, because the text has both
+; kinds of quote.
+!define BIRDO_OLD_VERSION_LEFT_TEXT `BirdoVPN is installed, but Windows could not remove an older version of it.$\n$\nPlease do not remove the older "BirdoVPN" entry in Windows' list of apps: that would also delete files of the new version.$\n$\nRestart your PC, then run this installer again.`
+
+Var BirdoOldVersionLeft
+
+; Stack in: a path. Stack out: its long form without a trailing backslash; the
+; path as it was if Windows cannot say; "" for "".
+Function BirdoLongPath
+  Exch $0
+  Push $1
+  Push $2
+  ${If} $0 != ""
+    System::Call 'kernel32::GetLongPathNameW(w r0, w .r1, i ${NSIS_MAX_STRLEN}) i .r2'
+    ${If} $2 > 0
+    ${AndIf} $2 < ${NSIS_MAX_STRLEN}
+      StrCpy $0 $1
+    ${EndIf}
+    StrCpy $1 $0 1 -1
+    ${If} $1 == "\"
+      StrCpy $0 $0 -1
+    ${EndIf}
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; MR-3065 (above): Stack in: the {ProductCode} key of an MSI-era entry whose
+; MSI Windows can no longer open. Stack out: "" if its entry and its uninstall
+; shortcut are gone, else why they stay. `==` ignores case, as Windows does
+; for paths.
+Function BirdoDropGoneMsiEntry
+  Exch $0
+  Push $1
+  Push $2
+  ReadRegStr $1 HKLM "${BIRDO_UNINSTALL_ROOT}\$0" "InstallLocation"
+  Push $1
+  Call BirdoLongPath
+  Pop $1
+  Push $INSTDIR
+  Call BirdoLongPath
+  Pop $2
+  ${If} $1 != ""
+  ${AndIf} $1 == $2
+    DetailPrint "Windows can no longer open its copy of the old BirdoVPN MSI $0: removing its Apps & features entry"
+    DeleteRegKey HKLM "${BIRDO_UNINSTALL_ROOT}\$0"
+    ; Its "Uninstall BirdoVPN" shortcut runs msiexec /x for the same product.
+    Delete "$INSTDIR\Uninstall BirdoVPN.lnk"
+    StrCpy $0 ""
+  ${Else}
+    StrCpy $0 "its folder is not this install's"
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
 
 ; Stack in: the name of an Uninstall subkey. Stack out: 1 if it is an MSI-era
 ; BirdoVPN entry, else 0. Reads the 64-bit view, where the x64 MSI registered
@@ -300,10 +391,14 @@ Function BirdoIsMsiEraEntry
 FunctionEnd
 
 ; Stack in: the {ProductCode} key of an MSI-era entry. Stack out: 1 if the
-; entry is gone afterwards, else 0.
+; entry is gone afterwards, else 0. MR-3065: an entry that stays is added to
+; $BirdoOldVersionLeft, with why.
 Function BirdoRemoveMsiEraEntry
   Exch $0
   Push $1
+  Push $2
+  ; MR-3065: why the entry stays, if it does.
+  StrCpy $2 ""
   ; Each state on its own. Anything but these two is left alone: -2
   ; INVALIDARG, 1 ADVERTISED, 2 ABSENT (another user's), or a failed call
   ; ("error", which reads as 0 here).
@@ -315,12 +410,10 @@ Function BirdoRemoveMsiEraEntry
   ${ElseIf} $1 = 5
     ; INSTALLSTATE_DEFAULT: installed (per machine, as the MSI era was).
     DetailPrint "Uninstalling the old BirdoVPN MSI $0"
-    ClearErrors
-    ExecWait '"$SYSDIR\msiexec.exe" /x "$0" /qn /norestart /l*v "$TEMP\BirdoVPN-msi-era-uninstall.log"' $1
-    ${If} ${Errors}
-      StrCpy $1 "not started"
-    ${EndIf}
-    DetailPrint "msiexec /x $0: $1 (log: $TEMP\BirdoVPN-msi-era-uninstall.log)"
+    ; msiexec /x, asked again while another installation runs (MR-3065).
+    Push $0
+    Call BirdoMsiexecRemove
+    Pop $1
     ${If} $1 == 0
       StrCpy $BirdoMsiEraRemoved 1
     ${ElseIf} $1 == 3010
@@ -331,19 +424,45 @@ Function BirdoRemoveMsiEraEntry
       ; record it.
       StrCpy $BirdoMsiEraRemoved 1
       SetRebootFlag true
+    ${ElseIf} $1 == 1612
+    ${OrIf} $1 == 1619
+    ${OrIf} $1 == 1620
+      ; MR-3065 (above): Windows cannot open its copy of the old MSI. Only the
+      ; entry goes, if its folder is ours.
+      Push $0
+      Call BirdoDropGoneMsiEntry
+      Pop $2
+      ${If} $2 != ""
+        StrCpy $2 "msiexec $1, $2"
+      ${EndIf}
+    ${ElseIf} $1 == 1618
+      StrCpy $2 "another installation was still running (msiexec 1618)"
+    ${Else}
+      ; msiexec failed (1603, for example) or did not start: the MSI and its
+      ; entry stay, with the code in the details and in the log above.
+      StrCpy $2 "msiexec $1"
     ${EndIf}
-    ; Any other code: msiexec failed, and the MSI and its entry stay. The
-    ; install carries on, with the code in the details and in the log above.
   ${Else}
     DetailPrint "Leaving $0 alone (Windows Installer state $1)"
+    StrCpy $2 "Windows Installer state $1"
   ${EndIf}
   ClearErrors
   ReadRegStr $1 HKLM "${BIRDO_UNINSTALL_ROOT}\$0" "DisplayName"
   ${If} ${Errors}
     StrCpy $0 1
   ${Else}
+    ; MR-3065: still listed, so NSIS_HOOK_POSTINSTALL says so.
+    ${If} $2 == ""
+      StrCpy $2 "still listed"
+    ${EndIf}
+    DetailPrint "The old BirdoVPN MSI $0 is still installed: $2"
+    ${If} $BirdoOldVersionLeft != ""
+      StrCpy $BirdoOldVersionLeft "$BirdoOldVersionLeft; "
+    ${EndIf}
+    StrCpy $BirdoOldVersionLeft "$BirdoOldVersionLeft$0 $2"
     StrCpy $0 0
   ${EndIf}
+  Pop $2
   Pop $1
   Exch $0
 FunctionEnd
@@ -478,7 +597,8 @@ FunctionEnd
 ;
 ; So this waits first, while such a program has the exe: 250 ms between two
 ; looks, 30 s at most for the whole install, wherever it waits (before the
-; template's check and in it, and over an MSI-era install the same once more).
+; template's check and in it, and over an MSI-era install the same once more;
+; a wait for another installation, MR-3065, counts too).
 ; "Such a program" is one that Restart Manager says it cannot close, for any of
 ; its four reasons: no permission, another Windows session, a critical process, a
 ; critical service. On the first the template gives up without trying; on the
@@ -713,8 +833,8 @@ FunctionEnd
 
 ; The look that the template's check starts with (BIRDO_LAST_LOOK, below). It
 ; waits as the hook does, for what is left of the 30 s, and answers in
-; $BirdoExeFree. If nothing is left of them, or there is no exe, that stays 0, and
-; the template asks for itself.
+; $BirdoExeFree. If nothing is left of them, it only looks once. If there is no
+; exe, that stays 0, and the template asks for itself.
 Function ${un}BirdoLastLook
   StrCpy $BirdoExeFree 0
   ${If} $BirdoInstallWaitedMs < ${BIRDO_INSTALL_WAIT_MAX_MS}
@@ -722,6 +842,13 @@ Function ${un}BirdoLastLook
     Call ${un}BirdoWaitForExe
     ; Who still has the exe is not needed here. Exch and Pop take it off the
     ; stack and leave $0 as it was.
+    Exch $0
+    Pop $0
+  ${ElseIf} ${FileExists} "$INSTDIR\${BIRDO_MAIN_EXE}"
+    ; Nothing is left of the 30 s (another installation can have used them all,
+    ; MR-3065). One look without a wait, so that one answer decides here too.
+    Push "$INSTDIR\${BIRDO_MAIN_EXE}"
+    Call ${un}BirdoExeHolders
     Exch $0
     Pop $0
   ${EndIf}
@@ -762,6 +889,72 @@ FunctionEnd
     !insertmacro BIRDO_LAST_LOOK
   ${EndIf}
 !macroend
+
+; MR-3065: Stack in: the {ProductCode} of an installed MSI-era install. Stack
+; out: msiexec /x's exit code, or "not started". 1618
+; (ERROR_INSTALL_ALREADY_RUNNING): another installation has Windows Installer
+; for now. Asked again every 2 s, within the 30 s that this install's waits
+; share (BIRDO_INSTALL_WAIT_MAX_MS); the wait goes into the details and
+; LastInstallWait, as the exe's does. Here, below the waits it shares the limit
+; with: BirdoRemoveMsiEraEntry, above them, calls it.
+Function BirdoMsiexecRemove
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  ; $2: the clock at the start, less what this install has waited before. $3:
+  ; what it has waited, that included; counted as 2 s a look, which only matters
+  ; if the clock cannot be read. $5: how many times msiexec said 1618.
+  IntOp $3 $BirdoInstallWaitedMs + 0
+  System::Call 'kernel32::GetTickCount() i .r2'
+  IntOp $2 $2 - $3
+  StrCpy $5 0
+  ${Do}
+    ClearErrors
+    ExecWait '"$SYSDIR\msiexec.exe" /x "$0" /qn /norestart /l*v "$TEMP\BirdoVPN-msi-era-uninstall.log"' $1
+    ${If} ${Errors}
+      StrCpy $1 "not started"
+    ${EndIf}
+    DetailPrint "msiexec /x $0: $1 (log: $TEMP\BirdoVPN-msi-era-uninstall.log)"
+    ${If} $1 != 1618
+      ${ExitDo}
+    ${EndIf}
+    IntOp $5 $5 + 1
+    System::Call 'kernel32::GetTickCount() i .r4'
+    IntOp $4 $4 - $2
+    ${If} $4 > $3
+      StrCpy $3 $4
+    ${EndIf}
+    ${If} $3 >= ${BIRDO_INSTALL_WAIT_MAX_MS}
+      ${ExitDo}
+    ${EndIf}
+    ${If} $5 = 1
+      DetailPrint "Another installation is running. Waiting for it to end..."
+    ${EndIf}
+    Sleep ${BIRDO_MSI_BUSY_RETRY_MS}
+    IntOp $3 $3 + ${BIRDO_MSI_BUSY_RETRY_MS}
+  ${Loop}
+  ${If} $5 > 0
+    IntOp $4 $3 - $BirdoInstallWaitedMs
+    StrCpy $BirdoInstallWaitedMs $3
+    ${If} $1 == 1618
+      StrCpy $2 "still running"
+    ${Else}
+      StrCpy $2 "ended"
+    ${EndIf}
+    Push "before removing the old MSI: waited $4 ms for another installation ($2)"
+    Call BirdoLogInstallWait
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
 
 ; MR-3026: Stack in: a file. Stack out: its size and last-write time, or "" if
 ; there is none. A half-written file, and a new one, differ from the old one in
@@ -985,6 +1178,25 @@ FunctionEnd
   ; out of date, and nothing after this may leave one.
   StrCpy $BirdoUpdateFailed ""
   DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}"
+  ; MR-3065 (above): an MSI-era install that could not be removed is recorded
+  ; and said, never passed over as a success. One that went deletes the record.
+  ${If} $BirdoOldVersionLeft != ""
+    WriteRegStr HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_LEFT_VALUE}" $BirdoOldVersionLeft
+    ${If} $UpdateMode = 1
+      WriteRegDWORD HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_NOTICE_VALUE}" 1
+    ${Else}
+      DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_NOTICE_VALUE}"
+    ${EndIf}
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+      SetErrorLevel 3
+    ${ElseIf} $UpdateMode <> 1
+      MessageBox MB_OK|MB_ICONEXCLAMATION `${BIRDO_OLD_VERSION_LEFT_TEXT}` /SD IDOK
+    ${EndIf}
+  ${Else}
+    DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_LEFT_VALUE}"
+    DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_NOTICE_VALUE}"
+  ${EndIf}
   ; Installed: the record lives under the new publisher. The old one is
   ; MIRRORED, not dropped (REVIEW-WIN2-013): a rollback to 1.4.45 or older —
   ; whose installer reads only that key to find this install for its forced
@@ -1143,6 +1355,8 @@ FunctionEnd
     DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_LEGACY_UPGRADE_VALUE}"
     DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}"
     DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}"
+    DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_LEFT_VALUE}"
+    DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_NOTICE_VALUE}"
   ${EndIf}
 
   ; D-23 (audit 2026-09-29): "Delete the application data".

@@ -45,6 +45,7 @@
     "allow-get-required-update",
     "allow-take-update-resume",
     "allow-take-failed-update",
+    "allow-take-old-version-left",
     "allow-check-linux-release",
     "allow-open-linux-release-page",
     "allow-get-third-party-notices",

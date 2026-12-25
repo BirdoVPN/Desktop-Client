@@ -254,6 +254,7 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::updater::get_required_update,
         commands::update_resume::take_update_resume, // MR-1861: the session an update ended
         commands::update_resume::take_failed_update, // MR-3026: the last update did not go in
+        commands::update_resume::take_old_version_left, // MR-3065: an old MSI is still installed
         // A-M50: Linux new-version notice (no updater endpoint, no apt repo)
         commands::linux_release::check_linux_release,
         commands::linux_release::open_linux_release_page,

@@ -58,6 +58,12 @@
 //! record says, and the UI tells the user that the update was not installed
 //! ([`take_failed_update`]).
 //!
+//! MR-3065, Windows: an install that could not remove an older (MSI-era)
+//! version says so. An in-app update cannot show a message box without holding
+//! up the restart, so it asks this start to tell the user instead
+//! (`protected_dir::take_old_version_notice`), once
+//! ([`take_old_version_left`]).
+//!
 //! The UI takes it once ([`take_update_resume`]) from the session controller,
 //! which exists only signed in and past the consent screen: this never signs
 //! anyone in, and never reaches the API before consent (D7). It connects with
@@ -608,6 +614,10 @@ fn os_session_ending() -> bool {
     }
 }
 
+/// MR-3065: an in-app update could not remove an older version, and the user
+/// has not been told yet.
+static OLD_VERSION_UNTOLD: AtomicBool = AtomicBool::new(false);
+
 /// `main.rs`, in `setup()`: read (and delete) the record, keep it for the UI if
 /// it is from an update. Here too, for the same reason — past the
 /// single-instance check, once per run — the installer's note of a failed
@@ -618,6 +628,13 @@ pub fn load_at_start() {
     #[cfg(not(windows))]
     let failed_update: Option<String> = None;
     STORE.load(failed_update.as_deref(), VERSION, now());
+    // MR-3065: the installer's request to say that an old version is still
+    // installed, taken here for the same reason.
+    #[cfg(windows)]
+    OLD_VERSION_UNTOLD.store(
+        crate::utils::protected_dir::take_old_version_notice(),
+        Ordering::SeqCst,
+    );
 }
 
 /// Every end of a session but an update's (`session::end_session`), an
@@ -649,6 +666,14 @@ pub struct UpdateResume {
 #[tauri::command]
 pub fn take_failed_update() -> bool {
     STORE.failure_untold.swap(false, Ordering::SeqCst)
+}
+
+/// MR-3065: whether the installer could not remove an older version of the
+/// app and the user has not been told yet (`OldVersionLeftDialog`). True once
+/// per run at most.
+#[tauri::command]
+pub fn take_old_version_left() -> bool {
+    OLD_VERSION_UNTOLD.swap(false, Ordering::SeqCst)
 }
 
 /// The session the update ended, once: on the first start of the new version,
@@ -808,6 +833,15 @@ mod tests {
         next.load(Some("1.4.58"), "1.4.58", T + 40);
         assert!(!next.failure_untold.load(Ordering::SeqCst));
         assert_eq!(next.take("1.4.58", T + 41), Some(single("node-7")));
+    }
+
+    /// MR-3065: the installer's request is told once, then never again.
+    #[test]
+    fn an_old_version_left_is_told_once() {
+        assert!(!take_old_version_left());
+        OLD_VERSION_UNTOLD.store(true, Ordering::SeqCst);
+        assert!(take_old_version_left());
+        assert!(!take_old_version_left());
     }
 
     /// MR-3026 on the machine's real registry, with real starts: the installer
