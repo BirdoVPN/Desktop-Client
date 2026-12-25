@@ -810,6 +810,119 @@ mod tests {
         assert_eq!(next.take("1.4.58", T + 41), Some(single("node-7")));
     }
 
+    /// MR-3026 on the machine's real registry, with real starts: the installer
+    /// leaves its note, the next start of the app reads it, deletes it, says that
+    /// the update was not installed and puts the session back, and the start after
+    /// that finds nothing. The installer's half is in
+    /// `scripts/ci/nsis-msi-era-upgrade.ps1`, the window's in
+    /// `SessionController.test.tsx`.
+    #[cfg(windows)]
+    mod the_installers_note {
+        use super::*;
+        use crate::utils::protected_dir;
+        use serde_json::json;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY};
+
+        const CHILD: &str = "BIRDO_FAILED_UPDATE_CHILD";
+
+        /// The app as a process of its own: what a start has found lives as long
+        /// as its process.
+        #[test]
+        #[ignore = "a child process of the test below"]
+        fn a_run_of_the_app() {
+            match std::env::var(CHILD).as_deref() {
+                // Connected, and the user installs an update.
+                Ok("update") => record(&ConnectTarget::SingleHop {
+                    server_id: "node-7".into(),
+                    origin: Default::default(),
+                }),
+                // What the window asks after a start, each twice.
+                Ok("start") => {
+                    load_at_start();
+                    let said = (
+                        take_failed_update(),
+                        take_failed_update(),
+                        take_update_resume(),
+                        take_update_resume(),
+                    );
+                    println!("said: {}", serde_json::to_string(&said).unwrap());
+                }
+                other => panic!("started by the test below, not with {other:?}"),
+            }
+        }
+
+        fn run(role: &str) -> String {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("commands::update_resume::tests::the_installers_note::a_run_of_the_app")
+                .env(CHILD, role)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            // A name that no test has ends well too.
+            let ran = out.status.success() && said.contains("1 passed");
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(ran, "{role}: {said}{errors}");
+            said
+        }
+
+        fn start() -> serde_json::Value {
+            let out = run("start");
+            let (_, said) = out.split_once("said: ").expect("an answer");
+            serde_json::from_str(said.lines().next().unwrap()).unwrap()
+        }
+
+        #[test]
+        fn the_next_start_reads_it_once() {
+            // The note, the record and the key are the machine's own, and a
+            // developer's machine may have BirdoVPN. GitHub's is thrown away.
+            if std::env::var_os("GITHUB_ACTIONS").is_none() {
+                eprintln!("SKIPPED: it writes where BirdoVPN does, so only on GitHub's machine");
+                return;
+            }
+            // The key that signs the record: there once the app has saved a setting.
+            let sid = protected_dir::current_user_sid().unwrap();
+            let key_file = format!("settings-hmac-{sid}.key");
+            let key_file = protected_dir::ensure().unwrap().join(key_file);
+            fs::write(&key_file, hex::encode(*KEY)).unwrap();
+            // As the installer writes it: a string, in the 64-bit view.
+            let access = KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY;
+            let (state, _) = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+                .create_subkey_with_flags(r"SOFTWARE\BirdoVPN", access)
+                .unwrap();
+            let note = || state.get_value::<String, _>("UpdateFailed").ok();
+            let the_installer_fails = || {
+                state.set_value("UpdateFailed", &"999.0.0").unwrap();
+                assert_eq!(note().as_deref(), Some("999.0.0"));
+            };
+            let session =
+                json!({ "kind": "singleHop", "serverId": "node-7", "updateFailed": true });
+            let told = json!([true, false, null, null]);
+            let nothing = json!([false, false, null, null]);
+
+            // Connected when the update began: told once, and the session comes back.
+            run("update");
+            the_installer_fails();
+            assert_eq!(start(), json!([true, false, session, null]));
+            assert_eq!(note(), None, "the note is still there");
+            assert_eq!(start(), nothing, "the second start");
+
+            // Disconnected when it began: told, and nothing connects.
+            the_installer_fails();
+            assert_eq!(start(), told);
+            assert_eq!(note(), None, "the note is still there");
+
+            // The app ended some other way, so there is no note: nothing comes
+            // back, and not after a later update that fails either.
+            run("update");
+            assert_eq!(start(), nothing, "no note");
+            the_installer_fails();
+            assert_eq!(start(), told);
+
+            fs::remove_file(&key_file).unwrap();
+        }
+    }
+
     /// MR-3026: the shape `parseUpdateResume` reads.
     #[test]
     fn the_wire_shape_says_whether_the_update_failed() {

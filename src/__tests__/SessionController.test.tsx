@@ -969,6 +969,8 @@ describe('Resume after an update (MR-1861)', () => {
       render(<VpnSessionController />);
       await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c', origin: 'user' }]]));
       expect(useAppStore.getState().notice?.text).toBe(RESUME_AFTER_FAILED_UPDATE_COPY);
+      // As the user reads it.
+      expect(RESUME_AFTER_FAILED_UPDATE_COPY).toBe("The update wasn't installed. Reconnecting…");
       // The update itself is not tried again (FailedUpdateRetry.test.tsx).
       expect(callsTo('install_update')).toHaveLength(0);
     });
