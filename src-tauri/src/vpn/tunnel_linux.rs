@@ -567,6 +567,9 @@ struct NetworkSnapshot {
 /// Linux TUN tunnel for WireGuard VPN
 pub struct LinuxTunnel {
     config: VpnConfig,
+    /// The relay this session reaches, `host:port`: `config.endpoint`, except
+    /// with Stealth ([`with_relay`](Self::with_relay)).
+    relay_endpoint: String,
     running: Arc<AtomicBool>,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: Arc<AtomicU64>,
@@ -609,6 +612,7 @@ impl LinuxTunnel {
         validate_config(&config)?;
 
         Ok(Self {
+            relay_endpoint: config.endpoint.clone(),
             config,
             running: Arc::new(AtomicBool::new(false)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -625,6 +629,33 @@ impl LinuxTunnel {
             packet_loop: Arc::new(RwLock::new(None)),
             teardown: TeardownHooks::system(),
         })
+    }
+
+    /// The relay this session reaches when `config.endpoint` is not it. With
+    /// Stealth that endpoint is Xray's port on 127.0.0.1, and this is the
+    /// relay Xray dials. start() keeps this one outside the tunnel's routes.
+    pub fn with_relay(mut self, relay_endpoint: &str) -> Self {
+        self.relay_endpoint = relay_endpoint.to_string();
+        self
+    }
+
+    /// This session's routes. The address that stays outside the tunnel is
+    /// the relay's, not `endpoint_ip` when that is Xray's port on this machine.
+    async fn route_session(
+        &self,
+        tun_name: &str,
+        endpoint_ip: std::net::IpAddr,
+    ) -> Result<(), String> {
+        let relay_ip =
+            route_journal::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
+        configure_routes(
+            tun_name,
+            &relay_ip.to_string(),
+            &self.config.allowed_ips,
+            self.local_network_sharing,
+            &self.owned_routes,
+        )
+        .await
     }
 
     /// Start the tunnel: create TUN device, configure routes/DNS, start packet loop.
@@ -710,15 +741,7 @@ impl LinuxTunnel {
         }
 
         // Configure routing
-        if let Err(e) = configure_routes(
-            &tun_name,
-            &endpoint_ip.to_string(),
-            &self.config.allowed_ips,
-            self.local_network_sharing,
-            &self.owned_routes,
-        )
-        .await
-        {
+        if let Err(e) = self.route_session(&tun_name, endpoint_ip).await {
             // configure_routes can fail MID-LOOP with the endpoint route and
             // 0.0.0.0/1 already installed. Each route it added is already in
             // owned_routes, so the unwind (via stop()) deletes exactly those —
@@ -6533,11 +6556,21 @@ mod netns_teardown_tests {
     struct Upstream;
 
     impl Upstream {
+        /// The pair, and a UDP socket bound to `UPSTREAM:UPSTREAM_PORT` in
+        /// the far namespace.
+        fn start() -> (Self, std::net::UdpSocket) {
+            Self::start_with(|| {
+                std::net::UdpSocket::bind((UPSTREAM, UPSTREAM_PORT))
+                    .expect("bind the upstream relay in the far namespace")
+            })
+        }
+
         /// The pair, with its far end moved into a fresh network namespace
         /// (a thread's own: `unshare(CLONE_NEWNET)` moves the calling thread
-        /// only, and the `ip` it runs inherits it), and a UDP socket bound to
-        /// `UPSTREAM:UPSTREAM_PORT` there.
-        fn start() -> (Self, std::net::UdpSocket) {
+        /// only, and the `ip` it runs inherits it), and what `in_far` makes
+        /// there once the far end is up. A socket stays in the namespace it
+        /// was made in, whichever thread uses it later.
+        fn start_with<T: Send + 'static>(in_far: impl FnOnce() -> T + Send + 'static) -> (Self, T) {
             let (ok, out) = ip(&[
                 "link",
                 "add",
@@ -6584,15 +6617,14 @@ mod netns_teardown_tests {
                     let (ok, out) = ip(args);
                     assert!(ok, "far namespace: ip {args:?}: {out}");
                 }
-                std::net::UdpSocket::bind((UPSTREAM, UPSTREAM_PORT))
-                    .expect("bind the upstream relay in the far namespace")
+                in_far()
             });
             let tid = tid_rx.recv().expect("the far thread's id");
             let (ok, out) = ip(&["link", "set", UPSTREAM_PEER, "netns", tid.as_str()]);
             assert!(ok, "move the far end: {out}");
             moved_tx.send(()).expect("tell the far thread");
-            let socket = far.join().expect("the far namespace's setup");
-            (pair, socket)
+            let made = far.join().expect("the far namespace's setup");
+            (pair, made)
         }
     }
 
@@ -6741,6 +6773,302 @@ mod netns_teardown_tests {
             v4, 0,
             "{v4} IPv4 packets left the uplink during the Stealth switch"
         );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    // ── Data through a relay that only the default route leads to ──────────
+
+    /// A relay's address as every real one is: no connected network covers
+    /// it, so only the default route leads to it. (UPSTREAM is on the veth
+    /// pair's own /24. That route is narrower than the tunnel's 0.0.0.0/1 and
+    /// 128.0.0.0/1 and leads to it with or without a host route, so the
+    /// switch test above cannot see whether the relay is pinned.)
+    const FAR_RELAY: &str = "203.0.113.7";
+    /// Where the stand-in for the relay's Xray server listens (TCP). The
+    /// relay's WireGuard port is UPSTREAM_PORT (UDP).
+    const FAR_STEALTH_PORT: u16 = 8444;
+    /// A host behind the relay. What reaches it through the tunnel comes back
+    /// from it ([`udp_echo`]).
+    const BEYOND: &str = "198.51.100.7:9";
+
+    /// This namespace as a computer behind a router: while it lives, the
+    /// default route leads through the veth pair to the far namespace, where
+    /// FAR_RELAY is an address on `lo`. Dropping it puts the script's own
+    /// default route back, for the tests after this one, and deletes the pair.
+    struct BehindARouter {
+        _pair: Upstream,
+    }
+
+    /// FAR_RELAY's sockets, made in the far namespace.
+    struct FarSockets {
+        /// The relay's WireGuard port.
+        wireguard: tokio::net::UdpSocket,
+        /// The port of the stand-in for its Xray server.
+        listener: tokio::net::TcpListener,
+        /// What that stand-in reaches the WireGuard port with.
+        inner: tokio::net::UdpSocket,
+    }
+
+    impl BehindARouter {
+        fn start() -> (Self, FarSockets) {
+            let (pair, (wireguard, listener, inner)) = Upstream::start_with(|| {
+                let cidr = format!("{FAR_RELAY}/32");
+                let (ok, out) = ip(&["addr", "add", cidr.as_str(), "dev", "lo"]);
+                assert!(ok, "far namespace: the relay's address: {out}");
+                let wireguard = std::net::UdpSocket::bind((FAR_RELAY, UPSTREAM_PORT))
+                    .expect("bind the relay's WireGuard port");
+                let listener = std::net::TcpListener::bind((FAR_RELAY, FAR_STEALTH_PORT))
+                    .expect("bind the relay's Stealth port");
+                let inner = std::net::UdpSocket::bind((FAR_RELAY, 0))
+                    .expect("bind the Stealth server's inner socket");
+                (wireguard, listener, inner)
+            });
+            let behind = Self { _pair: pair };
+            let (ok, out) = ip(&[
+                "route",
+                "replace",
+                "default",
+                "via",
+                UPSTREAM,
+                "dev",
+                UPSTREAM_IF,
+            ]);
+            assert!(ok, "the default route through the veth pair: {out}");
+            wireguard
+                .set_nonblocking(true)
+                .and_then(|()| listener.set_nonblocking(true))
+                .and_then(|()| inner.set_nonblocking(true))
+                .expect("the relay's sockets, non-blocking");
+            let sockets = FarSockets {
+                wireguard: tokio::net::UdpSocket::from_std(wireguard).expect("the WireGuard port"),
+                listener: tokio::net::TcpListener::from_std(listener).expect("the Stealth port"),
+                inner: tokio::net::UdpSocket::from_std(inner).expect("the inner socket"),
+            };
+            (behind, sockets)
+        }
+    }
+
+    impl Drop for BehindARouter {
+        fn drop(&mut self) {
+            // As scripts/ci/linux-netns-tests.sh made it.
+            let _ = ip(&[
+                "route",
+                "replace",
+                "default",
+                "via",
+                "10.99.0.1",
+                "dev",
+                "uplink0",
+            ]);
+        }
+    }
+
+    /// Xray as a Stealth session uses it (xray.rs): the tunnel's WireGuard
+    /// endpoint is a UDP port on 127.0.0.1, and the datagrams travel to the
+    /// relay inside ONE TCP connection, dialled at the tunnel's first packet
+    /// (before start() puts the tunnel's routes in) and kept for the session.
+    /// The connection has no mark and is bound to no interface, as Xray's
+    /// config asks for neither, so the kernel routes each of its packets by
+    /// destination. Aborted on drop.
+    struct StealthOverTcp {
+        endpoint: String,
+        tasks: [tokio::task::JoinHandle<()>; 2],
+    }
+
+    impl StealthOverTcp {
+        async fn start(
+            listener: tokio::net::TcpListener,
+            inner: tokio::net::UdpSocket,
+            wireguard: std::net::SocketAddr,
+        ) -> Self {
+            let local = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind the local end");
+            let endpoint = local.local_addr().expect("the local port").to_string();
+            let far = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    carry(stream, inner, wireguard, &[]).await;
+                }
+            });
+            let near = tokio::spawn(async move {
+                let mut first = [0u8; 2048];
+                let Ok((n, tunnel)) = local.recv_from(&mut first).await else {
+                    return;
+                };
+                let upstream = (FAR_RELAY, FAR_STEALTH_PORT);
+                if let Ok(stream) = tokio::net::TcpStream::connect(upstream).await {
+                    carry(stream, local, tunnel, &first[..n]).await;
+                }
+            });
+            Self {
+                endpoint,
+                tasks: [far, near],
+            }
+        }
+    }
+
+    impl Drop for StealthOverTcp {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    /// Carries datagrams both ways between `socket`, whose other side is
+    /// `peer`, and `stream`: each as its length in two bytes, then itself.
+    /// `first` is a datagram that `socket` received already.
+    async fn carry(
+        stream: tokio::net::TcpStream,
+        socket: tokio::net::UdpSocket,
+        peer: std::net::SocketAddr,
+        first: &[u8],
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        fn framed(datagram: &[u8]) -> Vec<u8> {
+            let len = u16::try_from(datagram.len()).expect("a datagram's length");
+            [&len.to_be_bytes()[..], datagram].concat()
+        }
+        let (mut from_stream, mut to_stream) = stream.into_split();
+        let out = async {
+            if !first.is_empty() && to_stream.write_all(&framed(first)).await.is_err() {
+                return;
+            }
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+                if to_stream.write_all(&framed(&buf[..n])).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let back = async {
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = from_stream.read_u16().await {
+                let datagram = &mut buf[..usize::from(n)];
+                if from_stream.read_exact(datagram).await.is_err() {
+                    return;
+                }
+                let _ = socket.send_to(datagram, peer).await;
+            }
+        };
+        tokio::join!(out, back);
+    }
+
+    /// Whether the session that is up carries data BOTH ways: a datagram to
+    /// BEYOND goes into birdo0, and the relay's echo of it comes back out.
+    /// Ten tries, half a second each.
+    async fn carries_data() -> bool {
+        let probe = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .expect("a probe socket");
+        let mut buf = [0u8; 2048];
+        for _ in 0..10 {
+            let _ = probe.send_to(&[0xa5; 1000], BEYOND).await;
+            let echo =
+                tokio::time::timeout(Duration::from_millis(500), probe.recv_from(&mut buf)).await;
+            if let Ok(Ok((n, from))) = echo {
+                assert_eq!(from.to_string(), BEYOND);
+                assert_eq!(&buf[..n], &[0xa5; 1000][..]);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The CONTROL of the test below, and what every session without Stealth
+    /// does: start() pins its WireGuard endpoint, which IS the relay, via the
+    /// default gateway. So the relay stays reachable once the tunnel has the
+    /// two halves of the default route, and data goes there and back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_carries_data_to_a_relay_behind_the_default_route() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let (router, far) = BehindARouter::start();
+        let key = WgPrivateKey::generate();
+        let relay = relay_on(far.wireguard, key.public_key());
+
+        let vm = crate::vpn::manager::VpnManager::new();
+        let connected = vm
+            .connect(
+                config(&relay),
+                key,
+                label("netns-far"),
+                &relay.endpoint,
+                false,
+                vm.begin_attempt(),
+            )
+            .await;
+        let route = ip(&["route", "get", FAR_RELAY]).1;
+        let carried = connected.is_ok() && carries_data().await;
+        let disconnected = vm.disconnect().await;
+        let left = ip(&["route", "show", FAR_RELAY]).1;
+        drop(relay);
+        drop(router);
+
+        connected.expect("a session without Stealth");
+        disconnected.expect("disconnect");
+        assert!(
+            carried,
+            "Connected, and nothing comes back through the tunnel. The relay's route: {route}"
+        );
+        assert!(left.trim().is_empty(), "the relay's route stayed: {left}");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// The same with STEALTH. The session's WireGuard endpoint is Xray's port
+    /// on 127.0.0.1, and start() pinned that one: the relay that Xray dials
+    /// (`relay_endpoint`) had no host route. The handshake succeeded, since it
+    /// comes before the tunnel's routes; from then on Xray's own packets to
+    /// the relay matched 128.0.0.0/1 dev birdo0, went into the tunnel they
+    /// were carrying, and the app said Connected over a session that carried
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_stealth_session_carries_data_to_a_relay_behind_the_default_route() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let (router, far) = BehindARouter::start();
+        let key = WgPrivateKey::generate();
+        let relay = relay_on(far.wireguard, key.public_key());
+        let wireguard = relay.endpoint.parse().expect("the relay's address");
+        let stealth = StealthOverTcp::start(far.listener, far.inner, wireguard).await;
+        let mut through_xray = config(&relay);
+        through_xray.endpoint = stealth.endpoint.clone();
+
+        let vm = crate::vpn::manager::VpnManager::new();
+        let connected = vm
+            .connect(
+                through_xray,
+                key,
+                label("netns-far-stealth"),
+                &format!("{FAR_RELAY}:{FAR_STEALTH_PORT}"),
+                false,
+                vm.begin_attempt(),
+            )
+            .await;
+        let route = ip(&["route", "get", FAR_RELAY]).1;
+        let carried = connected.is_ok() && carries_data().await;
+        let disconnected = vm.disconnect().await;
+        let left = ip(&["route", "show", FAR_RELAY]).1;
+        drop(stealth);
+        drop(relay);
+        drop(router);
+
+        connected.expect("a Stealth session: its handshake comes before the tunnel's routes");
+        disconnected.expect("disconnect");
+        assert!(
+            carried,
+            "Connected, and nothing comes back through the tunnel. The route of the relay that \
+             Xray dials: {route}"
+        );
+        assert!(left.trim().is_empty(), "the relay's route stayed: {left}");
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
         assert_eq!(resolv_conf(), before);
