@@ -134,6 +134,39 @@ jobs:
           node --test scripts/ci/lock-age.node-test.mjs
           node scripts/ci/lock-age.mjs --base auto
 
+  # MR-3047: every crate version a change adds to src-tauri/Cargo.lock must be at
+  # least 7 days old on crates.io, the rule lock-age holds for npm. Dependabot's
+  # cooldown covers only Dependabot's own PRs. The gate asks crates.io's API about
+  # the added versions and those with an exception, at most one request a second. A
+  # job of its own, not a step of lock-age: five jobs need lock-age, and a crates.io
+  # outage must not skip them.
+  # All checks needs it. Skipped on a docs-only PR, like the rest.
+  crate-age:
+    name: Crate age - every added crate version is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's Cargo.lock
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate.
+      - name: Crate age (every added crate version is at least 7 days old)
+        run: |
+          node --test scripts/ci/crate-age.node-test.mjs
+          node scripts/ci/crate-age.mjs --base auto
+
   # rustfmt + clippy, split from the test job so the two run in parallel.
   rust-lint:
     name: Rust lint (Windows) - rustfmt + clippy
@@ -1509,6 +1542,7 @@ jobs:
     needs:
       - changes
       - lock-age
+      - crate-age
       - rust-lint
       - rust-tests
       - cross-check
