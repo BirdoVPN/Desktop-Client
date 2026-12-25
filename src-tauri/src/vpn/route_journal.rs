@@ -550,6 +550,37 @@ pub(crate) fn forget(route: &GatewayRoute) {
     }
 }
 
+/// The address whose host route keeps a session's own packets out of its
+/// tunnel. Without Stealth that is the WireGuard endpoint, the relay.
+/// With Stealth the endpoint is Xray's port on this computer, and the packets
+/// that must stay out are Xray's, to the relay it dials (`relay_endpoint`,
+/// `host:port`). Both Unix tunnels pinned 127.0.0.1 there and left the relay
+/// without a route of its own. On Linux Xray's packets then followed the
+/// tunnel's routes after the handshake, back into the tunnel they were
+/// carrying, and the app said Connected over a session that carried nothing.
+/// macOS keeps a TCP connection that is up on the interface of its source
+/// address (read in its kernel, not measured), so there the next connection
+/// that Xray opens to the relay would have gone into the tunnel.
+///
+/// `Err` when Xray's relay is no IPv4 address. There is no route to pin then,
+/// so the tunnel must not come up (`prepare_tunnel` refuses such a relay
+/// before anything starts for it).
+pub(crate) fn address_outside_the_tunnel(
+    endpoint: std::net::IpAddr,
+    relay_endpoint: &str,
+) -> Result<std::net::IpAddr, String> {
+    if !endpoint.is_loopback() {
+        return Ok(endpoint);
+    }
+    match relay_endpoint.parse::<std::net::SocketAddrV4>() {
+        Ok(relay) if !relay.ip().is_loopback() => Ok((*relay.ip()).into()),
+        _ => Err(
+            "The relay of this Stealth session has no address to keep outside the tunnel"
+                .to_string(),
+        ),
+    }
+}
+
 /// Delete the routes a previous process left behind (see the module docs),
 /// and keep on record any delete that did not prove its route gone. Only
 /// where no tunnel of this process can be up: beside a live session these
@@ -907,6 +938,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The route to pin is the relay's, whoever dials it.
+    #[test]
+    fn the_address_outside_the_tunnel_is_the_relays() {
+        let pin = |endpoint: &str, relay: &str| {
+            address_outside_the_tunnel(endpoint.parse().unwrap(), relay).map(|ip| ip.to_string())
+        };
+        // Without Stealth the WireGuard endpoint is the relay.
+        assert_eq!(
+            pin("203.0.113.7", "203.0.113.7:51820").as_deref(),
+            Ok("203.0.113.7")
+        );
+        // With Stealth it is Xray's local port, and Xray dials the relay.
+        assert_eq!(
+            pin("127.0.0.1", "203.0.113.7:443").as_deref(),
+            Ok("203.0.113.7")
+        );
+        // No address to pin: the start fails, it does not go on unpinned.
+        for relay in ["relay.example.com:443", "127.0.0.1:443", "203.0.113.7", ""] {
+            assert!(pin("127.0.0.1", relay).is_err(), "{relay:?}");
+        }
     }
 
     /// The record and its directory are the effective user's alone (root's,

@@ -55,7 +55,7 @@
 //! pins" claim here.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -68,6 +68,7 @@ use rustls::{
 use serde::Deserialize;
 
 use crate::api::cert_pin::{tls_provider, PinRejection, VerifiedPathPins};
+use crate::api::connections::{PathClient, NETWORK_PATH};
 
 /// DoH response format (Cloudflare JSON API)
 #[derive(Deserialize)]
@@ -554,7 +555,7 @@ pub async fn resolve_all_via_doh(hostname: &str) -> Result<Vec<Ipv4Addr>, String
     let mut pinning_failures = 0u32;
 
     for provider in DOH_PROVIDERS {
-        match resolve_single_provider(client, provider, hostname).await {
+        match resolve_single_provider(&client, provider, hostname).await {
             Ok(ips) => {
                 tracing::debug!(
                     "DoH resolved {} via {}",
@@ -611,17 +612,21 @@ pub async fn resolve_all_via_doh(hostname: &str) -> Result<Vec<Ipv4Addr>, String
 ///
 /// PWR-6: previously a fresh `reqwest::Client` (and therefore a fresh TLS
 /// handshake and connection pool) was built on EVERY resolution. Hoisting it also
-/// lets the bootstrap overrides be installed exactly once.
-static DOH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+/// lets the bootstrap overrides be installed in one place. It starts over when
+/// a tunnel comes up or goes away (`api::connections`).
+static DOH_CLIENT: LazyLock<PathClient> =
+    LazyLock::new(|| PathClient::on(&NETWORK_PATH, build_doh_client));
 
-/// Build (once) the DoH client with hardcoded bootstrap addresses for the
-/// provider, so resolving its own hostname never falls back to the system
-/// resolver (see `DoHProvider::bootstrap`).
-fn doh_client() -> Result<&'static reqwest::Client, String> {
-    if let Some(client) = DOH_CLIENT.get() {
-        return Ok(client);
-    }
+fn doh_client() -> Result<reqwest::Client, String> {
+    DOH_CLIENT
+        .current()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
 
+/// Build the DoH client with hardcoded bootstrap addresses for the provider,
+/// so resolving its own hostname never falls back to the system resolver (see
+/// `DoHProvider::bootstrap`).
+fn build_doh_client() -> reqwest::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .https_only(true) // Enforce HTTPS only
@@ -641,15 +646,7 @@ fn doh_client() -> Result<&'static reqwest::Client, String> {
         builder = builder.resolve_to_addrs(provider.host, &addrs);
     }
 
-    let client = builder
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    // A concurrent caller may have won the race; either client is equivalent.
-    let _ = DOH_CLIENT.set(client);
-    DOH_CLIENT
-        .get()
-        .ok_or_else(|| "DoH client unavailable".to_string())
+    builder.build()
 }
 
 /// Internal error type to distinguish pinning failures from network errors
@@ -765,6 +762,15 @@ fn is_private_ip(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The DoH client starts over with the API's.
+    #[test]
+    fn the_doh_client_starts_over_with_the_network_path() {
+        assert!(doh_client().is_ok());
+        NETWORK_PATH.changed();
+        assert!(!DOH_CLIENT.is_built(), "it kept its connections");
+        assert!(doh_client().is_ok(), "the next lookup builds it");
+    }
 
     /// As for the API client (`cert_pin`): the first message to a DoH provider
     /// does not change with a rustls update.

@@ -44,6 +44,9 @@ import { loadSubscription } from '@/session/session-data';
 /** The one line Local Network Sharing keeps (owner, 2026-11-07; mobile's text). */
 export const LOCAL_NETWORK_SHARING_WARNING = 'While on, devices on your local network can reach this device.';
 
+/** The Stealth Mode row while it is on and the plan does not include it. */
+export const STEALTH_NO_EFFECT_COPY = "Stealth Mode isn't included in your plan, so this setting has no effect.";
+
 export function VpnSettings() {
   const { settings, popRoute, pushRoute, plan, planGates, connectionState, dnsFilteringAvailable, reapplying } =
     useAppStore(
@@ -65,7 +68,12 @@ export function VpnSettings() {
   // not known yet: the row waits instead of showing a paying user a lock.
   // MR-1517: the server's plan-gating table decides, the built-in one where it
   // is silent.
+  //
+  // The plan decides only who may turn it ON. A switch that is on is shown on,
+  // and can be turned off on any plan or none: shown off and locked, a choice
+  // that outlived its plan could not be taken back.
   const stealthUnlocked = planHasFeature(plan, planGates, 'stealthMode');
+  const stealthWaits = !settings.stealthMode && stealthUnlocked === null;
   const stealthPlan = planName(lowestPlanWith('stealthMode', planGates) ?? 'OPERATIVE');
 
   // BirdoShield vs Custom DNS (PR #160 review, must-fix 1): the Rust tunnel
@@ -132,18 +140,23 @@ export function VpnSettings() {
             icon={EyeOff}
             iconColor={status.blue}
             title="Stealth Mode"
-            status={stealthUnlocked === null ? 'Checking your plan…' : undefined}
-            // `&& unlocked` so a saved ON cannot resurface after a downgrade.
-            checked={settings.stealthMode && stealthUnlocked === true}
+            status={
+              stealthWaits
+                ? 'Checking your plan…'
+                : settings.stealthMode && stealthUnlocked === false
+                  ? STEALTH_NO_EFFECT_COPY
+                  : undefined
+            }
+            checked={settings.stealthMode}
             onCheckedChange={(v) => save({ stealthMode: v })}
-            enabled={stealthUnlocked !== null}
+            enabled={!stealthWaits}
             locked={
-              stealthUnlocked === false
+              !settings.stealthMode && stealthUnlocked === false
                 ? { onClick: () => pushRoute('pricing'), label: stealthPlan }
                 : undefined
             }
           />
-          {stealthUnlocked === null && (
+          {stealthWaits && (
             <button
               type="button"
               onClick={() => void loadSubscription(true)}
