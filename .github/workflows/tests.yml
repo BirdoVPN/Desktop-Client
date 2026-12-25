@@ -167,6 +167,40 @@ jobs:
           node --test scripts/ci/crate-age.node-test.mjs
           node scripts/ci/crate-age.mjs --base auto
 
+  # MR-3047: every action a change adds to .github, or moves to another commit, must
+  # have been public for at least 7 days: its tag points to the pinned commit, and by
+  # GitHub's own times its release and the commit are 7 days old. Dependabot's
+  # cooldown covers only Dependabot's own PRs. A job of its own, like crate-age.
+  # All checks needs it. Skipped on a docs-only PR, like the rest.
+  action-age:
+    name: Action age - every added action is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's .github
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate. The token only raises GitHub's limit of
+      # requests an hour; the gate asks without it when GitHub refuses it.
+      - name: Action age (every added action is at least 7 days old)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --test scripts/ci/action-age.node-test.mjs
+          node scripts/ci/action-age.mjs --base auto
+
   # rustfmt + clippy, split from the test job so the two run in parallel.
   rust-lint:
     name: Rust lint (Windows) - rustfmt + clippy
@@ -1543,6 +1577,7 @@ jobs:
       - changes
       - lock-age
       - crate-age
+      - action-age
       - rust-lint
       - rust-tests
       - cross-check
