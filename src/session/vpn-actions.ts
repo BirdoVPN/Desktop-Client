@@ -19,9 +19,11 @@ import {
   parseVpnStatus,
   pickBestServer,
   toIpcError,
+  type IpcError,
   type UpdateResume,
 } from '@/lib/ipc';
-import { isSilentError } from '@/lib/errors';
+import { isSilentError, vpnErrorCopy } from '@/lib/errors';
+import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
 import { command } from '@/session/command';
 import { useAppStore, type PendingAction, type Server } from '@/store/app-store';
@@ -41,12 +43,43 @@ export async function resyncStatus(): Promise<void> {
 // resolves `cancelled`, and its `finally` must not clear the newer mark.
 let pendingToken = 0;
 
+/**
+ * A change of server that got no answer (`network_offline`, a sign-in renewal
+ * without one included). The network may be gone, or the old server: the app
+ * cannot tell which, so it claims neither. It does not say "try again" either:
+ * every new pick would wait as long again.
+ */
+const SWITCH_UNANSWERED_COPY =
+  "BirdoVPN got no answer, so your server wasn't changed. If websites don't load, " +
+  'click Disconnect, then connect to the new server.';
+
+/**
+ * A command that failed while the tunnel stayed up: a switch that Rust gave up
+ * before it touched the old session (`fail_connect`). The state is `connected`
+ * again, which clears `commandError`, so the card went back to the old server
+ * and nothing said why. The notice says it, with the server the traffic still
+ * goes through. An ended session has its own words on Login.
+ */
+function noticeKeptSession(err: IpcError): void {
+  const s = useAppStore.getState();
+  if (s.connectionState !== 'connected' || err.code === 'session_expired') return;
+  if (err.code === 'network_offline') {
+    s.showNotice({ text: SWITCH_UNANSWERED_COPY, tone: 'danger' });
+    return;
+  }
+  const live = findLiveServer(s.servers, s.liveServerId, s.liveServerName);
+  const name = live ? serverTitle(live) : s.liveServerName;
+  const kept = name && !s.liveMultiHop ? `You're still connected to ${name}.` : "You're still connected.";
+  s.showNotice({ text: `${vpnErrorCopy(err, s.killSwitchBlocking).message} ${kept}`, tone: 'danger' });
+}
+
 async function run(
   pending: PendingAction,
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<boolean> {
   const token = ++pendingToken;
+  let failed: IpcError | null = null;
   const s = useAppStore.getState();
   s.setPendingAction(pending);
   s.setCommandError(null);
@@ -56,13 +89,19 @@ async function run(
   } catch (e) {
     const err = toIpcError(e);
     // `cancelled` is the user's own Disconnect landing on an in-flight connect.
-    if (!isSilentError(err)) useAppStore.getState().setCommandError(err);
+    if (!isSilentError(err)) {
+      useAppStore.getState().setCommandError(err);
+      failed = err;
+    }
     return false;
   } finally {
     // Read Rust's state BEFORE dropping the mark, so the screen goes straight
     // from "Connecting…" to the result instead of flashing the old state.
     await resyncStatus();
-    if (token === pendingToken) useAppStore.getState().setPendingAction(null);
+    if (token === pendingToken) {
+      useAppStore.getState().setPendingAction(null);
+      if (failed) noticeKeptSession(failed);
+    }
   }
 }
 
