@@ -1032,10 +1032,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Thirty-one tests, all required: an --ignored filter that matches
+          # Thirty-three tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 31 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all thirty-one tests"
+          if ! grep -qE 'test result: ok\. 33 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all thirty-three tests"
             exit 1
           fi
 

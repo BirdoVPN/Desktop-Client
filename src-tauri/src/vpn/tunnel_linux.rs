@@ -8244,6 +8244,9 @@ mod netns_teardown_tests {
     /// A host behind the relay. What reaches it through the tunnel comes back
     /// from it ([`udp_echo`]).
     const BEYOND: &str = "198.51.100.7:9";
+    /// Another host out there. The kill switch tests give it a route of its own
+    /// past the tunnel, so what goes to it is what leaves BESIDE the tunnel.
+    const OTHER_HOST: &str = "203.0.113.8";
 
     /// This namespace as a computer behind a router: while it lives, the
     /// default route leads through the veth pair to the far namespace, where
@@ -8266,9 +8269,11 @@ mod netns_teardown_tests {
     impl BehindARouter {
         fn start() -> (Self, FarSockets) {
             let (pair, (wireguard, listener, inner)) = Upstream::start_with(|| {
-                let cidr = format!("{FAR_RELAY}/32");
-                let (ok, out) = ip(&["addr", "add", cidr.as_str(), "dev", "lo"]);
-                assert!(ok, "far namespace: the relay's address: {out}");
+                for host in [FAR_RELAY, OTHER_HOST] {
+                    let cidr = format!("{host}/32");
+                    let (ok, out) = ip(&["addr", "add", cidr.as_str(), "dev", "lo"]);
+                    assert!(ok, "far namespace: the address {host}: {out}");
+                }
                 let wireguard = std::net::UdpSocket::bind((FAR_RELAY, UPSTREAM_PORT))
                     .expect("bind the relay's WireGuard port");
                 let listener = std::net::TcpListener::bind((FAR_RELAY, FAR_STEALTH_PORT))
@@ -8527,6 +8532,168 @@ mod netns_teardown_tests {
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
         assert_eq!(resolv_conf(), before);
+    }
+
+    /// What became of a datagram to OTHER_HOST, which has a route past the
+    /// tunnel.
+    #[derive(Debug, PartialEq, Eq)]
+    enum BesideTheTunnel {
+        /// It arrived: nothing listens there, and the host said so.
+        Arrived,
+        /// This computer's own firewall refused to send it.
+        Refused,
+        /// Neither. No proof of anything.
+        NoAnswer,
+    }
+
+    async fn beside_the_tunnel() -> BesideTheTunnel {
+        use std::io::ErrorKind;
+        let probe = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .expect("a probe socket");
+        probe
+            .connect((OTHER_HOST, 9))
+            .await
+            .expect("point the probe at OTHER_HOST");
+        let mut buf = [0u8; 16];
+        for _ in 0..4 {
+            match probe.send(b"birdo-probe").await.map_err(|e| e.kind()) {
+                Err(ErrorKind::PermissionDenied) => return BesideTheTunnel::Refused,
+                Err(ErrorKind::ConnectionRefused) => return BesideTheTunnel::Arrived,
+                _ => {}
+            }
+            let answer =
+                tokio::time::timeout(Duration::from_millis(500), probe.recv(&mut buf)).await;
+            if matches!(&answer, Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused) {
+                return BesideTheTunnel::Arrived;
+            }
+        }
+        BesideTheTunnel::NoAnswer
+    }
+
+    /// The Stealth session of the test above with the kill switch ON, as it is
+    /// by default. The block-all is up while the session carries data, so it
+    /// has to let out what Xray sends to the relay, and nothing else.
+    ///
+    /// The steps and their order are the app's own: a connect names the relay
+    /// to the block (`apply_relay_permit`), brings the tunnel up, then arms
+    /// (`session::attempt`). With `block_first` the block is up before the
+    /// relay is named, as for a re-dial (`auto_reconnect`), and the handshake
+    /// has to get out through it.
+    ///
+    /// Two CONTROLS. The block is really on: a datagram beside the tunnel
+    /// arrives before it and after it, and is refused while it is up. And the
+    /// session really runs through it: with the relay's permit taken away the
+    /// same session carries nothing.
+    async fn stealth_with_the_kill_switch_on(block_first: bool) {
+        use crate::commands::killswitch;
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let (router, far) = BehindARouter::start();
+        let (ok, out) = ip(&[
+            "route",
+            "add",
+            OTHER_HOST,
+            "via",
+            UPSTREAM,
+            "dev",
+            UPSTREAM_IF,
+        ]);
+        assert!(ok, "the route past the tunnel: {out}");
+        let key = WgPrivateKey::generate();
+        let relay = relay_on(far.wireguard, key.public_key());
+        let wireguard = relay.endpoint.parse().expect("the relay's address");
+        let stealth = StealthOverTcp::start(far.listener, far.inner, wireguard).await;
+        let mut through_xray = config(&relay);
+        through_xray.endpoint = stealth.endpoint.clone();
+        let relay_endpoint = format!("{FAR_RELAY}:{FAR_STEALTH_PORT}");
+        let beside_before = beside_the_tunnel().await;
+
+        let mut armed = None;
+        if block_first {
+            armed = Some(killswitch::netns_kill_switch::arm().await);
+        }
+        let permitted =
+            crate::commands::session::apply_relay_permit(&relay_endpoint, true, false).await;
+        let vm = crate::vpn::manager::VpnManager::new();
+        let connected = vm
+            .connect(
+                through_xray,
+                key,
+                label("netns-far-stealth"),
+                crate::vpn::manager::RelayTarget {
+                    endpoint: &relay_endpoint,
+                    stealth: true,
+                },
+                false,
+                user_dial(&vm),
+            )
+            .await;
+        if !block_first {
+            armed = Some(killswitch::netns_kill_switch::arm().await);
+        }
+        let blocking = killswitch::platform_is_blocking();
+        let route = ip(&["route", "get", FAR_RELAY]).1;
+        let carried = connected.is_ok() && carries_data().await;
+        let beside = beside_the_tunnel().await;
+
+        killswitch::set_vpn_server_ip(None).await;
+        let rearmed = killswitch::rearm_for_relay().await;
+        let carried_without_the_permit = carries_data().await;
+
+        let disconnected = vm.disconnect().await;
+        let lifted = killswitch::disarm().await;
+        drop(armed);
+        let beside_after = beside_the_tunnel().await;
+        let left = ip(&["route", "show", FAR_RELAY]).1;
+        drop(stealth);
+        drop(relay);
+        drop(router);
+
+        permitted.expect("name the relay to the block");
+        connected.expect("a Stealth session with the kill switch on");
+        rearmed.expect("take the relay's permit away");
+        disconnected.expect("disconnect");
+        lifted.expect("lift the block-all, as a Disconnect does");
+        assert!(blocking, "the kill switch's block is not up");
+        assert_eq!(
+            (beside_before, beside, beside_after),
+            (
+                BesideTheTunnel::Arrived,
+                BesideTheTunnel::Refused,
+                BesideTheTunnel::Arrived
+            ),
+            "CONTROL: a datagram beside the tunnel, before the block, under it, and after it"
+        );
+        assert!(
+            carried,
+            "Connected with the kill switch on, and nothing comes back through the tunnel. The \
+             route of the relay that Xray dials: {route}"
+        );
+        assert!(
+            !carried_without_the_permit,
+            "CONTROL: the session carries data without the relay's permit, so it does not run \
+             through the block"
+        );
+        assert!(left.trim().is_empty(), "the relay's route stayed: {left}");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// The first connect: the block goes up once the tunnel is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_stealth_session_carries_data_with_the_kill_switch_on() {
+        stealth_with_the_kill_switch_on(false).await;
+    }
+
+    /// A re-dial: the block is up first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_stealth_session_dialled_behind_the_block_carries_data() {
+        stealth_with_the_kill_switch_on(true).await;
     }
 
     /// MR-2135: a run killed mid-switch leaves the hold in the kernel, since
