@@ -377,6 +377,42 @@ describe('Dashboard: Multi-Hop and identity', () => {
     expect(callsTo('save_settings')).toHaveLength(0);
   });
 
+  describe('Multi-Hop is on, and the session takes one server (a birdo://connect link, MR-3619)', () => {
+    const pair = { multiHopEnabled: true, multiHopEntryNodeId: 'a', multiHopExitNodeId: 'b' };
+    beforeEach(() => {
+      useAppStore.setState({
+        settings: { ...defaultSettings, killSwitchEnabled: false, ...pair },
+        servers: [S('a'), S('b'), S('c')],
+        currentServer: S('c'),
+      });
+    });
+
+    it.each(['connected', 'reconnecting', 'switching'])('%s: the card names that server, not the pair', (state) => {
+      setStatus({ state, server_id: 'c' });
+      render(<Dashboard />);
+      expect(screen.getByTestId('server-selector')).toHaveTextContent('Node c');
+      expect(screen.queryByRole('button', { name: /^Entry server/ })).not.toBeInTheDocument();
+    });
+
+    it('a Multi-Hop session that reconnects keeps its pair, and no card to click', () => {
+      // As Rust sends it: the server id goes with the tunnel, the route stays.
+      const multi_hop = { entry_id: 'b', entry_name: 'Node b', exit_id: 'a', exit_name: 'Node a' };
+      setStatus({ state: 'connected', server_id: 'a', multi_hop });
+      setStatus({ state: 'reconnecting', server_id: null, multi_hop });
+      render(<Dashboard />);
+      expect(screen.getByRole('button', { name: /^Entry server: Node b/ })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /^Exit server: Node a/ })).toBeDisabled();
+      expect(screen.queryByTestId('server-selector')).not.toBeInTheDocument();
+    });
+
+    it.each(['disconnected', 'connecting', 'error'])('%s: the pair, which is what Connect takes', (state) => {
+      setStatus({ state });
+      render(<Dashboard />);
+      expect(screen.getByRole('button', { name: /^Entry server: Node a/ })).toBeInTheDocument();
+      expect(screen.queryByTestId('server-selector')).not.toBeInTheDocument();
+    });
+  });
+
   it('an unknown plan shows no lock and routes to no upsell (W2-011)', async () => {
     useAppStore.setState({ account: { ...useAppStore.getState().account, plan: null } });
     setStatus({ state: 'disconnected' });

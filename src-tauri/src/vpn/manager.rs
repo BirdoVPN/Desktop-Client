@@ -1537,7 +1537,12 @@ impl VpnManager {
                 .disconnect_to_with(state, |p| p.gave_up = gave_up)
                 .await;
         } else {
-            let _ = self.write_state_with(state, |p| p.gave_up = gave_up).await;
+            let _ = self
+                .write_state_with(state, |p| {
+                    p.gave_up = gave_up;
+                    p.multi_hop = None;
+                })
+                .await;
         }
     }
 
@@ -1646,7 +1651,10 @@ impl VpnManager {
             .write_state_with(final_state, |p| {
                 p.server_id = None;
                 p.server_origin = None;
-                p.multi_hop = None;
+                // The loop dials the same route again, so the UI keeps it (MR-3619).
+                if !matches!(p.state, ConnectionState::Reconnecting { .. }) {
+                    p.multi_hop = None;
+                }
                 p.stealth_not_in_plan = false;
                 p.over_stealth = false;
                 extra(p);
@@ -3057,6 +3065,43 @@ mod tests {
         );
         assert_eq!(p.multi_hop, None);
         assert!(!p.stealth_not_in_plan && !p.over_stealth);
+    }
+
+    /// MR-3619: without its route a Multi-Hop session that reconnects looked
+    /// like one hop, and a click on its server card made it one.
+    #[tokio::test]
+    async fn a_multi_hop_route_stays_published_while_it_is_dialled_again() {
+        let route = MultiHopStatus {
+            entry_id: "entry-1".into(),
+            entry_name: "Frankfurt".into(),
+            exit_id: "exit-1".into(),
+            exit_name: "Reykjavik".into(),
+        };
+        for gives_up in [true, false] {
+            let mgr = VpnManager::with_block_probe(not_blocking);
+            let _ = mgr
+                .write_state_with(ConnectionState::Connected, |p| {
+                    p.server_id = Some("exit-1".into());
+                    p.multi_hop = Some(route.clone());
+                })
+                .await;
+            mgr.disconnect_to(ConnectionState::Reconnecting {
+                attempt: 1,
+                last_error: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(mgr.published().multi_hop, Some(route.clone()));
+            assert_eq!(mgr.published().server_id, None);
+            // Nothing dials it after either of these.
+            if gives_up {
+                mgr.end_in_error(IpcError::unknown("x"), Some(GaveUp { attempts: 10 }))
+                    .await;
+            } else {
+                mgr.disconnect().await.unwrap();
+            }
+            assert_eq!(mgr.published().multi_hop, None, "gives up: {gives_up}");
+        }
     }
 
     /// A manager whose disconnect waits on `count` (one cleanup "running"

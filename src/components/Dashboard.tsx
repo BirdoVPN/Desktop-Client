@@ -121,8 +121,12 @@ export function Dashboard() {
   // taking the old route (W2-010). In `error` no traffic takes any route, though
   // Rust can still name the one of a session that broke off: the pair is the
   // chosen one again, and free (MR-3510).
+  // Multi-Hop can be on while the session takes one hop: a birdo://connect link
+  // names one server and is accepted as that. The card then names that server,
+  // not the pair, which is only what the next Connect takes (MR-3619).
+  const inSession = isConnected || display === 'reconnecting' || display === 'switching';
   const liveRoute = routeLocked ? liveMultiHop : null;
-  const showPair = multiHopEnabled || liveRoute !== null;
+  const showPair = liveRoute !== null || (multiHopEnabled && !inSession);
   const byId = (id: string | null | undefined) => servers.find((s) => s.id === id) ?? null;
   const entryServer = byId(liveRoute?.entryId ?? entryId);
   const exitServer = byId(liveRoute?.exitId ?? exitId);
