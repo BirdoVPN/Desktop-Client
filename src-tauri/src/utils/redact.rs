@@ -270,26 +270,37 @@ pub fn sanitize_always(msg: &str) -> String {
         use once_cell::sync::Lazy;
         use regex::Regex;
 
-        // Compiled once, reused across calls
+        // Compiled once, reused across calls.
+        //
+        // Four or more numbers of 0-255 with dots between them. `1.4.300.2` is
+        // not an address and stays readable.
         static IPV4_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").expect("IPv4 regex")
+            Regex::new(
+                r"(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\.){3,}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])",
+            )
+            .expect("IPv4 regex")
         });
+        // `(?-u:\b)` here and below is an ASCII word boundary. The IPv4 rule
+        // runs before this one, so its mark may stand in the name.
         static EMAIL_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").expect("email regex")
+            Regex::new(
+                r"(?-u:\b)[A-Za-z0-9._%+-]+(?:\[redacted-ipv4\][A-Za-z0-9._%+-]*)*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+            )
+            .expect("email regex")
         });
         // Matches common hostname patterns. P1-dk-redaction-incomplete: two
         // labels are enough ("birdo.app" is as identifying as "api.birdo.app"),
         // so the repeated-label group is now optional. The last label is
         // captured for `looks_like_a_host`.
         static HOST_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"\b[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,}\.([a-zA-Z]{2,})\b").expect("hostname regex")
+            Regex::new(r"(?-u:\b)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,}\.([a-zA-Z]{2,})(?-u:\b)").expect("hostname regex")
         });
         // P1-dk-redaction-incomplete: IPv6 literals. Two shapes — an expanded
         // run of >= 5 hex groups (>= 5 avoids matching hh:mm:ss timestamps),
         // and anything containing "::" flanked by hex groups.
         static IPV6_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?i)\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b|(?i)\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*",
+                r"(?i)(?-u:\b)(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}(?-u:\b)|(?i)(?-u:\b)(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*",
             )
             .expect("IPv6 regex")
         });
@@ -298,7 +309,8 @@ pub fn sanitize_always(msg: &str) -> String {
         // tokens and API keys are similar). Over-redaction of a long opaque id
         // is an acceptable trade in a privacy sink.
         static JWT_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,}){1,2}\b").expect("JWT regex")
+            Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,}){1,2}(?-u:\b)")
+                .expect("JWT regex")
         });
         static TOKEN_RE: Lazy<Regex> =
             Lazy::new(|| Regex::new(r"[A-Za-z0-9+/_-]{32,}={0,2}").expect("token regex"));
@@ -311,8 +323,10 @@ pub fn sanitize_always(msg: &str) -> String {
             // Any run of backslashes: `{path:?}` prints `C:\\Users\\Jane\\…`
             // (round 4 of the review), and a message quoted twice doubles
             // them again (round 5).
-            Regex::new(r#"(?i)(\b[a-z]:\\+users\\+)[^\\/:*?"<>|\r\n]+|(/(?:Users|home)/)[^/\s:]+"#)
-                .expect("user folder regex")
+            Regex::new(
+                r#"(?i)((?-u:\b)[a-z]:\\+users\\+)[^\\/:*?"<>|\r\n]+|(/(?:Users|home)/)[^/\s:]+"#,
+            )
+            .expect("user folder regex")
         });
         // P2-13: Strip stack traces (lines starting with "at " or Java-style exception patterns)
         static STACK_TRACE_RE: Lazy<Regex> =
@@ -339,29 +353,12 @@ pub fn sanitize_always(msg: &str) -> String {
             })
             .to_string();
 
-        // Tokens/keys first, before the host/IP passes fragment them.
+        // IPv4 first (P6-CLI-D-06: every octet goes, see `mask_ip`), then keys,
+        // then IPv6. At most the digits at the edge of a key go with an address.
+        let result = IPV4_RE.replace_all(&result, "[redacted-ipv4]").to_string();
         let result = JWT_RE.replace_all(&result, "[redacted-token]").to_string();
         let result = TOKEN_RE
             .replace_all(&result, "[redacted-token]")
-            .to_string();
-        // IPv4 BEFORE IPv6 (review of #222): an IPv4 address embedded in an
-        // IPv6 one (`::ffff:185.199.110.153`, NAT64 `64:ff9b::…`) went the
-        // other way round: the IPv6 pass took `::ffff:185` as a whole
-        // address and left `.199.110.153`, which no longer matched the IPv4
-        // pattern — three octets out. Now the dotted quad goes first and the
-        // IPv6 prefix after it.
-        let result = IPV4_RE
-            .replace_all(&result, |caps: &regex::Captures| {
-                // Only redact if all four octets are valid (0-255); otherwise
-                // leave the (non-IP) text untouched to preserve message clarity.
-                // Every octet goes (P6-CLI-D-06, see `mask_ip`).
-                let valid = (1..=4).all(|i| caps[i].parse::<u8>().is_ok());
-                if valid {
-                    "[redacted-ipv4]".to_string()
-                } else {
-                    caps[0].to_string()
-                }
-            })
             .to_string();
 
         let result = IPV6_RE.replace_all(&result, "[redacted-ipv6]").to_string();
@@ -514,6 +511,115 @@ mod tests {
             "connect [[redacted-ipv6]:[redacted-ipv4]]:443 refused"
         );
         assert_eq!(mask_ip("::ffff:185.199.110.153"), ":x:x:x:x:x:x:x");
+    }
+
+    /// IPv4 addresses beside other text.
+    #[test]
+    fn an_ipv4_address_goes_whole_whatever_stands_beside_it() {
+        for (raw, want) in [
+            (
+                "peer ::ff198.51.100.7 reset the stream",
+                "peer [redacted-ipv6][redacted-ipv4] reset the stream",
+            ),
+            (
+                "peer ::a198.51.100.7:51820 is gone",
+                "peer [redacted-ipv6][redacted-ipv4]:51820 is gone",
+            ),
+            ("::aaaa1.1.1.1", "[redacted-ipv6][redacted-ipv4]"),
+            ("x::ffff198.51.100.7", "x[redacted-ipv6][redacted-ipv4]"),
+            (
+                "e::A198.51.100.7:51820 failed",
+                "[redacted-ipv6][redacted-ipv4]:51820 failed",
+            ),
+            (
+                "route_198.51.100.7 failed after 198.51.100.7ms",
+                "route_[redacted-ipv4] failed after [redacted-ipv4]ms",
+            ),
+            (
+                "hop 10.0.2.198.51.100.7 is lost",
+                "hop [redacted-ipv4] is lost",
+            ),
+            (
+                "GET https://198.51.100.7/api/v1/client/config/servers/list failed",
+                "GET https://[redacted-ipv4][redacted-token] failed",
+            ),
+            (
+                "open /var/lib/birdo/some/long/path/198.51.100.7 failed",
+                "open /var/lib/birdo/some/long/path/[redacted-ipv4] failed",
+            ),
+            (
+                "rule Some-Long-Rule-Name-For-A-Relay-198.51.100.7 exists",
+                "rule [redacted-token][redacted-ipv4] exists",
+            ),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
+        // A key beside an address.
+        let key = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+        assert_eq!(
+            sanitize_always(&format!("peer 198.51.100.7/{key} rejected")),
+            "peer [redacted-ipv4][redacted-token] rejected"
+        );
+        // Not addresses: left readable.
+        for readable in ["build 1.4.300.2", "Windows 10.0.26100.4652"] {
+            assert_eq!(sanitize_always(readable), readable);
+        }
+    }
+
+    /// E-mail addresses beside other text.
+    #[test]
+    fn e_mail_addresses_beside_other_text() {
+        for (raw, want) in [
+            (
+                "open jane@example.com_2026.log failed",
+                "open [redacted-email]_2026.log failed",
+            ),
+            ("jane@example.com1 is taken", "[redacted-email]1 is taken"),
+            (
+                "jane1.2.3.4@example.com is taken",
+                "[redacted-email] is taken",
+            ),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
+    }
+
+    /// Addresses and a token in Japanese, Chinese, Korean and Russian text.
+    #[test]
+    fn addresses_in_other_scripts() {
+        for (raw, want) in [
+            (
+                "サーバー198.51.100.7に接続できませんでした",
+                "サーバー[redacted-ipv4]に接続できませんでした",
+            ),
+            (
+                "接続先2606:4700:4700::1111に接続できません",
+                "接続先[redacted-ipv6]に接続できません",
+            ),
+            ("接続2001:db8:1:2:3:4:5:6に", "接続[redacted-ipv6]に"),
+            (
+                "トークンeyJhbGciOiJI.eyJzdWIi.c2lnが無効です",
+                "トークン[redacted-token]が無効です",
+            ),
+            (
+                "ホストapi.birdo.appが見つかりませんでした",
+                "ホスト[redacted-host]が見つかりませんでした",
+            ),
+            (
+                "宛先user@example.comは無効なアドレスです",
+                "宛先[redacted-email]は無効なアドレスです",
+            ),
+            (
+                r"場所C:\Users\Jane\x.txtを開けません",
+                r"場所C:\Users\[redacted-user]\x.txtを開けません",
+            ),
+            ("服务器api.birdo.app没有", "服务器[redacted-host]没有"),
+            ("198.51.100.7에 연결", "[redacted-ipv4]에 연결"),
+            ("jane@example.com에게", "[redacted-email]에게"),
+            ("сервер198.51.100.7", "сервер[redacted-ipv4]"),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
     }
 
     /// Review of #222 (P3.6): file names and dotted code identifiers are not
