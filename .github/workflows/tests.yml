@@ -834,6 +834,26 @@ jobs:
             exit 1
           fi
 
+      # The kill switch's block itself, for a second or two: a connection that
+      # was open before it goes on, both one on this runner and one to the
+      # address that stands for the relay. The runner's own connections wait that
+      # long. Afterwards the network has to be back. One test, required.
+      - name: Open connections under the kill switch (macOS, root)
+        if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib pf_open_connection_tests -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::pf_open_connection_tests failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
+            echo "::error::pf_open_connection_tests did not run"
+            exit 1
+          fi
+
       # The watch for another program that answers website names, on the
       # runner's own name service: a second one is added the way another VPN
       # does it (macOS: a name service for every name; Linux: a tunnel that

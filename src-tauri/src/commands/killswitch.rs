@@ -5046,6 +5046,78 @@ mod tests {
     }
 }
 
+/// The macOS runner's half of the block-all's permits: the block in the runner's
+/// own pf for a few seconds, while two connections are open. Root-only, so
+/// `#[ignore]`d here and run by tests.yml's "Open connections under the kill
+/// switch (macOS, root)" step.
+#[cfg(all(test, target_os = "macos"))]
+mod pf_open_connection_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// Does what one end says reach the other?
+    fn arrives(mut from: &TcpStream, mut to: &TcpStream) -> bool {
+        let mut heard = [0u8; 5];
+        from.write_all(b"hello").is_ok() && to.read_exact(&mut heard).is_ok() && heard == *b"hello"
+    }
+
+    /// Does the web server at the other end answer?
+    fn answers(mut server: &TcpStream) -> bool {
+        let asked = b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n";
+        let mut said = [0u8; 4];
+        server.write_all(asked).is_ok() && server.read_exact(&mut said).is_ok() && said == *b"HTTP"
+    }
+
+    /// Two programs on this Mac have a connection, and Stealth has one to the
+    /// relay, when the block goes up: both go on under it. A public web server
+    /// stands for the relay.
+    #[test]
+    #[ignore = "loads pf rules; run as root via --ignored (CI does)"]
+    fn a_connection_that_is_open_goes_on_under_the_block() {
+        let limited = |stream: TcpStream| {
+            let limit = Some(Duration::from_secs(3));
+            stream.set_read_timeout(limit).expect("a limit");
+            stream
+        };
+        let relay = Ipv4Addr::new(1, 1, 1, 1);
+        let web = SocketAddr::from((relay, 80));
+        // Three tries each without the block: a runner's network loses packets.
+        let dial = || {
+            let limit = Duration::from_secs(5);
+            let open = (0..3).find_map(|_| TcpStream::connect_timeout(&web, limit).ok());
+            limited(open.expect("the web server"))
+        };
+        let web_answers = || (0..3).any(|_| answers(&dial()));
+        assert!(web_answers(), "it answers nothing without the block");
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let here = TcpStream::connect(listener.local_addr().unwrap()).expect("this Mac");
+        let there = limited(listener.accept().expect("the other end").0);
+        let stealth = dial();
+        assert!(arrives(&here, &there));
+
+        let mut pf = PfState::new();
+        let inputs = pf_policy::Inputs {
+            relay: Some(relay),
+            ..pf_inputs()
+        };
+        let up = pf.engage(&Pfctl, &inputs);
+        let blocks = PfState::block_in_force(&Pfctl);
+        let on_this_mac = arrives(&here, &there);
+        let to_the_relay = answers(&stealth);
+        // Away again before anything is judged.
+        let lifted = pf.disengage(&Pfctl);
+        up.expect("the block");
+        assert!(blocks, "it was not in force");
+        assert!(on_this_mac, "two programs on this Mac were cut off");
+        assert!(to_the_relay, "Stealth's connection was cut off");
+        lifted.expect("the block is gone");
+        assert!(web_answers(), "the network did not come back");
+    }
+}
+
 /// The macOS runner's half of `pf_policy::names_rules`: a session's rules in the
 /// runner's own pf for a few seconds, as a session with the kill switch off
 /// loads them. Root-only, so `#[ignore]`d here and run by tests.yml's "Website

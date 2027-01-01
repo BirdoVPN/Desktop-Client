@@ -123,11 +123,19 @@ pub(crate) fn block_all_ruleset(b: &BlockAll<'_>) -> String {
         ));
     }
 
+    // `no state`, here and for the tunnel and the relay's TCP below, because
+    // connections are open already when the block goes up. To a `pass` that
+    // keeps state pf adds `flags S/SA`: of TCP it then matches only the packet
+    // that opens a connection, and the rest of an open one fell to `block drop
+    // all`. That was every connection between two programs on this Mac, at each
+    // connect, and Stealth's own to the relay: the app said Connected and
+    // nothing loaded until it had dialled again. Not `flags any` instead: a
+    // state made in the middle of a connection does not know its window scaling.
     r.push_str(&format!(
         "anchor \"{MARKER_ANCHOR}\"\n\
          anchor \"{BLOCK_ANCHOR}\"\n\
          block drop all\n\
-         pass quick on lo0 all\n"
+         pass quick on lo0 all no state\n"
     ));
 
     // TUNNEL PERMIT (MR-1125): exactly the interface the tunnel is using.
@@ -142,7 +150,9 @@ pub(crate) fn block_all_ruleset(b: &BlockAll<'_>) -> String {
     // it (`killswitch::tunnel_interface_up`), which re-loads an engaged block,
     // so the not-yet-built case is simply "no tunnel permit yet".
     match b.tunnel_interface {
-        Some(name) if is_utun_name(name) => r.push_str(&format!("pass quick on {name} all\n")),
+        Some(name) if is_utun_name(name) => {
+            r.push_str(&format!("pass quick on {name} all no state\n"));
+        }
         Some(_) => {
             // The kernel named it; this cannot happen. Refuse rather than write
             // an arbitrary string into a ruleset — the tunnel stays blocked.
@@ -236,21 +246,23 @@ pub(crate) fn block_all_ruleset(b: &BlockAll<'_>) -> String {
         ));
     }
 
-    // RELAY PERMIT — must be STATEFUL, and must also permit the INBOUND reply.
+    // RELAY PERMIT — must also permit the INBOUND reply, by a rule of its own.
     //
-    // This rule used to be `... to <ip> no state`. `no state` suppresses pf's
-    // implicit state creation, and the ruleset has no other `pass in` rule for
-    // the relay, so the relay's reply packets matched only the non-quick
-    // `block drop all` (pf is last-match) and were silently dropped. The
-    // WireGuard handshake is a REQUEST/RESPONSE exchange, so with the block
-    // engaged no tunnel could EVER be established — the kill switch became a
-    // permanent "cannot connect" rather than a fail-closed gap. `keep state`
-    // plus the explicit inbound permit fixes that; both are scoped to the one
-    // relay IP. Both transports, so a stealth/TCP fallback can reconnect too.
+    // This was one `... to <ip> no state` rule, and the ruleset has no other
+    // `pass in` rule for the relay, so the relay's reply packets matched only
+    // the non-quick `block drop all` (pf is last-match) and were silently
+    // dropped. The WireGuard handshake is a REQUEST/RESPONSE exchange, so with
+    // the block engaged no tunnel could EVER be established — the kill switch
+    // became a permanent "cannot connect" rather than a fail-closed gap. All
+    // are scoped to the one relay IP. Both transports, so a stealth/TCP
+    // fallback can reconnect too: UDP keeps state, which has no opening packet
+    // to wait for; TCP does not (see the loopback permit above).
     if let Some(ip) = b.relay {
         r.push_str(&format!(
-            "pass out quick inet proto {{ udp tcp }} to {ip} keep state\n\
-             pass in quick inet proto {{ udp tcp }} from {ip} keep state\n"
+            "pass out quick inet proto udp to {ip} keep state\n\
+             pass in quick inet proto udp from {ip} keep state\n\
+             pass out quick inet proto tcp to {ip} no state\n\
+             pass in quick inet proto tcp from {ip} no state\n"
         ));
     }
 
@@ -367,9 +379,13 @@ pub(crate) fn ipv4_hold_rules(hold: &Ipv4Hold, lan_sharing: bool) -> String {
             hold.euid
         ));
     }
+    // TCP to the relay without state matters here too: when the block-all is
+    // lifted during a switch, the hold takes its place while the incoming
+    // session's Stealth connection is open.
     if let Some(ip) = hold.relay {
         r.push_str(&format!(
-            "pass out quick inet proto {{ udp tcp }} to {ip} keep state\n"
+            "pass out quick inet proto udp to {ip} keep state\n\
+             pass out quick inet proto tcp to {ip} no state\n"
         ));
     }
     r.push_str("block drop out quick inet all\n");
@@ -1941,6 +1957,30 @@ mod tests {
         }
     }
 
+    /// A connection that is open when the block goes up goes on under it: on
+    /// this Mac itself, in the tunnel, and between Stealth and the relay. A TCP
+    /// permit that keeps state matches the opening packet only, so the one that
+    /// may is the app's own HTTPS, which begins anew after a connect.
+    #[test]
+    fn open_connections_go_on_under_the_block() {
+        for shape in every_shape(&[DOH, API]) {
+            let r = block_all_ruleset(&shape);
+            let mut stateful = vec![
+                "pass out quick inet proto tcp to <birdo_control> port 443 user 0 keep state"
+                    .to_string(),
+            ];
+            if let Some(ip) = shape.relay {
+                stateful.push(format!("pass out quick inet proto udp to {ip} keep state"));
+                stateful.push(format!("pass in quick inet proto udp from {ip} keep state"));
+            }
+            let found: Vec<&str> = r
+                .lines()
+                .filter(|l| l.starts_with("pass ") && !l.ends_with(" no state"))
+                .collect();
+            assert_eq!(found, stateful, "{r}");
+        }
+    }
+
     /// P3-8: after `block drop all` there is NOTHING but the rules each input
     /// asks for — an exhaustive whitelist, not a search for one bad rule. A
     /// new permit (or a changed one: `to any`, a lost `user 0`) fails here.
@@ -1950,14 +1990,14 @@ mod tests {
             for shape in every_shape(control_plane) {
                 let r = block_all_ruleset(&shape);
                 let mut allowed = vec![
-                    "pass quick on lo0 all".to_string(),
+                    "pass quick on lo0 all no state".to_string(),
                     "pass out quick inet proto udp from any port 68 to any port 67 no state"
                         .to_string(),
                     "pass in quick inet proto udp from any port 67 to any port 68 no state"
                         .to_string(),
                 ];
                 if let Some(t) = shape.tunnel_interface {
-                    allowed.push(format!("pass quick on {t} all"));
+                    allowed.push(format!("pass quick on {t} all no state"));
                 }
                 if shape.lan_sharing {
                     if !shape.lan_name_servers.is_empty() {
@@ -1982,12 +2022,12 @@ mod tests {
                     );
                 }
                 if let Some(ip) = shape.relay {
-                    allowed.push(format!(
-                        "pass out quick inet proto {{ udp tcp }} to {ip} keep state"
-                    ));
-                    allowed.push(format!(
-                        "pass in quick inet proto {{ udp tcp }} from {ip} keep state"
-                    ));
+                    allowed.extend([
+                        format!("pass out quick inet proto udp to {ip} keep state"),
+                        format!("pass in quick inet proto udp from {ip} keep state"),
+                        format!("pass out quick inet proto tcp to {ip} no state"),
+                        format!("pass in quick inet proto tcp from {ip} no state"),
+                    ]);
                 }
                 let after: Vec<&str> = r
                     .lines()
@@ -2140,8 +2180,10 @@ mod tests {
             lan_name_servers: &[],
         });
         for rule in [
-            "pass out quick inet proto { udp tcp } to 203.0.113.7 keep state\n",
-            "pass in quick inet proto { udp tcp } from 203.0.113.7 keep state\n",
+            "pass out quick inet proto udp to 203.0.113.7 keep state\n",
+            "pass in quick inet proto udp from 203.0.113.7 keep state\n",
+            "pass out quick inet proto tcp to 203.0.113.7 no state\n",
+            "pass in quick inet proto tcp from 203.0.113.7 no state\n",
             "pass out quick inet proto udp from any port 68 to any port 67 no state\n",
             "pass in quick inet proto udp from any port 67 to any port 68 no state\n",
             "pass quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } no state\n",
@@ -4004,7 +4046,7 @@ mod tests {
             assert_eq!(server.is_some(), home, "{rules}");
             assert!(server < block, "{rules}");
             // A relay on port 53 is not in the home network: let through.
-            assert!(at("pass out quick inet proto { udp tcp } to 203.0.113.7 ").is_some());
+            assert!(at("pass out quick inet proto udp to 203.0.113.7 ").is_some());
         }
         // Without sharing nothing of the home network is let through at all.
         assert!(!state.block_all(&inputs()).contains("192.168."));
@@ -4053,7 +4095,8 @@ mod tests {
              table <birdo_control> const { 1.1.1.1, 104.16.0.1 }\n\
              pass out quick inet proto udp from any port 68 to any port 67 no state\n\
              pass out quick inet proto tcp to <birdo_control> port 443 user 0 keep state\n\
-             pass out quick inet proto { udp tcp } to 203.0.113.9 keep state\n\
+             pass out quick inet proto udp to 203.0.113.9 keep state\n\
+             pass out quick inet proto tcp to 203.0.113.9 no state\n\
              block drop out quick inet all\n"
         );
         let sharing = dns_hold_rules(&ipv4_held("203.0.113.9:51820", true));
@@ -4144,7 +4187,7 @@ mod tests {
     #[test]
     fn a_stealth_hold_lets_out_the_upstream_relay_not_only_the_proxy() {
         let upstream = dns_hold_rules(&ipv4_held("203.0.113.9:8443", false));
-        let permit = "pass out quick inet proto { udp tcp } to 203.0.113.9 keep state\n";
+        let permit = "pass out quick inet proto tcp to 203.0.113.9 no state\n";
         let at = upstream.find(permit).expect("the upstream relay's permit");
         assert!(at < upstream.find("block drop out quick inet all").unwrap());
         let proxy = dns_hold_rules(&ipv4_held("127.0.0.1:10808", false));
@@ -5544,6 +5587,10 @@ mod pfctl_parse_tests {
             );
             assert!(root_permits_are_scoped(&printed), "{printed}");
             assert!(port_443_is_scoped(&printed), "{printed}");
+            // Where pf says `flags`, a connection that is open already is cut.
+            for rule in printed.lines().filter(|l| l.contains(" flags ")) {
+                assert!(rule.contains("<birdo_control>"), "{rule}");
+            }
         }
     }
 
@@ -5706,6 +5753,10 @@ mod pfctl_parse_tests {
                         line.starts_with("pass out quick inet"),
                         "{line}:\n{printed}"
                     );
+                    // As in the block-all: an open connection to the relay is
+                    // not cut.
+                    let cuts = line.contains(" flags ") && !line.contains("<birdo_control>");
+                    assert!(!cuts, "{line}");
                 }
                 for (i, line) in lines.iter().enumerate() {
                     let other_anchor = line.starts_with("anchor \"") && i != at && i != v4_at;
