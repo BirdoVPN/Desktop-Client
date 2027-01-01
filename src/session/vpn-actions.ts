@@ -168,7 +168,9 @@ export async function connectToServer(server: Server, origin: SelectionOrigin = 
  * A live switch (W2-032): Rust tears the tunnel down and brings up a fresh
  * session on the new node with the kill switch held across the gap. Shown as
  * "Switching server…", and a failure puts the card back on the node the tunnel
- * is really on instead of blanking it.
+ * is really on instead of blanking it. In `error` there is no tunnel any more:
+ * the card keeps the server the user picked, and Try again dials that one
+ * (MR-3617). Rust's status still names the old server then.
  */
 export async function switchToServer(server: Server): Promise<boolean> {
   const stillSignedIn = askingSession();
@@ -181,7 +183,7 @@ export async function switchToServer(server: Server): Promise<boolean> {
     // Rust may retry a switch within the user's country (MR-2514): record
     // where it landed, as every connect path does (review L1b of #470).
     recordConnected(server.id, 'user');
-  } else if (stillSignedIn()) {
+  } else if (stillSignedIn() && s.connectionState !== 'error') {
     s.setCurrentServer(findLiveServer(s.servers, s.liveServerId, s.liveServerName) ?? before);
   }
   return ok;

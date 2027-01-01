@@ -29,7 +29,7 @@ import { SignOutDialog } from './home/SignOutDialog';
 import { hairline, motion as motionTokens, white } from '@/lib/birdo-theme';
 import { connectCta } from '@/lib/vpn-display';
 import { lowestPlanWith, planHasFeature, planName, titleCasePlan } from '@/lib/plan';
-import { appealUrl, blockedUntilAnotherServer, type ErrorAction } from '@/lib/errors';
+import { appealUrl, blockedUntilAnotherServer, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { openWebsite } from '@/lib/links';
 import { useAppStore, type Server } from '@/store/app-store';
 import { selectDisplayState, selectRouteLocked, selectTunnelActive } from '@/store/selectors';
@@ -194,6 +194,20 @@ export function Dashboard() {
       d === 'error' &&
       !s.settings.multiHopEnabled &&
       blockedUntilAnotherServer(s.vpnError ?? s.commandError, s.killSwitchBlocking)
+    ) {
+      void connectToServer(server);
+      return;
+    }
+    // MR-3617: the same for every error whose button is Choose server, while
+    // traffic is held: a switch that failed after the old tunnel was gone, or
+    // a connect refused before it began, which leaves "Not connected".
+    const error = s.vpnError ?? s.commandError;
+    if (
+      (d === 'error' || d === 'disconnected') &&
+      s.killSwitchBlocking &&
+      !s.settings.multiHopEnabled &&
+      error !== null &&
+      vpnErrorCopy(error, true).action === 'choose_server'
     ) {
       void connectToServer(server);
       return;
