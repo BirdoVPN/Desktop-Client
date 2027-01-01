@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   ACCOUNT_RESTRICTED_COPY,
+  ADDRESS_BLOCKED_COPY,
   appealUrl,
   CLIENT_ATTESTATION_COPY,
   CONSENT_REQUIRED_COPY,
@@ -20,6 +21,7 @@ import {
   PQ_KEY_MISMATCH_COPY,
   QUOTA_EXCEEDED_COPY,
   REGISTRATION_NOT_ALLOWED_COPY,
+  REQUEST_BLOCKED_COPY,
   EMAIL_NOT_VERIFIED_COPY,
   quotaGraceMessage,
   REVOKED_COPY,
@@ -66,6 +68,8 @@ const ALL: IpcErrorCode[] = [
   'step_up_unavailable',
   'cert_pin_failed',
   'tls_intercepted',
+  'request_blocked',
+  'address_blocked',
   'stealth_failed',
   'pq_failed',
   'pq_key_mismatch',
@@ -223,6 +227,26 @@ describe('errorCopy', () => {
     expect(copy.message).not.toMatch(/internet|latest version/i);
     expect(copy.message).not.toBe(errorCopy(err('network_offline')).message);
     expect(copy.message).not.toBe(errorCopy(err('cert_pin_failed')).message);
+  });
+
+  // MR-3169: a 403 the API did not write used to arrive as
+  // `subscription_required` and read "Upgrade to unlock".
+  it('a request refused on the way is not a plan refusal and offers Try again (MR-3169)', () => {
+    const wire = { code: 'request_blocked', message: 'raw', retryable: true, retry_after_secs: null };
+    expect(toIpcError(wire).code).toBe('request_blocked');
+    const copy = errorCopy(toIpcError(wire), 'vpn');
+    expect(copy).toEqual({ message: REQUEST_BLOCKED_COPY, action: 'retry' });
+    expect(copy.message).not.toMatch(/plan|upgrade|subscription|raw/i);
+    expect(copy.message).toMatch(/different network/);
+  });
+
+  it('a blocked shared address says what it is and what helps, never a plan (MR-3169)', () => {
+    const wire = { code: 'address_blocked', message: 'raw', retryable: true, retry_after_secs: null };
+    const copy = errorCopy(toIpcError(wire), 'vpn');
+    expect(copy).toEqual({ message: ADDRESS_BLOCKED_COPY, action: 'retry' });
+    expect(copy.message).not.toMatch(/plan|upgrade|subscription|your account|raw/i);
+    expect(copy.message).toMatch(/hotel or an office/);
+    expect(copy.message).toMatch(/Try again later, or use a different network/);
   });
 
   it('words invalid credentials for the place they happened', () => {

@@ -453,6 +453,21 @@ describe('Delete account dialog: two-factor accounts', () => {
     expect(logout).not.toHaveBeenCalled();
   });
 
+  it('a 403 that never came from BirdoVPN says what helps (MR-3169)', async () => {
+    deleteResult = () => Promise.reject(refusal('request_blocked'));
+    await openAndConfirm();
+    expect(await screen.findByText(/refused the connection.*different network/)).toBeInTheDocument();
+    expect(screen.queryByText(/Upgrade to unlock/)).not.toBeInTheDocument();
+    expect(logout).not.toHaveBeenCalled();
+  });
+
+  it('a blocked shared address says what helps (MR-3169)', async () => {
+    deleteResult = () => Promise.reject(refusal('address_blocked'));
+    await openAndConfirm();
+    expect(await screen.findByText(/Try again later, or use a different network/)).toBeInTheDocument();
+    expect(logout).not.toHaveBeenCalled();
+  });
+
   it('an account without 2FA (or a server that predates it) never sees a code', async () => {
     await openAndConfirm();
     await waitFor(() => expect(logout).toHaveBeenCalled());
