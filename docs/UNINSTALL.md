@@ -48,8 +48,16 @@ tokens from the keychain, wherever the cleanup below cannot reach them.
 
 On Linux, closing the window does not quit BirdoVPN. Choose **Quit BirdoVPN** in
 the menu of its tray icon. If there is no tray icon, press Ctrl+C in the terminal
-that BirdoVPN was started from, or run `sudo pkill -f birdo-vpn-desktop` in any
-terminal. Since version 1.4.57 both disconnect first, as Quit does.
+that BirdoVPN was started from, or run this in any terminal (`pkill` knows a
+program by the first 15 characters of its name):
+
+```sh
+sudo pkill -x birdo-vpn-deskt
+```
+
+Since version 1.4.57 both end BirdoVPN the way Quit does: it disconnects, removes
+its block and puts the name server settings back before it ends. That can take up
+to half a minute. If the computer is offline after that, follow the next section.
 
 ## No internet after BirdoVPN was ended by force (macOS, Linux)
 

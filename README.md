@@ -58,6 +58,10 @@ Download from the [latest release](https://github.com/BirdoVPN/Desktop-Client/re
   once: sign in and choose your settings again. Ubuntu 26.04 ignores `-E`, so
   there this happens after the upgrade.
 
+  Closing the window does not quit BirdoVPN, and while it runs, a second start with
+  `sudo` ends by itself. To quit it, use the menu of its tray icon. Where there is no
+  tray icon, see [the other ways to quit it](docs/UNINSTALL.md#before-you-start).
+
   The old folders in your home still belong to root. If you open BirdoVPN without
   `sudo`, it cannot save anything there. To give them back to yourself, quit
   BirdoVPN and run:
