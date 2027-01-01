@@ -151,7 +151,7 @@ describe('a deletion that leaves store subscriptions billing', () => {
 
   it.each<[string, () => Promise<void>]>([
     ['OK', () => userEvent.click(screen.getByRole('button', { name: 'OK' }))],
-    ['Escape', () => userEvent.keyboard('{Escape}')],
+    ['Escape', async () => void (await userEvent.keyboard('{Escape}'))],
   ])('%s closes the notice, and Login is under it', async (_how, close) => {
     await deleteTheAccount();
     await said();

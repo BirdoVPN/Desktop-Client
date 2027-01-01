@@ -137,12 +137,13 @@ export function loadSubscription(force = false): Promise<void> {
       useAppStore.getState().setPlanStatus('ready');
     } catch {
       if (stillSignedIn()) useAppStore.getState().setPlanStatus('error');
-    } finally {
-      // The next session may have asked for its own by now.
-      if (subscriptionInFlight === request) subscriptionInFlight = null;
     }
   })();
   subscriptionInFlight = request;
+  // The next session may have asked for its own by then.
+  void request.finally(() => {
+    if (subscriptionInFlight === request) subscriptionInFlight = null;
+  });
   return request;
 }
 
@@ -204,11 +205,12 @@ export function loadServers(force = false): Promise<void> {
       if (force || Date.now() - pingsAt > PINGS_TTL_MS) void sweepPings();
     } catch {
       if (stillSignedIn()) useAppStore.getState().setServersStatus('error');
-    } finally {
-      if (serversInFlight === request) serversInFlight = null;
     }
   })();
   serversInFlight = request;
+  void request.finally(() => {
+    if (serversInFlight === request) serversInFlight = null;
+  });
   return request;
 }
 
@@ -241,10 +243,11 @@ export function loadUsage(): Promise<void> {
     } catch {
       const cur = useAppStore.getState();
       if (stillSignedIn()) cur.setUsage(cur.usage, 'error');
-    } finally {
-      if (usageInFlight === request) usageInFlight = null;
     }
   })();
   usageInFlight = request;
+  void request.finally(() => {
+    if (usageInFlight === request) usageInFlight = null;
+  });
   return request;
 }
