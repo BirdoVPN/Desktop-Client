@@ -276,6 +276,35 @@ pub(crate) fn settle_scope(config: &mut crate::api::types::VpnConfig) -> Result<
     Ok(())
 }
 
+/// The routes into the tunnel for `config`: its scope, and one route for each
+/// name server of the VPN's own on a private address.
+///
+/// Such a server exists only inside the tunnel. The scope covers it, but Local
+/// Network Sharing sends the private ranges to the home router, and a network
+/// can have a route of its own over the same address; both are narrower than
+/// the scope's two halves. A route to exactly this address is narrower than
+/// either.
+///
+/// A name server the user has entered gets none: a private one is in the
+/// home network, where Local Network Sharing reaches it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn tunnel_routes(config: &crate::api::types::VpnConfig) -> Vec<String> {
+    let mut routes = config.allowed_ips.clone();
+    if config.custom_dns {
+        return routes;
+    }
+    for server in &config.dns {
+        let Ok(std::net::IpAddr::V4(ip)) = server.parse() else {
+            continue;
+        };
+        let route = format!("{ip}/32");
+        if dns_hold::is_lan_address(&ip.into()) && !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    routes
+}
+
 fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
     let (net, plen) = cidr.split_once('/')?;
     let net: std::net::Ipv4Addr = net.parse().ok()?;
@@ -3138,6 +3167,57 @@ mod scope_tests {
             allowed_ips_v6: allowed_ips_v6.iter().map(|s| s.to_string()).collect(),
             mtu: 1420,
             persistent_keepalive: 25,
+        }
+    }
+
+    #[test]
+    fn the_vpns_own_private_name_server_gets_a_route_of_its_own() {
+        let mut c = config(&["0.0.0.0/0"], &[], None);
+        let routes = |c: &VpnConfig| super::tunnel_routes(c);
+        c.dns = vec!["10.13.13.1".into(), "1.1.1.1".into(), "10.13.13.1".into()];
+        assert_eq!(routes(&c), ["0.0.0.0/0", "10.13.13.1/32"]);
+        for (server, private) in [
+            ("172.16.0.1", true),
+            ("192.168.1.2", true),
+            ("169.254.1.1", true),
+            ("100.64.0.1", false),
+            ("1.0.0.1", false),
+            ("fd00::53", false),
+        ] {
+            c.dns = vec![server.into()];
+            assert_eq!(routes(&c).len(), 1 + usize::from(private), "{server}");
+        }
+        // One the user has entered is in the home network, not in the tunnel.
+        c.dns = vec!["10.13.13.1".into()];
+        c.custom_dns = true;
+        assert_eq!(routes(&c), ["0.0.0.0/0"]);
+    }
+
+    /// Both starts hand them to their route code, not the scope alone.
+    #[test]
+    fn both_unix_starts_route_the_vpns_own_name_server() {
+        for (file, source) in [
+            ("tunnel_linux.rs", include_str!("tunnel_linux.rs")),
+            ("tunnel_macos.rs", include_str!("tunnel_macos.rs")),
+        ] {
+            let source = source.replace('\r', "");
+            let from = |text: &str| {
+                let at = source.find(text);
+                &source[at.unwrap_or_else(|| panic!("{file}: {text}"))..]
+            };
+            let start = from("    pub async fn start(");
+            let at = |text: &str| start.find(text).unwrap_or_else(|| panic!("{file}: {text}"));
+            assert!(
+                at("self.route_session(") < at("configure_dns(&self.config.dns"),
+                "{file}"
+            );
+            let routes = from("    async fn route_session(");
+            let routes = &routes[..routes.find("\n    }\n").expect("its end")];
+            assert!(
+                routes.contains("&super::tunnel_routes(&self.config),"),
+                "{file}"
+            );
+            assert!(!routes.contains("allowed_ips"), "{file}");
         }
     }
 

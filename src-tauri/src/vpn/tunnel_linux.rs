@@ -804,7 +804,7 @@ impl LinuxTunnel {
         configure_routes(
             tun_name,
             &relay_ip.to_string(),
-            &self.config.allowed_ips,
+            &super::tunnel_routes(&self.config),
             self.local_network_sharing,
             &self.owned_routes,
         )
@@ -2284,6 +2284,10 @@ async fn configure_ipv6(tun_name: &str, config: &VpnConfig) -> Result<(), String
 /// These used to be installed and then NEVER removed — leaving routes pointing
 /// at a gateway that stops existing the moment the user changes network. Each
 /// one that goes in is now an [`OwnedRoute`], removed at teardown.
+///
+/// They are narrower than the two halves into the tunnel, so whatever of the
+/// VPN's own lies inside them needs a route that is narrower still
+/// ([`tunnel_routes`](super::tunnel_routes)).
 const LAN_SHARING_CIDRS: [&str; 4] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -6381,6 +6385,75 @@ mod netns_teardown_tests {
         assert_eq!(resolv_conf(), before);
     }
 
+    /// The interface the kernel sends a packet to `address` out of.
+    fn interface_to(address: &str) -> String {
+        let (ok, out) = ip(&["route", "get", address]);
+        assert!(ok, "ip route get {address}: {out}");
+        let mut words = out.split_whitespace().skip_while(|word| *word != "dev");
+        let device = words.nth(1);
+        device
+            .unwrap_or_else(|| panic!("no interface to {address}: {out}"))
+            .to_string()
+    }
+
+    /// A name server of the VPN's own on a private address is asked
+    /// through the tunnel, whatever leads to that address besides: Local
+    /// Network Sharing, a route of the network's own, or the router, which
+    /// then stays the next hop to the home network all the same. One the user
+    /// typed in is asked in the home network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_vpns_own_name_server_is_asked_through_the_tunnel() {
+        /// A route of the network's own over the name server's address.
+        struct Covered;
+        impl Drop for Covered {
+            fn drop(&mut self) {
+                let _ = ip(&["route", "del", "10.66.0.0/16", "dev", "uplink0"]);
+            }
+        }
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+
+        let mut seen = Vec::new();
+        for (when, server, custom_dns, sharing) in [
+            ("sharing on", "10.66.0.53", false, true),
+            ("sharing off, covered", "10.66.0.53", false, false),
+            ("sharing on, the router's", "10.99.0.1", false, true),
+            ("sharing on, typed in", "10.66.0.53", true, true),
+        ] {
+            let _covered = (!sharing).then(|| {
+                ip_ok(&["route", "add", "10.66.0.0/16", "dev", "uplink0"]);
+                Covered
+            });
+            let key = WgPrivateKey::generate();
+            let relay = relay(key.public_key()).await;
+            let mut config = config(&relay);
+            config.dns = vec![server.into()];
+            config.custom_dns = custom_dns;
+            let tunnel = LinuxTunnel::create(config, sharing)
+                .await
+                .expect("create the tunnel");
+            tunnel.start(key).await.expect("start the tunnel");
+            let (server, printer) = (interface_to(server), interface_to("10.20.30.40"));
+            tunnel.stop().await.expect("stop the tunnel");
+            seen.push(format!("{when}: {server}, printer {printer}"));
+        }
+
+        assert_eq!(
+            seen,
+            [
+                "sharing on: birdo0, printer uplink0",
+                "sharing off, covered: birdo0, printer birdo0",
+                "sharing on, the router's: birdo0, printer uplink0",
+                "sharing on, typed in: uplink0, printer uplink0",
+            ]
+        );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
     /// The script's stand-ins play an ACTIVE systemd-resolved while this is
     /// alive: `systemctl is-active` succeeds, and so do the resolvectl verbs
     /// it names; every other verb fails. Removed on drop, so the tests after
@@ -6793,6 +6866,9 @@ mod netns_teardown_tests {
     /// MR-2135: where the probe's plain DNS goes (UDP 53), a host of its own
     /// so its counter is separate from [`PROBE_V4`]'s.
     const PROBE_DNS_V4: &str = "198.51.100.53";
+    /// The VPN's own name server ([`config`]'s), on a private address: Local
+    /// Network Sharing sends its range to the uplink. Probed on UDP 53 too.
+    const VPN_DNS: &str = "10.66.0.53";
 
     /// IPv6 on the uplink (an address and a default route: the namespace has
     /// none of its own), and for each family a counter in mangle POSTROUTING,
@@ -6807,10 +6883,11 @@ mod netns_teardown_tests {
     struct UplinkCounters;
 
     impl UplinkCounters {
-        const RULES: [(&'static str, &'static str); 3] = [
+        const RULES: [(&'static str, &'static str); 4] = [
             ("ip6tables", PROBE_V6),
             ("iptables", PROBE_V4),
             ("iptables", PROBE_DNS_V4),
+            ("iptables", VPN_DNS),
         ];
         /// The raw OUTPUT counter's match. No target: it only counts.
         const ROUTED: [&'static str; 4] = ["-o", "uplink0", "-d", PROBE_V4];
@@ -6944,6 +7021,7 @@ mod netns_teardown_tests {
                     let _ = v6.send_to(b"birdo-probe", (PROBE_V6, 9));
                     let _ = v4.send_to(b"birdo-probe", (PROBE_V4, 9));
                     let _ = v4.send_to(b"birdo-probe", (PROBE_DNS_V4, 53));
+                    let _ = v4.send_to(b"birdo-probe", (VPN_DNS, 53));
                     std::thread::sleep(Duration::from_micros(500));
                 }
             });
@@ -7062,6 +7140,7 @@ mod netns_teardown_tests {
                 UplinkCounters::escaped(PROBE_V6) > 0
                     && UplinkCounters::escaped(PROBE_V4) > 0
                     && UplinkCounters::escaped(PROBE_DNS_V4) > 0
+                    && UplinkCounters::escaped(VPN_DNS) > 0
             })
             .await,
             "CONTROL: the probe's packets never reached the uplink"
@@ -7096,9 +7175,10 @@ mod netns_teardown_tests {
     /// hold afterwards left the uplink from A's session to B's:
     /// `(IPv6, IPv4, plain DNS)` packets, then the IPv4 the kernel routed to
     /// the uplink in that time, held or not ([`UplinkCounters::routed_v4`]).
-    /// Both sessions are `dual_stack`, or neither. Ends disconnected, with no
-    /// leak block and no DNS hold left.
-    async fn switch_while_probing(dual_stack: bool) -> (u64, u64, u64, u64) {
+    /// Both sessions are `dual_stack`, or neither, and both have Local Network
+    /// Sharing on, or neither. Ends disconnected, with no leak block and no
+    /// DNS hold left.
+    async fn switch_while_probing(dual_stack: bool, sharing: bool) -> (u64, u64, u64, u64) {
         let vm = crate::vpn::manager::VpnManager::new();
         let (a, key_a, relay_a) = session(dual_stack).await;
         vm.connect(
@@ -7106,7 +7186,7 @@ mod netns_teardown_tests {
             key_a,
             label("netns-a"),
             direct(&relay_a.endpoint),
-            false,
+            sharing,
             user_dial(&vm),
         )
         .await
@@ -7127,7 +7207,7 @@ mod netns_teardown_tests {
             key_b,
             label("netns-b"),
             direct(&relay_b.endpoint),
-            false,
+            sharing,
             user_dial(&vm),
         )
         .await
@@ -7135,7 +7215,7 @@ mod netns_teardown_tests {
         let escaped = (
             UplinkCounters::escaped(PROBE_V6),
             UplinkCounters::escaped(PROBE_V4),
-            UplinkCounters::escaped(PROBE_DNS_V4),
+            UplinkCounters::escaped(PROBE_DNS_V4) + UplinkCounters::escaped(VPN_DNS),
             UplinkCounters::routed_v4(),
         );
         let held = dns_hold_rules();
@@ -7165,7 +7245,7 @@ mod netns_teardown_tests {
         let before = resolv_conf();
         let (counters, probe) = probing().await;
 
-        let (v6, _, _, _) = switch_while_probing(false).await;
+        let (v6, _, _, _) = switch_while_probing(false, false).await;
         drop(probe);
         drop(counters);
 
@@ -7192,7 +7272,7 @@ mod netns_teardown_tests {
         let before = resolv_conf();
         let (counters, probe) = probing().await;
 
-        let (v6, _, _, _) = switch_while_probing(true).await;
+        let (v6, _, _, _) = switch_while_probing(true, false).await;
         drop(probe);
         drop(counters);
 
@@ -7221,7 +7301,7 @@ mod netns_teardown_tests {
         let (counters, probe) = probing().await;
 
         let armed = crate::commands::killswitch::netns_kill_switch::arm().await;
-        let (v6, v4, dns, _) = switch_while_probing(false).await;
+        let (v6, v4, dns, _) = switch_while_probing(false, false).await;
         let escaped = (v6, v4, dns);
         drop(probe);
         crate::commands::killswitch::disarm()
@@ -7337,6 +7417,10 @@ mod netns_teardown_tests {
     /// MR-2255 the same packets were counted leaving. After the Disconnect
     /// both get out again: the hold did not outlive the switch.
     ///
+    /// The same with Local Network Sharing on, for the VPN's own name
+    /// server too. Its address is in a range that sharing sends to the uplink,
+    /// and the hold let it out as if the user had typed it in.
+    ///
     /// Loopback stays open under the hold, so systemd-resolved's stub still
     /// answers locally while its own upstream query out of the uplink is
     /// dropped. That is the behaviour wanted; this probe, a plain query
@@ -7349,7 +7433,7 @@ mod netns_teardown_tests {
         let before = resolv_conf();
         let (counters, probe) = probing().await;
 
-        let (_, v4, dns, routed) = switch_while_probing(false).await;
+        let (_, v4, dns, routed) = switch_while_probing(false, false).await;
         assert!(
             routed > 0,
             "CONTROL: the kernel never routed the probe's IPv4 to the uplink during the switch, \
@@ -7362,6 +7446,13 @@ mod netns_teardown_tests {
         assert_eq!(
             dns, 0,
             "{dns} plain DNS packets left the uplink during the switch"
+        );
+
+        let (_, v4, dns, _) = switch_while_probing(false, true).await;
+        assert_eq!(
+            (v4, dns),
+            (0, 0),
+            "(IPv4, DNS) packets left the uplink with Local Network Sharing on"
         );
 
         UplinkCounters::zero();

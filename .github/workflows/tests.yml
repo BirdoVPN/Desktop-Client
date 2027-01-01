@@ -792,7 +792,9 @@ jobs:
       # prefixes (TEST-NET-2 through a second utun) and its unwind removes the
       # endpoint route it pinned, and a dropped tunnel removes it too. A Stealth
       # session, whose WireGuard endpoint is a local proxy, keeps the relay that
-      # the proxy dials outside its own routes. Six tests, all required.
+      # the proxy dials outside its own routes. The VPN's own private name server
+      # stays in the tunnel with Local Network Sharing on. Seven tests, all
+      # required.
       - name: Endpoint-route + route-ownership tests (macOS, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
         working-directory: src-tauri
@@ -804,7 +806,7 @@ jobs:
             exit 1
           }
           echo "$out"
-          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
+          if ! grep -qE 'test result: ok\. 7 passed' <<<"$out"; then
             echo "::error::the macOS endpoint-route root tests did not all run"
             exit 1
           fi
@@ -850,7 +852,10 @@ jobs:
       # everything installed, or one that fails, leaves no birdo0 and no route
       # of ours - with a control that suppresses Drop to prove the probe sees
       # a leaked device. Bug B: a start that fails because another VPN owns
-      # 0.0.0.0/1 + 128.0.0.0/1 leaves that VPN's routes alone. MR-2018: a
+      # 0.0.0.0/1 + 128.0.0.0/1 leaves that VPN's routes alone. The
+      # VPN's own name server on a private address is asked through birdo0,
+      # whatever else leads there: Local Network Sharing, a route of the
+      # network's own, or the router. MR-2018: a
       # symlinked /etc/resolv.conf is the same symlink after a disconnect and
       # after the journal-driven crash recovery. MR-740: the endpoint route a
       # killed session left via the uplink is removed by the next start's
@@ -895,10 +900,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Twenty-three tests, all required: an --ignored filter that matches
+          # Twenty-four tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 23 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all twenty-three tests"
+          if ! grep -qE 'test result: ok\. 24 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all twenty-four tests"
             exit 1
           fi
 

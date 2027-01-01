@@ -118,7 +118,7 @@ impl DnsHoldExempt {
 }
 
 /// An address on the local network: private, link-local or unique-local.
-fn is_lan_address(ip: &IpAddr) -> bool {
+pub(crate) fn is_lan_address(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -128,8 +128,9 @@ fn is_lan_address(ip: &IpAddr) -> bool {
     }
 }
 
-/// What the hold for a switch onto a session at `endpoint`, with resolvers
-/// `dns`, lets through (the incoming `VpnConfig`'s two fields).
+/// What the hold for a switch onto a session at `endpoint` lets through. `dns`
+/// is what the user typed in, never a name server of the VPN's own: that one
+/// can have a private address too, and is asked through the tunnel.
 pub(crate) fn dns_hold_exempt(
     endpoint: &str,
     dns: &[String],

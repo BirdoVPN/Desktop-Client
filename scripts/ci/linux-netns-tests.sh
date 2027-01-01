@@ -2,7 +2,9 @@
 #
 # Runs tunnel_linux.rs's netns_teardown_tests: the Linux tunnel's teardown on a
 # real network stack (MR-764: a dropped or failed start leaves no birdo0; bug B:
-# a failed start leaves another VPN's routes alone; MR-2018: a symlinked
+# a failed start leaves another VPN's routes alone; the VPN's own name
+# server on a private address is asked through birdo0, whatever else leads
+# there; MR-2018: a symlinked
 # /etc/resolv.conf comes back as the same symlink, after a disconnect and after
 # a journal-driven crash recovery; MR-740: that recovery also removes the
 # endpoint route a killed session left via the uplink, whose record it keeps

@@ -299,7 +299,7 @@ impl UtunTunnel {
         configure_routes(
             utun_name,
             &relay_ip.to_string(),
-            &self.config.allowed_ips,
+            &super::tunnel_routes(&self.config),
             self.local_network_sharing,
             &self.owned_routes,
         )
@@ -1113,6 +1113,10 @@ fn configure_utun_address(utun_name: &str, client_ip: &str, mtu: &u16) -> Result
 /// macOS installs its own link-local route on the primary interface, our add
 /// fails with "File exists", and teardown leaves the OS's route alone
 /// (deleting it would break mDNS/Bonjour for every other app on the machine).
+///
+/// They are narrower than the two halves into the tunnel, so whatever of the
+/// VPN's own lies inside them needs a route that is narrower still
+/// ([`tunnel_routes`](super::tunnel_routes)).
 const LAN_SHARING_CIDRS: [&str; 4] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -1519,6 +1523,18 @@ async fn configure_routes(
     // Get current default gateway for endpoint route
     let default_gw = get_default_gateway()?;
     tracing::info!("Default gateway: {}", redact_ip(&default_gw));
+
+    // A route to the router's own address into the tunnel would cut off the
+    // relay, which is reached through that router. So a VPN name server on the
+    // same address cannot be had here, and to connect without it would send
+    // the names to the router.
+    if allowed_ips.contains(&format!("{default_gw}/32")) {
+        return Err(
+            "This network's router has the same address as BirdoVPN's name server, so website \
+             names cannot go through the VPN here. Connect from another network"
+                .to_string(),
+        );
+    }
 
     pin_endpoint_route(endpoint_ip, &default_gw, owned)?;
 
@@ -2525,6 +2541,63 @@ mod endpoint_route_tests {
             !endpoint_left,
             "the failed start left its endpoint route behind"
         );
+    }
+
+    /// The router's own address is never routed into the tunnel: the relay is
+    /// reached through it. Nothing is changed before that is known.
+    #[tokio::test]
+    async fn a_name_server_on_the_routers_address_ends_the_start() {
+        let gw = match get_default_gateway() {
+            Ok(g) => g,
+            Err(e) => panic!("no default gateway on this runner: {e}"),
+        };
+        let owned = OwnedRoutes::default();
+        let routes = ["198.51.100.0/24".to_string(), format!("{gw}/32")];
+        let err = configure_routes("utun99", "192.0.2.122", &routes, false, &owned)
+            .await
+            .expect_err("the router's address must not go into the tunnel");
+        assert!(err.contains("same address"), "{err}");
+        assert!(take_owned_routes(&owned).is_empty(), "a route was added");
+    }
+
+    /// The interface the table sends `dest` to.
+    fn interface_to(dest: &str) -> Option<String> {
+        let out = cmd("route").args(["-n", "get", dest]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim() == "interface")
+            .map(|(_, v)| v.trim().to_string())
+    }
+
+    /// Local Network Sharing sends 10.0.0.0/8 to the home router; the VPN's own
+    /// name server in that range stays in the tunnel, and its route goes with
+    /// the session.
+    ///
+    /// Root-only: it creates a utun, routes TEST-NET-2, one private address and
+    /// the sharing ranges, pins a TEST-NET-1 host and removes it all again.
+    #[tokio::test]
+    #[ignore = "mutates host routing; run as root via --ignored (CI does)"]
+    async fn the_vpns_name_server_stays_in_the_tunnel_with_local_network_sharing_on() {
+        const SERVER: &str = "10.66.0.53";
+        let (ours, fd) = create_utun_device().expect("a utun (root)");
+        configure_utun_address(&ours, "198.18.0.4", &1420).expect("our address");
+        let mut config = drop_test_config();
+        config.allowed_ips = vec!["198.51.100.0/24".into()];
+        config.dns = vec![SERVER.into()];
+        let owned = OwnedRoutes::default();
+        let routes = crate::vpn::tunnel_routes(&config);
+        let started = configure_routes(&ours, "192.0.2.121", &routes, true, &owned).await;
+        let server = interface_to(SERVER);
+        let printer = interface_to("10.20.30.40");
+        remove_owned_routes(take_owned_routes(&owned));
+        let after = interface_to(SERVER);
+        drop(fd);
+        started.expect("the routes go in");
+        assert_eq!(server.as_deref(), Some(ours.as_str()));
+        assert!(printer.is_some(), "the home network is reached");
+        assert_ne!(printer.as_deref(), Some(ours.as_str()));
+        assert_ne!(after.as_deref(), Some(ours.as_str()), "left behind");
     }
 
     fn drop_test_config() -> VpnConfig {

@@ -1152,7 +1152,9 @@ impl VpnManager {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let exempt = crate::vpn::dns_hold::dns_hold_exempt(
                 relay.endpoint,
-                &config.dns,
+                // Only one the user typed in is on the local network. The
+                // VPN's own is asked through the tunnel or not at all.
+                if config.custom_dns { &config.dns } else { &[] },
                 local_network_sharing,
             )
             .with_ipv4_hold(
@@ -2551,6 +2553,9 @@ mod tests {
         let mac = include_str!("tunnel_macos.rs");
         let routed = "self.route_session(&utun_name, endpoint_ip)";
         assert_eq!(mac.matches(routed).count(), 1);
+        // Nor a name server of the VPN's own, private address or not.
+        let typed_in = "if config.custom_dns { &config.dns } else { &[] },";
+        assert!(built.contains(typed_in), "{built}");
 
         for (file, source) in [
             ("session.rs", include_str!("../commands/session.rs")),
