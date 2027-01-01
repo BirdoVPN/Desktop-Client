@@ -115,6 +115,10 @@ static IS_BLOCKING: AtomicBool = AtomicBool::new(false);
 /// True when a STANDALONE IPv6 leak block (not the full kill switch) is active.
 /// Lets the tunnel block IPv6 natively via WFP instead of slow netsh/PowerShell.
 static IPV6_ONLY_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The installed set lets the tunnel interface through its block-all
+/// ([`Policy::permits_tunnel`]). Written with every change of the set, under
+/// the engine lock.
+static TUNNEL_PERMITTED: AtomicBool = AtomicBool::new(false);
 
 /// Session INTENT: the VPN session wants outbound IPv6 blocked.
 ///
@@ -587,6 +591,7 @@ impl WfpEngine {
             &specs,
             change,
         )?;
+        TUNNEL_PERMITTED.store(next.permits_tunnel(), Ordering::SeqCst);
         tracing::debug!("WFP policy applied — {} filters", self.filter_ids.len());
         self.installed = next;
         Ok(())
@@ -1376,6 +1381,12 @@ pub fn refresh_after_network_change() {
 /// Check if the kill switch is currently active.
 pub fn is_blocking() -> bool {
     IS_BLOCKING.load(Ordering::SeqCst)
+}
+
+/// The block-all in force lets the tunnel interface through. Not the same as
+/// [`is_lockdown_mode`]: a mode set meanwhile changes no block that is up.
+pub fn permits_tunnel() -> bool {
+    is_blocking() && TUNNEL_PERMITTED.load(Ordering::SeqCst)
 }
 
 /// Enable/disable lockdown (always-on) mode. Takes effect on the next

@@ -228,6 +228,15 @@ pub(crate) struct Policy {
     pub dns_guard: Option<DnsGuard>,
 }
 
+impl Policy {
+    /// The block-all is part of it and lets the tunnel interface through.
+    pub(crate) fn permits_tunnel(&self) -> bool {
+        self.block_all
+            .as_ref()
+            .is_some_and(|block| block.tunnel_luid.is_some())
+    }
+}
+
 /// What the session must hold once the relay permit has moved to `block.relay`
 /// (REVIEW-WIN2-001), or `None` when nothing is to be committed.
 ///
@@ -1270,6 +1279,33 @@ mod tests {
             "the guard is a block-all"
         );
         assert!(next.v6_block, "the session's IPv6 intent is kept");
+    }
+
+    /// `permits_tunnel` against the filters themselves: an app gets out through
+    /// the tunnel under the always-on block, and not under a block without the
+    /// permit. With no block-all there is no permit to speak of.
+    #[test]
+    fn a_policy_permits_the_tunnel_only_with_its_permit_in_the_block() {
+        let held = lockdown();
+        let without_permit = Policy {
+            block_all: Some(BlockAll {
+                tunnel_luid: None,
+                ..block(Some(wg_relay()))
+            }),
+            ..lockdown()
+        };
+        let through_the_tunnel = out4(CHROME, [142, 250, 1, 1], 443, TCP, TUNNEL);
+        for (policy, permits) in [(&held, true), (&without_permit, false)] {
+            assert_eq!(policy.permits_tunnel(), permits);
+            let verdict = decide(&specs(policy), &through_the_tunnel);
+            assert_eq!(verdict == Some(Action::Permit), permits, "{verdict:?}");
+        }
+        let no_block = Policy {
+            block_all: None,
+            ..lockdown()
+        };
+        assert!(!no_block.permits_tunnel());
+        assert!(!Policy::default().permits_tunnel());
     }
 
     /// Nothing blocking and nothing engaged (a fresh connect; the kill switch

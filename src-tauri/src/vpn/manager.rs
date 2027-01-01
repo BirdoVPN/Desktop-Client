@@ -267,12 +267,17 @@ pub struct BlockProbe {
     /// The block stays up for a healthy session and the tunnel interface is
     /// permitted through it (Windows lockdown; macOS/Linux whenever armed).
     pub holds_block_while_connected: bool,
+    /// The block that is up now permits the tunnel interface. On Windows the
+    /// two differ while a session moves: its new mode is in force at once, and
+    /// the block it held stays as it is until the new relay replaces it.
+    pub permits_tunnel: bool,
 }
 
 fn platform_block_probe() -> BlockProbe {
     BlockProbe {
         blocking: crate::commands::killswitch::platform_is_blocking(),
         holds_block_while_connected: crate::commands::killswitch::holds_block_while_connected(),
+        permits_tunnel: crate::commands::killswitch::block_permits_tunnel(),
     }
 }
 
@@ -294,7 +299,7 @@ pub fn kill_switch_blocking(
     }
     let tunnel_carries_traffic = match state {
         ConnectionState::Connected => true,
-        ConnectionState::Switching => tunnel_present && probe.holds_block_while_connected,
+        ConnectionState::Switching => tunnel_present && probe.permits_tunnel,
         _ => false,
     };
     !tunnel_carries_traffic
@@ -1737,6 +1742,7 @@ mod tests {
         BlockProbe {
             blocking: false,
             holds_block_while_connected: false,
+            permits_tunnel: false,
         }
     }
 
@@ -1744,6 +1750,7 @@ mod tests {
         BlockProbe {
             blocking: true,
             holds_block_while_connected: false,
+            permits_tunnel: false,
         }
     }
 
@@ -1781,6 +1788,7 @@ mod tests {
         let lockdown = BlockProbe {
             blocking: true,
             holds_block_while_connected: true,
+            permits_tunnel: true,
         };
         // A healthy lockdown session carries its traffic through the permit.
         assert!(!kill_switch_blocking(
@@ -1800,6 +1808,22 @@ mod tests {
             &ConnectionState::Switching,
             false
         ));
+        // In a switch the block that is up decides, not the mode in force: that
+        // one is already the mode of the session to come.
+        for (holds_block_while_connected, permits_tunnel) in [(false, true), (true, false)] {
+            let moving = BlockProbe {
+                holds_block_while_connected,
+                permits_tunnel,
+                ..lockdown
+            };
+            for (tunnel_present, blocked) in [(true, !permits_tunnel), (false, true)] {
+                assert_eq!(
+                    kill_switch_blocking(moving, &ConnectionState::Switching, tunnel_present),
+                    blocked,
+                    "{moving:?}, tunnel {tunnel_present}"
+                );
+            }
+        }
         for state in [
             ConnectionState::Reconnecting {
                 attempt: 1,
@@ -1882,6 +1906,7 @@ mod tests {
             BlockProbe {
                 blocking: BLOCKING.load(AtomicOrdering::SeqCst),
                 holds_block_while_connected: false,
+                permits_tunnel: false,
             }
         }
         let mgr = VpnManager::with_block_probe(probe);
@@ -1895,6 +1920,73 @@ mod tests {
         mgr.refresh_status();
         assert!(mgr.published().kill_switch_blocking);
         assert_eq!(mgr.published().seq, seq + 1);
+    }
+
+    /// Always-on is switched off ("Off from your next connection"),
+    /// then another server is chosen. The saved mode comes into force before
+    /// the server is asked, and until it has answered the block of the old
+    /// tunnel stays up and lets that tunnel through. The status said "all
+    /// traffic blocked" for the whole wait, over a connection that worked.
+    #[tokio::test]
+    async fn a_server_change_reads_as_blocked_once_the_block_drops_the_tunnel() {
+        use std::sync::atomic::AtomicBool;
+        static ALWAYS_ON: AtomicBool = AtomicBool::new(true);
+        static PERMITS_TUNNEL: AtomicBool = AtomicBool::new(true);
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: true,
+            holds_block_while_connected: ALWAYS_ON.load(AtomicOrdering::SeqCst),
+            permits_tunnel: PERMITS_TUNNEL.load(AtomicOrdering::SeqCst),
+            held_over: false,
+        });
+        mgr.set_tunnel_present(true);
+        mgr.set_state(ConnectionState::Connected).await.unwrap();
+        ALWAYS_ON.store(false, AtomicOrdering::SeqCst);
+        mgr.set_state(ConnectionState::Switching).await.unwrap();
+        assert!(
+            !mgr.published().kill_switch_blocking,
+            "the old tunnel still carries everything"
+        );
+
+        // The block is rebuilt for the new relay, without the permit.
+        PERMITS_TUNNEL.store(false, AtomicOrdering::SeqCst);
+        mgr.refresh_status();
+        assert!(mgr.published().kill_switch_blocking);
+    }
+
+    /// The wiring of that answer on Windows, which no other system builds:
+    /// the engine notes with every set it has committed whether the set lets
+    /// the tunnel through, and the probe reads that note, not the mode.
+    #[test]
+    fn the_probe_asks_the_installed_filters_about_the_tunnel() {
+        let body = |source: &str, signature: &str, end: &str| {
+            let source = source.replace('\r', "");
+            let body = &source[source.find(signature).expect(signature)..];
+            body[..body.find(end).expect("its end")].to_string()
+        };
+        let probe = body(
+            include_str!("manager.rs"),
+            "fn platform_block_probe() -> BlockProbe {",
+            "\n}\n",
+        );
+        assert!(
+            probe.contains("permits_tunnel: crate::commands::killswitch::block_permits_tunnel(),")
+        );
+        let killswitch = include_str!("../commands/killswitch.rs");
+        let asks = body(
+            killswitch,
+            "pub fn block_permits_tunnel() -> bool {",
+            "\n}\n",
+        );
+        let windows = &asks[..asks.find("#[cfg(not(").expect("the others")];
+        assert!(windows.contains("wfp::permits_tunnel()"), "{windows}");
+
+        let wfp = include_str!("wfp.rs");
+        let answer = body(wfp, "pub fn permits_tunnel() -> bool {", "\n}\n");
+        assert!(answer.contains("is_blocking() && TUNNEL_PERMITTED.load(Ordering::SeqCst)"));
+        let apply = body(wfp, "fn apply(&mut self, next: Policy)", "\n    }\n");
+        let committed = apply.find(")?;").expect("a commit that can fail");
+        let noted = apply.find("TUNNEL_PERMITTED.store(next.permits_tunnel(), Ordering::SeqCst);");
+        assert!(noted.is_some_and(|noted| committed < noted), "{apply}");
     }
 
     /// MR-2070: a failed connect that keeps its tunnel because the kill

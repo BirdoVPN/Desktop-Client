@@ -1521,14 +1521,17 @@ fn in_grace(mut reply: Value, seconds: u64) -> Value {
 /// Every reason in `$defs/HeartbeatReason`, decided, in each shape the server
 /// sends it.
 fn heartbeat_cases() -> Vec<HeartbeatCase> {
-    use reconnect_policy::{evicted_error, quota_exceeded_error, revoked_error};
+    use reconnect_policy::{
+        evicted_error, quota_exceeded_error, revoked_error, session_lost_error,
+    };
     let revoked = Some(IpcErrorCode::Revoked);
     let evicted = Some(IpcErrorCode::Evicted);
     let quota = Some(IpcErrorCode::QuotaExceeded);
-    // On a live session a valid:false ends it, in the server's words, except
-    // reaped: MR-2369 rebuilds it quietly, QUIET_REBUILDS_PER_EPISODE (one)
-    // time per episode, then ends the session with that same revocation
-    // (`rebuilt`). MR-2390: a drained server's server_offline is rebuilt on
+    // On a live session a valid:false ends it (a revocation in the server's
+    // words, the others in this app's), except reaped: MR-2369 rebuilds it
+    // quietly, QUIET_REBUILDS_PER_EPISODE (one) time per episode, then ends
+    // the session as `session_lost`. MR-2390: a drained server's
+    // server_offline is rebuilt on
     // the same cap, on a DIFFERENT server, as the contract says
     // (`moves`), and past the cap ends as unavailable. The answer is rare
     // live: the server removes the node's peer BEFORE it answers and the
@@ -1536,10 +1539,6 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
     // That probe re-dials too, also on a different server
     // (`reconnect_policy::server_left`, checked below for every case).
     let ended = |message: &str| HeartbeatVerdict::End(revoked_error(Some(message)));
-    let rebuilt = |message: &str| HeartbeatVerdict::Rebuild {
-        ending: revoked_error(Some(message)),
-        moves: false,
-    };
     let ok = json!({ "valid": true, "serverOnline": true, "reason": "ok" });
     let offline = json!({
         "valid": true,
@@ -1652,7 +1651,10 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
         HeartbeatCase {
             reason: "reaped",
             body: key_gone("reaped"),
-            live: rebuilt(HB_NOT_FOUND),
+            live: HeartbeatVerdict::Rebuild {
+                ending: session_lost_error(),
+                moves: false,
+            },
             probe_alive: None,
             probe_not_alive: None,
         },
@@ -1682,13 +1684,14 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
             probe_alive: quota,
             probe_not_alive: quota,
         },
-        // No record of why: a reply without a reason. Taken from a session
-        // that was just checking in, reaped from one that was not.
+        // No record of why: a reply without a reason. Over for a session
+        // that was just checking in (`session_lost`: no stated cause); reaped
+        // from one that was not.
         HeartbeatCase {
             reason: "not_found",
             body: key_gone("not_found"),
-            live: ended(HB_NOT_FOUND),
-            probe_alive: revoked,
+            live: HeartbeatVerdict::End(session_lost_error()),
+            probe_alive: Some(IpcErrorCode::SessionLost),
             probe_not_alive: None,
         },
     ]

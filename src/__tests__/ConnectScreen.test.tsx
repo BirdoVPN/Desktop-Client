@@ -24,7 +24,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { Dashboard } from '@/components/Dashboard';
 import { connectCta, serverSubtitle, serverTitle, statusPill } from '@/lib/vpn-display';
 import { parseVpnStatus, type VpnState } from '@/lib/ipc';
-import { EVICTED_COPY, PQ_FAILED_COPY, REVOKED_COPY, SERVER_UNAVAILABLE_BLOCKED_COPY } from '@/lib/errors';
+import {
+  EVICTED_COPY,
+  PQ_FAILED_COPY,
+  REVOKED_COPY,
+  SERVER_UNAVAILABLE_BLOCKED_COPY,
+  SESSION_LOST_BLOCKED_COPY,
+} from '@/lib/errors';
 import { defaultSettings, useAppStore, type Server } from '@/store/app-store';
 
 vi.mock('@tauri-apps/api/core');
@@ -181,6 +187,21 @@ describe('Dashboard: errors with a way forward', () => {
     expect(screen.getByText(EVICTED_COPY)).toBeInTheDocument();
     expect(screen.queryByText(REVOKED_COPY)).not.toBeInTheDocument();
     expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument();
+  });
+
+  it('a connection the server has no record of, the block held: says so, and Connect dials', async () => {
+    setStatus({
+      state: 'error',
+      kill_switch_blocking: true,
+      error: { code: 'session_lost', message: 'x', retryable: false },
+    });
+    render(<Dashboard />);
+    expect(screen.getByText(SESSION_LOST_BLOCKED_COPY)).toBeInTheDocument();
+    expect(screen.getByText('Kill Switch — all traffic blocked')).toBeInTheDocument();
+    expect(screen.queryByText(REVOKED_COPY)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() => expect(callsTo('connect_vpn')).toHaveLength(1));
+    expect(callsTo('disconnect_vpn')).toHaveLength(0);
   });
 
   it('a reconnect give-up explains what stopped and that the block is still up (P1-parity-020)', () => {

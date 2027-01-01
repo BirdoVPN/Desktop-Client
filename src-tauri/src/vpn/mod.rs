@@ -90,8 +90,10 @@ mod wireguard_new;
 // Windows Filtering Platform for kill switch
 #[cfg(target_os = "windows")]
 pub mod wfp;
-// What the WFP session must contain, as testable data (W1-007/013/014)
-#[cfg(target_os = "windows")]
+// What the WFP session must contain, as testable data (W1-007/013/014).
+// Compiled into every test build too, so the Linux job runs its tests.
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) mod wfp_policy;
 
 // One-time heal of the netsh firewall rules builds <= 1.3.19 left (W1-036)

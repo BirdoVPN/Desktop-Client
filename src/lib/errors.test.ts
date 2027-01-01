@@ -28,6 +28,8 @@ import {
   EVICTED_COPY,
   SERVER_UNAVAILABLE_BLOCKED_COPY,
   SESSION_EXPIRED_COPY,
+  SESSION_LOST_BLOCKED_COPY,
+  SESSION_LOST_COPY,
   STEALTH_FAILED_COPY,
   TLS_INTERCEPTED_COPY,
   UPDATE_REQUIRED_COPY,
@@ -50,6 +52,7 @@ const ALL: IpcErrorCode[] = [
   'session_expired',
   'revoked',
   'evicted',
+  'session_lost',
   'quota_exceeded',
   'device_limit',
   'subscription_required',
@@ -182,6 +185,9 @@ describe('errorCopy', () => {
     expect(errorCopy(err('evicted'))).toEqual({ message: EVICTED_COPY, action: 'connect' });
     expect(EVICTED_COPY).toMatch(/another device on your account took over/i);
     expect(EVICTED_COPY).not.toMatch(/revoked/i);
+    // No record of the connection: it says that it is over, never who ended it.
+    expect(errorCopy(err('session_lost'))).toEqual({ message: SESSION_LOST_COPY, action: 'connect' });
+    expect(SESSION_LOST_COPY).not.toMatch(/revoked|another device|block/i);
     expect(errorCopy(err('quota_exceeded'))).toEqual({ message: QUOTA_EXCEEDED_COPY, action: 'view_plans' });
     expect(QUOTA_EXCEEDED_COPY).toBe(
       "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
@@ -317,6 +323,18 @@ describe('vpnErrorCopy', () => {
     expect(plain).toEqual(errorCopy(err('server_unavailable'), 'vpn'));
     expect(plain.action).toBe('choose_server');
     expect(plain.message).not.toMatch(/block/i);
+  });
+
+  // The always-on kill switch keeps its block for a connection the
+  // server has no record of; a new connection or Disconnect ends it.
+  it('says the block is on purpose, with Connect, for a lost connection while blocking', () => {
+    expect(vpnErrorCopy(err('session_lost'), true)).toEqual({
+      message: SESSION_LOST_BLOCKED_COPY,
+      action: 'connect',
+    });
+    expect(SESSION_LOST_BLOCKED_COPY).toMatch(/internet is blocked on purpose by the always-on kill switch/);
+    expect(SESSION_LOST_BLOCKED_COPY).toMatch(/until you click Connect or Disconnect/);
+    expect(vpnErrorCopy(err('session_lost'), false)).toEqual(errorCopy(err('session_lost'), 'vpn'));
   });
 
   it('is errorCopy for everything else', () => {

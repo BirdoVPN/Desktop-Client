@@ -25,7 +25,7 @@
 //!      never sooner than a retryable refusal's own `retryAfterSeconds`.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::api::types::HeartbeatResponse;
 use crate::commands::ipc_error::{IpcError, IpcErrorCode};
@@ -324,6 +324,10 @@ pub fn needs_rebind<R: PartialEq>(pinned: Option<&R>, now: Option<&R>) -> bool {
 /// connections for up to 24 hours). No reconnect can bring any of them back,
 /// and holding the lockdown block over one would keep the machine offline
 /// behind its own firewall until the pause ends.
+///
+/// Only an ending the server STATES. A session it merely has no record of, or
+/// whose key its housekeeping released again (`session_lost`), is not
+/// one: nobody is known to have ended it, so always-on keeps its block.
 pub fn server_ended(code: IpcErrorCode) -> bool {
     matches!(
         code,
@@ -335,8 +339,8 @@ pub fn server_ended(code: IpcErrorCode) -> bool {
 }
 
 /// Whether a give-up keeps the block-all engaged. Always-on (lockdown) keeps
-/// blocking — the user asked for exactly that — EXCEPT when the server ended
-/// the session: blocking would only hold the machine offline.
+/// blocking — the user asked for exactly that — EXCEPT when the server says it
+/// ended the session: blocking would only hold the machine offline.
 pub fn give_up_keeps_block(code: IpcErrorCode, lockdown: bool) -> bool {
     lockdown && !server_ended(code)
 }
@@ -346,9 +350,10 @@ pub fn give_up_keeps_block(code: IpcErrorCode, lockdown: bool) -> bool {
 /// its own code whichever path brought it. A used-up allowance reaches a
 /// Windows client as the RE-DIAL's refusal, not as the heartbeat's answer
 /// (REVIEW-WIN2-002); marked, the UI showed "stopped reconnecting: the
-/// connection keeps dropping" instead of the allowance and View plans.
+/// connection keeps dropping" instead of the allowance and View plans. Nor is
+/// a session that is simply gone (`session_lost`).
 pub fn marks_give_up(code: IpcErrorCode) -> bool {
-    !server_ended(code)
+    !server_ended(code) && code != IpcErrorCode::SessionLost
 }
 
 /// What a heartbeat answer means for the session.
@@ -363,13 +368,14 @@ pub enum HeartbeatVerdict {
         seconds_remaining: Option<u64>,
     },
     /// The server ended the session: tear down, release the block, no retry.
+    /// Always-on keeps the block unless the ending is a stated one
+    /// ([`server_ended`]).
     End(IpcError),
     /// MR-2369: server housekeeping released this session's key (`reaped`;
     /// the contract: "one quiet rebuild is safe"). Tear down and re-dial with
     /// a new key, at most [`QUIET_REBUILDS_PER_EPISODE`] times per episode
     /// ([`QuietRebuilds`]). `ending` is how the session ends once that is
-    /// spent: for a reap, the ending this answer had before MR-2369, a
-    /// revocation in the server's words.
+    /// spent: for a reap, [`session_lost_error`].
     ///
     /// MR-2390: `moves` when the server left the pool (`server_offline`
     /// with `valid:false`: drained or deleted). The contract says "connect to
@@ -387,9 +393,10 @@ pub enum HeartbeatVerdict {
 /// quota mark it is `quota_exceeded`, with `reason: "evicted"` it is
 /// `evicted` (another device took the slot, MR-2333), with `reaped` it is a
 /// quiet rebuild (MR-2369, capped), with `server_offline` a quiet rebuild on
-/// another server (MR-2390, the same cap), otherwise a revocation.
+/// another server (MR-2390, the same cap), with `revoked` a revocation, and
+/// with no reason this build knows (`not_found` included) `session_lost`.
 /// `valid:true` with the quota mark is the grace window. An older server
-/// sends neither mark nor reason, and everything behaves as before.
+/// sends neither mark nor reason.
 pub fn heartbeat_verdict(resp: &HeartbeatResponse) -> HeartbeatVerdict {
     let quota = resp.quota_exceeded || resp.reason.as_deref() == Some("quota_exceeded");
     if !resp.valid {
@@ -400,7 +407,7 @@ pub fn heartbeat_verdict(resp: &HeartbeatResponse) -> HeartbeatVerdict {
             Some("evicted") => HeartbeatVerdict::End(evicted_error()),
             // MR-2369: housekeeping's release only (see `Rebuild`).
             Some("reaped") => HeartbeatVerdict::Rebuild {
-                ending: revoked_error(resp.message.as_deref()),
+                ending: session_lost_error(),
                 moves: false,
             },
             // MR-2390: drained or deleted: rebuilt on a DIFFERENT server.
@@ -408,7 +415,8 @@ pub fn heartbeat_verdict(resp: &HeartbeatResponse) -> HeartbeatVerdict {
                 ending: server_left_error(),
                 moves: true,
             },
-            _ => HeartbeatVerdict::End(revoked_error(resp.message.as_deref())),
+            Some("revoked") => HeartbeatVerdict::End(revoked_error(resp.message.as_deref())),
+            _ => HeartbeatVerdict::End(session_lost_error()),
         };
     }
     if quota {
@@ -608,12 +616,41 @@ impl QuietRebuilds {
 /// silence (WEB-HB), so a key gone sooner was taken, not reaped.
 pub const ALIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
+/// One reading of this machine's clocks and its resume count.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    pub at: Instant,
+    pub wall: SystemTime,
+    pub resumes: u64,
+}
+
+impl Moment {
+    /// The time from this moment to `later` that the wall clock counted and
+    /// `Instant` did not: `Instant` can stand still while the machine sleeps
+    /// or is suspended. Zero if the wall clock was set back.
+    fn uncounted(&self, later: &Moment) -> Duration {
+        later
+            .wall
+            .duration_since(self.wall)
+            .unwrap_or_default()
+            .saturating_sub(later.at.saturating_duration_since(self.at))
+    }
+}
+
 /// Whether a key the server says it no longer has was taken away from this
-/// device rather than reaped: the session was confirmed alive (connected, or
-/// a heartbeat answered) within [`ALIVE_WINDOW`], with no resume since — a
-/// machine that slept can have been reaped whatever the clock says.
-pub fn recently_alive(alive_at: Option<Instant>, now: Instant, resumed_since: bool) -> bool {
-    !resumed_since && alive_at.is_some_and(|at| now.duration_since(at) < ALIVE_WINDOW)
+/// device rather than reaped: the session was confirmed `alive` (connected, or
+/// a heartbeat answered) within [`ALIVE_WINDOW`] of `now`, with no resume
+/// since — a machine that slept can have been reaped whatever the clock says.
+///
+/// `read`: the clocks and the resume count as they are now. Both clocks count:
+/// the silence is what `Instant` measured plus what only the wall clock did.
+pub fn recently_alive(alive: Option<Moment>, now: Instant, read: Moment) -> bool {
+    alive.is_some_and(|alive| {
+        let silent = now
+            .saturating_duration_since(alive.at)
+            .saturating_add(alive.uncounted(&read));
+        alive.resumes == read.resumes && silent < ALIVE_WINDOW
+    })
 }
 
 /// Whether a death is the kind a server-side removal causes — the relay
@@ -651,7 +688,7 @@ pub fn asks_the_old_key(cause: DropCause) -> bool {
 /// | `revoked` | end: `revoked` |
 /// | `reaped` | re-dial |
 /// | `server_offline`, `valid` either way (drained, deleted, not ONLINE) | re-dial, on ANOTHER server ([`server_left`], MR-2390) |
-/// | `not_found`, no `reason` (a server before WEB-HB), anything newer | end as `revoked` if recently alive, else re-dial (WEB-HB's client table) |
+/// | `not_found`, no `reason` (a server before WEB-HB), anything newer | end as `session_lost` if recently alive, else re-dial (WEB-HB's client table) |
 pub fn after_teardown(
     answer: Option<&HeartbeatResponse>,
     recently_alive: bool,
@@ -667,7 +704,7 @@ pub fn after_teardown(
         Some("evicted") => Some(evicted_error()),
         Some("revoked") => Some(revoked_error(resp.message.as_deref())),
         Some("reaped" | "server_offline") => None,
-        _ => recently_alive.then(|| revoked_error(resp.message.as_deref())),
+        _ => recently_alive.then(session_lost_error),
     }
 }
 
@@ -723,8 +760,24 @@ pub fn evicted_error() -> IpcError {
     IpcError::new(IpcErrorCode::Evicted, EVICTED_MESSAGE)
 }
 
-/// The error for a heartbeat `valid:false`. The server's own sentence wins
-/// when it sent one (canonical vocabulary: "prefer the server's message").
+/// The canonical sentence for a session the server has no record of; the UI
+/// words it by code.
+pub const SESSION_LOST_MESSAGE: &str =
+    "This connection is no longer active. Connect again to start a new one.";
+
+/// The error for a heartbeat `valid:false` that gives no reason this build
+/// knows: `not_found` (the contract: "no record of why; handle as a reply
+/// without reason"), no `reason` at all, or a newer one. Also for a key
+/// `reaped` with no quiet rebuild left. The session is over and is not
+/// re-dialled from here, like a revocation, but it is not [`server_ended`]:
+/// always-on keeps its block until the user connects again or disconnects.
+pub fn session_lost_error() -> IpcError {
+    IpcError::new(IpcErrorCode::SessionLost, SESSION_LOST_MESSAGE)
+}
+
+/// The error for a heartbeat that says the session was revoked. The server's
+/// own sentence wins when it sent one (canonical vocabulary: "prefer the
+/// server's message").
 pub fn revoked_error(server_message: Option<&str>) -> IpcError {
     let message = server_message
         .map(str::trim)
@@ -2010,9 +2063,9 @@ mod tests {
             heartbeat_verdict(&heartbeat(r#"{"valid":true,"serverOnline":false}"#)),
             HeartbeatVerdict::ServerGoingOffline
         );
-        // An old server's revocation: unchanged.
+        // No reason given (an old server): over, with no stated cause.
         match heartbeat_verdict(&heartbeat(r#"{"valid":false,"message":"Session ended"}"#)) {
-            HeartbeatVerdict::End(e) => assert_eq!(e.code, IpcErrorCode::Revoked),
+            HeartbeatVerdict::End(e) => assert_eq!(e, session_lost_error()),
             other => panic!("{other:?}"),
         }
         // MR-2333: another device took the slot. Its own code and sentence
@@ -2032,13 +2085,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // MR-2369: housekeeping's `reaped` is rebuilt quietly (the probe
-        // re-dials it too); once the cap is spent it ends as it did before: a
-        // revocation in the server's words.
+        // re-dials it too); once the cap is spent it ends as `session_lost`.
         let reaped = heartbeat(REAPED_REPLY);
         assert_eq!(
             heartbeat_verdict(&reaped),
             HeartbeatVerdict::Rebuild {
-                ending: revoked_error(Some("Connection not found. Please reconnect.")),
+                ending: session_lost_error(),
                 moves: false,
             }
         );
@@ -2182,7 +2234,7 @@ mod tests {
         ] {
             assert_eq!(
                 ends(unknown, true).map(|e| e.code),
-                Some(IpcErrorCode::Revoked),
+                Some(IpcErrorCode::SessionLost),
                 "{unknown}"
             );
             assert_eq!(ends(unknown, false), None, "{unknown}");
@@ -2205,14 +2257,18 @@ mod tests {
             panic!("expected a teardown");
         };
         assert!(asks_the_old_key(cause));
-        let alive = recently_alive(Some(now - Duration::from_secs(25)), now, false);
+        let alive = recently_alive(
+            Some(moment(now - Duration::from_secs(25), wall(), 0)),
+            now,
+            moment(now, wall() + Duration::from_secs(25), 0),
+        );
         let verdict = after_teardown(
             Some(&heartbeat(
                 r#"{"valid":false,"serverOnline":false,"message":"Connection not found. Please reconnect."}"#,
             )),
             alive,
         );
-        assert_eq!(verdict.map(|e| e.code), Some(IpcErrorCode::Revoked));
+        assert_eq!(verdict.map(|e| e.code), Some(IpcErrorCode::SessionLost));
         // Only a dead peer is worth the question.
         for other in [
             DropCause::PathChanged,
@@ -2224,17 +2280,93 @@ mod tests {
         }
     }
 
+    /// Any wall-clock time: 2033-05-18T03:33:20Z.
+    fn wall() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    fn moment(at: Instant, wall: SystemTime, resumes: u64) -> Moment {
+        Moment { at, wall, resumes }
+    }
+
     #[test]
     fn alive_means_confirmed_within_the_reap_window_and_no_sleep_since() {
         // An hour ahead: "N s ago" must not reach before boot (a Windows Instant counts
         // from boot, and a fresh CI runner has been up for less than the 5-minute window).
         let now = Instant::now() + Duration::from_secs(3600);
-        let ago = |s| Some(now - Duration::from_secs(s));
-        assert!(recently_alive(ago(30), now, false));
-        assert!(recently_alive(ago(299), now, false));
-        assert!(!recently_alive(ago(300), now, false));
-        assert!(!recently_alive(ago(30), now, true), "a resume since");
-        assert!(!recently_alive(None, now, false));
+        let s = Duration::from_secs;
+        let ago = |n| Some(moment(now - s(n), wall() - s(n), 4));
+        let read = moment(now, wall(), 4);
+        assert!(recently_alive(ago(30), now, read));
+        assert!(recently_alive(ago(299), now, read));
+        assert!(!recently_alive(ago(300), now, read));
+        assert!(
+            !recently_alive(ago(30), now, moment(now, wall(), 5)),
+            "a resume since"
+        );
+        assert!(!recently_alive(None, now, read));
+    }
+
+    /// Both clocks count: 30 s by `Instant` and half an hour by the wall clock
+    /// is half an hour of silence. Together they add up to the window, a wall
+    /// clock set back changes nothing, and what passed between the look
+    /// (`now`) and the reading is not counted twice.
+    #[test]
+    fn time_only_the_wall_clock_counted_is_silence_too() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        let s = Duration::from_secs;
+        let alive = Some(moment(now - s(30), wall(), 0));
+        let after = |n| recently_alive(alive, now, moment(now, wall() + s(n), 0));
+        assert!(after(30), "both clocks agree");
+        assert!(after(299), "just inside the window");
+        assert!(!after(300), "30 s counted, 270 s not");
+        assert!(!after(30 * 60), "half an hour");
+        assert!(
+            recently_alive(alive, now, moment(now, wall() - s(3600), 0)),
+            "set back an hour"
+        );
+        // A slow teardown: both clocks ran for another 280 s.
+        assert!(recently_alive(
+            alive,
+            now,
+            moment(now + s(280), wall() + s(310), 0)
+        ));
+    }
+
+    /// Always-on releases its block only for an ending the server
+    /// states. A reply that gives no reason (`not_found`, none at all, or one
+    /// this build does not know) is none, on either path that reads it: the
+    /// session ends with no re-dial and the block stays up. Without always-on
+    /// it is released, as for every session that is over.
+    #[test]
+    fn always_on_keeps_its_block_unless_the_server_states_the_ending() {
+        for reply in [
+            r#"{"valid":false,"serverOnline":false,"message":"Connection not found. Please reconnect.","reason":"not_found"}"#,
+            r#"{"valid":false,"serverOnline":false,"message":"Connection not found. Please reconnect."}"#,
+            r#"{"valid":false,"serverOnline":false,"reason":"something_newer"}"#,
+        ] {
+            let answer = heartbeat(reply);
+            let probe = after_teardown(Some(&answer), true)
+                .unwrap_or_else(|| panic!("the probe re-dialled: {reply}"));
+            let HeartbeatVerdict::End(live) = heartbeat_verdict(&answer) else {
+                panic!("the check-in did not end it: {reply}");
+            };
+            for ending in [probe, live] {
+                assert!(give_up_keeps_block(ending.code, true), "{reply}");
+                assert!(!give_up_keeps_block(ending.code, false), "{reply}");
+                assert!(ending.code.is_hard_refusal(), "{reply}");
+                assert!(!ending.retryable, "{reply}");
+            }
+        }
+        for stated in [
+            r#"{"valid":false,"serverOnline":false,"reason":"revoked"}"#,
+            r#"{"valid":false,"serverOnline":false,"reason":"evicted"}"#,
+            r#"{"valid":false,"serverOnline":false,"quotaExceeded":true,"reason":"quota_exceeded"}"#,
+        ] {
+            let answer = heartbeat(stated);
+            let probe = after_teardown(Some(&answer), true).expect(stated);
+            assert!(!give_up_keeps_block(probe.code, true), "{stated}");
+        }
     }
 
     #[test]
@@ -2351,8 +2483,8 @@ mod tests {
     /// MR-2369, the cap: a server that reaps every new key, a few minutes
     /// after each re-dial, gets exactly [`QUIET_REBUILDS_PER_EPISODE`] quiet
     /// rebuild — the contract's "one quiet rebuild is safe". The next reap
-    /// ends the session with the release's own ending (a revocation in the
-    /// server's words: the block released, not a give-up), and so does every
+    /// ends the session with the release's own ending (`session_lost`:
+    /// always-on keeps its block, not a give-up), and so does every
     /// later one: re-dials that succeed and check in valid do not reopen the
     /// cap. Never a loop.
     #[test]
@@ -2399,11 +2531,9 @@ mod tests {
         assert_eq!(rebuilt, QUIET_REBUILDS_PER_EPISODE);
         assert_eq!(ended, 20 - QUIET_REBUILDS_PER_EPISODE);
         assert_eq!(cap.spent(), QUIET_REBUILDS_PER_EPISODE);
-        assert_eq!(
-            ending,
-            revoked_error(Some("Connection not found. Please reconnect."))
-        );
-        assert!(!give_up_keeps_block(ending.code, true));
+        assert_eq!(ending, session_lost_error());
+        assert!(give_up_keeps_block(ending.code, true));
+        assert!(!give_up_keeps_block(ending.code, false));
         assert!(!marks_give_up(ending.code));
     }
 
@@ -2833,6 +2963,7 @@ mod tests {
             IpcErrorCode::QuotaExceeded,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,
+            IpcErrorCode::SessionLost,
             IpcErrorCode::AccountRestricted,
         ] {
             assert!(!marks_give_up(ended), "{ended:?}");

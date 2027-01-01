@@ -26,6 +26,7 @@ export type IpcErrorCode =
   | 'session_expired'
   | 'revoked'
   | 'evicted'
+  | 'session_lost'
   | 'quota_exceeded'
   | 'device_limit'
   | 'subscription_required'
@@ -75,6 +76,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'session_expired',
   'revoked',
   'evicted',
+  'session_lost',
   'quota_exceeded',
   'device_limit',
   'subscription_required',

@@ -37,6 +37,14 @@ pub enum IpcErrorCode {
     /// the other device back); its own code so the UI can say what happened
     /// instead of "Connection has been revoked".
     Evicted,
+    /// The server has no record of this session and gives no reason
+    /// (heartbeat `not_found`, or a reply without a `reason`), or its
+    /// housekeeping released the key again with the quiet rebuild spent
+    /// (`reaped`). The session is over and is not re-dialled by itself, like
+    /// `revoked`. Nobody is known to have ended it: the UI says only that the
+    /// connection has ended, and the always-on kill switch keeps its block
+    /// (`reconnect_policy::server_ended`).
+    SessionLost,
     /// The Free plan's monthly allowance is used up and the server ended the
     /// session (heartbeat `reason: "quota_exceeded"`, birdo-web #590).
     QuotaExceeded,
@@ -153,6 +161,7 @@ impl IpcErrorCode {
             IpcErrorCode::SessionExpired
                 | IpcErrorCode::Revoked
                 | IpcErrorCode::Evicted
+                | IpcErrorCode::SessionLost
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
@@ -183,6 +192,7 @@ impl IpcErrorCode {
             IpcErrorCode::SessionExpired
                 | IpcErrorCode::Revoked
                 | IpcErrorCode::Evicted
+                | IpcErrorCode::SessionLost
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
@@ -767,6 +777,7 @@ mod tests {
             (IpcErrorCode::SessionExpired, "session_expired"),
             (IpcErrorCode::Revoked, "revoked"),
             (IpcErrorCode::Evicted, "evicted"),
+            (IpcErrorCode::SessionLost, "session_lost"),
             (IpcErrorCode::QuotaExceeded, "quota_exceeded"),
             (IpcErrorCode::DeviceLimit, "device_limit"),
             (IpcErrorCode::SubscriptionRequired, "subscription_required"),
@@ -1118,6 +1129,7 @@ mod tests {
             IpcErrorCode::SessionExpired,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,
+            IpcErrorCode::SessionLost,
             IpcErrorCode::QuotaExceeded,
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,

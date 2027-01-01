@@ -9,12 +9,12 @@
  *  - inside the Free plan's grace window, a `quota-warning` event carrying
  *    the seconds left (`auto_reconnect.rs`, `QuotaWarning`);
  *  - when the server ended the session, an `error` status whose code is
- *    `revoked`, `evicted` (MR-2333) or `quota_exceeded` (`end_by_server` →
- *    `give_up`, no `gaveUp`);
+ *    `revoked`, `evicted` (MR-2333), `quota_exceeded` or, when it gave no
+ *    reason, `session_lost` (`end_by_server` → `give_up`, no `gaveUp`);
  *  - when server housekeeping reaped the key (`reaped`; `Rebuild`, MR-2369),
  *    a quiet re-dial: `reconnecting`, then `connected` again, up to
  *    `QUIET_REBUILDS_PER_EPISODE` (one) time per episode, after which the
- *    next reap ends the session like the rows above. A drained server's
+ *    next reap ends the session as `session_lost`. A drained server's
  *    `server_offline` is rebuilt the same way on ANOTHER server (MR-2390),
  *    and past the cap, or with nowhere to go, ends as `server_unavailable`;
  *  - otherwise nothing (`Fine`, and `ServerGoingOffline`, which only logs).
@@ -49,7 +49,14 @@ import { VpnSessionController } from '@/session/controller';
 import { useAppStore, defaultSettings } from '@/store/app-store';
 import { resetSessionData } from '@/session/session-data';
 import { CONSENT_VERSION } from '@/lib/consent';
-import { EVICTED_COPY, QUOTA_EXCEEDED_COPY, REVOKED_COPY, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
+import {
+  EVICTED_COPY,
+  QUOTA_EXCEEDED_COPY,
+  REVOKED_COPY,
+  SESSION_LOST_COPY,
+  quotaGraceMessage,
+  vpnErrorCopy,
+} from '@/lib/errors';
 
 vi.mock('@tauri-apps/api/core');
 
@@ -103,7 +110,7 @@ function quotaWarningWire(): { event: string; secondsKey: string } {
   return { event, secondsKey: camel(fields[0]) };
 }
 
-type EndCode = 'Revoked' | 'Evicted' | 'QuotaExceeded' | 'ServerUnavailable';
+type EndCode = 'Revoked' | 'Evicted' | 'SessionLost' | 'QuotaExceeded' | 'ServerUnavailable';
 
 /** The wire name of an `IpcErrorCode` variant (`ipc_error.rs`, `rename_all = "snake_case"`). */
 function ipcCodeWire(variant: EndCode): string {
@@ -139,6 +146,8 @@ const HB_REVOKED = 'Connection has been revoked. Please reconnect.';
 const RUST_QUOTA_EXCEEDED = "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.";
 // reconnect_policy::EVICTED_MESSAGE (MR-2333): never the reply's not-found sentence.
 const RUST_EVICTED = 'Another device on your account took over this connection.';
+// reconnect_policy::SESSION_LOST_MESSAGE: not the reply's sentence either.
+const RUST_SESSION_LOST = 'This connection is no longer active. Connect again to start a new one.';
 // reconnect_policy::server_left_error() (MR-2390).
 const RUST_SERVER_LEFT = 'This server was taken out of service. Choose another location to connect.';
 
@@ -163,9 +172,10 @@ const grace = (secondsRemaining: number): Outcome => ({ kind: 'grace', secondsRe
 const revoked = (message: string): Ending => ({ kind: 'end', code: 'Revoked', message });
 const quotaEnded: Ending = { kind: 'end', code: 'QuotaExceeded', message: RUST_QUOTA_EXCEEDED };
 const evicted: Ending = { kind: 'end', code: 'Evicted', message: RUST_EVICTED };
+const sessionLost: Ending = { kind: 'end', code: 'SessionLost', message: RUST_SESSION_LOST };
 // MR-2390: a drained server's key, past the move or with nowhere to go.
 const serverLeft: Ending = { kind: 'end', code: 'ServerUnavailable', message: RUST_SERVER_LEFT };
-// MR-2369: before it, the `reaped` row was `revoked(HB_NOT_FOUND)` at once.
+// MR-2369: before it, the `reaped` row ended the session at once.
 const rebuilt = (then: Ending): Outcome => ({ kind: 'rebuild', then });
 
 const CASES: ReasonCase[] = [
@@ -178,16 +188,18 @@ const CASES: ReasonCase[] = [
   { reason: 'revoked', shape: 'a deactivated row', outcome: revoked(HB_REVOKED) },
   { reason: 'revoked', shape: 'a removal record', outcome: revoked(HB_NOT_FOUND) },
   { reason: 'evicted', shape: 'a removal record', outcome: evicted },
-  { reason: 'reaped', shape: 'a removal record', outcome: rebuilt(revoked(HB_NOT_FOUND)) },
+  { reason: 'reaped', shape: 'a removal record', outcome: rebuilt(sessionLost) },
   { reason: 'quota_exceeded', shape: 'ended at this check-in', outcome: quotaEnded },
   { reason: 'quota_exceeded', shape: 'a removal record', outcome: quotaEnded },
-  { reason: 'not_found', shape: 'no record of why', outcome: revoked(HB_NOT_FOUND) },
+  { reason: 'not_found', shape: 'no record of why', outcome: sessionLost },
 ];
 
 /** What the UI shows for an ending: the copy by code, never by the server's sentence. */
 const END_UI: Record<EndCode, { message: string; action: string }> = {
   Revoked: { message: REVOKED_COPY, action: 'connect' },
   Evicted: { message: EVICTED_COPY, action: 'connect' },
+  // Nothing held here either; with the always-on block, HomeBanners.test.tsx.
+  SessionLost: { message: SESSION_LOST_COPY, action: 'connect' },
   QuotaExceeded: { message: QUOTA_EXCEEDED_COPY, action: 'view_plans' },
   // Nothing held here (`rustEmits` sends no block): the plain copy. With the
   // always-on block held it says so (HomeBanners.test.tsx, MR-2390).
@@ -307,10 +319,11 @@ describe('heartbeat reasons: what the UI does (MR-1638)', () => {
     expect([...new Set(CASES.map((c) => c.reason))].sort()).toEqual([...reasons].sort());
   });
 
-  it('the grace event and the three ending codes are the names the UI listens for', () => {
+  it('the grace event and the ending codes are the names the UI listens for', () => {
     expect(quotaWarningWire()).toEqual({ event: 'quota-warning', secondsKey: 'secondsRemaining' });
     expect(ipcCodeWire('Revoked')).toBe('revoked');
     expect(ipcCodeWire('Evicted')).toBe('evicted');
+    expect(ipcCodeWire('SessionLost')).toBe('session_lost');
     expect(ipcCodeWire('QuotaExceeded')).toBe('quota_exceeded');
   });
 

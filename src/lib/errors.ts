@@ -78,6 +78,11 @@ export const REVOKED_COPY = 'Connection has been revoked. Please reconnect.';
  */
 export const EVICTED_COPY =
   'Another device on your account took over this connection. Click Connect to use BirdoVPN here instead.';
+/**
+ * The server no longer has this connection, and the heartbeat named nobody who
+ * ended it: this says that it is over, and not why.
+ */
+export const SESSION_LOST_COPY = 'This connection has ended. Click Connect to start a new one.';
 export const QUOTA_EXCEEDED_COPY =
   "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.";
 export const SESSION_EXPIRED_COPY = 'Your session has expired. Sign in again.';
@@ -158,6 +163,7 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
   session_expired: { message: SESSION_EXPIRED_COPY, action: 'sign_in' },
   revoked: { message: REVOKED_COPY, action: 'connect' },
   evicted: { message: EVICTED_COPY, action: 'connect' },
+  session_lost: { message: SESSION_LOST_COPY, action: 'connect' },
   // The server ended the session over the Free allowance (birdo-web #590):
   // reconnecting cannot help, a plan can.
   quota_exceeded: { message: QUOTA_EXCEEDED_COPY, action: 'view_plans' },
@@ -364,6 +370,15 @@ export const SERVER_UNAVAILABLE_BLOCKED_COPY =
   "This server isn't available right now. Your internet is blocked on purpose by the always-on " +
   'kill switch until you choose another server.';
 
+/**
+ * The server no longer has the connection while traffic is held.
+ * The always-on kill switch keeps its block (Rust's `server_ended`): it goes
+ * up again behind a new connection, or comes off with Disconnect.
+ */
+export const SESSION_LOST_BLOCKED_COPY =
+  'This connection has ended. Your internet is blocked on purpose by the always-on kill switch ' +
+  'until you click Connect or Disconnect.';
+
 /** MR-2390: `server_unavailable` with traffic held: another server is the way out. */
 export function blockedUntilAnotherServer(error: IpcError | null | undefined, blocking: boolean): boolean {
   return blocking && error?.code === 'server_unavailable';
@@ -375,7 +390,8 @@ export function blockedUntilAnotherServer(error: IpcError | null | undefined, bl
  * traffic is held (`blocking`, the `kill_switch_blocking` bit): a kill-switch
  * failure says so and offers Disconnect instead of Try again (MR-2111), and an
  * unavailable server says the block is on purpose until another server is
- * chosen (MR-2390).
+ * chosen (MR-2390), and a connection the server no longer has says what
+ * ends it.
  */
 export function vpnErrorCopy(error: IpcError, blocking: boolean): ErrorCopy {
   if (blocking && error.code === 'killswitch_failed') {
@@ -383,6 +399,9 @@ export function vpnErrorCopy(error: IpcError, blocking: boolean): ErrorCopy {
   }
   if (blockedUntilAnotherServer(error, blocking)) {
     return { message: SERVER_UNAVAILABLE_BLOCKED_COPY, action: 'choose_server' };
+  }
+  if (blocking && error.code === 'session_lost') {
+    return { message: SESSION_LOST_BLOCKED_COPY, action: 'connect' };
   }
   return errorCopy(error, 'vpn');
 }

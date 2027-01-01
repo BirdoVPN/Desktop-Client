@@ -12,7 +12,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DNS_DEGRADED_COPY, HomeBanners } from '@/components/home/HomeBanners';
-import { KILLSWITCH_HOLDING_COPY, SERVER_UNAVAILABLE_BLOCKED_COPY } from '@/lib/errors';
+import {
+  KILLSWITCH_HOLDING_COPY,
+  SERVER_UNAVAILABLE_BLOCKED_COPY,
+  SESSION_LOST_BLOCKED_COPY,
+  SESSION_LOST_COPY,
+} from '@/lib/errors';
 import type { IpcError } from '@/lib/ipc';
 import { useAppStore } from '@/store/app-store';
 
@@ -144,5 +149,40 @@ describe('an unavailable server while traffic is held', () => {
     expect(screen.queryByText(SERVER_UNAVAILABLE_BLOCKED_COPY)).not.toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/block/i);
     expect(screen.getByRole('button', { name: 'Choose server' })).toBeInTheDocument();
+  });
+});
+
+/**
+ * The server has no record of the connection. Rust ends it as
+ * `session_lost`; under the always-on kill switch the block stays. The banner
+ * says so and offers Connect; without the block it claims none.
+ */
+describe('a connection the server has no record of', () => {
+  // `reconnect_policy::session_lost_error` as Rust sends it; the banner words it by code.
+  const LOST: IpcError = {
+    code: 'session_lost',
+    message: 'This connection is no longer active. Connect again to start a new one.',
+    retryable: false,
+    retry_after_secs: null,
+  };
+
+  it('says the internet is blocked on purpose, with one Connect', async () => {
+    useAppStore.setState({ connectionState: 'error', vpnError: LOST, killSwitchBlocking: true });
+    const onAction = vi.fn();
+    render(<HomeBanners onAction={onAction} />);
+
+    expect(screen.getByText(SESSION_LOST_BLOCKED_COPY)).toBeInTheDocument();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    await userEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith('connect');
+  });
+
+  it('claims no block when nothing is held, and still offers Connect', () => {
+    useAppStore.setState({ connectionState: 'error', vpnError: LOST, killSwitchBlocking: false });
+    render(<HomeBanners onAction={() => {}} />);
+    expect(screen.getByText(SESSION_LOST_COPY)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/block/i);
+    expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
   });
 });

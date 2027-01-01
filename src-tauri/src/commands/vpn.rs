@@ -2098,6 +2098,7 @@ mod tests {
             crate::vpn::manager::BlockProbe {
                 blocking: false,
                 holds_block_while_connected: false,
+                permits_tunnel: false,
             }
         }
         let vm = VpnManager::with_block_probe(not_blocking);
