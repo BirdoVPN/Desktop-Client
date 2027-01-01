@@ -331,6 +331,7 @@ describe('Profile', () => {
 
     it.each([
       ['confirmed', deleted(false)],
+      ['confirmed, with a store that goes on billing,', { ...deleted(false), storeSubscriptionsStillBilling: ['Google Play'] }],
       ['found done already', deleted(true)],
     ])('%s after the next sign-in does not sign that account out', async (_what, answer) => {
       await askForDeletion();
@@ -338,6 +339,8 @@ describe('Profile', () => {
       await answerFirst('delete_account', answer);
       expect(store().isAuthenticated).toBe(true);
       expect(store().sessionEndedReason).toBeNull();
+      // Not that account's subscription: nothing about it is said there.
+      expect(store().stillBilling).toBeNull();
       expect(callsTo('logout')).toHaveLength(0);
     });
 
