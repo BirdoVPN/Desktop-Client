@@ -82,8 +82,10 @@ This client is built with defence-in-depth:
   the token that renews the sign-in is kept in a file that only root can read,
   not encrypted, until the keyring answers
   ([docs/UNINSTALL.md](docs/UNINSTALL.md)).
-  WireGuard key material is zeroized after session creation and never
-  persisted.
+  WireGuard keys are never persisted. The app wipes its own decoded copies once
+  the tunnel has them. The keys the tunnel runs on stay in memory while it runs;
+  when it ends, the private key is wiped and the preshared key is freed without
+  a wipe.
 - **Signed releases** — Windows binaries are Authenticode-signed via Azure
   Trusted Signing (OIDC, no stored keys), every artifact is covered by the
   release's Sigstore-signed (keyless) `SHA256SUMS.txt`, and auto-updates are

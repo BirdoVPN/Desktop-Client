@@ -3,9 +3,10 @@
 //! Uses Cloudflare's boringtun for proper WireGuard Noise protocol handling.
 //!
 //! # Security Notes (MEM-003)
-//! - All cryptographic key material is zeroized on drop
+//! - The decoded keys we hold are zeroized once boringtun has its copies
+//! - Of boringtun's copies only the private key wipes itself, the preshared
+//!   key does not (see [`WireGuardSession`])
 //! - Uses `zeroize` crate with `ZeroizeOnDrop` derive for automatic cleanup
-//! - Explicit zeroization in Drop impl as defense-in-depth
 //!
 //! # Two ways to drive a session
 //!
@@ -43,7 +44,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::buffer_pool::{MAX_PACKET_SIZE, WIREGUARD_OVERHEAD};
 
@@ -547,6 +548,13 @@ impl SensitiveKey {
     }
 }
 
+// `WireGuardSession::new` wipes the preshared key by dropping it; stop the
+// build if the derive goes.
+const _: fn() = || {
+    fn wipes_itself_on_drop<T: ZeroizeOnDrop>() {}
+    wipes_itself_on_drop::<SensitiveKey>();
+};
+
 /// MR-822: the client's WireGuard private key, from the moment it is
 /// generated to the moment boringtun takes it.
 ///
@@ -568,8 +576,9 @@ impl SensitiveKey {
 ///   that fails anywhere on the way frees nothing readable. It is never
 ///   encoded as base64 or copied into a byte buffer. The only other copies
 ///   are short synchronous stack temporaries: in `os_rng` as the secret is
-///   made, as `Box::new` moves it to the heap, and the clone handed to
-///   `Tunn::new` (which keeps and wipes its own).
+///   made, as `Box::new` moves it to the heap, and the clone on its way
+///   through `Tunn::new` into the session's `Arc`, where boringtun keeps and
+///   wipes its own.
 /// - It is not `Serialize` or `Deserialize` (asserted below). Nothing can
 ///   write it anywhere, and nothing, a server response included, can be read
 ///   into one. The only way to make one is [`WgPrivateKey::generate`], from
@@ -677,8 +686,10 @@ async fn connected_socket(endpoint: SocketAddr) -> Result<UdpSocket, String> {
 /// in async contexts (no priority inversion, smaller size, faster operations)
 ///
 /// # Security (MEM-003)
-/// This struct implements Drop with explicit zeroization of any retained key material.
-/// The boringtun Tunn struct handles its own internal key zeroization.
+/// The keys of a running session are in the boringtun `Tunn`, and nowhere else
+/// in this struct. The private key in there wipes itself on drop. The
+/// preshared key does not: boringtun keeps it as a plain array for the whole
+/// session and frees it as it is.
 pub struct WireGuardSession {
     tunnel: Arc<FastMutex<Tunn>>,
     /// The socket to the relay. A watch rather than a plain field because a
@@ -736,8 +747,9 @@ impl WireGuardSession {
     /// wiped on drop. An error return drops it. On success the `Tunn` gets a
     /// clone (a short synchronous stack temporary on the way in; boringtun
     /// keeps and wipes its own), and the heap copy is dropped, and so wiped,
-    /// at once. The other key material is zeroized after being copied into
-    /// the `Tunn`.
+    /// at once. The preshared key is decoded into a heap copy of the same
+    /// kind, handed over and wiped the same way, but boringtun does not wipe
+    /// the one it keeps. The base64 text stays the caller's.
     pub async fn new(
         private_key: WgPrivateKey,
         server_public_key_b64: &str,
@@ -765,20 +777,22 @@ impl WireGuardSession {
         temp_server_bytes.zeroize();
 
         // Decode preshared key if provided with zeroization
-        let psk: Option<SensitiveKey> = if let Some(psk_b64) = preshared_key_b64 {
+        // On the heap and filled in place, like the private key (MR-822): held
+        // inline, every move (`drop` is one) would leave a copy behind.
+        let psk: Option<Box<SensitiveKey>> = if let Some(psk_b64) = preshared_key_b64 {
             if psk_b64.is_empty() {
                 None
             } else {
-                let psk_bytes = BASE64
-                    .decode(psk_b64)
+                // Wiped on every way out: a refused text can be most of a key.
+                let mut psk_bytes = Zeroizing::new(Vec::<u8>::new());
+                BASE64
+                    .decode_vec(psk_b64, &mut psk_bytes)
                     .map_err(|e| format!("Invalid preshared key: {}", e))?;
                 if psk_bytes.len() != 32 {
                     return Err(format!("Invalid preshared key length: {}", psk_bytes.len()));
                 }
-                let mut psk_key = SensitiveKey::new();
+                let mut psk_key = Box::new(SensitiveKey::new());
                 psk_key.as_mut_slice().copy_from_slice(&psk_bytes);
-                let mut temp_psk_bytes = psk_bytes;
-                temp_psk_bytes.zeroize();
                 Some(psk_key)
             }
         } else {
@@ -832,19 +846,13 @@ impl WireGuardSession {
         tracing::info!("Resolved endpoint to server");
 
         // Create boringtun tunnel
-        // MEM-003: Extract raw arrays and let SensitiveKey wrappers zeroize
+        // MEM-003: Extract the raw array and let the SensitiveKey wrapper zeroize
         let server_key_arr = {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(server_public_key.as_slice());
             server_public_key.zeroize();
             arr
         };
-
-        let psk_arr = psk.as_ref().map(|p| {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(p.as_slice());
-            arr
-        });
 
         // The server-provided keepalive was previously computed, plumbed through
         // ReconnectInfo, and then DROPPED — Tunn::new got a hardcoded 25s. Honour
@@ -864,27 +872,28 @@ impl WireGuardSession {
         // keeps and wipes its own), and the Box is dropped at once, which
         // wipes the one heap copy. NOT `*private_key.0`: moving the secret out
         // of the Box would free the heap copy without running its wipe.
-        let tunnel = Tunn::new(
+        // The preshared key goes in by value too. No binding for the array: it
+        // is `Copy`, and each binding would be one more copy to wipe.
+        // Into its Arc in the same step: a `Tunn` that lives across an `.await`
+        // is part of the future, and a move out of there leaves its keys behind.
+        let tunnel = Arc::new(FastMutex::new(Tunn::new(
             StaticSecret::clone(&private_key.0),
             PublicKey::from(server_key_arr),
-            psk_arr,                // Preshared key for additional security
-            keepalive,              // Persistent keepalive (seconds); None = disabled
-            random_session_index(), // MR-2114: never a fixed index
-            None,                   // Rate limiter
-        );
+            psk.as_deref().map(|p| p.0), // Preshared key for additional security
+            keepalive,                   // Persistent keepalive (seconds); None = disabled
+            random_session_index(),      // MR-2114: never a fixed index
+            None,                        // Rate limiter
+        )));
         drop(private_key);
 
         // MEM-003: Zeroize our copies of keys after tunnel creation
-        // The keys have been moved into the Tunn struct
+        // The Tunn struct has its own
         let mut server_key_arr = server_key_arr;
         server_key_arr.zeroize();
         // psk SensitiveKey wrapper auto-zeroizes on drop via ZeroizeOnDrop
         drop(psk);
-        if let Some(mut psk_arr) = psk_arr {
-            psk_arr.zeroize();
-        }
 
-        tracing::trace!("Key material zeroized after tunnel creation");
+        tracing::trace!("Our decoded copies of the keys are wiped");
 
         let socket = connected_socket(endpoint_addr).await?;
         tracing::debug!(
@@ -893,7 +902,7 @@ impl WireGuardSession {
         );
 
         let session = Self {
-            tunnel: Arc::new(FastMutex::new(tunnel)),
+            tunnel,
             socket: watch::Sender::new(Arc::new(socket)),
             endpoint: endpoint_addr,
             closed: AtomicBool::new(false),
@@ -1532,16 +1541,13 @@ impl WireGuardSession {
     }
 }
 
-/// Implement Drop to ensure secure cleanup of cryptographic material
-/// MEM-003: CRITICAL - Prevents key material retention after session ends
-///
-/// This is defense-in-depth: boringtun's Tunn also implements zeroization,
-/// but we ensure the Arc wrapper doesn't leave stale data.
+/// MEM-003: logs whether the `Tunn`, and the keys in it, go with this session.
+/// It wipes nothing itself; the struct docs say what boringtun wipes.
 impl Drop for WireGuardSession {
     fn drop(&mut self) {
         tracing::debug!(
             session_duration_secs = self.created_at.elapsed().as_secs(),
-            "Dropping WireGuardSession - ensuring secure cleanup"
+            "Dropping WireGuardSession"
         );
 
         // Log the Arc reference count for debugging
@@ -1549,21 +1555,20 @@ impl Drop for WireGuardSession {
 
         if strong_count == 1 {
             // We have the only reference - tunnel will be dropped after this
-            // boringtun's Tunn handles its own internal key zeroization
-            tracing::trace!("WireGuard tunnel will be securely dropped (sole owner)");
+            tracing::trace!("WireGuard tunnel will be dropped (sole owner)");
         } else {
             // Arc has other references - log warning for debugging
             // The tunnel will be cleaned up when last reference drops
             tracing::warn!(
                 strong_count,
                 "WireGuard session dropped but tunnel has {} references - \
-                 keys will be zeroized when last reference drops",
+                 its keys stay until the last reference drops",
                 strong_count
             );
         }
 
         // The Arc<FastMutex<Tunn>> will be dropped automatically after this,
-        // which will trigger boringtun's internal zeroization when refcount hits 0
+        // which drops the Tunn when refcount hits 0
 
         tracing::trace!("WireGuardSession drop complete");
     }
@@ -1990,6 +1995,60 @@ pub(crate) mod handshake_tests {
         );
         // Two random 24-bit indices collide with probability 2^-24.
         assert_ne!(first[0], first[1], "two sessions, one sender index");
+    }
+
+    /// boringtun gets the preshared key as it was given, before our copy is
+    /// wiped: the relay's answer opens only with the key the relay holds. An
+    /// empty text is no key.
+    #[tokio::test]
+    async fn a_session_runs_on_the_preshared_key_it_is_given() {
+        let key = [0x5Au8; 32];
+        let text = BASE64.encode(key);
+        for (relays, ours) in [(Some(key), text.as_str()), (None, "")] {
+            let server_secret = crate::utils::os_rng::x25519_static_secret();
+            let server_public = PublicKey::from(&server_secret);
+            let private_key = WgPrivateKey::generate();
+            let client_public = private_key.public_key();
+            let tunn = Tunn::new(server_secret, client_public, relays, None, 1, None);
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = socket.local_addr().unwrap().to_string();
+            let _relay = relay(tunn, socket, 1);
+            let session = WireGuardSession::new(
+                private_key,
+                &BASE64.encode(server_public.as_bytes()),
+                &endpoint,
+                Some(ours),
+                0,
+            )
+            .await
+            .expect("handshake");
+            assert!(session.tunnel.lock().time_since_last_handshake().is_some());
+        }
+    }
+
+    /// A text with one wrong character, or a key of another length, is
+    /// refused with its reason before anything is sent.
+    #[tokio::test]
+    async fn a_text_that_is_no_preshared_key_is_refused() {
+        let r = responder(false, 0).await;
+        let key = |length: usize| BASE64.encode(vec![0x5Au8; length]);
+        for (text, refusal) in [
+            (key(32).replace('=', "!"), "Invalid preshared key: "),
+            (key(31), "Invalid preshared key length: 31"),
+            (key(33), "Invalid preshared key length: 33"),
+        ] {
+            let refused = WireGuardSession::new(
+                WgPrivateKey::generate(),
+                &r.server_public_b64,
+                &r.endpoint,
+                Some(text.as_str()),
+                0,
+            )
+            .await;
+            let err = refused.err().expect("refused");
+            assert!(err.starts_with(refusal), "{err}");
+        }
+        assert_eq!(r.initiations_seen.load(Ordering::SeqCst), 0);
     }
 
     /// W1-033: a relay under load answers the first initiation with a cookie
@@ -2872,5 +2931,81 @@ mod private_key_tests {
         // has alignment 1 and no invalid bit patterns.
         let left: [u8; 32] = unsafe { std::ptr::read(slot.as_ptr().cast::<[u8; 32]>()) };
         assert_eq!(left, [0u8; 32]);
+    }
+}
+
+/// That [`SensitiveKey`] wipes itself on drop is asserted at compile time
+/// beside it. Whether every copy we make of the preshared key is in something
+/// that does, no test can see after the fact, so the shape is pinned here, the
+/// way `birdo_pq` pins the wipe of its PRK (MR-2112).
+#[cfg(test)]
+mod preshared_key_tests {
+    /// The code of `WireGuardSession::new`, without its comment lines.
+    fn code_of_new() -> String {
+        let source = include_str!("wireguard_new.rs").replace('\r', "");
+        let body = &source[source.find("pub async fn new(").expect("fn")..];
+        let body = &body[..body.find("\n    }").expect("end of fn")];
+        body.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// We hold one decoded copy, on the heap, and it is gone before the next
+    /// `.await`. boringtun gets the bytes straight from there: a plain array
+    /// in between would be a copy of its own.
+    #[test]
+    fn our_preshared_key_is_one_heap_copy_gone_before_the_next_await() {
+        let new = code_of_new();
+        // Its bytes are read once, by value, as an argument.
+        let reads: Vec<&str> = new.lines().filter(|l| l.contains("psk.")).collect();
+        assert_eq!(reads.len(), 1, "{reads:#?}");
+        assert!(
+            reads[0]
+                .trim_start()
+                .starts_with("psk.as_deref().map(|p| p.0),"),
+            "the key is copied into something that is not wiped: {}",
+            reads[0]
+        );
+        assert!(
+            new.contains("let psk: Option<Box<SensitiveKey>> = "),
+            "held inline, the key is left behind by every move: {new}"
+        );
+        let handed_over = new.find("Tunn::new(").expect("boringtun's tunnel");
+        let wiped = new.find("drop(psk);").expect("our copy is dropped");
+        let next_await = new[handed_over..].find(".await").expect("the socket") + handed_over;
+        assert!(handed_over < wiped && wiped < next_await, "{new}");
+    }
+
+    /// boringtun's copies of both keys are made in the `Arc` they stay in. As
+    /// a local across an `.await`, the `Tunn` would be part of the future, and
+    /// its move into the `Arc` would leave the keys behind there.
+    #[test]
+    fn the_tunnel_is_built_in_its_arc() {
+        let new = code_of_new();
+        assert!(
+            new.contains("let tunnel = Arc::new(FastMutex::new(Tunn::new("),
+            "the tunnel, with both keys, is a local first: {new}"
+        );
+        assert_eq!(new.matches("Tunn::new(").count(), 1, "{new}");
+    }
+
+    /// The decode buffer wipes itself on every way out, a refusal included: a
+    /// text refused for its length, or for one wrong character, can hold most
+    /// of a key.
+    #[test]
+    fn a_refused_preshared_key_is_wiped_too() {
+        let new = code_of_new();
+        assert!(
+            !new.contains(".decode(psk_b64)"),
+            "`decode` frees its own buffer unwiped when it refuses: {new}"
+        );
+        let buffer = new
+            .find("let mut psk_bytes = Zeroizing::new(Vec::<u8>::new());")
+            .expect("a buffer that wipes itself");
+        let decoded = new
+            .find(".decode_vec(psk_b64, &mut psk_bytes)")
+            .expect("decoded into that buffer");
+        assert!(buffer < decoded, "{new}");
     }
 }
