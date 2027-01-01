@@ -426,7 +426,8 @@ pub async fn install_update(app: AppHandle) -> Result<bool, UpdateFailure> {
                     },
                 );
             },
-            || tracing::info!("Update downloaded and verified — ending the session to install"),
+            // The plugin checks the signature after this call.
+            || tracing::info!("Update downloaded; checking its signature"),
         )
         .await
         .map_err(|e| {
@@ -459,6 +460,7 @@ pub async fn install_update(app: AppHandle) -> Result<bool, UpdateFailure> {
             ));
         }
     };
+    tracing::info!("Update downloaded and verified — ending the session to install");
 
     // MR-1861 / L6: record the session to resume only once the install is
     // actually going ahead (the installer folder is ready), so an earlier
@@ -780,6 +782,14 @@ mod tests {
             .find("end_session_then_install(")
             .expect("the install sequence");
         assert!(download < folder && folder < sequence);
+        // MR-659: the log says "verified" once the download has returned, which
+        // is after the plugin's signature check, and not in its callback; and
+        // "ending the session" once nothing can stop the install any more.
+        let returned = download + body[download..].find(".await").expect("its end");
+        let verified = body
+            .find("Update downloaded and verified")
+            .expect("the log line");
+        assert!(returned < verified && folder < verified && verified < sequence);
         let sequence = &body[sequence..];
         for wired in [
             "update_resume::record(target)",
