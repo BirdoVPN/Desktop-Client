@@ -1355,18 +1355,24 @@ pub(crate) mod iptables_watchdog {
     /// leak block's (F-001, `tunnel_linux::install_ipv6_leak_block`), and
     /// the cover a re-install hooks in above it while it rebuilds it, with
     /// the same rules (MR-2128). Every tunnel start inserts them at the top
-    /// of ip6tables' OUTPUT, while our block is held for the whole session,
-    /// and they let nothing routable out (`iptables_policy` keeps our IPv6
-    /// chain from accepting anything they refuse, whichever sits first).
-    /// There alone: the same jumps in iptables, or in INPUT or FORWARD, are
-    /// not ones `tunnel_linux` ever inserted, so they are no exception
-    /// ([`may_precede`]).
-    const LEAK_BLOCK_JUMPS: [&str; 2] = ["-j BIRDO_IPV6_LEAK_BLOCK", "-j BIRDO_IPV6_LEAK_COVER"];
+    /// of ip6tables' OUTPUT and FORWARD, while our block is held for the
+    /// whole session, and they let nothing routable out (`iptables_policy`
+    /// keeps our IPv6 chain from accepting anything they refuse, whichever
+    /// sits first; the FORWARD chains accept nothing). Each where it is
+    /// listed alone: the same jumps in iptables, or in another built-in
+    /// chain, are not ones `tunnel_linux` ever inserted, so they are no
+    /// exception ([`may_precede`]).
+    const LEAK_BLOCK_JUMPS: [(&str, &str); 4] = [
+        ("OUTPUT", "-j BIRDO_IPV6_LEAK_BLOCK"),
+        ("OUTPUT", "-j BIRDO_IPV6_LEAK_COVER"),
+        ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD"),
+        ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD_COVER"),
+    ];
 
     /// Whether `rule` may sit above our jump in `hook` of the family `v6`
-    /// says: the IPv6 leak block's jumps, in ip6tables' OUTPUT only.
+    /// says: the IPv6 leak block's jumps, in ip6tables, where they belong.
     fn may_precede(v6: bool, hook: &str, rule: &str) -> bool {
-        v6 && hook == "OUTPUT" && LEAK_BLOCK_JUMPS.contains(&rule)
+        v6 && LEAK_BLOCK_JUMPS.contains(&(hook, rule))
     }
 
     /// What an iptables probe (`-L <chain>`, `-C <hook> -j <chain>`) says
@@ -4197,26 +4203,36 @@ mod tests {
     /// MR-2001: the rules that may sit above our jump are the IPv6 leak
     /// block's (F-001), and since MR-2128 the cover a re-install puts above
     /// it while it rebuilds it. Every tunnel start inserts them at the top of
-    /// ip6tables' OUTPUT while our block is held for the whole session, and
-    /// they let nothing routable out; flagging them would re-arm the block,
-    /// and blame another tool, at every connect. Their names are
-    /// tunnel_linux.rs's. There alone: tunnel_linux inserts them nowhere
-    /// else, so the same jumps above our IPv4 OUTPUT jump, or above an INPUT
-    /// or FORWARD jump, are another tool's rules, and noticed.
+    /// ip6tables' OUTPUT and FORWARD while our block is held for the whole
+    /// session, and they let nothing routable out; flagging them would re-arm
+    /// the block, and blame another tool, at every connect. Their names are
+    /// tunnel_linux.rs's. There alone: tunnel_linux inserts each nowhere
+    /// else, so the same jump above our jump in iptables, or in another
+    /// built-in chain, is another tool's rule, and noticed.
     #[test]
     fn the_ipv6_leak_block_may_sit_above_our_jump() {
-        for leak_block in ["-j BIRDO_IPV6_LEAK_BLOCK", "-j BIRDO_IPV6_LEAK_COVER"] {
+        for (home, leak_block) in [
+            ("OUTPUT", "-j BIRDO_IPV6_LEAK_BLOCK"),
+            ("OUTPUT", "-j BIRDO_IPV6_LEAK_COVER"),
+            ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD"),
+            ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD_COVER"),
+        ] {
             let (x, live) = armed();
-            x.rules(true, "OUTPUT").insert(0, leak_block.into());
+            x.rules(true, home).insert(0, leak_block.into());
             assert_eq!(missing(&x, &live), None, "{leak_block}");
             assert_eq!(watch(&x, true, true, Some(&live), no_rearm, no_lift), None);
 
             for (v6, family, hook, chain) in [
                 (false, "iptables", "OUTPUT", "BIRDO_KS_OUT0"),
                 (false, "iptables", "INPUT", "BIRDO_KS_IN0"),
+                (false, "iptables", "FORWARD", "BIRDO_KS_FWD0"),
+                (true, "ip6tables", "OUTPUT", "BIRDO_KS_OUT0"),
                 (true, "ip6tables", "INPUT", "BIRDO_KS_IN0"),
                 (true, "ip6tables", "FORWARD", "BIRDO_KS_FWD0"),
             ] {
+                if v6 && hook == home {
+                    continue;
+                }
                 let (x, live) = armed();
                 x.rules(v6, hook).insert(0, leak_block.into());
                 assert_eq!(
@@ -4228,12 +4244,40 @@ mod tests {
         }
 
         let tunnel = include_str!("../vpn/tunnel_linux.rs").replace('\r', "");
-        assert!(tunnel.contains("const IPV6_BLOCK_CHAIN: &str = \"BIRDO_IPV6_LEAK_BLOCK\";"));
-        assert!(tunnel.contains("const IPV6_BLOCK_COVER: &str = \"BIRDO_IPV6_LEAK_COVER\";"));
-        assert!(tunnel.contains("ip6t(&[\"-I\", \"OUTPUT\", \"1\", \"-j\", IPV6_BLOCK_CHAIN])"));
-        assert!(tunnel.contains("ip6t(&[\"-I\", \"OUTPUT\", \"1\", \"-j\", IPV6_BLOCK_COVER])"));
-        // ...and inserts them nowhere else.
-        assert_eq!(tunnel.matches("ip6t(&[\"-I\", ").count(), 2, "{tunnel}");
+        for (home, chain, cover, jump) in [
+            ("OUTPUT", "IPV6_BLOCK_CHAIN", "IPV6_BLOCK_COVER", "OUT"),
+            (
+                "FORWARD",
+                "IPV6_BLOCK_FWD_CHAIN",
+                "IPV6_BLOCK_FWD_COVER",
+                "FWD",
+            ),
+        ] {
+            let at = format!(
+                "const IPV6_BLOCK_{jump}: Hooked = Hooked {{\n    hook: \"{home}\",\n    \
+                 chain: {chain},\n    cover: {cover},\n}};"
+            );
+            assert!(tunnel.contains(&at), "{at}");
+            assert!(tunnel.contains(&format!("install_covered(ip6t, IPV6_BLOCK_{jump}, ")));
+        }
+        for (name, chain) in [
+            ("IPV6_BLOCK_CHAIN", "BIRDO_IPV6_LEAK_BLOCK"),
+            ("IPV6_BLOCK_COVER", "BIRDO_IPV6_LEAK_COVER"),
+            ("IPV6_BLOCK_FWD_CHAIN", "BIRDO_IPV6_LEAK_FWD"),
+            ("IPV6_BLOCK_FWD_COVER", "BIRDO_IPV6_LEAK_FWD_COVER"),
+        ] {
+            assert!(tunnel.contains(&format!("const {name}: &str = \"{chain}\";")));
+        }
+        // ...and inserts them nowhere else: the one place that hooks a chain
+        // in takes the hook and the names from there.
+        for jump in ["chain", "cover"] {
+            let insert = format!("t(&[\"-I\", hook, \"1\", \"-j\", {jump}])");
+            assert_eq!(tunnel.matches(&insert).count(), 1, "{insert}");
+        }
+        let code = &tunnel[..tunnel
+            .find("\nmod ipv6_leak_block_tests {")
+            .expect("the tests")];
+        assert_eq!(code.matches("(&[\"-I\", ").count(), 2, "another insert");
     }
 
     /// MR-2000: with `-w 5`, a probe (`-L <chain>`, `-C <hook> -j <chain>`)

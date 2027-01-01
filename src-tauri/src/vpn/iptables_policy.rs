@@ -334,6 +334,14 @@ pub(crate) fn switch_hold_v4(
     .collect()
 }
 
+/// What a server switch's hold lets this machine forward (`tunnel_linux`'s
+/// chain in mangle FORWARD), for one family: the block-all's FORWARD chain,
+/// rule for rule. Its permits are RETURN already, so the packet goes on to
+/// the filter table. Local Network Sharing is IPv4 only, as there.
+pub(crate) fn switch_hold_forward(lan_sharing: bool, v6: bool) -> Vec<Rule> {
+    forward(if lan_sharing && !v6 { &LAN_RANGES } else { &[] })
+}
+
 /// Whether `rule` is a control-plane self-permit. Its failure to load is
 /// tolerated (the block still goes up, only narrower: no control plane), where
 /// any other rule's failure abandons the generation.
@@ -1238,6 +1246,18 @@ mod tests {
                     assert_eq!(held.last().unwrap(), &rule(&["-j", "DROP"]));
                 }
             }
+        }
+    }
+
+    /// What the hold forwards is what the block-all forwards, rule for rule,
+    /// in both families and with Local Network Sharing on or off.
+    #[test]
+    fn the_switch_hold_forwards_what_the_block_all_forwards() {
+        for shape in every_shape(&[DOH]) {
+            let block = block_all(&shape);
+            let lan = shape.lan_sharing;
+            assert_eq!(switch_hold_forward(lan, false), block.fwd_v4, "{lan}");
+            assert_eq!(switch_hold_forward(lan, true), block.fwd_v6, "{lan}");
         }
     }
 

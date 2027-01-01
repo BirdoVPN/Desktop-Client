@@ -119,6 +119,38 @@ const IPV6_BLOCK_CHAIN: &str = "BIRDO_IPV6_LEAK_BLOCK";
 /// is in force it is complete. Gone again once the chain is back on top.
 const IPV6_BLOCK_COVER: &str = "BIRDO_IPV6_LEAK_COVER";
 
+/// The leak block for what this machine forwards: the packets of containers,
+/// virtual machines and a hotspot's guests pass FORWARD, not OUTPUT. A chain
+/// of its own, because [`IPV6_BLOCK_CHAIN`]'s permits ACCEPT, and at the top
+/// of FORWARD that would skip the host's own rules there.
+const IPV6_BLOCK_FWD_CHAIN: &str = "BIRDO_IPV6_LEAK_FWD";
+
+/// Its stand-in while a re-install rebuilds it, as [`IPV6_BLOCK_COVER`].
+const IPV6_BLOCK_FWD_COVER: &str = "BIRDO_IPV6_LEAK_FWD_COVER";
+
+/// A chain of ours, the built-in chain it is hooked into, and the cover that
+/// stands in for it there during a re-install ([`install_covered`]).
+#[derive(Debug, Clone, Copy)]
+struct Hooked {
+    hook: &'static str,
+    chain: &'static str,
+    cover: &'static str,
+}
+
+/// The leak block in ip6tables' filter table: what this machine sends...
+const IPV6_BLOCK_OUT: Hooked = Hooked {
+    hook: "OUTPUT",
+    chain: IPV6_BLOCK_CHAIN,
+    cover: IPV6_BLOCK_COVER,
+};
+
+/// ...and what it forwards.
+const IPV6_BLOCK_FWD: Hooked = Hooked {
+    hook: "FORWARD",
+    chain: IPV6_BLOCK_FWD_CHAIN,
+    cover: IPV6_BLOCK_FWD_COVER,
+};
+
 /// Run an ip6tables command, tolerating ip6tables being absent (IPv4-only host).
 /// Mirrors firewall_linux.rs's ip6tables() so behaviour is identical.
 fn ip6t(args: &[&str]) -> Result<(), String> {
@@ -160,7 +192,7 @@ fn ip6t(args: &[&str]) -> Result<(), String> {
 /// re-install over a block in force never lifts it, not even for a moment
 /// (MR-2128, [`install_ipv6_leak_block_with`]).
 pub(crate) fn install_ipv6_leak_block() -> Result<(), String> {
-    install_ipv6_leak_block_with(&mut ip6t)?;
+    install_ipv6_leak_block_with(&mut ip6t, bridges_meet_iptables(HOST))?;
     tracing::info!("F-001: IPv6 egress blocked for the connect window");
     Ok(())
 }
@@ -170,7 +202,54 @@ pub(crate) fn install_ipv6_leak_block() -> Result<(), String> {
 /// wrapped to read the real table back after each command.
 type Ip6tables<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), String>;
 
-/// [`install_ipv6_leak_block`] through `ip6t`.
+/// [`install_ipv6_leak_block`] through `ip6t`: for what this machine sends
+/// and for what it forwards. Each goes in whatever became of the other, and
+/// the first error is returned. `bridged`: [`bridges_meet_iptables`].
+fn install_ipv6_leak_block_with(ip6t: Ip6tables<'_>, bridged: bool) -> Result<(), String> {
+    let own = install_covered(ip6t, IPV6_BLOCK_OUT, &fill_ipv6_leak_block);
+    let forwarded = install_covered(ip6t, IPV6_BLOCK_FWD, &|t: Ip6tables<'_>, chain: &str| {
+        leave_bridged_alone(&mut *t, chain, bridged);
+        fill_ipv6_leak_block_fwd(t, chain)
+    });
+    own.and(forwarded)
+}
+
+/// The folder that [`bridges_meet_iptables`] looks below, but in the tests.
+const HOST: &str = "/";
+
+/// There while the kernel's br_netfilter is loaded, as Docker loads it.
+const BRIDGE_NETFILTER: &str = "proc/sys/net/bridge/bridge-nf-call-iptables";
+
+/// Whether iptables and ip6tables may be shown what a bridge passes on from
+/// one of its ports to another. Without br_netfilter they never are.
+fn bridges_meet_iptables(root: impl AsRef<std::path::Path>) -> bool {
+    root.as_ref().join(BRIDGE_NETFILTER).exists()
+}
+
+/// Leave what a bridge passes on to the host's own rules, in `chain`, one of
+/// ours in FORWARD. A virtual machine on a bridge with the network card in it
+/// is a computer of the home network of its own: this machine routes none of
+/// its packets. What this machine does route, a container's packets for
+/// example, has no port to leave by yet in FORWARD, so it never matches.
+///
+/// Only if `bridged` ([`bridges_meet_iptables`]): to ask for this match loads
+/// br_netfilter, for every bridge of the machine. Best-effort: where iptables
+/// refuses it, those packets are held as well.
+fn leave_bridged_alone(t: Ip6tables<'_>, chain: &str, bridged: bool) {
+    if !bridged {
+        return;
+    }
+    let passed_on = ["-m", "physdev", "--physdev-is-bridged"];
+    if let Err(e) = t(&[&["-A", chain][..], &passed_on[..], &["-j", "RETURN"][..]].concat()) {
+        tracing::warn!("{chain} holds what a bridge passes on, too: {e}");
+    }
+}
+
+/// Appends a chain's rules to the chain it is given, through the table
+/// command it is given.
+type Fill<'a> = &'a dyn Fn(Ip6tables<'_>, &str) -> Result<(), String>;
+
+/// Build the chain of `at` with `fill` and hook it in on top, through `t`.
 ///
 /// MR-2128: never empties or unhooks a block in force. A re-install (the
 /// manager's at a server switch, then the new tunnel's start()) used to
@@ -182,32 +261,32 @@ type Ip6tables<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), String>;
 /// stays in force once one was: before the cover is hooked the old block is
 /// untouched, and after, the cover stays (the start's unwind, or the next
 /// install, takes it).
-fn install_ipv6_leak_block_with(ip6t: Ip6tables<'_>) -> Result<(), String> {
+fn install_covered(t: Ip6tables<'_>, at: Hooked, fill: Fill<'_>) -> Result<(), String> {
+    let Hooked { hook, chain, cover } = at;
     // 1. The cover, built off to the side and hooked on top. One already in
     //    force (left by an install that failed half way) is complete, so it
     //    is kept as it is rather than flushed under live traffic.
-    if ip6t(&["-C", "OUTPUT", "-j", IPV6_BLOCK_COVER]).is_err() {
-        let _ = ip6t(&["-N", IPV6_BLOCK_COVER]); // ignore "already exists"
-        let _ = ip6t(&["-F", IPV6_BLOCK_COVER]); // unhooked: nothing passes it
-        let hooked = fill_ipv6_leak_block(ip6t, IPV6_BLOCK_COVER)
-            .and_then(|()| ip6t(&["-I", "OUTPUT", "1", "-j", IPV6_BLOCK_COVER]));
+    if t(&["-C", hook, "-j", cover]).is_err() {
+        let _ = t(&["-N", cover]); // ignore "already exists"
+        let _ = t(&["-F", cover]); // unhooked: nothing passes it
+        let hooked = fill(t, cover).and_then(|()| t(&["-I", hook, "1", "-j", cover]));
         if let Err(e) = hooked {
             // Never hooked: drop it and leave the block (if any) as it was.
-            let _ = ip6t(&["-F", IPV6_BLOCK_COVER]);
-            let _ = ip6t(&["-X", IPV6_BLOCK_COVER]);
+            let _ = t(&["-F", cover]);
+            let _ = t(&["-X", cover]);
             return Err(e);
         }
     }
     // 2. The chain itself: unhooked BEFORE it is flushed (which also keeps
     //    repeated starts from stacking jumps), refilled, and hooked back on
     //    top, above the cover.
-    unhook_ipv6_chain(ip6t, IPV6_BLOCK_CHAIN);
-    let _ = ip6t(&["-N", IPV6_BLOCK_CHAIN]); // create (ignore "already exists")
-    let _ = ip6t(&["-F", IPV6_BLOCK_CHAIN]); // clean slate, under the cover
-    fill_ipv6_leak_block(ip6t, IPV6_BLOCK_CHAIN)?;
-    ip6t(&["-I", "OUTPUT", "1", "-j", IPV6_BLOCK_CHAIN])?;
+    unhook_chain(t, hook, chain);
+    let _ = t(&["-N", chain]); // create (ignore "already exists")
+    let _ = t(&["-F", chain]); // clean slate, under the cover
+    fill(t, chain)?;
+    t(&["-I", hook, "1", "-j", chain])?;
     // 3. The cover goes; the chain on top is complete.
-    remove_ipv6_chain(ip6t, IPV6_BLOCK_COVER);
+    remove_chain(t, hook, cover);
     Ok(())
 }
 
@@ -223,6 +302,22 @@ fn fill_ipv6_leak_block(ip6t: Ip6tables<'_>, chain: &str) -> Result<(), String> 
     // "Packet Too Big") is unaffected: this chain is hooked into OUTPUT only.
     ip6t(&["-A", chain, "-d", "fe80::/10", "-j", "ACCEPT"])?;
     ip6t(&["-A", chain, "-d", "ff02::/16", "-j", "ACCEPT"])?;
+    refuse_the_rest(ip6t, chain)
+}
+
+/// The same for what this machine forwards. Link-local packets and neighbour
+/// discovery are not routed, but with br_netfilter FORWARD also sees the
+/// frames between two guests of one bridge: those are left to the host's own
+/// rules (RETURN, as `iptables_policy::forward`). The tunnel has no permit,
+/// as in the chain above: the block is up while the tunnel carries no IPv6.
+fn fill_ipv6_leak_block_fwd(ip6t: Ip6tables<'_>, chain: &str) -> Result<(), String> {
+    ip6t(&["-A", chain, "-d", "fe80::/10", "-j", "RETURN"])?;
+    ip6t(&["-A", chain, "-d", "ff02::/16", "-j", "RETURN"])?;
+    refuse_the_rest(ip6t, chain)
+}
+
+/// Either chain's last rule: everything else is refused.
+fn refuse_the_rest(ip6t: Ip6tables<'_>, chain: &str) -> Result<(), String> {
     // REJECT, not DROP: the packet is still never allowed out (identical leak
     // protection — the ICMPv6 rejection is generated locally), but the sender
     // fails IMMEDIATELY instead of waiting out a TCP timeout. A silent DROP
@@ -255,11 +350,12 @@ pub(crate) fn remove_ipv6_leak_block() {
     tracing::info!("F-001: IPv6 egress block removed");
 }
 
-/// [`remove_ipv6_leak_block`] through `ip6t`: the chain, and a cover an
+/// [`remove_ipv6_leak_block`] through `ip6t`: both chains, and a cover an
 /// install that failed half way left in force (MR-2128).
 fn remove_ipv6_leak_block_with(ip6t: Ip6tables<'_>) {
-    remove_ipv6_chain(ip6t, IPV6_BLOCK_CHAIN);
-    remove_ipv6_chain(ip6t, IPV6_BLOCK_COVER);
+    for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+        remove_hooked(ip6t, at);
+    }
 }
 
 /// The leak block's part of `stop()`, through `ip6t`: lifted, unless a
@@ -347,6 +443,28 @@ const DNS_HOLD_CHAIN: &str = "BIRDO_DNS_HOLD";
 /// Its stand-in while a re-install rebuilds it, as [`IPV6_BLOCK_COVER`].
 const DNS_HOLD_COVER: &str = "BIRDO_DNS_HOLD_COVER";
 
+/// The hold for what this machine forwards, in the same table. A chain of its
+/// own: [`DNS_HOLD_CHAIN`] may hold owner matches, which iptables takes in
+/// OUTPUT only. It goes up and comes down with that chain.
+const DNS_HOLD_FWD_CHAIN: &str = "BIRDO_DNS_HOLD_FWD";
+
+/// Its stand-in while a re-install rebuilds it.
+const DNS_HOLD_FWD_COVER: &str = "BIRDO_DNS_HOLD_FWD_COVER";
+
+/// The hold in the mangle table: what this machine sends...
+const DNS_HOLD_OUT: Hooked = Hooked {
+    hook: "OUTPUT",
+    chain: DNS_HOLD_CHAIN,
+    cover: DNS_HOLD_COVER,
+};
+
+/// ...and what it forwards.
+const DNS_HOLD_FWD: Hooked = Hooked {
+    hook: "FORWARD",
+    chain: DNS_HOLD_FWD_CHAIN,
+    cover: DNS_HOLD_FWD_COVER,
+};
+
 // The ports it holds and what it lets through are shared with macOS's pf
 // hold: `vpn::dns_hold`.
 use super::dns_hold::DnsHoldExempt;
@@ -405,33 +523,58 @@ fn fill_dns_hold(
     Ok(())
 }
 
-/// Put the hold up through `t` (one family), never lifting one already in
-/// force, by the same cover-first sequence as [`install_ipv6_leak_block_with`].
+/// Put the hold on what this machine sends up through `t` (one family), never
+/// lifting one already in force ([`install_covered`]).
 fn install_dns_hold_with(t: Ip6tables<'_>, exempt: &DnsHoldExempt, v6: bool) -> Result<(), String> {
-    if t(&["-C", "OUTPUT", "-j", DNS_HOLD_COVER]).is_err() {
-        let _ = t(&["-N", DNS_HOLD_COVER]);
-        let _ = t(&["-F", DNS_HOLD_COVER]);
-        let hooked = fill_dns_hold(t, DNS_HOLD_COVER, exempt, v6)
-            .and_then(|()| t(&["-I", "OUTPUT", "1", "-j", DNS_HOLD_COVER]));
-        if let Err(e) = hooked {
-            let _ = t(&["-F", DNS_HOLD_COVER]);
-            let _ = t(&["-X", DNS_HOLD_COVER]);
-            return Err(e);
-        }
-    }
-    unhook_ipv6_chain(t, DNS_HOLD_CHAIN);
-    let _ = t(&["-N", DNS_HOLD_CHAIN]);
-    let _ = t(&["-F", DNS_HOLD_CHAIN]);
-    fill_dns_hold(t, DNS_HOLD_CHAIN, exempt, v6)?;
-    t(&["-I", "OUTPUT", "1", "-j", DNS_HOLD_CHAIN])?;
-    remove_ipv6_chain(t, DNS_HOLD_COVER);
-    Ok(())
+    install_covered(t, DNS_HOLD_OUT, &|t: Ip6tables<'_>, chain: &str| {
+        fill_dns_hold(t, chain, exempt, v6)
+    })
 }
 
-/// Lift the hold through `t` (one family): the chain and any cover.
+/// The same for what it forwards: what the kill switch's block-all forwards,
+/// rule for rule (`iptables_policy::switch_hold_forward`), DNS and the rest
+/// of the family in one. It names no relay, so it is the same for every
+/// incoming session. What a bridge passes on is left alone
+/// ([`leave_bridged_alone`]).
+fn install_forward_hold_with(
+    t: Ip6tables<'_>,
+    local_network_sharing: bool,
+    v6: bool,
+    bridged: bool,
+) -> Result<(), String> {
+    let rules = super::iptables_policy::switch_hold_forward(local_network_sharing, v6);
+    install_covered(t, DNS_HOLD_FWD, &|t: Ip6tables<'_>, chain: &str| {
+        leave_bridged_alone(&mut *t, chain, bridged);
+        rules.iter().try_for_each(|rule| {
+            let mut args = vec!["-A", chain];
+            args.extend(rule.iter().map(String::as_str));
+            t(&args)
+        })
+    })
+}
+
+/// The whole hold of one family through `t`. Each half goes in whatever
+/// became of the other, and the first error is returned.
+fn install_hold_with(
+    t: Ip6tables<'_>,
+    exempt: &DnsHoldExempt,
+    v6: bool,
+    bridged: bool,
+) -> Result<(), String> {
+    let own = if v6 {
+        install_dns_hold_with(t, exempt, true)
+    } else {
+        install_v4_hold_with(t, exempt)
+    };
+    let forwarded = install_forward_hold_with(t, exempt.local_network_sharing, v6, bridged);
+    own.and(forwarded)
+}
+
+/// Lift the hold through `t` (one family): both chains and any cover.
 fn remove_dns_hold_with(t: Ip6tables<'_>) {
-    remove_ipv6_chain(t, DNS_HOLD_CHAIN);
-    remove_ipv6_chain(t, DNS_HOLD_COVER);
+    for at in [DNS_HOLD_OUT, DNS_HOLD_FWD] {
+        remove_hooked(t, at);
+    }
 }
 
 /// `<tool> -w -t mangle <args>`. ip6tables absent is an IPv4-only host,
@@ -473,8 +616,12 @@ impl Drop for DnsHold {
 /// goes on, as with the IPv6 hold); dropping it lifts whatever went in.
 pub(crate) fn hold_dns(exempt: &DnsHoldExempt) -> (DnsHold, Result<(), String>) {
     let hold = DnsHold(());
-    let v4 = install_v4_hold_with(&mut |a: &[&str]| mangle("iptables", a), exempt);
-    let v6 = install_dns_hold_with(&mut |a: &[&str]| mangle("ip6tables", a), exempt, true);
+    let bridged = bridges_meet_iptables(HOST);
+    let hold_family = |tool: &str, v6: bool| {
+        install_hold_with(&mut |a: &[&str]| mangle(tool, a), exempt, v6, bridged)
+    };
+    let v4 = hold_family("iptables", false);
+    let v6 = hold_family("ip6tables", true);
     let result = v4.and(v6);
     if result.is_ok() {
         tracing::info!("MR-2135: DNS held for the server switch");
@@ -510,27 +657,33 @@ pub(crate) fn remove_dns_hold() {
     remove_dns_hold_with(&mut |a: &[&str]| mangle("ip6tables", a));
 }
 
-/// Unhook `chain` from OUTPUT, then flush and delete it. Best-effort.
+/// Take down what [`install_covered`] put up, a cover it left included.
+fn remove_hooked(t: Ip6tables<'_>, at: Hooked) {
+    remove_chain(t, at.hook, at.chain);
+    remove_chain(t, at.hook, at.cover);
+}
+
+/// Unhook `chain` from `hook`, then flush and delete it. Best-effort.
 ///
 /// A chain still hooked after the unhook is left whole, never flushed: an
 /// empty chain in OUTPUT blocks nothing, and the next install would take a
 /// hooked cover for a block in force (MR-2128). The next removal or install
 /// unhooks it again.
-fn remove_ipv6_chain(ip6t: Ip6tables<'_>, chain: &str) {
-    unhook_ipv6_chain(ip6t, chain);
-    if ip6t(&["-C", "OUTPUT", "-j", chain]).is_ok() {
+fn remove_chain(t: Ip6tables<'_>, hook: &str, chain: &str) {
+    unhook_chain(t, hook, chain);
+    if t(&["-C", hook, "-j", chain]).is_ok() {
         return;
     }
-    let _ = ip6t(&["-F", chain]);
-    let _ = ip6t(&["-X", chain]);
+    let _ = t(&["-F", chain]);
+    let _ = t(&["-X", chain]);
 }
 
-/// Delete every OUTPUT jump to `chain`. `-D` removes one; loop (bounded, as
+/// Delete every jump to `chain` in `hook`. `-D` removes one; loop (bounded, as
 /// firewall_linux's remove_chain does) so a duplicate left by an install
 /// whose unhook failed cannot survive. The first failure means none is left.
-fn unhook_ipv6_chain(ip6t: Ip6tables<'_>, chain: &str) {
+fn unhook_chain(t: Ip6tables<'_>, hook: &str, chain: &str) {
     for _ in 0..8 {
-        if ip6t(&["-D", "OUTPUT", "-j", chain]).is_err() {
+        if t(&["-D", hook, "-j", chain]).is_err() {
             break;
         }
     }
@@ -3236,19 +3389,36 @@ mod ipv6_leak_block_tests {
     use std::collections::BTreeMap;
     use std::net::Ipv6Addr;
 
+    /// The built-in chains the leak block is hooked into.
+    const HOOKS: [&str; 2] = ["OUTPUT", "FORWARD"];
+
+    /// The install on a machine with br_netfilter, where it has one rule more.
+    fn install_ipv6_leak_block_with(ip6t: Ip6tables<'_>) -> Result<(), String> {
+        super::install_ipv6_leak_block_with(ip6t, true)
+    }
+
     /// ip6tables' filter table as far as the leak block reaches: the jumps in
-    /// OUTPUT, in order, and each user chain's rules (what follows `-A
-    /// <chain>`). It refuses what ip6tables refuses — a chain created twice;
+    /// OUTPUT and in FORWARD, in order, and each user chain's rules (what
+    /// follows `-A <chain>`). It refuses what ip6tables refuses — a chain created twice;
     /// a rule, jump or flush for a chain that does not exist; deleting a
     /// chain still referenced or not empty; deleting a jump that is not there
     /// — and a refused command changes nothing.
     #[derive(Debug, Default)]
     struct Table {
         output: Vec<String>,
+        forward: Vec<String>,
         chains: BTreeMap<String, Vec<Vec<String>>>,
     }
 
     impl Table {
+        fn jumps(&mut self, hook: &str) -> &mut Vec<String> {
+            match hook {
+                "OUTPUT" => &mut self.output,
+                "FORWARD" => &mut self.forward,
+                other => panic!("a jump in {other}"),
+            }
+        }
+
         fn run(&mut self, args: &[&str]) -> Result<(), String> {
             let missing = |chain: &str| format!("No chain/target/match by that name: {chain}");
             match args {
@@ -3264,7 +3434,7 @@ mod ipv6_leak_block_tests {
                     .ok_or_else(|| missing(chain))?
                     .clear(),
                 ["-X", chain] => {
-                    if self.output.iter().any(|jump| jump == chain) {
+                    if self.output.iter().chain(&self.forward).any(|j| j == chain) {
                         return Err("Too many links.".into());
                     }
                     let rules = self.chains.get(*chain).ok_or_else(|| missing(chain))?;
@@ -3278,22 +3448,22 @@ mod ipv6_leak_block_tests {
                     .get_mut(*chain)
                     .ok_or_else(|| missing(chain))?
                     .push(rule.iter().map(|a| a.to_string()).collect()),
-                ["-I", "OUTPUT", "1", "-j", chain] => {
+                ["-I", hook, "1", "-j", chain] => {
                     if !self.chains.contains_key(*chain) {
                         return Err(missing(chain));
                     }
-                    self.output.insert(0, chain.to_string());
+                    self.jumps(hook).insert(0, chain.to_string());
                 }
-                ["-D", "OUTPUT", "-j", chain] => {
-                    let at = self
-                        .output
+                ["-D", hook, "-j", chain] => {
+                    let jumps = self.jumps(hook);
+                    let at = jumps
                         .iter()
                         .position(|jump| jump == chain)
                         .ok_or("Bad rule (does a matching rule exist in that chain?).")?;
-                    self.output.remove(at);
+                    jumps.remove(at);
                 }
-                ["-C", "OUTPUT", "-j", chain] => {
-                    if !self.output.iter().any(|jump| jump == chain) {
+                ["-C", hook, "-j", chain] => {
+                    if !self.jumps(hook).iter().any(|jump| jump == chain) {
                         return Err("Bad rule (does a matching rule exist in that chain?).".into());
                     }
                 }
@@ -3302,10 +3472,15 @@ mod ipv6_leak_block_tests {
             Ok(())
         }
 
-        /// Our part of an `ip6tables -S` listing: the jumps in OUTPUT to our
-        /// chains, and our chains' rules. Other tools' rules are not read.
+        /// Our part of an `ip6tables -S` listing: the jumps to our chains in
+        /// OUTPUT and FORWARD, and our chains' rules. Other tools' rules are not read.
         fn from_listing(listing: &str) -> Self {
-            let ours = [IPV6_BLOCK_CHAIN, IPV6_BLOCK_COVER];
+            let ours = [
+                IPV6_BLOCK_CHAIN,
+                IPV6_BLOCK_COVER,
+                IPV6_BLOCK_FWD_CHAIN,
+                IPV6_BLOCK_FWD_COVER,
+            ];
             let mut table = Table::default();
             for line in listing.lines() {
                 let words: Vec<&str> = line.split_whitespace().collect();
@@ -3313,8 +3488,8 @@ mod ipv6_leak_block_tests {
                     ["-N", chain] if ours.contains(chain) => {
                         table.chains.insert(chain.to_string(), Vec::new());
                     }
-                    ["-A", "OUTPUT", "-j", chain] if ours.contains(chain) => {
-                        table.output.push(chain.to_string())
+                    ["-A", hook, "-j", chain] if HOOKS.contains(hook) && ours.contains(chain) => {
+                        table.jumps(hook).push(chain.to_string())
                     }
                     ["-A", chain, rule @ ..] if ours.contains(chain) => table
                         .chains
@@ -3327,16 +3502,27 @@ mod ipv6_leak_block_tests {
             table
         }
 
-        /// What OUTPUT does with a packet to `dst` leaving through `oif`: the
-        /// target of the first matching rule, chain by chain in jump order;
-        /// ACCEPT (the policy) when none matches.
-        fn verdict(&self, dst: Ipv6Addr, oif: &str) -> String {
-            self.output
+        /// What `hook` does with a packet to `dst` that this machine sends or
+        /// routes out through `oif`: the target of the first matching rule,
+        /// chain by chain in jump order, where a matching RETURN ends that
+        /// chain; ACCEPT (the policy) when none matches.
+        fn verdict(&self, hook: &str, dst: Ipv6Addr, oif: &str) -> String {
+            self.judged(hook, dst, oif, false)
+        }
+
+        /// The same for a packet that the bridge `oif` passes on, if `bridged`.
+        fn judged(&self, hook: &str, dst: Ipv6Addr, oif: &str, bridged: bool) -> String {
+            let jumps = match hook {
+                "OUTPUT" => &self.output,
+                _ => &self.forward,
+            };
+            jumps
                 .iter()
                 .find_map(|chain| {
                     self.chains[chain]
                         .iter()
-                        .find_map(|rule| target_if_matches(rule, dst, oif))
+                        .find_map(|rule| target_if_matches(rule, dst, oif, bridged))
+                        .filter(|target| target != "RETURN")
                 })
                 .unwrap_or_else(|| "ACCEPT".into())
         }
@@ -3345,10 +3531,21 @@ mod ipv6_leak_block_tests {
     /// The target of `rule` for the packet, if the rule matches it. Knows the
     /// options the leak block writes (as written, and as `ip6tables -S` lists
     /// them) and panics on any other.
-    fn target_if_matches(rule: &[String], dst: Ipv6Addr, oif: &str) -> Option<String> {
+    fn target_if_matches(
+        rule: &[String],
+        dst: Ipv6Addr,
+        oif: &str,
+        bridged: bool,
+    ) -> Option<String> {
         let mut target = None;
         let mut words = rule.iter().map(String::as_str);
         while let Some(opt) = words.next() {
+            if opt == "--physdev-is-bridged" {
+                if !bridged {
+                    return None;
+                }
+                continue;
+            }
             let value = words
                 .next()
                 .unwrap_or_else(|| panic!("{opt} without a value in {rule:?}"));
@@ -3356,6 +3553,7 @@ mod ipv6_leak_block_tests {
                 "-o" if value != oif => return None,
                 "-d" if !in_prefix(value, dst) => return None,
                 "-o" | "-d" | "--reject-with" => {}
+                "-m" if value == "physdev" => {}
                 "-j" => target = Some(value.to_string()),
                 other => panic!("the model does not know {other} (in {rule:?})"),
             }
@@ -3375,23 +3573,35 @@ mod ipv6_leak_block_tests {
     const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 
-    /// A routable packet out of the physical NIC is refused: a block is in
-    /// force.
+    /// `hook` refuses a routable packet out of the physical NIC: a block is
+    /// in force there.
+    fn blocks_in(table: &Table, hook: &str) -> bool {
+        let verdict = table.verdict(hook, ROUTABLE, "eth0");
+        matches!(verdict.as_str(), "REJECT" | "DROP")
+    }
+
+    /// A block is in force for what this machine sends and for what it
+    /// forwards.
     fn blocks(table: &Table) -> bool {
-        matches!(table.verdict(ROUTABLE, "eth0").as_str(), "REJECT" | "DROP")
+        HOOKS.iter().all(|hook| blocks_in(table, hook))
     }
 
     /// What the host itself needs still gets out: loopback, link-local and
-    /// link-scoped multicast (NDP, DAD, DHCPv6).
+    /// link-scoped multicast (NDP, DAD, DHCPv6). FORWARD leaves the last two
+    /// to the host's own rules, between the guests of one bridge.
     fn host_traffic_passes(table: &Table) -> bool {
-        table.verdict(Ipv6Addr::LOCALHOST, "lo") == "ACCEPT"
-            && table.verdict(LINK_LOCAL, "eth0") == "ACCEPT"
-            && table.verdict(ALL_NODES, "eth0") == "ACCEPT"
+        table.verdict("OUTPUT", Ipv6Addr::LOCALHOST, "lo") == "ACCEPT"
+            && HOOKS.iter().all(|hook| {
+                [LINK_LOCAL, ALL_NODES]
+                    .iter()
+                    .all(|dst| table.verdict(hook, *dst, "eth0") == "ACCEPT")
+            })
     }
 
     /// Runs `step` (an install or a removal) against `table` and checks it
-    /// after EVERY command: once a block is in force, a routable packet stays
-    /// refused, and link-local traffic is never refused. A command `fail`
+    /// after EVERY command: once a block is in force in OUTPUT or FORWARD, a
+    /// routable packet stays refused there, and link-local traffic is never
+    /// refused. A command `fail`
     /// picks (by index, from 0) is refused without touching the table, as a
     /// failing ip6tables is. Returns what `step` returned and the commands
     /// it ran. For a removal, pass `lifting`: the block may then go.
@@ -3401,7 +3611,7 @@ mod ipv6_leak_block_tests {
         fail: &dyn Fn(usize, &[&str]) -> bool,
         step: impl FnOnce(Ip6tables<'_>) -> R,
     ) -> (R, Vec<String>) {
-        let mut in_force = blocks(table);
+        let mut in_force = HOOKS.map(|hook| blocks_in(table, hook));
         let mut ran: Vec<String> = Vec::new();
         let result = step(&mut |args: &[&str]| {
             let n = ran.len();
@@ -3411,19 +3621,19 @@ mod ipv6_leak_block_tests {
             } else {
                 table.run(args)
             };
-            if blocks(table) {
+            assert!(
+                host_traffic_passes(table),
+                "link-local traffic refused after `ip6tables {}`: {table:?}\nran: {ran:#?}",
+                args.join(" ")
+            );
+            for (hook, in_force) in HOOKS.iter().zip(&mut in_force) {
+                let blocked = blocks_in(table, hook);
                 assert!(
-                    host_traffic_passes(table),
-                    "link-local traffic refused after `ip6tables {}`: {table:?}\nran: {ran:#?}",
+                    blocked || !*in_force || lifting,
+                    "routable IPv6 got past {hook} after `ip6tables {}`: {table:?}\nran: {ran:#?}",
                     args.join(" ")
                 );
-                in_force = true;
-            } else {
-                assert!(
-                    !in_force || lifting,
-                    "routable IPv6 got out after `ip6tables {}`: {table:?}\nran: {ran:#?}",
-                    args.join(" ")
-                );
+                *in_force |= blocked;
             }
             result
         });
@@ -3443,25 +3653,36 @@ mod ipv6_leak_block_tests {
         table
     }
 
-    /// One jump, to the leak block, which holds exactly its four rules; no
-    /// cover left over.
+    /// One jump in OUTPUT and one in FORWARD, each to its own chain, which
+    /// holds exactly its rules, and FORWARD's accepts nothing; no cover left
+    /// over.
     fn assert_installed(table: &Table) {
         assert_eq!(table.output, [IPV6_BLOCK_CHAIN], "{table:?}");
+        assert_eq!(table.forward, [IPV6_BLOCK_FWD_CHAIN], "{table:?}");
         assert_eq!(
             table.chains.keys().collect::<Vec<_>>(),
-            [IPV6_BLOCK_CHAIN],
+            [IPV6_BLOCK_CHAIN, IPV6_BLOCK_FWD_CHAIN],
             "{table:?}"
         );
-        let rules: Vec<String> = table.chains[IPV6_BLOCK_CHAIN]
-            .iter()
-            .map(|rule| rule.join(" "))
-            .collect();
+        let rules = |chain: &str| -> Vec<String> {
+            let rules = table.chains[chain].iter();
+            rules.map(|rule| rule.join(" ")).collect()
+        };
         assert_eq!(
-            rules,
+            rules(IPV6_BLOCK_CHAIN),
             [
                 "-o lo -j ACCEPT",
                 "-d fe80::/10 -j ACCEPT",
                 "-d ff02::/16 -j ACCEPT",
+                "-j REJECT --reject-with icmp6-adm-prohibited",
+            ]
+        );
+        assert_eq!(
+            rules(IPV6_BLOCK_FWD_CHAIN),
+            [
+                "-m physdev --physdev-is-bridged -j RETURN",
+                "-d fe80::/10 -j RETURN",
+                "-d ff02::/16 -j RETURN",
                 "-j REJECT --reject-with icmp6-adm-prohibited",
             ]
         );
@@ -3471,7 +3692,7 @@ mod ipv6_leak_block_tests {
     /// Nothing of ours is left.
     fn assert_removed(table: &Table) {
         assert!(
-            table.output.is_empty() && table.chains.is_empty(),
+            table.output.is_empty() && table.forward.is_empty() && table.chains.is_empty(),
             "{table:?}"
         );
     }
@@ -3494,43 +3715,59 @@ mod ipv6_leak_block_tests {
 
     /// MR-2128: the order, pinned. The cover is built off to the side and
     /// hooked on top first; the chain is unhooked before it is flushed,
-    /// refilled and hooked back on top; only then does the cover go.
+    /// refilled and hooked back on top; only then does the cover go. First
+    /// in OUTPUT, then the same in FORWARD.
     #[test]
     fn a_reinstall_covers_the_block_before_it_rebuilds_it() {
         let mut table = installed();
         let (result, ran) = watched(&mut table, false, &no_failure, install_ipv6_leak_block_with);
         result.expect("the re-install succeeds");
-        let (b, c) = (IPV6_BLOCK_CHAIN, IPV6_BLOCK_COVER);
-        let fill = |chain: &str| {
-            [
-                format!("-A {chain} -o lo -j ACCEPT"),
-                format!("-A {chain} -d fe80::/10 -j ACCEPT"),
-                format!("-A {chain} -d ff02::/16 -j ACCEPT"),
-                format!("-A {chain} -j REJECT --reject-with icmp6-adm-prohibited"),
-            ]
-        };
-        let mut expected = vec![
-            format!("-C OUTPUT -j {c}"),
-            format!("-N {c}"),
-            format!("-F {c}"),
+        let last = "-j REJECT --reject-with icmp6-adm-prohibited";
+        let output = [
+            "-o lo -j ACCEPT",
+            "-d fe80::/10 -j ACCEPT",
+            "-d ff02::/16 -j ACCEPT",
+            last,
         ];
-        expected.extend(fill(c));
-        expected.extend([
-            format!("-I OUTPUT 1 -j {c}"),
-            format!("-D OUTPUT -j {b}"),
-            format!("-D OUTPUT -j {b}"), // refused: no jump left
-            format!("-N {b}"),           // refused: it exists
-            format!("-F {b}"),
-        ]);
-        expected.extend(fill(b));
-        expected.extend([
-            format!("-I OUTPUT 1 -j {b}"),
-            format!("-D OUTPUT -j {c}"),
-            format!("-D OUTPUT -j {c}"), // refused: no jump left
-            format!("-C OUTPUT -j {c}"), // refused: unhooked, so it may go
-            format!("-F {c}"),
-            format!("-X {c}"),
-        ]);
+        let forward = [
+            "-m physdev --physdev-is-bridged -j RETURN",
+            "-d fe80::/10 -j RETURN",
+            "-d ff02::/16 -j RETURN",
+            last,
+        ];
+        let mut expected = Vec::new();
+        for (at, rules) in [
+            (IPV6_BLOCK_OUT, &output[..]),
+            (IPV6_BLOCK_FWD, &forward[..]),
+        ] {
+            let (h, b, c) = (at.hook, at.chain, at.cover);
+            let fill = |chain: &str| -> Vec<String> {
+                let rules = rules.iter();
+                rules.map(|rule| format!("-A {chain} {rule}")).collect()
+            };
+            expected.extend([
+                format!("-C {h} -j {c}"),
+                format!("-N {c}"),
+                format!("-F {c}"),
+            ]);
+            expected.extend(fill(c));
+            expected.extend([
+                format!("-I {h} 1 -j {c}"),
+                format!("-D {h} -j {b}"),
+                format!("-D {h} -j {b}"), // refused: no jump left
+                format!("-N {b}"),        // refused: it exists
+                format!("-F {b}"),
+            ]);
+            expected.extend(fill(b));
+            expected.extend([
+                format!("-I {h} 1 -j {b}"),
+                format!("-D {h} -j {c}"),
+                format!("-D {h} -j {c}"), // refused: no jump left
+                format!("-C {h} -j {c}"), // refused: unhooked, so it may go
+                format!("-F {c}"),
+                format!("-X {c}"),
+            ]);
+        }
         assert_eq!(ran, expected);
     }
 
@@ -3564,6 +3801,50 @@ mod ipv6_leak_block_tests {
         }
     }
 
+    /// A block that cannot be hooked into one of the two never costs the
+    /// other: the install says so, and the removal still takes everything.
+    #[test]
+    fn a_failed_half_leaves_the_other_in_force() {
+        for (broken, other) in [("OUTPUT", "FORWARD"), ("FORWARD", "OUTPUT")] {
+            let fails = move |_: usize, args: &[&str]| args.starts_with(&["-I", broken]);
+            let mut table = Table::default();
+            let (result, _) = watched(&mut table, false, &fails, install_ipv6_leak_block_with);
+            assert!(result.is_err(), "{broken} failed and nothing said so");
+            assert!(blocks_in(&table, other), "{other}: {table:?}");
+            assert!(!blocks_in(&table, broken), "{broken}: {table:?}");
+            let ((), _) = watched(&mut table, true, &no_failure, remove_ipv6_leak_block_with);
+            assert_removed(&table);
+        }
+    }
+
+    /// A virtual machine that is bridged to the network card keeps its IPv6;
+    /// what this machine sends or routes is refused all the same. The match is
+    /// asked for only with br_netfilter in, and refused it costs no block.
+    #[test]
+    fn what_a_bridge_passes_on_keeps_its_ipv6() {
+        let passed_on = |table: &Table| table.judged("FORWARD", ROUTABLE, "br0", true);
+        let table = installed();
+        assert_eq!(passed_on(&table), "ACCEPT", "{table:?}");
+        for hook in HOOKS {
+            assert_eq!(table.verdict(hook, ROUTABLE, "br0"), "REJECT", "{hook}");
+        }
+
+        let refused = |_: usize, args: &[&str]| args.contains(&"physdev");
+        type Fails<'a> = &'a dyn Fn(usize, &[&str]) -> bool;
+        let cases: [(bool, Fails<'_>); 2] = [(false, &no_failure), (true, &refused)];
+        for (bridged, fail) in cases {
+            let mut table = Table::default();
+            let (result, ran) = watched(&mut table, false, fail, |ip6t| {
+                super::install_ipv6_leak_block_with(ip6t, bridged)
+            });
+            result.expect("the block goes up without that rule");
+            let asked = ran.iter().any(|command| command.contains("physdev"));
+            assert_eq!(asked, bridged, "{ran:#?}");
+            assert_eq!(passed_on(&table), "REJECT", "{table:?}");
+            assert!(blocks(&table), "{table:?}");
+        }
+    }
+
     /// A kernel without ip6t_REJECT: the cover and the block both fall back
     /// to DROP, and the block is never off.
     #[test]
@@ -3575,9 +3856,12 @@ mod ipv6_leak_block_tests {
         let (result, ran) = watched(&mut table, false, &no_reject, install_ipv6_leak_block_with);
         result.expect("so does the re-install");
         assert_eq!(table.output, [IPV6_BLOCK_CHAIN]);
-        assert_eq!(table.verdict(ROUTABLE, "eth0"), "DROP");
-        for chain in [IPV6_BLOCK_CHAIN, IPV6_BLOCK_COVER] {
-            assert!(ran.contains(&format!("-A {chain} -j DROP")), "{ran:#?}");
+        assert_eq!(table.forward, [IPV6_BLOCK_FWD_CHAIN]);
+        for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+            assert_eq!(table.verdict(at.hook, ROUTABLE, "eth0"), "DROP");
+            for chain in [at.chain, at.cover] {
+                assert!(ran.contains(&format!("-A {chain} -j DROP")), "{ran:#?}");
+            }
         }
     }
 
@@ -3679,21 +3963,26 @@ mod ipv6_leak_block_tests {
             dump.contains(&format!("-N {IPV6_BLOCK_CHAIN}")),
             "chain was not created:\n{dump}"
         );
-        assert!(
-            dump.contains(&format!("-A OUTPUT -j {IPV6_BLOCK_CHAIN}")),
-            "OUTPUT jump was not installed — the chain would never be evaluated:\n{dump}"
-        );
+        for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+            assert!(
+                dump.contains(&format!("-A {} -j {}", at.hook, at.chain)),
+                "{} jump was not installed — the chain would never be evaluated:\n{dump}",
+                at.hook
+            );
+        }
         // The whole point: routable IPv6 must terminate in a DENY rule. REJECT is
         // preferred over DROP — a silent drop made our OWN dual-stack
         // control-plane requests stall until timeout instead of falling through
         // to IPv4 — but a kernel without ip6t_REJECT falls back to DROP. Either
         // satisfies the default-deny guarantee this test exists to protect, so
         // assert on the guarantee rather than on one specific target.
-        assert!(
-            dump.contains(&format!("-A {IPV6_BLOCK_CHAIN} -j REJECT"))
-                || dump.contains(&format!("-A {IPV6_BLOCK_CHAIN} -j DROP")),
-            "default-deny rule missing — the block would pass everything:\n{dump}"
-        );
+        for chain in [IPV6_BLOCK_CHAIN, IPV6_BLOCK_FWD_CHAIN] {
+            assert!(
+                dump.contains(&format!("-A {chain} -j REJECT"))
+                    || dump.contains(&format!("-A {chain} -j DROP")),
+                "{chain}: default-deny rule missing — the block would pass everything:\n{dump}"
+            );
+        }
         // Link-local must stay permitted or the host's own NDP breaks.
         assert!(
             dump.contains("fe80::/10") && dump.contains("ff02::/16"),
@@ -3706,24 +3995,24 @@ mod ipv6_leak_block_tests {
             "blanket ICMPv6 ACCEPT is back; global ping6 would leak:\n{dump}"
         );
 
-        // Idempotent: installing twice must not stack duplicate OUTPUT jumps.
+        // Idempotent: installing twice must not stack duplicate jumps.
         install_ipv6_leak_block().expect("second install failed");
         let dump2 = chain_dump();
-        let jumps = dump2
-            .lines()
-            .filter(|l| l.trim() == format!("-A OUTPUT -j {IPV6_BLOCK_CHAIN}"))
-            .count();
-        assert_eq!(jumps, 1, "duplicate OUTPUT jumps stacked:\n{dump2}");
-        // ...and leaves no cover (MR-2128) behind.
-        assert!(
-            !dump2.contains(IPV6_BLOCK_COVER),
-            "the re-install left its cover in place:\n{dump2}"
-        );
+        for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+            let jump = format!("-A {} -j {}", at.hook, at.chain);
+            let jumps = dump2.lines().filter(|l| l.trim() == jump).count();
+            assert_eq!(jumps, 1, "duplicate {} jumps stacked:\n{dump2}", at.hook);
+            // ...and leaves no cover (MR-2128) behind.
+            assert!(
+                !dump2.contains(at.cover),
+                "the re-install left its cover in place:\n{dump2}"
+            );
+        }
 
         remove_ipv6_leak_block();
         let after = chain_dump();
         assert!(
-            !after.contains(IPV6_BLOCK_CHAIN) && !after.contains(IPV6_BLOCK_COVER),
+            !after.contains("BIRDO_IPV6_LEAK"),
             "teardown left state behind — the host would stay without IPv6:\n{after}"
         );
     }
@@ -3749,7 +4038,7 @@ mod ipv6_leak_block_tests {
         );
 
         let mut ran = 0;
-        let result = install_ipv6_leak_block_with(&mut |args: &[&str]| {
+        let mut step = |args: &[&str]| {
             let result = ip6t(args);
             ran += 1;
             let dump = chain_dump();
@@ -3765,16 +4054,18 @@ mod ipv6_leak_block_tests {
                 args.join(" ")
             );
             result
-        });
+        };
+        let result = super::install_ipv6_leak_block_with(&mut step, bridges_meet_iptables(HOST));
         let dump = chain_dump();
         remove_ipv6_leak_block();
         result.expect("the re-install");
         assert!(ran > 0, "the re-install ran no ip6tables command");
-        // One jump, to the block itself; the cover is gone. (Its rules are
-        // checked above; REJECT or DROP, as the kernel has it.)
+        // One jump each, to the block itself; the covers are gone. (The rules
+        // are checked above; REJECT or DROP, as the kernel has it.)
         let kernel = Table::from_listing(&dump);
         assert_eq!(kernel.output, [IPV6_BLOCK_CHAIN], "{dump}");
-        assert!(!kernel.chains.contains_key(IPV6_BLOCK_COVER), "{dump}");
+        assert_eq!(kernel.forward, [IPV6_BLOCK_FWD_CHAIN], "{dump}");
+        assert_eq!(kernel.chains.len(), 2, "{dump}");
     }
 }
 
@@ -4603,17 +4894,26 @@ mod dns_hold_tests {
     use std::collections::BTreeMap;
     use std::net::IpAddr;
 
-    /// The mangle table as far as the hold reaches: OUTPUT's jumps in order,
-    /// and each user chain's rules. It refuses what iptables refuses, as
+    /// The mangle table as far as the hold reaches: OUTPUT's and FORWARD's
+    /// jumps in order, and each user chain's rules. It refuses what iptables refuses, as
     /// `ipv6_leak_block_tests::Table` does, and a refused command changes
     /// nothing.
     #[derive(Debug, Default, Clone)]
     struct Table {
         output: Vec<String>,
+        forward: Vec<String>,
         chains: BTreeMap<String, Vec<Vec<String>>>,
     }
 
     impl Table {
+        fn jumps(&mut self, hook: &str) -> &mut Vec<String> {
+            match hook {
+                "OUTPUT" => &mut self.output,
+                "FORWARD" => &mut self.forward,
+                other => panic!("a jump in {other}"),
+            }
+        }
+
         fn run(&mut self, args: &[&str]) -> Result<(), String> {
             let missing = |chain: &str| format!("No chain/target/match by that name: {chain}");
             match args {
@@ -4629,7 +4929,7 @@ mod dns_hold_tests {
                     .ok_or_else(|| missing(chain))?
                     .clear(),
                 ["-X", chain] => {
-                    if self.output.iter().any(|jump| jump == chain) {
+                    if self.output.iter().chain(&self.forward).any(|j| j == chain) {
                         return Err("Too many links.".into());
                     }
                     let rules = self.chains.get(*chain).ok_or_else(|| missing(chain))?;
@@ -4643,22 +4943,22 @@ mod dns_hold_tests {
                     .get_mut(*chain)
                     .ok_or_else(|| missing(chain))?
                     .push(rule.iter().map(|a| a.to_string()).collect()),
-                ["-I", "OUTPUT", "1", "-j", chain] => {
+                ["-I", hook, "1", "-j", chain] => {
                     if !self.chains.contains_key(*chain) {
                         return Err(missing(chain));
                     }
-                    self.output.insert(0, chain.to_string());
+                    self.jumps(hook).insert(0, chain.to_string());
                 }
-                ["-D", "OUTPUT", "-j", chain] => {
-                    let at = self
-                        .output
+                ["-D", hook, "-j", chain] => {
+                    let jumps = self.jumps(hook);
+                    let at = jumps
                         .iter()
                         .position(|jump| jump == chain)
                         .ok_or("Bad rule (does a matching rule exist in that chain?).")?;
-                    self.output.remove(at);
+                    jumps.remove(at);
                 }
-                ["-C", "OUTPUT", "-j", chain] => {
-                    if !self.output.iter().any(|jump| jump == chain) {
+                ["-C", hook, "-j", chain] => {
+                    if !self.jumps(hook).iter().any(|jump| jump == chain) {
                         return Err("Bad rule (does a matching rule exist in that chain?).".into());
                     }
                 }
@@ -5119,6 +5419,186 @@ mod dns_hold_tests {
         .expect("re-installs");
         assert!(leaked.is_empty(), "IPv4 got out after: {leaked:?}");
         assert_eq!(t.output, vec![DNS_HOLD_CHAIN.to_string()]);
+    }
+
+    // ── what the machine forwards, held with the rest ───────────────────
+
+    /// The whole hold of one family, as [`hold_dns`] puts it up.
+    fn held(exempt: &DnsHoldExempt, v6: bool) -> Table {
+        let mut table = Table::default();
+        install_hold_with(&mut |a: &[&str]| table.run(a), exempt, v6, false).expect("installs");
+        table
+    }
+
+    /// `p` from a guest behind docker0, forwarded out of `oif`.
+    fn guests<'a>(p: Packet<'a>, oif: &'a str) -> Packet<'a> {
+        let guest = if p.dst.is_ipv6() {
+            "fd00:17::2"
+        } else {
+            "172.17.0.2"
+        };
+        Packet {
+            from: Some(("docker0", guest.parse().expect("an address"))),
+            oif,
+            ..p
+        }
+    }
+
+    /// No jump and no chain of the hold is left.
+    fn assert_lifted(t: &Table) {
+        let jumps = t.output.len() + t.forward.len();
+        assert!(jumps == 0 && t.chains.is_empty(), "left: {t:?}");
+    }
+
+    /// Both halves are up, each in its own hook and with no cover left, and
+    /// FORWARD's holds what the kill switch's block-all forwards. So a guest
+    /// gets out through the tunnel, and past it only to the local network,
+    /// with sharing on and without its DNS.
+    #[test]
+    fn the_hold_covers_what_the_machine_forwards() {
+        for (sharing, v6) in [(false, false), (true, false), (false, true), (true, true)] {
+            let t = held(&ipv4_held(sharing), v6);
+            let when = format!("sharing {sharing}, IPv6 {v6}");
+            assert_eq!(t.output, [DNS_HOLD_CHAIN], "{when}");
+            assert_eq!(t.forward, [DNS_HOLD_FWD_CHAIN], "{when}");
+            assert_eq!(t.chains.len(), 2, "{when}: {t:?}");
+            let chain = &t.chains[DNS_HOLD_FWD_CHAIN];
+            let policy = crate::vpn::iptables_policy::switch_hold_forward(sharing, v6);
+            assert_eq!(chain, &policy, "{when}");
+
+            let (public, lan) = if v6 {
+                ("2001:db8::1", "fd00:98::1")
+            } else {
+                ("198.51.100.1", "192.168.1.20")
+            };
+            let shared = if sharing && !v6 { PASSED } else { DROPPED };
+            for (dst, port, around) in [
+                (public, 9, DROPPED),
+                (public, 53, DROPPED),
+                (lan, 9, shared),
+                (lan, 53, DROPPED),
+            ] {
+                let p = out("udp", dst, port);
+                let when = format!("{when}, {dst} port {port}");
+                assert_eq!(verdict(chain, &guests(p, ETH)), around, "{when}");
+                let tunnelled = guests(p, TUN_DEVICE_NAME);
+                assert_eq!(verdict(chain, &tunnelled), PASSED, "{when}, tunnelled");
+            }
+        }
+    }
+
+    /// What a bridge passes on is not this machine's: a virtual machine that
+    /// is bridged to the network card stays online during a switch, in both
+    /// families. It is one rule above the policy's. Without br_netfilter, or
+    /// where iptables refuses that match, FORWARD holds the policy's alone.
+    #[test]
+    fn the_hold_leaves_what_a_bridge_passes_on() {
+        let passed_on = ["-m", "physdev", "--physdev-is-bridged", "-j", "RETURN"];
+        for v6 in [false, true] {
+            for (bridged, refused) in [(true, false), (true, true), (false, false)] {
+                let mut t = Table::default();
+                let mut asked = false;
+                install_hold_with(
+                    &mut |a: &[&str]| {
+                        if a.contains(&"physdev") {
+                            asked = true;
+                            if refused {
+                                return Err("injected".into());
+                            }
+                        }
+                        t.run(a)
+                    },
+                    &ipv4_held(false),
+                    v6,
+                    bridged,
+                )
+                .expect("the hold goes up either way");
+                let mut want = crate::vpn::iptables_policy::switch_hold_forward(false, v6);
+                if bridged && !refused {
+                    want.insert(0, passed_on.map(str::to_string).to_vec());
+                }
+                let when = format!("IPv6 {v6}, bridged {bridged}, refused {refused}");
+                assert_eq!(t.chains[DNS_HOLD_FWD_CHAIN], want, "{when}");
+                assert_eq!(asked, bridged, "{when}");
+                let without = held(&ipv4_held(false), v6);
+                let own = |t: &Table| t.chains[DNS_HOLD_CHAIN].clone();
+                assert_eq!(own(&t), own(&without), "{when}: what this machine sends");
+            }
+        }
+    }
+
+    /// A re-install never lets a guest's packets past a hold in force, not
+    /// for one command.
+    #[test]
+    fn a_reinstall_never_lets_a_guest_out() {
+        let exempt = ipv4_held(false);
+        let mut t = held(&exempt, false);
+        let probe = guests(out("udp", "198.51.100.1", 9), ETH);
+        let mut leaked = Vec::new();
+        install_hold_with(
+            &mut |a: &[&str]| {
+                let r = t.run(a);
+                // The chain on top decides: its DROP is final.
+                let on_top = t.forward.first().map(|chain| &t.chains[chain]);
+                if on_top.is_none_or(|rules| verdict(rules, &probe) != DROPPED) {
+                    leaked.push(a.join(" "));
+                }
+                r
+            },
+            &exempt,
+            false,
+            false,
+        )
+        .expect("re-installs");
+        assert!(leaked.is_empty(), "a guest got out after: {leaked:?}");
+        assert_eq!(t.forward, [DNS_HOLD_FWD_CHAIN]);
+    }
+
+    /// A half that cannot be hooked in is reported and never costs the other
+    /// its hold, and the one removal (the guard's Drop, the startup sweep,
+    /// the exit cleanup) takes both.
+    #[test]
+    fn a_failed_half_leaves_the_other_up_and_the_removal_takes_both() {
+        for (broken, other) in [("OUTPUT", "FORWARD"), ("FORWARD", "OUTPUT")] {
+            for v6 in [false, true] {
+                let mut t = Table::default();
+                let result = install_hold_with(
+                    &mut |a: &[&str]| {
+                        if a.starts_with(&["-I", broken]) {
+                            return Err("injected".into());
+                        }
+                        t.run(a)
+                    },
+                    &ipv4_held(false),
+                    v6,
+                    true,
+                );
+                assert!(result.is_err(), "{broken} failed and nothing said so");
+                assert!(t.jumps(broken).is_empty(), "{broken}, IPv6 {v6}");
+                assert_eq!(t.jumps(other).len(), 1, "{other}, IPv6 {v6}");
+                remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+                assert_lifted(&t);
+            }
+        }
+    }
+
+    /// The removal takes a whole hold, and what an install that died half way
+    /// left on top of it: a cover in each hook and a second jump.
+    #[test]
+    fn the_removal_takes_the_covers_and_a_second_jump_too() {
+        let mut t = held(&ipv4_held(false), false);
+        remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+        assert_lifted(&t);
+
+        let mut t = held(&ipv4_held(false), false);
+        for at in [DNS_HOLD_OUT, DNS_HOLD_FWD] {
+            t.chains.insert(at.cover.to_string(), Vec::new());
+            let jumps = t.jumps(at.hook);
+            jumps.insert(0, at.cover.to_string());
+            jumps.push(at.chain.to_string());
+        }
+        remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+        assert_lifted(&t);
     }
 }
 
@@ -6187,7 +6667,7 @@ mod netns_teardown_tests {
     }
 
     /// What `ip6tables -S` lists of the leak block (`BIRDO_IPV6_LEAK_*`: the
-    /// chain, its cover, their jumps from OUTPUT). Empty once IPv6 is the
+    /// chains, their covers, the jumps to them). Empty once IPv6 is the
     /// host's again.
     fn ipv6_leak_block_rules() -> Vec<String> {
         let out = cmd("ip6tables")
@@ -6197,7 +6677,7 @@ mod netns_teardown_tests {
         assert!(out.status.success(), "ip6tables -S: {out:?}");
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter(|l| l.contains(IPV6_BLOCK_CHAIN) || l.contains(IPV6_BLOCK_COVER))
+            .filter(|l| l.contains("BIRDO_IPV6_LEAK_"))
             .map(str::to_string)
             .collect()
     }
@@ -6230,8 +6710,8 @@ mod netns_teardown_tests {
     }
 
     /// MR-2135: what `iptables -t mangle -S` and `ip6tables -t mangle -S`
-    /// list of the DNS hold (its chain, its cover, their jumps). Empty once
-    /// DNS is the host's again.
+    /// list of the DNS hold (its chains, their covers, the jumps to them).
+    /// Empty once DNS is the host's again.
     fn dns_hold_rules() -> Vec<String> {
         let mut rules = Vec::new();
         for tool in ["iptables", "ip6tables"] {
@@ -6243,7 +6723,7 @@ mod netns_teardown_tests {
             rules.extend(
                 String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    .filter(|l| l.contains(DNS_HOLD_CHAIN) || l.contains(DNS_HOLD_COVER))
+                    .filter(|l| l.contains("BIRDO_DNS_HOLD"))
                     .map(|l| format!("{tool}: {l}")),
             );
         }
@@ -7276,6 +7756,18 @@ mod netns_teardown_tests {
             forwarding
         }
 
+        /// A rule at the top of the host's own FORWARD that lets the guest
+        /// out, as Docker has one, in both families.
+        fn accept(verb: &str) {
+            for tool in ["iptables", "ip6tables"] {
+                let done = cmd(tool)
+                    .args(["-w", verb, "FORWARD", "-i", "guest0", "-j", "ACCEPT"])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(done, "{tool} {verb} FORWARD -i guest0");
+            }
+        }
+
         fn masquerade(verb: &str) -> bool {
             cmd("iptables")
                 .args(["-w", "-t", "nat", verb, "POSTROUTING"])
@@ -7344,80 +7836,116 @@ mod netns_teardown_tests {
             .collect()
     }
 
+    /// This machine between a guest of its own, the home network and the far
+    /// end of the tunnel, with everything in [`GUEST_SENDS_TO`] answering.
+    /// `birdo0` is a veth pair here: the rules know the tunnel by its name.
+    struct Neighbours {
+        _tunnel: Machine,
+        _home: Machine,
+        guest: Machine,
+        _forwarding: Forwarding,
+    }
+
+    impl Neighbours {
+        fn start() -> Self {
+            let forwarding = Forwarding::start();
+            let guest = Machine::start(
+                "guest0",
+                &["172.17.0.1/24", "fd00:17::1/64"],
+                "guest1",
+                &["172.17.0.2/24", "fd00:17::2/64"],
+                &["172.17.0.1", "fd00:17::1"],
+            );
+            let mut home = Machine::start(
+                "home0",
+                &["192.168.1.2/24", "2001:db8:98::2/64"],
+                "home1",
+                &[
+                    "192.168.1.1/24",
+                    "203.0.113.9/32",
+                    "2001:db8:98::1/64",
+                    "2001:db8:5::1/128",
+                ],
+                &["192.168.1.2", "2001:db8:98::2"],
+            );
+            let mut tunnel = Machine::start(
+                TUN_DEVICE_NAME,
+                &["10.66.0.2/24", "fd00:66::2/64"],
+                "birdo1",
+                &[
+                    "10.66.0.53/24",
+                    "198.51.100.77/32",
+                    "fd00:66::53/64",
+                    "2001:db8:77::77/128",
+                ],
+                &["10.66.0.2", "fd00:66::2"],
+            );
+            ip_ok(&["route", "add", "203.0.113.9", "via", "192.168.1.1"]);
+            ip_ok(&["route", "add", "2001:db8:5::1", "via", "2001:db8:98::1"]);
+            ip_ok(&["route", "add", "198.51.100.77", "dev", TUN_DEVICE_NAME]);
+            ip_ok(&["route", "add", "2001:db8:77::77", "dev", TUN_DEVICE_NAME]);
+            for at in GUEST_SENDS_TO.into_iter().take(4) {
+                home.serve(at);
+            }
+            for at in GUEST_SENDS_TO.into_iter().skip(4) {
+                tunnel.serve(at);
+            }
+            Self {
+                _tunnel: tunnel,
+                _home: home,
+                guest,
+                _forwarding: forwarding,
+            }
+        }
+
+        /// A new socket of the guest's for each of [`GUEST_SENDS_TO`].
+        fn sockets(&self) -> [std::net::UdpSocket; 7] {
+            GUEST_SENDS_TO.map(|to| self.guest.socket(to))
+        }
+
+        /// New sockets, once every one of them is answered: the CONTROL that
+        /// gives a missing answer later its meaning.
+        async fn all_answering(&self, when: &str) -> [std::net::UdpSocket; 7] {
+            let sockets = self.sockets();
+            assert!(still_answering(&sockets).await, "CONTROL: no answer {when}");
+            sockets
+        }
+    }
+
+    /// Whether everything answers on `sockets`, now or within ten seconds.
+    async fn still_answering(sockets: &[std::net::UdpSocket]) -> bool {
+        wait_until(Duration::from_secs(10), || {
+            answering(sockets) == GUEST_SENDS_TO
+        })
+        .await
+    }
+
     /// While the block is up, a guest of this machine gets out through the
     /// tunnel; past it only to a private address, with local network sharing
     /// on, and never to a DNS server there. That holds for a socket that was
     /// in use before the block as for a new one, and the block lets nothing
-    /// through that the host's own FORWARD policy drops. `birdo0` is a veth
-    /// pair here: the rules know the tunnel by its name.
+    /// through that the host's own FORWARD policy drops.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
     async fn a_guest_gets_out_through_the_tunnel_while_the_block_is_up() {
         use crate::commands::killswitch::{disarm, netns_kill_switch, set_lan_sharing};
         assert_isolated();
-        let forwarding = Forwarding::start();
-        let guest = Machine::start(
-            "guest0",
-            &["172.17.0.1/24", "fd00:17::1/64"],
-            "guest1",
-            &["172.17.0.2/24", "fd00:17::2/64"],
-            &["172.17.0.1", "fd00:17::1"],
-        );
-        let mut home = Machine::start(
-            "home0",
-            &["192.168.1.2/24", "2001:db8:98::2/64"],
-            "home1",
-            &[
-                "192.168.1.1/24",
-                "203.0.113.9/32",
-                "2001:db8:98::1/64",
-                "2001:db8:5::1/128",
-            ],
-            &["192.168.1.2", "2001:db8:98::2"],
-        );
-        let mut tunnel = Machine::start(
-            TUN_DEVICE_NAME,
-            &["10.66.0.2/24", "fd00:66::2/64"],
-            "birdo1",
-            &[
-                "10.66.0.53/24",
-                "198.51.100.77/32",
-                "fd00:66::53/64",
-                "2001:db8:77::77/128",
-            ],
-            &["10.66.0.2", "fd00:66::2"],
-        );
-        ip_ok(&["route", "add", "203.0.113.9", "via", "192.168.1.1"]);
-        ip_ok(&["route", "add", "2001:db8:5::1", "via", "2001:db8:98::1"]);
-        ip_ok(&["route", "add", "198.51.100.77", "dev", TUN_DEVICE_NAME]);
-        ip_ok(&["route", "add", "2001:db8:77::77", "dev", TUN_DEVICE_NAME]);
-        for at in GUEST_SENDS_TO.into_iter().take(4) {
-            home.serve(at);
-        }
-        for at in GUEST_SENDS_TO.into_iter().skip(4) {
-            tunnel.serve(at);
-        }
-        let sockets = || GUEST_SENDS_TO.map(|to| guest.socket(to));
+        let neighbours = Neighbours::start();
 
         let mut seen = Vec::new();
         for (sharing, policy) in [(false, "ACCEPT"), (true, "ACCEPT"), (true, "DROP")] {
-            let before = sockets();
-            let open = wait_until(Duration::from_secs(10), || {
-                answering(&before) == GUEST_SENDS_TO
-            })
-            .await;
-            assert!(open, "CONTROL: no answer with nothing blocked");
+            let before = neighbours.all_answering("with nothing blocked").await;
             set_lan_sharing(sharing);
             let armed = netns_kill_switch::arm().await;
             Forwarding::policy(policy);
-            seen.push((answering(&before), answering(&sockets())));
+            seen.push((answering(&before), answering(&neighbours.sockets())));
             Forwarding::policy("ACCEPT");
             let lifted = disarm().await;
             drop(armed);
             set_lan_sharing(false);
             lifted.expect("lift the block-all, as a Disconnect does");
         }
-        drop((tunnel, home, guest, forwarding));
+        drop(neighbours);
 
         let tunnelled = GUEST_SENDS_TO[4..].to_vec();
         let shared = [&GUEST_SENDS_TO[2..3], &GUEST_SENDS_TO[4..]].concat();
@@ -7428,6 +7956,93 @@ mod netns_teardown_tests {
         ]) {
             assert_eq!(new, want, "new sockets, {when}");
             assert_eq!(old, want, "sockets in use before the block, {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// With the kill switch off, the IPv6 leak block holds a guest's IPv6 as
+    /// it holds this machine's own, on a socket in use before it as on a new
+    /// one, and leaves IPv4 alone. Lifted, it leaves nothing behind: the
+    /// guest's IPv6 is answered again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_ipv6_leak_block_holds_a_guests_ipv6_until_it_is_lifted() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let neighbours = Neighbours::start();
+        let before = neighbours.all_answering("with nothing blocked").await;
+
+        install_ipv6_leak_block().expect("the leak block");
+        let old = answering(&before);
+        let new = answering(&neighbours.sockets());
+        remove_ipv6_leak_block();
+        let rules = ipv6_leak_block_rules();
+        let back = still_answering(&before).await;
+        let anew = still_answering(&neighbours.sockets()).await;
+        drop(neighbours);
+
+        let ipv4: Vec<_> = GUEST_SENDS_TO
+            .into_iter()
+            .filter(|to| !to.starts_with('['))
+            .collect();
+        assert_eq!(new, ipv4, "new sockets, with the leak block up");
+        assert_eq!(old, ipv4, "sockets in use before the leak block");
+        assert!(rules.is_empty(), "left in ip6tables: {rules:?}");
+        assert!(back && anew, "a guest's way out stayed shut: {back} {anew}");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A server switch with the kill switch off: its hold lets a guest out
+    /// through the tunnel, and past it only to a private address, with local
+    /// network sharing on and never to a DNS server there, whatever the
+    /// host's own FORWARD rules accept. Lifted, by its guard or by the sweep
+    /// at the next start of the app, it leaves nothing behind: everything the
+    /// guest sends is answered again, its DNS and the rest of IPv4 included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_server_switchs_hold_holds_a_guest_until_it_is_lifted() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let neighbours = Neighbours::start();
+        Forwarding::accept("-I");
+
+        let mut seen = Vec::new();
+        for (sharing, killed) in [(false, false), (true, true)] {
+            let before = neighbours.all_answering("with nothing held").await;
+            let exempt = super::super::dns_hold::dns_hold_exempt("203.0.113.7:51820", &[], sharing)
+                .with_ipv4_hold(Vec::new(), 0);
+            let (hold, up) = hold_dns(&exempt);
+            let old = answering(&before);
+            let new = answering(&neighbours.sockets());
+            if killed {
+                std::mem::forget(hold);
+                remove_dns_hold();
+            } else {
+                drop(hold);
+            }
+            let rules = dns_hold_rules();
+            let back = still_answering(&before).await;
+            let anew = still_answering(&neighbours.sockets()).await;
+            seen.push((up, old, new, rules, back && anew));
+        }
+        Forwarding::accept("-D");
+        drop(neighbours);
+
+        let tunnelled = GUEST_SENDS_TO[4..].to_vec();
+        let shared = [&GUEST_SENDS_TO[2..3], &GUEST_SENDS_TO[4..]].concat();
+        for ((up, old, new, rules, open), (want, when)) in seen.into_iter().zip([
+            (tunnelled, "local network sharing off"),
+            (shared, "local network sharing on"),
+        ]) {
+            up.unwrap_or_else(|e| panic!("the hold, {when}: {e}"));
+            assert_eq!(new, want, "new sockets, {when}");
+            assert_eq!(old, want, "sockets in use before the hold, {when}");
+            assert!(rules.is_empty(), "left in mangle, {when}: {rules:?}");
+            assert!(open, "a guest's way out stayed shut, {when}");
         }
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");

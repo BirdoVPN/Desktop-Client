@@ -726,10 +726,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Ten tests, all required: a filter that matches nothing still
+          # Twelve tests, all required: a filter that matches nothing still
           # exits 0.
-          if ! grep -qE 'test result: ok\. 10 passed' <<<"$out"; then
-            echo "::error::ipv6_leak_block_tests did not run all ten tests"
+          if ! grep -qE 'test result: ok\. 12 passed' <<<"$out"; then
+            echo "::error::ipv6_leak_block_tests did not run all twelve tests"
             exit 1
           fi
 
@@ -873,7 +873,10 @@ jobs:
       # guest of the machine (a container, a virtual machine, a hotspot's
       # client: a namespace behind a veth pair) gets out through birdo0, and
       # past it only to the local network, without its DNS and with sharing on.
-      # The tests refuse to run outside that namespace.
+      # With the kill switch off, the IPv6 leak block and a server switch's
+      # hold reach the guest's packets as they do the machine's own, and the
+      # guest is back on every way out once they are lifted. The tests refuse
+      # to run outside that namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri
@@ -886,10 +889,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Twenty tests, all required: an --ignored filter that matches
+          # Twenty-two tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 20 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all twenty tests"
+          if ! grep -qE 'test result: ok\. 22 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all twenty-two tests"
             exit 1
           fi
 

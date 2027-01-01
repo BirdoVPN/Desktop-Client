@@ -22,8 +22,10 @@
 # the namespace a default route of their own and put uplink0's back; and with
 # the block-all up, what the machine forwards for a guest - a container, a
 # virtual machine, a hotspot's client - leaves through birdo0, or past it to
-# the local network alone, without its DNS and with sharing on: that test
-# switches forwarding on, in this namespace).
+# the local network alone, without its DNS and with sharing on; and with the
+# kill switch off, the IPv6 leak block and a server switch's hold reach the
+# guest's packets as they do the machine's own, and no longer than they are up:
+# those tests switch forwarding on, in this namespace).
 #
 # Those tests create birdo0, add and delete routes and rewrite
 # /etc/resolv.conf, so they run only in the private namespace built here, and
