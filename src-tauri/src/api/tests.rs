@@ -2274,6 +2274,9 @@ mod types_serialization_tests {
         assert_eq!(status.renews, None);
         assert_eq!(status.credit_days, None);
         assert_eq!(status.access_until, None);
+        // MR-3307: nor whether a store's payment failed.
+        assert_eq!(status.in_grace_period, None);
+        assert_eq!(status.source, None);
     }
 
     /// MR-2396: `/auth/me`'s billing dates (web #1185, `renews` from #1220)
@@ -2316,7 +2319,8 @@ mod types_serialization_tests {
         let json = r#"{
             "plan": "operative", "status": "active", "expiresAt": null,
             "nextBillingDate": 17, "cancelAtPeriodEnd": "no", "renews": null,
-            "creditDays": -3, "accessUntil": {"at": "later"}
+            "creditDays": -3, "accessUntil": {"at": "later"},
+            "inGracePeriod": "yes", "source": ["GOOGLE_PLAY"]
         }"#;
         let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
         assert_eq!(status.plan, "operative");
@@ -2325,6 +2329,24 @@ mod types_serialization_tests {
         assert_eq!(status.renews, None);
         assert_eq!(status.credit_days, None);
         assert_eq!(status.access_until, None);
+        assert_eq!(status.in_grace_period, None);
+        assert_eq!(status.source, None);
+    }
+
+    /// MR-3307: a store payment that failed reaches the page under the names
+    /// that `/vpn/stats` gives the phone apps.
+    #[test]
+    fn subscription_status_carries_a_failed_store_payment() {
+        let json = r#"{
+            "plan": "operative", "status": "active",
+            "nextBillingDate": "2030-02-10T12:00:00.000Z",
+            "cancelAtPeriodEnd": false, "renews": false,
+            "inGracePeriod": true, "source": "GOOGLE_PLAY"
+        }"#;
+        let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
+        let out = serde_json::to_value(&status).unwrap();
+        assert_eq!(out["inGracePeriod"], true);
+        assert_eq!(out["source"], "GOOGLE_PLAY");
     }
 
     /// `GET /api/client-config` → `dnsFilteringAvailable` (the BirdoShield

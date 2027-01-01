@@ -276,6 +276,10 @@ export interface PlanDates {
   renews?: boolean | null;
   creditDays?: number | null;
   accessUntil?: string | null;
+  /** MR-3307: a store could not take the last payment and is still trying. */
+  inGracePeriod?: boolean | null;
+  /** Who takes the money for the plan, as `/auth/me` names it. */
+  planSource?: string | null;
 }
 
 interface SubscriptionCardProps extends PlanDates {
@@ -328,8 +332,10 @@ export function planDateLine(p: PlanDates, now: number = Date.now()): { subtitle
   const date = isPastDate(p.nextBillingDate, now) ? null : formatDate(p.nextBillingDate);
   if (date) {
     // Set to end, or nothing charges for it (a voucher, referral, grant or
-    // crypto plan): access just ends. "Renews" would be a lie.
-    const endsWithoutCharge = p.cancelAtPeriodEnd === true || (isActive && p.renews === false);
+    // crypto plan, or a store that could not take the payment): access just
+    // ends. "Renews" would be a lie.
+    const endsWithoutCharge =
+      p.cancelAtPeriodEnd === true || (isActive && (p.renews === false || p.inGracePeriod === true));
     const label = endsWithoutCharge ? 'Access until' : isActive ? 'Renews' : 'Expires';
     return { subtitle: `${label} ${date}`, credit };
   }
@@ -343,6 +349,25 @@ export function planDateLine(p: PlanDates, now: number = Date.now()): { subtitle
   return { subtitle: isActive ? 'Active subscription' : 'Free tier — upgrade for premium', credit };
 }
 
+/**
+ * MR-3307: a store could not take the last payment and is still trying. The
+ * card then says "Access until", and this says why and where to put it right,
+ * as the website and the phone apps do. Nothing without a day to come, or when
+ * the server names no store.
+ */
+export function failedPaymentNote(p: PlanDates, now: number = Date.now()): string | null {
+  const isActive = p.accountStatus === 'active' || p.accountStatus === 'trialing';
+  if (p.inGracePeriod !== true || !isActive || !p.nextBillingDate || isPastDate(p.nextBillingDate, now)) return null;
+  switch (p.planSource) {
+    case 'APPLE_APP_STORE':
+      return 'Payment failed. Apple will try again. To keep your plan, update your payment method in Settings › Apple Account › Payment & Shipping on your Apple device.';
+    case 'GOOGLE_PLAY':
+      return 'Payment failed. Google Play will try again. To keep your plan, update your payment method in the Play Store under Payments & subscriptions.';
+    default:
+      return null;
+  }
+}
+
 export function SubscriptionCard({
   plan,
   planStatus,
@@ -353,6 +378,8 @@ export function SubscriptionCard({
   renews,
   creditDays,
   accessUntil,
+  inGracePeriod,
+  planSource,
   maxDevices,
   bandwidthLimit,
   onRetry,
@@ -395,7 +422,7 @@ export function SubscriptionCard({
 
   const isActive = accountStatus === 'active' || accountStatus === 'trialing';
   const paid = (planRank(plan) ?? 0) >= 1;
-  const { subtitle, credit } = planDateLine({
+  const dates: PlanDates = {
     plan,
     accountStatus,
     expiresAt,
@@ -404,7 +431,11 @@ export function SubscriptionCard({
     renews,
     creditDays,
     accessUntil,
-  });
+    inGracePeriod,
+    planSource,
+  };
+  const { subtitle, credit } = planDateLine(dates);
+  const paymentNote = failedPaymentNote(dates);
 
   const dataCap = formatDataCap(bandwidthLimit);
   const chips = [
@@ -449,6 +480,13 @@ export function SubscriptionCard({
         {credit && (
           <p className="text-[12px]" style={{ color: white.w60 }}>
             {credit}
+          </p>
+        )}
+
+        {paymentNote && (
+          <p className="flex items-start gap-1.5 text-[12px]" style={{ color: white.w80 }}>
+            <CircleAlert size={14} color={statusTokens.yellow} aria-hidden className="mt-0.5 shrink-0" />
+            <span>{paymentNote}</span>
           </p>
         )}
 

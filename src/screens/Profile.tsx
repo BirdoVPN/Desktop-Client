@@ -158,6 +158,8 @@ export function Profile() {
           renews={account.renews}
           creditDays={account.creditDays}
           accessUntil={account.accessUntil}
+          inGracePeriod={account.inGracePeriod}
+          planSource={account.planSource}
           maxDevices={account.maxDevices}
           bandwidthLimit={account.bandwidthLimit}
           onRetry={() => void loadSubscription(true)}

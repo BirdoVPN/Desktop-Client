@@ -83,6 +83,10 @@ export interface AccountInfo {
   /** Credit days kept for after the card subscription ends, and when access then ends. */
   creditDays: number | null;
   accessUntil: string | null;
+  /** MR-3307: a store could not take the last payment and is still trying. `null` from an older server. */
+  inGracePeriod: boolean | null;
+  /** Who takes the money for the plan (`WEB`, `APPLE_APP_STORE`, `GOOGLE_PLAY`): names the store of a failed payment. */
+  planSource: string | null;
   /**
    * Whether the account has a password. SSO accounts have none, so the UI must
    * not demand one from them. Defaults to `true` so an unknown identity keeps
@@ -505,6 +509,8 @@ const defaultAccount: AccountInfo = {
   renews: null,
   creditDays: null,
   accessUntil: null,
+  inGracePeriod: null,
+  planSource: null,
   hasPassword: true,
   isAnonymous: null,
   accountNumber: null,

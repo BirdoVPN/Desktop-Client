@@ -1284,6 +1284,16 @@ pub struct SubscriptionStatus {
     pub credit_days: Option<u32>,
     #[serde(default, deserialize_with = "lenient")]
     pub access_until: Option<String>,
+    /// MR-3307: the App Store or Google Play could not take the last payment
+    /// and is still trying. The plan works until `next_billing_date`, and
+    /// nothing renews it meanwhile. Named as in `/vpn/stats`, which the phone
+    /// apps read.
+    #[serde(default, deserialize_with = "lenient")]
+    pub in_grace_period: Option<bool>,
+    /// Who takes the money for the plan: "WEB", "APPLE_APP_STORE",
+    /// "GOOGLE_PLAY", or "FREE_FLOOR". Read only to name the store above.
+    #[serde(default, deserialize_with = "lenient")]
+    pub source: Option<String>,
 }
 
 fn default_plan() -> String {

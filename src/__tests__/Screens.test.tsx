@@ -46,7 +46,7 @@ import {
   useUpdater,
 } from '@/session/updater';
 import { loadSubscription, resetSessionData } from '@/session/session-data';
-import { planDateLine, type PlanDates } from '@/screens/profile/ProfileCards';
+import { failedPaymentNote, planDateLine, type PlanDates } from '@/screens/profile/ProfileCards';
 
 vi.mock('@tauri-apps/api/core');
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
@@ -404,6 +404,8 @@ describe('Profile', () => {
       ['an older server without renews', { nextBillingDate: NEXT }, 'Renews Jan 31, 2099'],
       ['a plan set to end', { nextBillingDate: END, cancelAtPeriodEnd: true, renews: false }, 'Access until Feb 10, 2099'],
       ['a voucher, referral, grant or crypto plan', { nextBillingDate: END, renews: false }, 'Access until Feb 10, 2099'],
+      ['a store plan whose payment failed (MR-3307)', { nextBillingDate: END, renews: false, inGracePeriod: true }, 'Access until Feb 10, 2099'],
+      ['the same without a word about renewing (MR-3307)', { nextBillingDate: END, inGracePeriod: true }, 'Access until Feb 10, 2099'],
       ['a plan that neither renews nor is set to end', { accountStatus: 'unknown', nextBillingDate: END }, 'Expires Feb 10, 2099'],
       ['a server older than web #1185: expiresAt', {}, 'Renews Feb 10, 2099'],
       ['a server older than web #1185, a plan not active: as before', { accountStatus: 'unknown' }, 'Access until Feb 10, 2099'],
@@ -425,6 +427,74 @@ describe('Profile', () => {
       expect(line({ creditDays: 0 })).toBeNull();
       expect(line({ creditDays: null })).toBeNull();
       expect(line({ plan: 'RECON', creditDays: 10 })).toBeNull();
+    });
+  });
+
+  // MR-3307: a store that could not take the payment goes on trying; the plan
+  // works until its date. It does not say "Renews", and "Access until" comes
+  // with the reason.
+  describe('a store payment that failed (MR-3307)', () => {
+    const END = '2099-02-10T12:00:00.000Z';
+    const answer = (over: Record<string, unknown>) =>
+      mockedInvoke.mockImplementation(async (cmd: string) =>
+        cmd === 'get_subscription_status'
+          ? {
+              plan: 'operative',
+              status: 'active',
+              expiresAt: END,
+              nextBillingDate: END,
+              cancelAtPeriodEnd: false,
+              renews: false,
+              creditDays: null,
+              accessUntil: null,
+              devicesUsed: 1,
+              devicesLimit: 5,
+              bandwidthLimit: null,
+              ...over,
+            }
+          : undefined,
+      );
+
+    it.each([
+      ['GOOGLE_PLAY', /^Payment failed\. Google Play will try again\. .* in the Play Store under /],
+      ['APPLE_APP_STORE', /^Payment failed\. Apple will try again\. .* Apple Account /],
+    ])('from %s is named, with the date and what to do', async (source, note) => {
+      answer({ inGracePeriod: true, source });
+      await loadSubscription(true);
+      render(<Profile />);
+      expect(screen.getByText('Access until Feb 10, 2099')).toBeInTheDocument();
+      expect(screen.getByText(note)).toBeInTheDocument();
+      expect(screen.getAllByText(/Payment failed/)).toHaveLength(1);
+      expect(document.body.textContent).not.toMatch(/Renews/);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['the store took the payment', { inGracePeriod: false, source: 'GOOGLE_PLAY', renews: true }],
+      ['an older server says nothing about it', {}],
+      ['the server names no store', { inGracePeriod: true }],
+      ['the plan was bought on the website', { inGracePeriod: true, source: 'WEB' }],
+    ])('nothing is said when %s', async (_name, over) => {
+      answer(over);
+      await loadSubscription(true);
+      render(<Profile />);
+      expect(screen.getByText(/^(Renews|Access until) Feb 10, 2099$/)).toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(/Payment failed/);
+    });
+
+    it('is not told any more once its date has passed, or for a plan that is over', () => {
+      const failed: PlanDates = {
+        plan: 'OPERATIVE',
+        accountStatus: 'active',
+        expiresAt: END,
+        nextBillingDate: END,
+        renews: false,
+        inGracePeriod: true,
+        planSource: 'GOOGLE_PLAY',
+      };
+      expect(failedPaymentNote(failed, Date.parse('2099-02-09T00:00:00.000Z'))).toMatch(/^Payment failed/);
+      expect(failedPaymentNote(failed, Date.parse('2099-02-11T00:00:00.000Z'))).toBeNull();
+      expect(failedPaymentNote({ ...failed, accountStatus: 'expired' }, Date.parse('2099-02-09T00:00:00.000Z'))).toBeNull();
+      expect(failedPaymentNote({ ...failed, nextBillingDate: null }, Date.parse('2099-02-09T00:00:00.000Z'))).toBeNull();
     });
   });
 

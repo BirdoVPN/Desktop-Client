@@ -87,6 +87,9 @@ interface RustSubscription {
   renews?: boolean | null;
   creditDays?: number | null;
   accessUntil?: string | null;
+  // MR-3307: the same from a server that does not say it.
+  inGracePeriod?: boolean | null;
+  source?: string | null;
   expires_at?: string | null;
   devices_used?: number;
   devices_limit?: number;
@@ -95,6 +98,7 @@ interface RustSubscription {
   cancel_at_period_end?: boolean | null;
   credit_days?: number | null;
   access_until?: string | null;
+  in_grace_period?: boolean | null;
 }
 
 /**
@@ -126,6 +130,8 @@ export function loadSubscription(force = false): Promise<void> {
         renews: sub?.renews ?? null,
         creditDays: sub?.creditDays ?? sub?.credit_days ?? null,
         accessUntil: sub?.accessUntil ?? sub?.access_until ?? null,
+        inGracePeriod: sub?.inGracePeriod ?? sub?.in_grace_period ?? null,
+        planSource: sub?.source ?? null,
         activeDevices: sub?.devicesUsed ?? sub?.devices_used ?? 0,
         maxDevices: sub?.devicesLimit ?? sub?.devices_limit ?? 1,
         // The backend no longer reports usage here; the Limit tab reads it
