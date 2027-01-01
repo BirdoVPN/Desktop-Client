@@ -143,7 +143,10 @@ pub use wireguard_new::WgPrivateKey;
 // ADAPTIVE TRANSPORT: the establish-time handshake failure markers, re-exported
 // so commands::vpn::transport_fallback_reason can classify a failed connect
 // without wireguard_new becoming a public module.
-pub(crate) use wireguard_new::{ERR_HANDSHAKE_NO_RESPONSE, ERR_HANDSHAKE_RECV};
+pub(crate) use wireguard_new::{
+    ERR_HANDSHAKE_BLOCKED, ERR_HANDSHAKE_NO_RESPONSE, ERR_HANDSHAKE_NO_ROUTE,
+    ERR_HANDSHAKE_NO_ROUTE_OR_PF, ERR_HANDSHAKE_RECV,
+};
 
 /// Marks a connect that failed because the platform firewall (macOS pf)
 /// could not be enforced — the IPv6 leak block, or the kill switch letting

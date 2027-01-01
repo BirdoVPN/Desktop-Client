@@ -148,6 +148,12 @@ pub enum IpcErrorCode {
     /// as `server_unavailable`, "try another location". Not retryable, except
     /// a subscription that changed (its `retryable` says so).
     VoucherRefused,
+    /// This computer would not send the handshake: a firewall, a security
+    /// program or a policy here forbids UDP to the relay. Never said of a block
+    /// of our own ([`IpcError::from_tunnel_failure_under`]). Its own code because
+    /// "try another location" cannot help, and neither can a reinstall.
+    /// Retryable: it can pass once BirdoVPN is allowed there.
+    ConnectionBlocked,
     Unknown,
 }
 
@@ -213,6 +219,9 @@ pub enum TransportFailure {
     NoResponse,
     /// The receive itself failed (ICMP unreachable, reset): actively refused.
     Refused,
+    /// This computer refused to send it: a firewall or a policy here, or no
+    /// route. The transport is blocked, but not by the server.
+    NotSent,
 }
 
 /// `{ code, message, retryable, retry_after_secs }` on the wire.
@@ -684,7 +693,7 @@ impl IpcError {
 
     /// The tunnel stage failed (`VpnManager::connect`). The only distinction
     /// the error text is trusted for is the establish-time handshake, whose
-    /// two markers are load-bearing constants in `wireguard_new.rs`; every
+    /// four markers are load-bearing constants in `wireguard_new.rs`; every
     /// other failure at this stage is adapter, route or DNS setup.
     pub fn from_tunnel_failure(error: &str) -> Self {
         // P3-5: pf refusing to enforce our rules is the kill switch failing,
@@ -704,10 +713,27 @@ impl IpcError {
             Some(TransportFailure::NoResponse)
         } else if error.contains(crate::vpn::ERR_HANDSHAKE_RECV) {
             Some(TransportFailure::Refused)
+        } else if error.contains(crate::vpn::ERR_HANDSHAKE_BLOCKED)
+            || error.contains(crate::vpn::ERR_HANDSHAKE_NO_ROUTE)
+        {
+            Some(TransportFailure::NotSent)
         } else {
             None
         };
         let mut err = match transport {
+            // Nothing left this computer, so nothing is said about the server.
+            Some(TransportFailure::NotSent)
+                if error.contains(crate::vpn::ERR_HANDSHAKE_NO_ROUTE) =>
+            {
+                Self::new(
+                    IpcErrorCode::NetworkOffline,
+                    "There is no network route to this server. Check your internet connection.",
+                )
+            }
+            Some(TransportFailure::NotSent) => Self::new(
+                IpcErrorCode::ConnectionBlocked,
+                "A firewall or security program on this computer blocked the connection.",
+            ),
             Some(_) => Self::new(
                 IpcErrorCode::ServerUnreachable,
                 "Couldn't establish a secure tunnel to this server. Try another location.",
@@ -719,6 +745,27 @@ impl IpcError {
         };
         err.transport = transport;
         err
+    }
+
+    /// [`Self::from_tunnel_failure`], for a tunnel built while a block of our
+    /// own was in force or not (`our_block`: the kill switch's, or the hold of a
+    /// server switch). With one in force, a handshake that a firewall here kept
+    /// from leaving can have met ours, and the user must never be sent to look
+    /// for somebody else's: it reads as the kill switch, as pf's refusal above
+    /// does. The transport outcome stays, so the one Stealth Mode try is the same.
+    pub fn from_tunnel_failure_under(error: &str, our_block: bool) -> Self {
+        let err = Self::from_tunnel_failure(error);
+        let firewall_here = error.contains(crate::vpn::ERR_HANDSHAKE_BLOCKED)
+            || error.contains(crate::vpn::ERR_HANDSHAKE_NO_ROUTE_OR_PF);
+        if !(our_block && firewall_here) {
+            return err;
+        }
+        let mut ours = Self::new(
+            IpcErrorCode::KillswitchFailed,
+            "The kill switch did not let the new connection through.",
+        );
+        ours.transport = err.transport;
+        ours
     }
 }
 
@@ -823,6 +870,7 @@ mod tests {
             ),
             (IpcErrorCode::EmailNotVerified, "email_not_verified"),
             (IpcErrorCode::VoucherRefused, "voucher_refused"),
+            (IpcErrorCode::ConnectionBlocked, "connection_blocked"),
             (IpcErrorCode::Unknown, "unknown"),
         ];
         for (code, wire) in pairs {
@@ -1099,6 +1147,61 @@ mod tests {
         ));
         assert_eq!(refused.code, IpcErrorCode::ServerUnreachable);
         assert_eq!(refused.transport, Some(TransportFailure::Refused));
+
+        // Not sent by this computer: the code names the cause, not the server.
+        for (marker, code) in [
+            (
+                crate::vpn::ERR_HANDSHAKE_BLOCKED,
+                IpcErrorCode::ConnectionBlocked,
+            ),
+            (
+                crate::vpn::ERR_HANDSHAKE_NO_ROUTE,
+                IpcErrorCode::NetworkOffline,
+            ),
+        ] {
+            let not_sent = IpcError::from_tunnel_failure(&format!(
+                "Failed to start tunnel: {marker}: Failed to connect to endpoint: (os error 1)"
+            ));
+            assert_eq!(not_sent.code, code);
+            assert_eq!(not_sent.transport, Some(TransportFailure::NotSent));
+            assert!(not_sent.retryable && !not_sent.code.is_hard_refusal());
+        }
+    }
+
+    /// While a block of our own is in force, a handshake that a firewall here
+    /// kept from leaving is never blamed on another program: it is the kill
+    /// switch. Every other failure reads the same with and without one.
+    #[test]
+    fn a_block_of_our_own_is_never_called_another_firewall() {
+        let under = |cause: &str, our_block| {
+            let text = format!("Failed to start tunnel: {cause}: Failed to send handshake: x");
+            IpcError::from_tunnel_failure_under(&text, our_block)
+        };
+        for (marker, without) in [
+            (
+                crate::vpn::ERR_HANDSHAKE_BLOCKED,
+                IpcErrorCode::ConnectionBlocked,
+            ),
+            (
+                crate::vpn::ERR_HANDSHAKE_NO_ROUTE_OR_PF,
+                IpcErrorCode::NetworkOffline,
+            ),
+        ] {
+            assert_eq!(under(marker, false).code, without);
+            let ours = under(marker, true);
+            assert_eq!(ours.code, IpcErrorCode::KillswitchFailed);
+            assert_eq!(ours.transport, Some(TransportFailure::NotSent));
+            assert!(ours.retryable && !ours.code.is_hard_refusal());
+        }
+        for cause in [
+            crate::vpn::ERR_HANDSHAKE_NO_ROUTE,
+            crate::vpn::ERR_HANDSHAKE_NO_RESPONSE,
+            crate::vpn::ERR_HANDSHAKE_RECV,
+            crate::vpn::ERR_FIREWALL_NOT_ENFORCED,
+            "Failed to create utun device: errno 1",
+        ] {
+            assert_eq!(under(cause, true), under(cause, false), "{cause}");
+        }
     }
 
     /// P3-5: macOS connects now fail when pf cannot be enforced (the IPv6

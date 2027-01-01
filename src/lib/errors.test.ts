@@ -9,6 +9,7 @@ import {
   ADDRESS_BLOCKED_COPY,
   appealUrl,
   CLIENT_ATTESTATION_COPY,
+  CONNECTION_BLOCKED_COPY,
   CONSENT_REQUIRED_COPY,
   errorCopy,
   errorText,
@@ -87,6 +88,7 @@ const ALL: IpcErrorCode[] = [
   'consent_required',
   'email_not_verified',
   'voucher_refused',
+  'connection_blocked',
   'unknown',
 ];
 
@@ -233,6 +235,16 @@ describe('errorCopy', () => {
     expect(copy.message).not.toMatch(/internet|latest version/i);
     expect(copy.message).not.toBe(errorCopy(err('network_offline')).message);
     expect(copy.message).not.toBe(errorCopy(err('cert_pin_failed')).message);
+  });
+
+  // The cause is on this computer: another server or a reinstall cannot help.
+  it('names this computer when its firewall blocked the connection', () => {
+    const copy = errorCopy(err('connection_blocked'), 'vpn');
+    expect(copy).toEqual({ message: CONNECTION_BLOCKED_COPY, action: 'retry' });
+    expect(copy.message).toMatch(/on this computer/);
+    expect(copy.message).not.toMatch(/location|server|reinstall/i);
+    // Rust's wire shape is a known code, not `unknown`.
+    expect(errorText({ code: 'connection_blocked', message: 'raw' })).toBe(CONNECTION_BLOCKED_COPY);
   });
 
   // MR-3169: a 403 the API did not write says nothing about the plan.

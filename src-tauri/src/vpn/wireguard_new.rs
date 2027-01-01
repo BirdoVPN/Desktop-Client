@@ -390,6 +390,33 @@ pub(crate) const ERR_HANDSHAKE_NO_RESPONSE: &str = "Handshake timeout - no respo
 /// The receive itself errored (ICMP port unreachable, connection reset) — the
 /// transport was actively refused rather than silently dropped.
 pub(crate) const ERR_HANDSHAKE_RECV: &str = "Failed to receive handshake response";
+/// This computer refused to send the handshake: a firewall or a policy forbids
+/// UDP to the relay. No answer can come.
+pub(crate) const ERR_HANDSHAKE_BLOCKED: &str = "This computer blocked the handshake";
+/// This computer has no route to the relay, so nothing was sent either.
+pub(crate) const ERR_HANDSHAKE_NO_ROUTE: &str = "This computer has no route for the handshake";
+/// As [`ERR_HANDSHAKE_NO_ROUTE`], whose text it starts with, but on macOS, where
+/// pf can be the cause: a send that pf drops ends in EHOSTUNREACH there, as one
+/// without a route does (XNU, `pf_inet_hook`).
+pub(crate) const ERR_HANDSHAKE_NO_ROUTE_OR_PF: &str =
+    "This computer has no route for the handshake, or pf dropped it";
+
+/// The text for a failed `connect()` or `send()` towards the relay, with the
+/// marker for its cause in front when this computer did not send it:
+/// [`ERR_HANDSHAKE_BLOCKED`] for WSAEACCES (EACCES and EPERM elsewhere),
+/// [`ERR_HANDSHAKE_NO_ROUTE`] for WSAENETUNREACH and WSAEHOSTUNREACH
+/// (ENETUNREACH and EHOSTUNREACH elsewhere), the latter as
+/// [`ERR_HANDSHAKE_NO_ROUTE_OR_PF`] on macOS.
+fn towards_relay_failed(what: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable, PermissionDenied};
+    let marker = match e.kind() {
+        PermissionDenied => ERR_HANDSHAKE_BLOCKED,
+        HostUnreachable if cfg!(target_os = "macos") => ERR_HANDSHAKE_NO_ROUTE_OR_PF,
+        NetworkUnreachable | HostUnreachable => ERR_HANDSHAKE_NO_ROUTE,
+        _ => return format!("{what}: {e}"),
+    };
+    format!("{marker}: {what}: {e}")
+}
 
 /// What one `encapsulate` means for the send path (W1-002).
 #[derive(Debug)]
@@ -630,7 +657,7 @@ async fn connected_socket(endpoint: SocketAddr) -> Result<UdpSocket, String> {
     socket
         .connect(&endpoint)
         .await
-        .map_err(|e| format!("Failed to connect to endpoint: {}", e))?;
+        .map_err(|e| towards_relay_failed("Failed to connect to endpoint", &e))?;
     // `socket.local_addr()` is deliberately not logged: after connect() it is
     // the PHYSICAL NIC the tunnel rides, i.e. the user's real network address.
     Ok(socket)
@@ -966,7 +993,7 @@ impl WireGuardSession {
         socket
             .send(&dst[..initiation])
             .await
-            .map_err(|e| format!("Failed to send handshake: {}", e))?;
+            .map_err(|e| towards_relay_failed("Failed to send handshake", &e))?;
         Ok(())
     }
 
@@ -2389,6 +2416,65 @@ mod handshake_tests {
         let last = woke + s(10);
         assert!(!watch.observe(Some(last), last + PACKET_PATH_STALL));
         assert!(watch.observe(Some(last), last + PACKET_PATH_STALL + s(5)));
+    }
+
+    /// Linux and Windows refuse to connect a UDP socket to the broadcast address
+    /// (no permission for it, or no route), so this needs no network. Not on
+    /// macOS: it may refuse only the send, which this test does not make.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn a_relay_this_computer_refuses_to_reach_ends_in_the_transport_marker() {
+        let err = connected_socket("255.255.255.255:51820".parse().unwrap())
+            .await
+            .expect_err("a broadcast address is refused");
+        assert!(
+            err.starts_with(ERR_HANDSHAKE_BLOCKED) || err.starts_with(ERR_HANDSHAKE_NO_ROUTE),
+            "{err}"
+        );
+        assert!(err.contains(": Failed to connect to endpoint: "), "{err}");
+    }
+
+    #[test]
+    fn only_a_handshake_this_computer_did_not_send_gets_a_marker() {
+        use std::io::{Error, ErrorKind};
+        let text = |e: Error| towards_relay_failed("Failed to send handshake", &e);
+        for (kind, marker) in [
+            (ErrorKind::PermissionDenied, ERR_HANDSHAKE_BLOCKED),
+            (ErrorKind::NetworkUnreachable, ERR_HANDSHAKE_NO_ROUTE),
+            (ErrorKind::HostUnreachable, ERR_HANDSHAKE_NO_ROUTE),
+        ] {
+            let text = text(Error::from(kind));
+            assert!(text.starts_with(marker), "{text}");
+            assert!(text.contains(": Failed to send handshake: "), "{text}");
+            assert_eq!(
+                text.starts_with(ERR_HANDSHAKE_NO_ROUTE_OR_PF),
+                cfg!(target_os = "macos") && kind == ErrorKind::HostUnreachable,
+                "{text}"
+            );
+        }
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::NotConnected,
+        ] {
+            let text = text(Error::from(kind));
+            assert!(text.starts_with("Failed to send handshake: "), "{text}");
+        }
+        #[cfg(windows)]
+        for (code, marker) in [
+            (10013, ERR_HANDSHAKE_BLOCKED),
+            (10051, ERR_HANDSHAKE_NO_ROUTE),
+            (10065, ERR_HANDSHAKE_NO_ROUTE),
+        ] {
+            let text = text(Error::from_raw_os_error(code));
+            assert!(text.starts_with(marker), "{code}: {text}");
+        }
+        // The send of the handshake itself: no socket refuses it on demand.
+        let source = include_str!("wireguard_new.rs");
+        let body = &source[source.find("async fn send_initiation(").expect("fn")..];
+        let body = &body[..body.find("\n    }").expect("end of fn")];
+        assert!(body.contains("towards_relay_failed(\"Failed to send handshake\", &e)"));
     }
 
     /// WIN3-013: the sends off the packet path are capped like the ones on

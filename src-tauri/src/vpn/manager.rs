@@ -1246,6 +1246,13 @@ impl VpnManager {
         let server_id = config.server_id.clone();
         let key_id = config.key_id.clone();
 
+        // A block of our own can be what keeps the handshake from leaving: the
+        // kill switch's, or this switch's hold. Asked here and again when the
+        // build has failed, so one that came or went meanwhile counts too.
+        let our_block = (self.status.probe)().blocking;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let our_block = our_block || dns_hold.is_some();
+
         // CONNECT-FIX: Wrap the entire tunnel creation + start in a timeout.
         // If tunnel creation or start hangs (e.g. netsh deadlocks on Windows
         // UAC prompt, or antivirus blocks wintun.dll), we fail fast instead of
@@ -1391,6 +1398,7 @@ impl VpnManager {
                 Ok(())
             }
             Some(Ok(Err(e))) => {
+                let our_block = our_block || (self.status.probe)().blocking;
                 // P6-CLI-D-03 (defence in depth): this is a catch-all for error
                 // strings built anywhere in the tunnel stack. Individual sites redact
                 // their own endpoints, but sanitising here means a future format!()
@@ -1405,7 +1413,7 @@ impl VpnManager {
                 self.release_machine_state_after_failed_connect(transition_gen)
                     .await;
                 self.lift_ipv6_block_after_failed_connect().await;
-                Err(IpcError::from_tunnel_failure(&e))
+                Err(IpcError::from_tunnel_failure_under(&e, our_block))
             }
             // Timed out, or cancelled: both dropped start() mid-await along with
             // the half-built tunnel; if it had already claimed, its Drop released
@@ -2509,6 +2517,31 @@ mod tests {
                 "{file} must pass the transport the relay is reached over: {call}"
             );
         }
+    }
+
+    /// The user is never told that another firewall blocked the connection
+    /// while a block of our own was in force: `connect` asks for one before the
+    /// build (the hold of a switch too) and after it failed, and its error is
+    /// made in one place, which takes that answer.
+    #[test]
+    fn a_failed_build_says_whether_a_block_of_our_own_was_in_force() {
+        let source = include_str!("manager.rs").replace('\r', "");
+        let start = source.find("    pub async fn connect(").expect("connect()");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let mut from = 0;
+        for step in [
+            "let our_block = (self.status.probe)().blocking;",
+            "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]",
+            "let our_block = our_block || dns_hold.is_some();",
+            "let build = timeout(limit, async {",
+            "Some(Ok(Err(e))) => {",
+            "let our_block = our_block || (self.status.probe)().blocking;",
+            "Err(IpcError::from_tunnel_failure_under(&e, our_block))",
+        ] {
+            from += body[from..].find(step).unwrap_or_else(|| panic!("{step}")) + step.len();
+        }
+        assert_eq!(body.matches("from_tunnel_failure").count(), 1);
     }
 
     #[tokio::test]

@@ -67,7 +67,8 @@ pub(super) fn get_device_name() -> String {
 /// Wire value for "no WireGuard handshake inside the window" — the common DPI
 /// case. MUST match the backend ConnectDto `fallbackReason` @IsIn list.
 pub(crate) const FALLBACK_HANDSHAKE_TIMEOUT: &str = "handshake-timeout";
-/// Wire value for "the transport was actively refused" (ICMP unreachable, RST).
+/// Wire value for "the transport was actively refused" (ICMP unreachable, RST,
+/// or this computer would not send the handshake).
 pub(crate) const FALLBACK_TRANSPORT_BLOCKED: &str = "transport-blocked";
 
 /// Classify a failed connect: `Some(reason)` when the establish-time WireGuard
@@ -80,7 +81,7 @@ pub(crate) fn transport_fallback_reason(error: &IpcError) -> Option<&'static str
     use crate::commands::ipc_error::TransportFailure;
     match error.transport? {
         TransportFailure::NoResponse => Some(FALLBACK_HANDSHAKE_TIMEOUT),
-        TransportFailure::Refused => Some(FALLBACK_TRANSPORT_BLOCKED),
+        TransportFailure::Refused | TransportFailure::NotSent => Some(FALLBACK_TRANSPORT_BLOCKED),
     }
 }
 
@@ -2597,6 +2598,21 @@ mod tests {
             "Failed to start tunnel: Handshake failed after 3 attempts: {}: \
              An existing connection was forcibly closed by the remote host. (os error 10054)",
             crate::vpn::ERR_HANDSHAKE_RECV
+        ));
+        assert_eq!(
+            transport_fallback_reason(&err),
+            Some(FALLBACK_TRANSPORT_BLOCKED)
+        );
+    }
+
+    /// A firewall on this computer that forbids the direct path is a case
+    /// Stealth Mode can get around.
+    #[test]
+    fn classifies_a_handshake_this_computer_refused_as_fallback() {
+        let err = IpcError::from_tunnel_failure(&format!(
+            "Failed to start tunnel: Handshake failed after 3 attempts: {}: \
+             Failed to send handshake: (os error 10013)",
+            crate::vpn::ERR_HANDSHAKE_BLOCKED
         ));
         assert_eq!(
             transport_fallback_reason(&err),

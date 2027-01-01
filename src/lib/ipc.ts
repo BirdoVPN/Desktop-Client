@@ -67,6 +67,8 @@ export type IpcErrorCode =
   // MR-2672, `redeem_voucher` only: the server refused the code itself, and
   // `message` is Rust's sentence for why (the dialog shows it).
   | 'voucher_refused'
+  // A firewall or a policy on this computer would not let the handshake out.
+  | 'connection_blocked'
   | 'unknown';
 
 const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
@@ -113,6 +115,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'registration_not_allowed',
   'email_not_verified',
   'voucher_refused',
+  'connection_blocked',
   'unknown',
 ]);
 

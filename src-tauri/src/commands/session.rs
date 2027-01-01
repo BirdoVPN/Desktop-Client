@@ -454,7 +454,9 @@ async fn dial<S: DialSteps>(
     // MR-2514: the server's first handshake never completed: no answer, or
     // (review I3, as iOS, whose window counts any handshake that does not
     // complete) a DIRECT handshake the relay actively refused. Refused
-    // through the local Stealth helper is this machine's (review L2).
+    // through the local Stealth helper is this machine's (review L2), and so
+    // is a handshake this computer would not send: Stealth Mode may get
+    // around that, another server would not.
     let mut unanswered = false;
 
     // ADAPTIVE TRANSPORT: when the direct attempt failed in the
@@ -467,7 +469,7 @@ async fn dial<S: DialSteps>(
         unanswered = match direct.transport {
             Some(TransportFailure::NoResponse) => true,
             Some(TransportFailure::Refused) => !steps.attempted_stealth(),
-            None => false,
+            Some(TransportFailure::NotSent) | None => false,
         };
         if let Some(reason) = fallback_reason_for(target, direct, steps.attempted_stealth()) {
             tracing::warn!(
@@ -479,13 +481,36 @@ async fn dial<S: DialSteps>(
             // Surface the switch — the user must never silently land on a
             // different transport.
             steps.announce_stealth(reason);
+            let not_sent = Some(direct)
+                .filter(|direct| direct.transport == Some(TransportFailure::NotSent))
+                .cloned();
             result = steps.attempt_once(target, Some(reason)).await;
+            if let Some(first) = not_sent {
+                result = result.map_err(|second| first_cause(first, second));
+            }
         }
     }
 
     match result {
         Err(error) if unanswered => retry_on_another_server(steps, target, error).await,
         result => result,
+    }
+}
+
+/// What the user is told when this computer would not send the direct handshake
+/// (`first`) and the Stealth Mode try failed too (`second`): the first cause,
+/// which is on this computer, not how the detour failed. Kept as they are: a
+/// Disconnect, a refusal by our service, and a kill switch that could not
+/// block, whose words say that traffic is held (MR-2111).
+fn first_cause(first: IpcError, second: IpcError) -> IpcError {
+    let keeps_its_words = matches!(
+        second.code,
+        IpcErrorCode::Cancelled | IpcErrorCode::KillswitchFailed
+    ) || second.code.is_hard_refusal();
+    if keeps_its_words {
+        second
+    } else {
+        first
     }
 }
 
@@ -4219,6 +4244,111 @@ mod dial_tests {
         .is_err());
         assert_eq!(world.dialled(), vec![("srv-fra", None)]);
         assert_eq!(world.list_fetches, 0);
+    }
+
+    /// The direct handshake that this computer would not send: blocked here,
+    /// blocked here with a block of our own in force, or no route.
+    fn not_sent() -> [(IpcError, IpcErrorCode); 3] {
+        [
+            (
+                crate::vpn::ERR_HANDSHAKE_BLOCKED,
+                false,
+                IpcErrorCode::ConnectionBlocked,
+            ),
+            (
+                crate::vpn::ERR_HANDSHAKE_BLOCKED,
+                true,
+                IpcErrorCode::KillswitchFailed,
+            ),
+            (
+                crate::vpn::ERR_HANDSHAKE_NO_ROUTE,
+                false,
+                IpcErrorCode::NetworkOffline,
+            ),
+        ]
+        .map(|(marker, our_block, code)| {
+            let text = format!(
+                "Failed to start tunnel: {marker}: Failed to connect to endpoint: (os error 1)"
+            );
+            (IpcError::from_tunnel_failure_under(&text, our_block), code)
+        })
+    }
+
+    /// A handshake this computer would not send starts the one Stealth Mode try
+    /// where an unanswered one does, and nowhere else: not when Stealth Mode was
+    /// on already, not for a Multi-Hop route, not for a settings reapply. The
+    /// try runs under the same gap cover, and no other server is tried.
+    #[tokio::test]
+    async fn a_handshake_not_sent_gets_one_stealth_try_and_only_where_it_applies() {
+        let single_hop = || picked_by(SelectionOrigin::Automatic, "srv-fra");
+        for (error, code) in not_sent() {
+            for second in [Ok(()), Err(unanswered())] {
+                let connects = second.is_ok();
+                let mut world = World::answering([Err(error.clone()), second, Ok(())]);
+                let result = dial(&mut world, &single_hop(), ConnectPurpose::User).await;
+                assert_eq!(result.is_ok(), connects, "{result:?}");
+                assert_eq!(
+                    world.dialled(),
+                    vec![
+                        ("srv-fra", None),
+                        ("srv-fra", Some(FALLBACK_TRANSPORT_BLOCKED))
+                    ]
+                );
+                assert_eq!((world.gaps, world.stealth_notices.get()), (1, 1));
+                assert_eq!((world.list_fetches, world.retry_notices.get()), (0, 0));
+            }
+            let route = ConnectTarget::MultiHop {
+                entry_id: "srv-fra".into(),
+                exit_id: "srv-nyc".into(),
+            };
+            let reapply = ConnectPurpose::SettingsReapply {
+                fallback_reason: None,
+            };
+            for (stealth_setting, target, purpose) in [
+                (true, single_hop(), ConnectPurpose::User),
+                (false, route, ConnectPurpose::User),
+                (false, single_hop(), reapply),
+            ] {
+                let mut world = World::answering([Err(error.clone()), Ok(()), Ok(())]);
+                world.stealth_setting = stealth_setting;
+                let result = dial(&mut world, &target, purpose).await;
+                assert_eq!(result.unwrap_err().code, code);
+                assert_eq!(world.dialled().len(), 1, "{:?}", world.dialled());
+                assert_eq!((world.gaps, world.list_fetches), (0, 0));
+            }
+        }
+    }
+
+    /// When the Stealth Mode try fails too, the user is told why the handshake
+    /// was not sent, never that the server did not answer. What the user or our
+    /// service ended keeps its own words, and so does a kill switch that could
+    /// not block: they say that traffic is held.
+    #[tokio::test]
+    async fn a_failed_stealth_try_leaves_the_first_cause_to_the_user() {
+        for (error, first) in not_sent() {
+            for (second, told) in [
+                (unanswered(), first),
+                (IpcError::stealth_not_granted(), first),
+                (IpcError::new(IpcErrorCode::StealthFailed, "x"), first),
+                (IpcError::new(IpcErrorCode::ServerUnavailable, "x"), first),
+                (IpcError::cancelled(), IpcErrorCode::Cancelled),
+                (IpcError::session_expired(), IpcErrorCode::SessionExpired),
+                (
+                    IpcError::new(IpcErrorCode::KillswitchFailed, "x"),
+                    IpcErrorCode::KillswitchFailed,
+                ),
+            ] {
+                let mut world = World::answering([Err(error.clone()), Err(second), Ok(())]);
+                let result = dial(
+                    &mut world,
+                    &picked_by(SelectionOrigin::User, "srv-fra"),
+                    ConnectPurpose::User,
+                )
+                .await;
+                assert_eq!(result.unwrap_err().code, told);
+                assert_eq!(world.dialled().len(), 2, "{:?}", world.dialled());
+            }
+        }
     }
 
     /// Review L4 and its test gap: a Disconnect during the retry's own dial
