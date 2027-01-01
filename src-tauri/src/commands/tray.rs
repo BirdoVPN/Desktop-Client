@@ -45,6 +45,73 @@ pub fn set_tray_visible(app: &AppHandle, visible: bool) {
     }
 }
 
+/// The folder for the file that holds the icon on Linux, made if it is absent.
+///
+/// The desktop's panel reads the icon from a file. The folder for it is not
+/// shared: root has its own in /run, whatever variables it was started with,
+/// and each user one of theirs. It is used only while it is ours and nobody
+/// else can write to it (`root_state::check_private_dir`). Everybody may read
+/// it: the panel runs as the user when the app runs as root.
+#[cfg(target_os = "linux")]
+pub fn icon_folder() -> std::io::Result<std::path::PathBuf> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let folder = icon_folder_of(
+        euid,
+        std::path::Path::new("/run"),
+        dirs::runtime_dir(),
+        std::env::temp_dir(),
+    );
+    make_icon_folder(&folder)?;
+    Ok(folder)
+}
+
+#[cfg(target_os = "linux")]
+fn icon_folder_of(
+    euid: u32,
+    run: &std::path::Path,
+    runtime_dir: Option<std::path::PathBuf>,
+    temp_dir: std::path::PathBuf,
+) -> std::path::PathBuf {
+    match (euid, runtime_dir) {
+        (0, _) => run.join("birdovpn-tray"),
+        (_, Some(runtime_dir)) => runtime_dir.join("birdovpn-tray"),
+        (_, None) => temp_dir.join(format!("birdovpn-tray-{euid}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn make_icon_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o755).create(folder) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
+    crate::utils::root_state::check_private_dir(folder)?;
+    // What a run that was killed left here goes first: each icon is a new file.
+    for old in std::fs::read_dir(folder)? {
+        let old = old?;
+        if old.file_name().to_string_lossy().starts_with("tray-icon-") {
+            std::fs::remove_file(old.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// The window's close button, when there is no tray icon. `true`: it
+/// quits the app. `false`: a session is up or being made, or the kill switch
+/// blocks, and quitting would end that without being asked.
+#[cfg(any(target_os = "linux", test))]
+pub fn close_quits(status: &crate::vpn::manager::PublishedStatus) -> bool {
+    use crate::vpn::manager::ConnectionState;
+    !status.kill_switch_blocking
+        && matches!(
+            status.state,
+            ConnectionState::Disconnected | ConnectionState::Error(_)
+        )
+}
+
 /// Handles to the tray context-menu items whose `enabled` state must track the
 /// live VPN connection state. Stored in Tauri-managed state at setup time so
 /// `apply_tray_status` can flip them.
@@ -291,5 +358,74 @@ mod tests {
             tray_presentation(&mh).tooltip,
             "BirdoVPN — Protected · Multi-Hop"
         );
+    }
+
+    /// Root and the users never share a folder, whatever variables a start as
+    /// root was given.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_and_a_user_never_share_the_icon_folder() {
+        let runtime = std::path::PathBuf::from("/run/user/1000");
+        let temp = std::path::PathBuf::from("/tmp");
+        let run = std::path::Path::new("/run");
+        let of = |euid, runtime_dir| icon_folder_of(euid, run, runtime_dir, temp.clone());
+        let root = std::path::PathBuf::from("/run/birdovpn-tray");
+        assert_eq!(of(0, Some(runtime.clone())), root);
+        assert_eq!(of(0, None), root);
+        assert_eq!(
+            of(1000, Some(runtime.clone())),
+            runtime.join("birdovpn-tray")
+        );
+        assert_eq!(of(1000, None), temp.join("birdovpn-tray-1000"));
+        assert_ne!(of(1000, None), of(1001, None));
+    }
+
+    /// The panel has to read the file, nobody else may put one there, and a
+    /// folder that is not ours is refused rather than used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_icon_folder_is_ours_and_readable() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("birdovpn-tray");
+        make_icon_folder(&folder).unwrap();
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o022, 0);
+        // A second start finds it there.
+        make_icon_folder(&folder).unwrap();
+
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_icon_folder(&folder).is_err());
+
+        let link = base.path().join("link");
+        let real = base.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        assert!(make_icon_folder(&link).is_err());
+
+        // The folder above it is missing: an error for the log, no panic.
+        assert!(make_icon_folder(&base.path().join("absent").join("x")).is_err());
+    }
+
+    /// Without a tray icon the close button must not end a session or lift a
+    /// block that nobody asked to end.
+    #[test]
+    fn close_without_a_tray_icon_quits_only_when_nothing_is_in_force() {
+        use crate::vpn::manager::ConnectionState;
+        let mut status = crate::vpn::VpnManager::new().published();
+        status.kill_switch_blocking = false;
+        for (state, quits) in [
+            (ConnectionState::Disconnected, true),
+            (ConnectionState::Connecting, false),
+            (ConnectionState::Connected, false),
+            (ConnectionState::Disconnecting, false),
+            (ConnectionState::Switching, false),
+        ] {
+            status.state = state;
+            assert_eq!(close_quits(&status), quits, "{:?}", status.state);
+        }
+        status.state = ConnectionState::Disconnected;
+        status.kill_switch_blocking = true;
+        assert!(!close_quits(&status));
     }
 }

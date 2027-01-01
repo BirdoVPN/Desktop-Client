@@ -974,7 +974,7 @@ fn main() {
             let tray_icon =
                 commands::tray::load_tray_image(include_bytes!("../icons/tray-disconnected.png"))
                     .expect("embedded tray-disconnected.png is a valid image");
-            let _tray = TrayIconBuilder::with_id("main")
+            let tray = TrayIconBuilder::with_id("main")
                 .icon(tray_icon)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -1035,8 +1035,19 @@ fn main() {
                     {
                         restore_and_focus(tray.app_handle());
                     }
-                })
-                .build(app)?;
+                });
+            #[cfg(not(target_os = "linux"))]
+            tray.build(app)?;
+            // On Linux the icon is a file, in a folder of our own. Without an
+            // icon the app still has its window.
+            #[cfg(target_os = "linux")]
+            if let Err(e) = commands::tray::icon_folder()
+                .map_err(tauri::Error::from)
+                .and_then(|folder| tray.temp_dir_path(folder).build(app))
+            {
+                tracing::warn!("No tray icon, the window stays in reach instead: {}", e);
+            }
+            let has_tray = app.tray_by_id("main").is_some();
 
             // Contract §1: push every state change to the UI and the tray from
             // the ONE choke point (`VpnManager`'s published status). The watch
@@ -1075,14 +1086,15 @@ fn main() {
             // Honor the "Start Minimized" setting: when enabled the app stays
             // in the tray (the tray click / "Show Window" item restores it).
             // Not while the kill switch's block is up from the last run: the
-            // window has to say why there is no internet (MR-3329).
+            // window has to say why there is no internet (MR-3329). Not without
+            // a tray icon either: nothing could bring the window up.
             let start_minimized = startup_settings
                 .as_ref()
                 .map(|s| s.start_minimized)
                 .unwrap_or(false);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_position(LogicalPosition::new(0.0, 0.0));
-                if start_minimized && !block_held {
+                if start_minimized && !block_held && has_tray {
                     info!("start_minimized enabled — staying in tray");
                 } else {
                     let _ = window.show();
@@ -1129,6 +1141,23 @@ fn main() {
         .on_window_event(|window, event| {
             // Minimize to tray instead of closing
             if let WindowEvent::CloseRequested { api, .. } = event {
+                // Without a tray icon nothing brings a hidden window
+                // back and nothing else quits the app. So the button quits it,
+                // or minimises the window while a session or a block is up.
+                #[cfg(target_os = "linux")]
+                {
+                    let app = window.app_handle();
+                    if app.tray_by_id("main").is_none() {
+                        api.prevent_close();
+                        if commands::tray::close_quits(&app.state::<VpnManager>().published()) {
+                            info!("Window closed, and there is no tray icon: quitting");
+                            app.exit(0);
+                        } else {
+                            let _ = window.minimize();
+                        }
+                        return;
+                    }
+                }
                 // FIX: Use non-panicking hide — window may already be destroyed
                 let _ = window.hide();
                 // Re-arm the biometric app-lock: closing to tray must not leave the
