@@ -516,6 +516,9 @@ mod tests {
                         // The client has read that once it says more.
                         assert!(socket.read(&mut [0; 4096]).unwrap() > 0);
                         if matches!(server, AsksThenResets) {
+                            // As from afar: a client that reads both in one step
+                            // takes the reset for no answer at all.
+                            std::thread::sleep(Duration::from_millis(200));
                             reset(socket);
                         } else {
                             open.push(socket);
