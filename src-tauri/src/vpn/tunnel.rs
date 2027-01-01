@@ -260,7 +260,7 @@ fn set_adapter_ipv6_native(if_index: u32, ip: Ipv6Addr, prefix: u8) -> Result<()
     use windows::Win32::NetworkManagement::IpHelper::{
         CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
     };
-    use windows::Win32::Networking::WinSock::AF_INET6;
+    use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET6};
 
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     // SAFETY: fills the row with valid defaults.
@@ -270,6 +270,8 @@ fn set_adapter_ipv6_native(if_index: u32, ip: Ipv6Addr, prefix: u8) -> Result<()
     // Writes to the SOCKADDR_INET / IN6_ADDR union fields are safe in Rust.
     row.Address.Ipv6.sin6_family = AF_INET6;
     row.Address.Ipv6.sin6_addr.u.Byte = ip.octets();
+    // MR-3227: usable at once, as in `set_adapter_ip_mtu_native`.
+    row.DadState = IpDadStatePreferred;
     // SAFETY: `row` is fully initialised; InterfaceIndex identifies the adapter.
     let e = unsafe { CreateUnicastIpAddressEntry(&row) };
     if e.0 != 0 && e.0 != 5010 {
@@ -357,7 +359,7 @@ fn set_adapter_ip_mtu_native(if_index: u32, ip: &str, prefix: u8, mtu: u32) -> R
     use windows::Win32::NetworkManagement::IpHelper::{
         CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
     };
-    use windows::Win32::Networking::WinSock::AF_INET;
+    use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET};
 
     let addr: Ipv4Addr = ip
         .parse()
@@ -373,6 +375,13 @@ fn set_adapter_ip_mtu_native(if_index: u32, ip: &str, prefix: u8, mtu: u32) -> R
     // are safe in Rust). Octets stored in network byte order via from_ne_bytes.
     row.Address.Ipv4.sin_family = AF_INET;
     row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.octets());
+    // MR-3227: Windows looks for a duplicate of a new address before it lets a
+    // program send from it (about three seconds for IPv4, one for IPv6). The app
+    // said "Connected" while every connection failed with "host unreachable". We
+    // assign the address and nobody else is on this link, so it is usable at
+    // once (honoured since Windows 10). `set_interface_mtu_native` switches the
+    // check itself off, as WireGuard for Windows does.
+    row.DadState = IpDadStatePreferred;
     // SAFETY: `row` is fully initialised; InterfaceIndex identifies the adapter.
     let e = unsafe { CreateUnicastIpAddressEntry(&row) };
     // 0 = OK; 5010 = ERROR_OBJECT_ALREADY_EXISTS (same IP from a prior connect).
@@ -384,8 +393,9 @@ fn set_adapter_ip_mtu_native(if_index: u32, ip: &str, prefix: u8, mtu: u32) -> R
     set_interface_mtu_native(if_index, AF_INET, mtu)
 }
 
-/// Set NlMtu on ONE address family's interface row (read-modify-write of
-/// MIB_IPINTERFACE_ROW). Windows keeps a separate row — and a separate MTU —
+/// Set NlMtu on ONE address family's interface row, and switch off its check
+/// for duplicate addresses (MR-3227): a read-modify-write of
+/// MIB_IPINTERFACE_ROW. Windows keeps a separate row — and a separate MTU —
 /// per family, so the IPv4 write above never touched IPv6 (OPEN-WORK W11):
 /// every dual-stack Windows session ran IPv6 at the adapter's 1500 default
 /// inside a 1420-byte WireGuard path, so large v6 flows fragmented the outer
@@ -415,12 +425,14 @@ fn set_interface_mtu_native(
         ));
     }
     irow.NlMtu = mtu;
+    irow.DadTransmits = 0;
     // Required for IPv4: SitePrefixLength must be 0 or SetIpInterfaceEntry
     // rejects it. For IPv6 the value GetIpInterfaceEntry returned is kept.
     if family == AF_INET {
         irow.SitePrefixLength = 0;
     }
-    // SAFETY: `irow` was populated by GetIpInterfaceEntry; we only adjusted NlMtu.
+    // SAFETY: `irow` was populated by GetIpInterfaceEntry; we only adjusted
+    // NlMtu, DadTransmits and SitePrefixLength.
     let s = unsafe { SetIpInterfaceEntry(&mut irow) };
     if s.0 != 0 {
         return Err(format!(
@@ -2805,6 +2817,46 @@ mod interface_identity_tests {
                 ".start(private_key)",
             ],
         );
+    }
+}
+
+/// MR-3227: the tunnel's addresses are usable at once. Both are added as
+/// "preferred", and the interface row of each family stops looking for
+/// duplicates. Read from the source: the calls need Windows and an adapter.
+#[cfg(test)]
+mod address_usable_at_once_tests {
+    fn function<'a>(source: &'a str, head: &str) -> &'a str {
+        let rest = &source[source.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+        &rest[..rest.find("\n}\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn no_address_waits_for_the_duplicate_check() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        for head in [
+            "fn set_adapter_ip_mtu_native(",
+            "fn set_adapter_ipv6_native(",
+        ] {
+            let body = function(&source, head);
+            let preferred = body
+                .find("\n    row.DadState = IpDadStatePreferred;\n")
+                .unwrap_or_else(|| panic!("{head}: the address starts as tentative"));
+            let create = body.find("{ CreateUnicastIpAddressEntry(&row) }").unwrap();
+            assert!(preferred < create, "{head}: set after the call");
+            let blank = body
+                .find("InitializeUnicastIpAddressEntry(&mut row)")
+                .unwrap();
+            assert!(
+                blank < preferred,
+                "{head}: set back by Windows' own default"
+            );
+        }
+        let row = function(&source, "fn set_interface_mtu_native(");
+        let off = row
+            .find("\n    irow.DadTransmits = 0;\n")
+            .expect("the interface still looks for duplicates");
+        assert!(off > row.find("GetIpInterfaceEntry(&mut irow)").unwrap());
+        assert!(off < row.find("SetIpInterfaceEntry(&mut irow)").unwrap());
     }
 }
 
