@@ -33,12 +33,17 @@ import {
   setKillSwitch,
 } from '@/session/settings-persist';
 import { CONSENT_VERSION } from '@/lib/consent';
+import { SERVER_UNREACHABLE_COPY } from '@/lib/errors';
+import { NoticeHost, NOTICE_LONG_MS, NOTICE_MS } from '@/components/NoticeHost';
 import {
   connectToServer,
   switchToServer,
+  RESUME_AFTER_FAILED_UPDATE_COPY,
   RESUME_AFTER_UPDATE_COPY,
   RESUME_ROUTE_GONE_COPY,
   RESUME_SERVER_GONE_COPY,
+  UPDATE_NOT_INSTALLED_COPY,
+  UPDATE_NOT_INSTALLED_LEAD,
 } from '@/session/vpn-actions';
 import { UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
 
@@ -753,6 +758,124 @@ describe('the one retry on another server (MR-2514)', () => {
 });
 
 /**
+ * A switch that failed before the old tunnel was touched keeps the old session
+ * (Rust's `fail_connect`): the state goes `switching`, then `connected` on the
+ * same server, and the command rejects. Nothing said why, and the system
+ * notification read "Protected via" the old server.
+ */
+describe('a switch that failed and kept the old connection', () => {
+  const unreachable = { code: 'server_unreachable', message: '', retryable: true, retry_after_secs: null };
+
+  const onA = {
+    server_id: 'a',
+    connected_at: '2026-12-24T12:00:00+00:00',
+    kill_switch_blocking: false,
+    error: null,
+  };
+
+  const protectedBodies = () =>
+    sendNotification.mock.calls
+      .map(([n]) => n as { title: string; body: string })
+      .filter((n) => n.title === 'Protected')
+      .map((n) => n.body);
+
+  /** Protected on Node a; then `connect_vpn` publishes `after` and rejects with `error`, or resolves. */
+  async function connectedThenSwitch(after: Record<string, unknown>, error: unknown) {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().servers.map((s) => s.id)).toEqual(['a', 'b', 'c']));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, ...onA });
+    // The first connect is news: notifications work in this test.
+    await waitFor(() => expect(useAppStore.getState().currentServer?.id).toBe('a'));
+    expect(protectedBodies()).toEqual(['via Node a']);
+    sendNotification.mockClear();
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd !== 'connect_vpn') return scripted?.(cmd, args, options);
+      emit('vpn-status-changed', { state: 'switching', seq: 6, ...onA });
+      status = { seq: 7, ...onA, ...after };
+      emit('vpn-status-changed', status);
+      if (error) throw error;
+      return true;
+    });
+    const target = useAppStore.getState().servers.find((s) => s.id === 'b')!;
+    return switchToServer(target);
+  }
+
+  it('says why, and which server the traffic still goes through', async () => {
+    await expect(connectedThenSwitch({ state: 'connected' }, unreachable)).resolves.toBe(false);
+    const s = useAppStore.getState();
+    expect(s.notice).toMatchObject({
+      text: `${SERVER_UNREACHABLE_COPY} You're still connected to Node a.`,
+      tone: 'danger',
+    });
+    expect(s.currentServer?.id).toBe('a');
+    expect(s.pendingAction).toBeNull();
+  });
+
+  // With the old server dead, a change of server gets no answer while the state
+  // still reads `connected`. With the network gone it looks the same.
+  it('with no answer it claims neither a dead network nor a living connection', async () => {
+    const unanswered = { ...unreachable, code: 'network_offline' };
+    await expect(connectedThenSwitch({ state: 'connected' }, unanswered)).resolves.toBe(false);
+    const { notice, currentServer } = useAppStore.getState();
+    expect(notice).toMatchObject({
+      text:
+        "BirdoVPN got no answer, so your server wasn't changed. If websites don't load, " +
+        'click Disconnect, then connect to the new server.',
+      tone: 'danger',
+    });
+    expect(notice?.text).not.toMatch(/internet connection|still connected|try again/i);
+    expect(currentServer?.id).toBe('a');
+  });
+
+  it('sends no "Protected via" the server the user wanted to leave', async () => {
+    await connectedThenSwitch({ state: 'connected' }, unreachable);
+    expect(protectedBodies()).toEqual([]);
+  });
+
+  it('a switch that works is still news, and has nothing to explain', async () => {
+    const after = { state: 'connected', server_id: 'b', connected_at: '2026-12-24T12:05:00+00:00' };
+    await expect(connectedThenSwitch(after, null)).resolves.toBe(true);
+    expect(protectedBodies()).toEqual(['via Node b']);
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+
+  // Rust's one retry (MR-2514) may land on the server the user came from.
+  it('a new tunnel to the old server is news too', async () => {
+    const after = { state: 'connected', connected_at: '2026-12-24T12:05:00+00:00' };
+    await expect(connectedThenSwitch(after, null)).resolves.toBe(true);
+    expect(protectedBodies()).toEqual(['via Node a']);
+  });
+
+  it('a switch that ended without a connection leaves the word to the banner', async () => {
+    await expect(connectedThenSwitch({ state: 'error', error: unreachable }, unreachable)).resolves.toBe(false);
+    expect(useAppStore.getState().notice).toBeNull();
+    expect(useAppStore.getState().vpnError?.code).toBe('server_unreachable');
+  });
+
+  it('a session that ended says so on Login, not that it is still connected', async () => {
+    await connectedThenSwitch({ state: 'connected' }, { ...unreachable, code: 'session_expired' });
+    expect(useAppStore.getState().sessionEndedReason).toBe('expired');
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+
+  it('a failure stays long enough to be read', () => {
+    // Not the animation frames: a faked frame that never comes would stop
+    // every later animation in this file.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    render(<NoticeHost />);
+    act(() => void useAppStore.getState().showNotice({ text: 'Failed.', tone: 'danger' }));
+    act(() => void vi.advanceTimersByTime(NOTICE_LONG_MS - 1));
+    expect(useAppStore.getState().notice).not.toBeNull();
+    act(() => void vi.advanceTimersByTime(1));
+    expect(useAppStore.getState().notice).toBeNull();
+    act(() => void useAppStore.getState().showNotice({ text: 'Done.', tone: 'info' }));
+    act(() => void vi.advanceTimersByTime(NOTICE_MS));
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+});
+
+/**
  * MR-2569 (review M1 of #470): when Rust moves a session to another server
  * (a drain or a deletion, MR-2390; the retry after no handshake, MR-2514),
  * the card follows the tunnel and the record takes WHO CHOSE from Rust's
@@ -825,6 +948,76 @@ describe('Resume after an update (MR-1861)', () => {
     await act(async () => {});
     expect(callsTo('connect_vpn')).toHaveLength(1);
     expect(callsTo('take_update_resume')).toHaveLength(1);
+  });
+
+  describe('after an update that was not installed (MR-3026)', () => {
+    /** `take_failed_update` answers true once, as Rust does. */
+    function failedUpdate(target: unknown) {
+      answerResume(target);
+      const scripted = mockedInvoke.getMockImplementation();
+      let told = false;
+      mockedInvoke.mockImplementation(async (cmd, args, options) => {
+        if (cmd !== 'take_failed_update') return scripted?.(cmd, args, options);
+        const answer = !told;
+        told = true;
+        return answer;
+      });
+    }
+
+    it('the session comes back, and the text says that the update was not installed', async () => {
+      failedUpdate({ kind: 'singleHop', serverId: 'c', updateFailed: true });
+      render(<VpnSessionController />);
+      await waitFor(() => expect(callsTo('connect_vpn')).toEqual([['connect_vpn', { serverId: 'c', origin: 'user' }]]));
+      expect(useAppStore.getState().notice?.text).toBe(RESUME_AFTER_FAILED_UPDATE_COPY);
+      // As the user reads it.
+      expect(RESUME_AFTER_FAILED_UPDATE_COPY).toBe("The update wasn't installed. Reconnecting…");
+      // The update itself is not tried again (FailedUpdateRetry.test.tsx).
+      expect(callsTo('install_update')).toHaveLength(0);
+    });
+
+    // The notice of a server or route that is gone replaces the one that says
+    // the update was not installed, so it says that too.
+    it('a server that is gone now: nothing dials, and the text still says that the update was not installed', async () => {
+      failedUpdate({ kind: 'singleHop', serverId: 'retired', updateFailed: true });
+      render(<VpnSessionController />);
+      await waitFor(() =>
+        expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_SERVER_GONE_COPY),
+      );
+      await act(async () => {});
+      expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_SERVER_GONE_COPY);
+      expect(callsTo('connect_vpn')).toHaveLength(0);
+      expect(callsTo('quick_connect')).toHaveLength(0);
+    });
+
+    it('a Multi-Hop route that is gone now: the same', async () => {
+      failedUpdate({ kind: 'multiHop', entryId: 'a', exitId: 'retired', updateFailed: true });
+      render(<VpnSessionController />);
+      await waitFor(() =>
+        expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_ROUTE_GONE_COPY),
+      );
+      await act(async () => {});
+      expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_LEAD + RESUME_ROUTE_GONE_COPY);
+      expect(callsTo('connect_multi_hop')).toHaveLength(0);
+      expect(callsTo('connect_vpn')).toHaveLength(0);
+    });
+
+    it('with no session on record nothing dials, and the user is told once', async () => {
+      failedUpdate(null);
+      const { unmount } = render(<VpnSessionController />);
+      await waitFor(() => expect(useAppStore.getState().notice?.text).toBe(UPDATE_NOT_INSTALLED_COPY));
+      await waitFor(() => expect(useAppStore.getState().serversStatus).toBe('ready'));
+      await act(async () => {});
+      expect(callsTo('connect_vpn')).toHaveLength(0);
+      expect(callsTo('quick_connect')).toHaveLength(0);
+
+      // Signed out and in again in the same run: the controller is new.
+      unmount();
+      useAppStore.setState({ notice: null });
+      render(<VpnSessionController />);
+      await waitFor(() => expect(callsTo('take_failed_update')).toHaveLength(2));
+      await act(async () => {});
+      expect(useAppStore.getState().notice).toBeNull();
+    });
   });
 
   it('a Multi-Hop session comes back on the same route', async () => {

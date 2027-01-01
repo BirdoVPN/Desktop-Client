@@ -613,6 +613,83 @@ mod buffer_pool_tests {
     }
 }
 
+// ── Windows route list tests ────────────────────────────────────
+
+#[cfg(test)]
+mod windows_route_tests {
+    use super::super::win_routes;
+
+    fn list(cidrs: &[&str]) -> Vec<String> {
+        cidrs.iter().map(|cidr| cidr.to_string()).collect()
+    }
+
+    /// The lists decide by themselves that both halves are there, whatever
+    /// reaches them.
+    #[test]
+    fn a_route_list_without_both_halves_is_refused() {
+        for scope in [
+            &[][..],
+            &["0.0.0.0/00"],
+            &["1.2.3.4/0"],
+            &["0.0.0.0/1"],
+            &["1.0.0.0/1", "129.0.0.0/1"],
+            &["0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/2"],
+            &["0.0.0.0/0", "10.0.0.0/33"],
+            &["0.0.0.0/0", "10.0.0.0"],
+        ] {
+            let routes = win_routes::v4(&list(scope));
+            assert!(routes.is_err(), "{scope:?}: {routes:?}");
+        }
+        for scope in [
+            &[][..],
+            &["::/00"],
+            &["2001:db8::1/0"],
+            &["8000::/1"],
+            &["1::/1", "8001::/1"],
+            &["::/0", "fd00::"],
+        ] {
+            let routes = win_routes::v6(&list(scope));
+            assert!(routes.is_err(), "{scope:?}: {routes:?}");
+        }
+
+        // The control: the halves as they are, and narrower routes beside
+        // them, which are not mandatory.
+        let scope = ["0.0.0.0/1", "128.0.0.0/1", "10.0.0.0/8", "172.16.0.0/12"];
+        let routes = win_routes::v4(&list(&scope)).unwrap();
+        let shown: Vec<String> = routes
+            .iter()
+            .map(|(network, mask)| {
+                let half = win_routes::is_half_v4(network, mask);
+                format!("{network} {mask} {half}")
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "0.0.0.0 128.0.0.0 true",
+                "128.0.0.0 128.0.0.0 true",
+                "10.0.0.0 255.0.0.0 false",
+                "172.16.0.0 255.240.0.0 false",
+            ]
+        );
+    }
+
+    /// The loops that add the routes run on a Windows PC only, not in a test.
+    /// This pins that they take these lists and nothing of their own.
+    #[test]
+    fn the_windows_tunnel_takes_its_routes_from_the_lists() {
+        let tunnel = include_str!("tunnel.rs");
+        for line in [
+            "let routes_to_add = super::win_routes::v4(&self.config.allowed_ips)?;",
+            "for (network, mask) in &routes_to_add {",
+            "let is_default_split = super::win_routes::is_half_v4(network, mask);",
+            "for (dest, prefix_len) in super::win_routes::v6(&self.config.allowed_ips_v6)? {",
+        ] {
+            assert_eq!(tunnel.matches(line).count(), 1, "{line}");
+        }
+    }
+}
+
 // ── AutoReconnect service tests ─────────────────────────────────
 
 #[cfg(test)]

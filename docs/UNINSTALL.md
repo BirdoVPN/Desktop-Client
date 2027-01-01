@@ -33,6 +33,22 @@ as a link, and what it points to is left alone.
 Disconnect and quit BirdoVPN. Signing out first also deletes the sign-in
 tokens from the keychain, wherever the cleanup below cannot reach them.
 
+## No internet after BirdoVPN was ended by force (macOS, Linux)
+
+If BirdoVPN is ended by force while its kill switch is on (Force Quit on a Mac,
+`kill -9`), its block and its name server settings stay. The computer is then
+offline until they are removed. Do this before you remove the app:
+
+1. Start BirdoVPN again as an administrator (with `sudo`, or `pkexec` on
+   Linux). At its start it removes what the ended run left.
+2. Quit BirdoVPN.
+
+Restarting the computer removes the block as well. If websites still do not open
+after a restart, start BirdoVPN once as above: that puts the name server
+settings back.
+
+On a Mac without the app, `sudo /sbin/pfctl -f /etc/pf.conf` removes the block.
+
 ## Windows
 
 Uninstall from Settings > Apps and tick **Delete this user's app data** in the

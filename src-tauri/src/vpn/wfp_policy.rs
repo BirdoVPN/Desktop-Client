@@ -2161,4 +2161,462 @@ mod tests {
         ];
         assert_eq!(host_only_interfaces(&facts, Some(TUNNEL)), vec![VBOX]);
     }
+
+    // ── MR-671: what the planted-fault run found no test holding ────────
+
+    /// The protocol numbers `wfp.rs` compares FWPM_CONDITION_IP_PROTOCOL
+    /// with are IANA's. Every test above names them through these constants,
+    /// so a wrong one moved the specs and the flows together and passed.
+    #[test]
+    fn protocol_numbers_are_ianas() {
+        assert_eq!((TCP, UDP, ICMPV6), (6, 17, 58));
+    }
+
+    /// `wfp.rs` (`filter_record`) hands every weight to WFP as an FWP_UINT8.
+    /// Microsoft's FWPM_FILTER0 documentation, member `weight`, gives the
+    /// FWP_UINT8 type the values 0–15 and says of it: "BFE will use the
+    /// supplied value as a weight range index and will compute the filter's
+    /// weight in that range." `the_weights_are_ordered` holds the order, and a
+    /// 16 kept it.
+    const MAX_WEIGHT_RANGE_INDEX: u8 = 15;
+
+    #[test]
+    fn every_weight_is_a_wfp_weight_range_index() {
+        for (name, weight) in [
+            ("WEIGHT_BLOCK_ALL", WEIGHT_BLOCK_ALL),
+            ("WEIGHT_PERMIT", WEIGHT_PERMIT),
+            ("WEIGHT_BLOCK_NAME_RESOLUTION", WEIGHT_BLOCK_NAME_RESOLUTION),
+            ("WEIGHT_PERMIT_DNS", WEIGHT_PERMIT_DNS),
+            ("WEIGHT_BLOCK_STUN", WEIGHT_BLOCK_STUN),
+        ] {
+            assert!(weight <= MAX_WEIGHT_RANGE_INDEX, "{name} is {weight}");
+        }
+        let standalone = Policy {
+            block_all: None,
+            v6_block: true,
+            dns_guard: None,
+        };
+        for policy in [lockdown(), standalone] {
+            for f in specs(&policy) {
+                assert!(
+                    f.weight <= MAX_WEIGHT_RANGE_INDEX,
+                    "{} has weight {}",
+                    f.name,
+                    f.weight
+                );
+            }
+        }
+    }
+
+    /// Lockdown with Local Network Sharing on, and a Stealth lockdown.
+    fn sharing_and_stealth() -> [Policy; 2] {
+        let mut sharing = lockdown();
+        sharing.block_all.as_mut().unwrap().lan_sharing = true;
+        let stealth = Policy {
+            block_all: Some(BlockAll {
+                stealth_helper: Some(XRAY.to_string()),
+                ..block(Some(relay_to(RELAY, 8443, RelayTransport::StealthTcp)))
+            }),
+            ..lockdown()
+        };
+        [sharing, stealth]
+    }
+
+    /// `wfp.rs` hands a `RemoteV4` to WFP as an FWP_V4_ADDR_AND_MASK with the
+    /// address as written, and the model above masks both sides, so a host
+    /// bit in a range (10.0.1.0/8) passed every decision test. Every address
+    /// condition is a network address: no bit set below its prefix.
+    #[test]
+    fn every_v4_condition_is_a_network_address() {
+        let [sharing, stealth] = sharing_and_stealth();
+        for policy in [lockdown(), sharing, stealth] {
+            for f in specs(&policy) {
+                for c in &f.conditions {
+                    match c {
+                        Condition::RemoteV4 { addr, prefix } => {
+                            assert!(*prefix <= 32, "{}: {addr}/{prefix}", f.name);
+                            let host = u32::MAX.checked_shr(u32::from(*prefix)).unwrap_or(0);
+                            assert_eq!(u32::from(*addr) & host, 0, "{}: {addr}/{prefix}", f.name);
+                        }
+                        Condition::RemoteV6 { addr, prefix } => {
+                            assert!(*prefix <= 128, "{}: {addr}/{prefix}", f.name);
+                            let host = u128::MAX.checked_shr(u32::from(*prefix)).unwrap_or(0);
+                            assert_eq!(u128::from(*addr) & host, 0, "{}: {addr}/{prefix}", f.name);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The last host of each range Local Network Sharing opens…
+    const LAN_EDGES: [Ipv4Addr; 4] = [
+        Ipv4Addr::new(10, 255, 255, 254),
+        Ipv4Addr::new(172, 31, 255, 254),
+        Ipv4Addr::new(192, 168, 255, 254),
+        Ipv4Addr::new(169, 254, 255, 254),
+    ];
+
+    /// …and the addresses just beside each: a prefix one bit off, or a range
+    /// moved by one, puts one of them on the wrong side.
+    const BESIDE_THE_LAN: [Ipv4Addr; 8] = [
+        Ipv4Addr::new(11, 0, 0, 1),
+        Ipv4Addr::new(9, 255, 255, 254),
+        Ipv4Addr::new(172, 15, 255, 254),
+        Ipv4Addr::new(172, 32, 0, 1),
+        Ipv4Addr::new(192, 169, 0, 1),
+        Ipv4Addr::new(169, 253, 255, 254),
+        Ipv4Addr::new(169, 255, 0, 1),
+        Ipv4Addr::new(170, 254, 0, 1),
+    ];
+
+    #[test]
+    fn a_custom_resolver_is_the_lans_to_each_ranges_edge_and_no_further() {
+        let (tunnel, lan) = split_resolvers(&LAN_EDGES, true, true);
+        assert_eq!(lan, LAN_EDGES);
+        assert!(tunnel.is_empty(), "{tunnel:?}");
+        let (tunnel, lan) = split_resolvers(&BESIDE_THE_LAN, true, true);
+        assert_eq!(tunnel, BESIDE_THE_LAN);
+        assert!(lan.is_empty(), "{lan:?}");
+    }
+
+    #[test]
+    fn lan_sharing_opens_each_range_to_its_edge_and_no_further() {
+        let [sharing, _] = sharing_and_stealth();
+        let s = specs(&sharing);
+        for (addresses, want) in [
+            (&LAN_EDGES[..], Action::Permit),
+            (&BESIDE_THE_LAN[..], Action::Block),
+        ] {
+            for ip in addresses {
+                assert_eq!(
+                    decide(&s, &out4(CHROME, ip.octets(), 631, TCP, WIFI)),
+                    Some(want),
+                    "out to {ip}"
+                );
+                assert_eq!(
+                    decide(&s, &in4(SVCHOST, ip.octets(), 445, TCP, WIFI)),
+                    Some(want),
+                    "in from {ip}"
+                );
+            }
+        }
+    }
+
+    /// With no DNS guard to name this executable as well, the block-all names
+    /// every app it scopes a permit to — this one (the relay and the control
+    /// plane) and the stealth helper — or `wfp.rs` resolves no app id for it
+    /// and the permit is built by address alone.
+    #[test]
+    fn the_block_all_names_every_app_it_scopes_a_permit_to() {
+        let block_only = Policy {
+            dns_guard: None,
+            ..lockdown()
+        };
+        let [_, stealth] = sharing_and_stealth();
+        let stealth = Policy {
+            dns_guard: None,
+            ..stealth
+        };
+        for policy in [&block_only, &stealth] {
+            let named: Vec<String> = named_apps(policy)
+                .iter()
+                .map(|a| a.path.to_string())
+                .collect();
+            let resolved = |path: &str| named.iter().any(|p| p == path);
+            let s = filter_specs(policy, &resolved);
+            every_permit_to_names_an_app(&s, RELAY);
+            if policy.block_all.as_ref().unwrap().stealth_helper.is_none() {
+                assert_eq!(
+                    decide(&s, &out4(SELF, [104, 21, 5, 9], 443, TCP, WIFI)),
+                    Some(Action::Permit),
+                    "the control plane"
+                );
+            }
+        }
+    }
+
+    fn out6(app: &'static str, ip: &str, port: u16, protocol: u8, interface: u64) -> Flow {
+        Flow {
+            layer: Layer::ConnectV6,
+            app,
+            remote: ip.parse().unwrap(),
+            remote_port: port,
+            local_port: 50000,
+            protocol,
+            interface,
+        }
+    }
+
+    fn in6(from: &str, remote_port: u16, local_port: u16, protocol: u8, interface: u64) -> Flow {
+        Flow {
+            layer: Layer::RecvAcceptV6,
+            app: SVCHOST,
+            remote: from.parse().unwrap(),
+            remote_port,
+            local_port,
+            protocol,
+            interface,
+        }
+    }
+
+    /// LEAK-2's block on its own: loopback and the DHCPv6 client's UDP to the
+    /// servers' port, nothing else — and no two filters of one weight disagree.
+    #[test]
+    fn the_standalone_ipv6_block_lets_out_loopback_and_dhcpv6_only() {
+        let s = specs(&Policy {
+            block_all: None,
+            v6_block: true,
+            dns_guard: None,
+        });
+        assert_eq!(
+            decide(&s, &out6(SVCHOST, "::1", 8080, TCP, 1)),
+            Some(Action::Permit)
+        );
+        assert_eq!(
+            decide(&s, &out6(SVCHOST, "ff02::1:2", 547, UDP, WIFI)),
+            Some(Action::Permit)
+        );
+        for (port, protocol) in [(547, TCP), (443, UDP), (548, UDP)] {
+            assert_eq!(
+                decide(&s, &out6(SVCHOST, "2606:4700::1111", port, protocol, WIFI)),
+                Some(Action::Block),
+                "{port}/{protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_block_all_lets_dhcpv6_out_to_the_servers_port_over_udp_only() {
+        let s = specs(&lockdown());
+        assert_eq!(
+            decide(&s, &out6(SVCHOST, "ff02::1:2", 547, UDP, WIFI)),
+            Some(Action::Permit)
+        );
+        for (port, protocol) in [(443, UDP), (547, TCP), (548, UDP)] {
+            assert_eq!(
+                decide(&s, &out6(SVCHOST, "2001:db8::5", port, protocol, WIFI)),
+                Some(Action::Block),
+                "{port}/{protocol}"
+            );
+        }
+        assert_eq!(
+            decide(&s, &out4(SVCHOST, [8, 8, 8, 8], 547, UDP, WIFI)),
+            Some(Action::Block),
+            "DHCPv6 is no IPv4 permit"
+        );
+    }
+
+    #[test]
+    fn inbound_dhcpv6_is_the_servers_answer_to_the_client_port_only() {
+        let s = specs(&lockdown());
+        assert_eq!(
+            decide(&s, &in6("fe80::1", 547, 546, UDP, WIFI)),
+            Some(Action::Permit)
+        );
+        for (remote, local, protocol) in [
+            (547, 5353, UDP),
+            (40000, 546, UDP),
+            (547, 546, TCP),
+            (548, 546, UDP),
+        ] {
+            assert_eq!(
+                decide(&s, &in6("fe80::1", remote, local, protocol, WIFI)),
+                Some(Action::Block),
+                "{remote} -> {local}/{protocol}"
+            );
+        }
+        let v4 = Flow {
+            remote_port: 547,
+            ..in4(SVCHOST, [203, 0, 113, 99], 546, UDP, WIFI)
+        };
+        assert_eq!(decide(&s, &v4), Some(Action::Block), "no IPv4 twin");
+    }
+
+    #[test]
+    fn dhcp_opens_the_lease_and_nothing_beside_it() {
+        let s = specs(&lockdown());
+        assert_eq!(
+            decide(&s, &out4(SVCHOST, [8, 8, 8, 8], 69, UDP, WIFI)),
+            Some(Action::Block),
+            "TFTP is not DHCP"
+        );
+        for (remote, local, protocol) in [(67, 137, UDP), (40000, 68, UDP), (67, 68, TCP)] {
+            let f = Flow {
+                remote_port: remote,
+                ..in4(SVCHOST, [192, 168, 1, 1], local, protocol, WIFI)
+            };
+            assert_eq!(
+                decide(&s, &f),
+                Some(Action::Block),
+                "{remote} -> {local}/{protocol}"
+            );
+        }
+    }
+
+    /// The relay's inbound twin is the WireGuard flow's alone, IPv4, scoped
+    /// like the outbound permit. A Stealth (TCP) relay flow is always opened
+    /// here and gets none.
+    #[test]
+    fn only_the_wireguard_relay_flow_has_an_inbound_twin() {
+        let s = specs(&lockdown());
+        let from_relay = |app: &'static str| Flow {
+            layer: Layer::RecvAcceptV4,
+            app,
+            remote: IpAddr::V4(RELAY),
+            remote_port: 51820,
+            local_port: 50000,
+            protocol: UDP,
+            interface: WIFI,
+        };
+        assert_eq!(decide(&s, &from_relay(SELF)), Some(Action::Permit));
+        assert_eq!(decide(&s, &from_relay(CHROME)), Some(Action::Block));
+
+        let [sharing, stealth] = sharing_and_stealth();
+        let relay = Condition::RemoteV4 {
+            addr: RELAY,
+            prefix: 32,
+        };
+        assert!(!specs(&stealth).iter().any(|f| matches!(
+            f.layer,
+            Layer::RecvAcceptV4 | Layer::RecvAcceptV6
+        ) && f.conditions.contains(&relay)));
+        // No layer carries the other family's address.
+        for policy in [lockdown(), sharing, stealth] {
+            for f in specs(&policy) {
+                for c in &f.conditions {
+                    match c {
+                        Condition::RemoteV4 { .. } => assert!(!f.layer.is_v6(), "{}", f.name),
+                        Condition::RemoteV6 { .. } => assert!(f.layer.is_v6(), "{}", f.name),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_control_plane_permit_covers_ipv6_too() {
+        let s = specs(&lockdown());
+        assert_eq!(
+            decide(&s, &out6(SELF, "2606:4700::1", 443, TCP, WIFI)),
+            Some(Action::Permit)
+        );
+        assert_eq!(
+            decide(&s, &out6(CHROME, "2606:4700::1", 443, TCP, WIFI)),
+            Some(Action::Block)
+        );
+    }
+
+    #[test]
+    fn a_host_only_network_reaches_the_host_over_ipv6_too() {
+        let s = specs(&lockdown());
+        let guest = "fe80::a00:27ff:fe00:1";
+        assert_eq!(
+            decide(&s, &in6(guest, 40000, 445, TCP, VBOX)),
+            Some(Action::Permit)
+        );
+        assert_eq!(
+            decide(&s, &in6(guest, 40000, 445, TCP, WIFI)),
+            Some(Action::Block)
+        );
+    }
+
+    /// The STUN/TURN blocks hold to the edges of their ranges on both
+    /// families, each on its own protocol, and not one port beyond.
+    #[test]
+    fn stun_and_turn_are_blocked_to_their_edges_and_no_further() {
+        let s = specs(&lockdown());
+        let via_tunnel = |layer: Layer, port: u16, protocol: u8| Flow {
+            layer,
+            app: CHROME,
+            remote: if layer.is_v6() {
+                "2001:db8::5".parse().unwrap()
+            } else {
+                IpAddr::from([74, 125, 250, 129])
+            },
+            remote_port: port,
+            local_port: 50000,
+            protocol,
+            interface: TUNNEL,
+        };
+        for layer in [Layer::ConnectV4, Layer::ConnectV6] {
+            for (port, protocol) in [(3478, UDP), (3497, UDP), (3478, TCP), (3497, TCP)] {
+                assert_eq!(
+                    decide(&s, &via_tunnel(layer, port, protocol)),
+                    Some(Action::Block),
+                    "{layer:?} {port}/{protocol}"
+                );
+            }
+            for (port, protocol) in [
+                (3477, UDP),
+                (3498, UDP),
+                (19301, UDP),
+                (19310, UDP),
+                (3498, TCP),
+                (19305, TCP),
+            ] {
+                assert_eq!(
+                    decide(&s, &via_tunnel(layer, port, protocol)),
+                    Some(Action::Permit),
+                    "{layer:?} {port}/{protocol}"
+                );
+            }
+        }
+    }
+
+    /// IPv6 DNS is held by the name-resolution filters themselves: with the
+    /// guard alone and no IPv6 block of the session's, and above the
+    /// block-all's exceptions and tunnel permit.
+    #[test]
+    fn ipv6_dns_is_held_without_the_ipv6_block() {
+        let s = specs(&Policy {
+            block_all: None,
+            v6_block: false,
+            dns_guard: Some(guard(false)),
+        });
+        let google = "2001:4860:4860::8888";
+        assert_eq!(
+            decide(&s, &out6(SVCHOST, google, 53, UDP, WIFI)),
+            Some(Action::Block)
+        );
+        assert_eq!(
+            decide(&s, &out6(SVCHOST, "::1", 53, UDP, 1)),
+            Some(Action::Permit)
+        );
+        let s = specs(&lockdown());
+        assert_eq!(
+            decide(&s, &out6(EXCEPTED, google, 53, UDP, WIFI)),
+            Some(Action::Block)
+        );
+        assert_eq!(
+            decide(&s, &out6(CHROME, google, 53, UDP, TUNNEL)),
+            Some(Action::Block)
+        );
+    }
+
+    #[test]
+    fn loopback_is_all_of_127_8() {
+        let s = specs(&lockdown());
+        let top = [127, 255, 255, 254];
+        assert_eq!(
+            decide(&s, &out4(SVCHOST, top, 8080, TCP, 1)),
+            Some(Action::Permit)
+        );
+        assert_eq!(
+            decide(&s, &in4(SVCHOST, top, 8080, TCP, 1)),
+            Some(Action::Permit)
+        );
+        let s = specs(&Policy {
+            block_all: None,
+            v6_block: true,
+            dns_guard: Some(guard(false)),
+        });
+        assert_eq!(
+            decide(&s, &out4(SVCHOST, [127, 200, 0, 53], 53, UDP, 1)),
+            Some(Action::Permit),
+            "a local DNS proxy anywhere in 127/8"
+        );
+    }
 }

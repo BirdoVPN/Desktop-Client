@@ -17,7 +17,9 @@
 # block-all up nothing at all - those tests give uplink0 an IPv6 address and
 # default route of their own, and take them away again; and a switch onto a
 # relay that never answers - a socket on 10.99.0.7 that reads nothing - leaves
-# no IPv6 block behind).
+# no IPv6 block behind; a session, with Stealth and without, carries data there
+# and back to a relay that only the default route leads to - those tests give
+# the namespace a default route of their own and put uplink0's back).
 #
 # Those tests create birdo0, add and delete routes and rewrite
 # /etc/resolv.conf, so they run only in the private namespace built here, and

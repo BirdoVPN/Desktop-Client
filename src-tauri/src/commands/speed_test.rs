@@ -19,9 +19,9 @@ const SPEED_TEST_URL: &str = "https://api.birdo.app/vpn/speed-test";
 /// The speed-test endpoints require auth, so attach the access token.
 #[tauri::command]
 pub async fn run_speed_test_command(api: State<'_, BirdoApi>) -> Result<SpeedTestResult, String> {
-    let client = api.http_client();
+    let client = || api.http_client().map_err(|e| e.to_string());
     let token = api.access_token_value().await;
-    run_speed_test(&client, SPEED_TEST_URL, SPEED_TEST_URL, token.as_deref())
+    run_speed_test(client, SPEED_TEST_URL, SPEED_TEST_URL, token.as_deref())
         .await
         .map_err(for_ipc)
 }

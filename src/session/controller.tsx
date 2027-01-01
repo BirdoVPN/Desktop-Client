@@ -35,7 +35,9 @@ import {
   connectPreferred,
   findLiveServer,
   resumeAfterUpdate,
+  takeFailedUpdate,
   takeUpdateResume,
+  UPDATE_NOT_INSTALLED_COPY,
 } from '@/session/vpn-actions';
 import {
   forgetKillSwitchChoices,
@@ -234,8 +236,9 @@ function useSessionData(): void {
  * The first start after an update puts back the session the update ended,
  * Auto-Connect on or off (MR-1861): the installer closed the app under a
  * protected user, who used to come back disconnected. Rust hands that session
- * out once — first start of a new version, connected when the update began,
- * within the hour (`commands::update_resume`) — and it takes Auto-Connect's
+ * out once — first start of a new version (or of the old one, when the update
+ * could not be installed, MR-3026), connected when the update began, within the
+ * hour (`commands::update_resume`) — and it takes Auto-Connect's
  * place for this run. Asked here because this controller only exists signed
  * in and past consent: it never signs anyone in. Asked behind the same gates
  * as Auto-Connect (review of #276, L2): a user who connects or disconnects
@@ -301,6 +304,22 @@ function useAutoConnectOnce(): void {
   }, [hydrated, serversSettled]);
 }
 
+/**
+ * MR-3026: an in-app update that the installer could not finish closed the app
+ * all the same, and the installer started the old version again. Say so, once:
+ * Rust hands the answer out once per run. A session that comes back says it in
+ * its own text (`resumeAfterUpdate`), which replaces this one.
+ */
+function useFailedUpdateNotice(): void {
+  useEffect(() => {
+    void (async () => {
+      if (await takeFailedUpdate()) {
+        useAppStore.getState().showNotice({ text: UPDATE_NOT_INSTALLED_COPY, tone: 'danger' });
+      }
+    })();
+  }, []);
+}
+
 function serverLabel(server: Server | null, fallback: string | null): string {
   return server?.name || fallback || '';
 }
@@ -323,6 +342,17 @@ function useConnectionNotifications(): void {
       if (!event) return;
       switch (event.kind) {
         case 'protected': {
+          // A switch that failed comes back to the session Rust kept, the same
+          // tunnel (`connectedAt`) to the same server: "Protected via" the old
+          // one read as the answer to the pick. The command's own notice says
+          // why (`noticeKeptSession`). A new tunnel to that server is news.
+          if (
+            next.pendingAction === 'switching' &&
+            next.liveServerId === prev.liveServerId &&
+            next.connectedAt === prev.connectedAt
+          ) {
+            break;
+          }
           // The EXIT is where traffic leaves, so it is the server and IP the
           // user is "via" — for Multi-Hop the entry node was named before
           // (W2-031).
@@ -597,6 +627,7 @@ export function VpnSessionController(): null {
   useCustomDnsGate();
   useSessionExpiry();
   useSessionData();
+  useFailedUpdateNotice();
   useAutoConnectOnce();
   useConnectionNotifications();
   useSelectionFollowsTunnel();

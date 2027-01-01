@@ -64,6 +64,7 @@ const V2_STATUS_SNAKE = {
   connected_at: '2026-09-30T10:00:00Z',
   server_name: 'Frankfurt #1',
   stealth_active: false,
+  stealth_not_in_plan: true,
   quantum_active: true,
   pq_mode: 'bilateral',
   dns_degraded: ['Ethernet: 192.0.2.53 still set'],
@@ -86,6 +87,7 @@ const V2_STATUS_CAMEL = {
   connectedAt: '2026-09-30T10:00:00Z',
   serverName: 'Frankfurt #1',
   stealthActive: false,
+  stealthNotInPlan: true,
   quantumActive: true,
   pqMode: 'bilateral',
   dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
@@ -112,6 +114,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       connectedAt: '2026-09-30T10:00:00Z',
       serverName: 'Frankfurt #1',
       stealthActive: false,
+      stealthNotInPlan: true,
       quantumActive: true,
       dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
       gaveUp: null,
@@ -457,6 +460,9 @@ const FRONTEND_COMMANDS = [
   'get_required_update',
   // The session an update ended, resumed once (MR-1861)
   'take_update_resume',
+  'take_failed_update',
+  // MR-3065: an MSI-era install the installer could not remove
+  'take_old_version_left',
   // A-M50: the Linux new-version notice (GitHub Releases), and its release-page opener
   'check_linux_release',
   'open_linux_release_page',

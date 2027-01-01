@@ -5,6 +5,7 @@
 pub mod attestation;
 pub mod cert_pin;
 pub mod client;
+pub(crate) mod connections;
 pub mod doh_resolver;
 pub mod endpoints;
 pub mod error;

@@ -15,13 +15,15 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import {
-  parseResumeTarget,
+  parseUpdateResume,
   parseVpnStatus,
   pickBestServer,
   toIpcError,
-  type ResumeTarget,
+  type IpcError,
+  type UpdateResume,
 } from '@/lib/ipc';
-import { isSilentError } from '@/lib/errors';
+import { isSilentError, vpnErrorCopy } from '@/lib/errors';
+import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
 import { command } from '@/session/command';
 import { useAppStore, type PendingAction, type Server } from '@/store/app-store';
@@ -41,12 +43,43 @@ export async function resyncStatus(): Promise<void> {
 // resolves `cancelled`, and its `finally` must not clear the newer mark.
 let pendingToken = 0;
 
+/**
+ * A change of server that got no answer (`network_offline`, a sign-in renewal
+ * without one included). The network may be gone, or the old server: the app
+ * cannot tell which, so it claims neither. It does not say "try again" either:
+ * every new pick would wait as long again.
+ */
+const SWITCH_UNANSWERED_COPY =
+  "BirdoVPN got no answer, so your server wasn't changed. If websites don't load, " +
+  'click Disconnect, then connect to the new server.';
+
+/**
+ * A command that failed while the tunnel stayed up: a switch that Rust gave up
+ * before it touched the old session (`fail_connect`). The state is `connected`
+ * again, which clears `commandError`, so the card went back to the old server
+ * and nothing said why. The notice says it, with the server the traffic still
+ * goes through. An ended session has its own words on Login.
+ */
+function noticeKeptSession(err: IpcError): void {
+  const s = useAppStore.getState();
+  if (s.connectionState !== 'connected' || err.code === 'session_expired') return;
+  if (err.code === 'network_offline') {
+    s.showNotice({ text: SWITCH_UNANSWERED_COPY, tone: 'danger' });
+    return;
+  }
+  const live = findLiveServer(s.servers, s.liveServerId, s.liveServerName);
+  const name = live ? serverTitle(live) : s.liveServerName;
+  const kept = name && !s.liveMultiHop ? `You're still connected to ${name}.` : "You're still connected.";
+  s.showNotice({ text: `${vpnErrorCopy(err, s.killSwitchBlocking).message} ${kept}`, tone: 'danger' });
+}
+
 async function run(
   pending: PendingAction,
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<boolean> {
   const token = ++pendingToken;
+  let failed: IpcError | null = null;
   const s = useAppStore.getState();
   s.setPendingAction(pending);
   s.setCommandError(null);
@@ -56,13 +89,19 @@ async function run(
   } catch (e) {
     const err = toIpcError(e);
     // `cancelled` is the user's own Disconnect landing on an in-flight connect.
-    if (!isSilentError(err)) useAppStore.getState().setCommandError(err);
+    if (!isSilentError(err)) {
+      useAppStore.getState().setCommandError(err);
+      failed = err;
+    }
     return false;
   } finally {
     // Read Rust's state BEFORE dropping the mark, so the screen goes straight
     // from "Connecting…" to the result instead of flashing the old state.
     await resyncStatus();
-    if (token === pendingToken) useAppStore.getState().setPendingAction(null);
+    if (token === pendingToken) {
+      useAppStore.getState().setPendingAction(null);
+      if (failed) noticeKeptSession(failed);
+    }
   }
 }
 
@@ -310,14 +349,31 @@ async function connectUnattended(): Promise<boolean> {
 /** MR-1861: shown while the session an update ended comes back. */
 export const RESUME_AFTER_UPDATE_COPY = 'Reconnecting after the update…';
 
+/** MR-3026: the same, when the installer could not finish and started the old version again. */
+export const RESUME_AFTER_FAILED_UPDATE_COPY = "The update wasn't installed. Reconnecting…";
+
+/** MR-3026: the last update did not go in. The resume above, if any, replaces it. */
+export const UPDATE_NOT_INSTALLED_COPY =
+  "The update wasn't installed. You can try again in Settings.";
+
+/** MR-3026: once per run at most; a failed read says nothing. */
+export async function takeFailedUpdate(): Promise<boolean> {
+  try {
+    return (await invoke('take_failed_update')) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The session an update ended (Rust's `commands::update_resume`): only on the
- * first start of the new version, only if the user was connected when the
+ * first start of the new version (or of the old one, after an update that
+ * failed), only if the user was connected when the
  * update began, and only once. Null for nothing, or a failed read.
  */
-export async function takeUpdateResume(): Promise<ResumeTarget | null> {
+export async function takeUpdateResume(): Promise<UpdateResume | null> {
   try {
-    return parseResumeTarget(await invoke('take_update_resume'));
+    return parseUpdateResume(await invoke('take_update_resume'));
   } catch {
     return null;
   }
@@ -332,6 +388,9 @@ export const RESUME_SERVER_GONE_COPY =
 export const RESUME_ROUTE_GONE_COPY =
   "Your Multi-Hop route from before the update isn't available now, so BirdoVPN didn't " +
   'reconnect. Choose its servers again to connect.';
+
+/** MR-3026: the two above start with this after an update that was not installed, as they replace its notice. */
+export const UPDATE_NOT_INSTALLED_LEAD = "The update wasn't installed. ";
 
 /**
  * Put back the session an update ended (MR-1861): the same server, or the
@@ -350,24 +409,26 @@ export const RESUME_ROUTE_GONE_COPY =
  * handshake (MR-2514): it may move by the recorded origin, a user's pick only
  * within its country, and what it lands on is recorded (`recordConnected`).
  */
-export async function resumeAfterUpdate(target: ResumeTarget): Promise<boolean> {
+export async function resumeAfterUpdate({ target, updateFailed }: UpdateResume): Promise<boolean> {
   const s = useAppStore.getState();
+  const text = updateFailed ? RESUME_AFTER_FAILED_UPDATE_COPY : RESUME_AFTER_UPDATE_COPY;
+  const lead = updateFailed ? UPDATE_NOT_INSTALLED_LEAD : '';
   const listed = s.servers.length > 0;
   const live = (id: string) => usable(s.servers.find((srv) => srv.id === id));
   if (target.kind === 'multiHop') {
     if (listed && !(live(target.entryId) && live(target.exitId))) {
-      s.showNotice({ text: RESUME_ROUTE_GONE_COPY, tone: 'danger' });
+      s.showNotice({ text: lead + RESUME_ROUTE_GONE_COPY, tone: 'danger' });
       return false;
     }
-    s.showNotice({ text: RESUME_AFTER_UPDATE_COPY, tone: 'info' });
+    s.showNotice({ text, tone: 'info' });
     return connectMultiHop(target.entryId, target.exitId);
   }
   const server = s.servers.find((srv) => srv.id === target.serverId);
   if (listed && !usable(server)) {
-    s.showNotice({ text: RESUME_SERVER_GONE_COPY, tone: 'danger' });
+    s.showNotice({ text: lead + RESUME_SERVER_GONE_COPY, tone: 'danger' });
     return false;
   }
-  s.showNotice({ text: RESUME_AFTER_UPDATE_COPY, tone: 'info' });
+  s.showNotice({ text, tone: 'info' });
   // The same server, so whoever chose it still has (MR-2492).
   const origin: SelectionOrigin = s.lastServerId === target.serverId ? s.lastServerOrigin : 'user';
   if (usable(server)) return connectToServer(server, origin);

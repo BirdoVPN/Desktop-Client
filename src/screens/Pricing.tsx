@@ -52,6 +52,7 @@ import {
   type PlanPrice,
 } from '@/lib/plan';
 import { BILLING_URL } from '@/lib/links';
+import { PLAN_DEVICES, fairUseClause } from '@/lib/fair-use';
 
 // Billing lives on the web (the same host Settings opens for "Manage on web").
 
@@ -86,9 +87,15 @@ interface Tier {
   features: string[];
 }
 
-/** "50 GB monthly bandwidth" / "Unlimited bandwidth", from the plan's own cap. */
-function bandwidthFeature(p: PlanPrice): string {
-  return p.bandwidthLimitGb === null ? 'Unlimited bandwidth' : `${p.bandwidthLimitGb} GB monthly bandwidth`;
+/**
+ * "50 GB monthly bandwidth" / "Unlimited data (fair use; up to 3 devices; ...)",
+ * from the plan's own cap. MR-3029: "unlimited" always carries the fair-use
+ * note, with the device count of the plan's own card.
+ */
+function bandwidthFeature(id: PlanId, p: PlanPrice): string {
+  return p.bandwidthLimitGb === null
+    ? `Unlimited data ${fairUseClause(PLAN_DEVICES[id])}`
+    : `${p.bandwidthLimitGb} GB monthly bandwidth`;
 }
 
 /** A plan's price fields for its card. Free means both prices are zero. */
@@ -148,10 +155,11 @@ function gatedLines(id: PlanId, claimsLower: boolean, gates: Partial<Record<Plan
  */
 function upgradeIntro(prices: Record<PlanId, PlanPrice>): string {
   const paid = [prices.OPERATIVE, prices.SOVEREIGN];
+  // MR-3029: with the fair-use note, for the cheaper of the two (Operative).
   const bandwidth = paid.every((p) => p.bandwidthLimitGb === null)
     ? prices.RECON.bandwidthLimitGb === null
       ? null
-      : 'unlimited bandwidth'
+      : `unlimited data ${fairUseClause(PLAN_DEVICES.OPERATIVE)}`
     : paid.every((p) => capOf(p) > capOf(prices.RECON))
       ? 'more bandwidth'
       : null;
@@ -180,9 +188,9 @@ function buildTiers(prices: Record<PlanId, PlanPrice>, gates: Partial<Record<Pla
       // the free tier, and the paid tiers have it through "Everything in Recon";
       // listing it on a paid card would sell it as an upgrade.
       features: [
-        '1 device connection',
+        `${PLAN_DEVICES.RECON} device connection`,
         'Core server locations',
-        bandwidthFeature(prices.RECON),
+        bandwidthFeature('RECON', prices.RECON),
         'WireGuard® encryption',
         'Post-quantum key exchange',
         'Kill switch',
@@ -203,9 +211,9 @@ function buildTiers(prices: Record<PlanId, PlanPrice>, gates: Partial<Record<Pla
       // locations" already describes. The Recon plan can use a fast node too.
       features: [
         ...(operativeClaims ? ['Everything in Recon'] : []),
-        '3 device connections',
+        `${PLAN_DEVICES.OPERATIVE} device connections`,
         'All server locations',
-        bandwidthFeature(prices.OPERATIVE),
+        bandwidthFeature('OPERATIVE', prices.OPERATIVE),
         ...gatedLines('OPERATIVE', operativeClaims, gates),
       ],
     },
@@ -225,9 +233,9 @@ function buildTiers(prices: Record<PlanId, PlanPrice>, gates: Partial<Record<Pla
       // Operative's line, whatever the server priced).
       features: [
         ...(sovereignClaims ? ['Everything in Operative'] : []),
-        '5 device connections',
+        `${PLAN_DEVICES.SOVEREIGN} device connections`,
         ...(!sovereignClaims || capOf(prices.SOVEREIGN) !== capOf(prices.OPERATIVE)
-          ? [bandwidthFeature(prices.SOVEREIGN)]
+          ? [bandwidthFeature('SOVEREIGN', prices.SOVEREIGN)]
           : []),
         ...gatedLines('SOVEREIGN', sovereignClaims, gates),
       ],

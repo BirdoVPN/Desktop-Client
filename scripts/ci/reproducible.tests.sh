@@ -10,8 +10,9 @@
 #              verify with sha256sum -c; a missing file, a directory, a bad
 #              label, no inputs and two inputs with one name all fail
 #   sums .deb  (where dpkg-deb exists) every installed file and control file
-#              is listed, the .deb container is not; a symlink in the package
-#              fails
+#              is listed, the .deb container is not; the order of the lines in
+#              md5sums does not count, their content does; a symlink in the
+#              package fails
 #   buildinfo  writes the [label] header and the epoch; a bad label fails;
 #              on Windows the makensis.exe hash is the top-level one the
 #              bundler runs; on Linux the dpkg versions of gcc, binutils,
@@ -128,6 +129,23 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   else
     bad ".deb: payload hash wrong"
   fi
+  md5sums_line() { # md5sums_line <line>...: the listed line of a package with these lines in md5sums
+    printf '%s\n' "$@" >"$pkg/DEBIAN/md5sums"
+    dpkg-deb --root-owner-group --build "$pkg" "$work/birdo-md5.deb" >/dev/null
+    bash "$tool" sums linux-amd64 "$work/md5.txt" "$work/birdo-md5.deb" >/dev/null
+    grep '  linux-amd64/deb/control/md5sums$' "$work/md5.txt" || true
+  }
+  m1="11111111111111111111111111111111  usr/bin/birdo-vpn-desktop"
+  m2="22222222222222222222222222222222  usr/lib/BirdoVPN/resources/xray"
+  m3="33333333333333333333333333333333  usr/lib/BirdoVPN/resources/xray"
+  one=$(md5sums_line "$m1" "$m2")
+  if [ -n "$one" ] && [ "$(md5sums_line "$m2" "$m1")" = "$one" ]; then
+    ok ".deb: md5sums in another order gives the same line"
+  else
+    bad ".deb: the order of md5sums changes its line"
+  fi
+  if [ "$(md5sums_line "$m1" "$m3")" != "$one" ]; then ok ".deb: another md5 gives another line"; else bad ".deb: another md5 in md5sums is not noticed"; fi
+  rm "$pkg/DEBIAN/md5sums"
   ln -s birdo-vpn-desktop "$pkg/usr/bin/birdo"
   dpkg-deb --root-owner-group --build "$pkg" "$work/birdo-link.deb" >/dev/null
   expect_fail ".deb: a symlink in the package" bash "$tool" sums linux-amd64 "$work/x.txt" "$work/birdo-link.deb"

@@ -7,6 +7,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { ShieldCheck, KeyRound, Copy, Check, ShieldAlert, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { BirdoButton, BirdoTextField, AppIconMark } from './birdo';
+import { MacAdminNotice } from './MacAdminNotice';
 import { brand, gradient, white, status, hairline, motion as motionTokens } from '@/lib/birdo-theme';
 import { copySensitive } from '@/lib/clipboard';
 import {
@@ -16,7 +17,8 @@ import {
   type ErrorContext,
 } from '@/lib/errors';
 import { toIpcError } from '@/lib/ipc';
-import { formatAccountNumber, identityPatch, type AuthStateIdentity } from '@/utils/helpers';
+import { formatAccountNumber, identityPatch, isMacPlatform, type AuthStateIdentity } from '@/utils/helpers';
+import { loadAdminStatus } from '@/session/session-data';
 import {
   isTwoFactorCode,
   sanitizeTwoFactorInput,
@@ -130,6 +132,12 @@ export function Login() {
   useEffect(() => {
     if (twoFactorRequired) totpRef.current?.focus();
   }, [twoFactorRequired]);
+
+  // MR-3179: the session loads this only after sign-in. A Mac user who signs
+  // in first has to quit and start again, so ask here (see MacAdminNotice).
+  useEffect(() => {
+    if (isMacPlatform()) void loadAdminStatus();
+  }, []);
 
   const { setAuthenticated, setUserEmail, sessionEndedReason, setSessionEndedReason } = useAppStore(
     useShallow((s) => ({
@@ -457,6 +465,9 @@ export function Login() {
                 <span>{sessionBanner}</span>
               </div>
             )}
+
+            {/* Not over a code or an account number: those must not be lost to a restart. */}
+            {!createdId && !twoFactorRequired && <MacAdminNotice />}
 
             {createdId ? (
               /* ── New anonymous account: show the number once ── */

@@ -10,9 +10,11 @@ use crate::api::types::{
 use crate::api::BirdoApi;
 use crate::commands::ipc_error::{IpcError, IpcErrorCode};
 use crate::commands::session::{end_session, EndReason};
+use crate::storage::credentials::TokenPair;
 use crate::storage::CredentialStore;
 use crate::utils::redact_email;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -948,14 +950,45 @@ pub async fn get_auth_state(
     credentials: State<'_, CredentialStore>,
     api: State<'_, BirdoApi>,
 ) -> Result<AuthState, IpcError> {
-    match credentials.get_tokens().await {
+    auth_state(&api, || credentials.get_tokens(), || api.get_profile()).await
+}
+
+/// [`get_auth_state`], with the keystore read (`stored`) and the profile
+/// request given, so a test can script both.
+///
+/// MR-3682: a session in memory counts on its own, and the keystore is not
+/// asked then. It used to be asked every time, and its failure was the answer
+/// "signed out". On Linux the password store does not answer a program started
+/// as root, as BirdoVPN is: a user who had just signed in was sent back to
+/// Login with the tunnel still up, and an account without a password was asked
+/// for one before it could be deleted.
+async fn auth_state<S, P>(
+    api: &BirdoApi,
+    stored: impl FnOnce() -> S,
+    profile: impl FnOnce() -> P,
+) -> Result<AuthState, IpcError>
+where
+    S: Future<Output = Result<TokenPair, String>>,
+    P: Future<Output = Result<UserProfile, ApiError>>,
+{
+    let stored = if api.is_authenticated().await {
+        Ok(None)
+    } else {
+        stored().await.map(Some)
+    };
+    match stored {
         Ok(tokens) => {
             // W1-028: only when memory holds no session. A session in memory
             // may carry a ROTATED refresh token the keystore does not have
             // yet; putting the keystore's consumed one back is what the server
             // reads as token theft.
-            api.restore_tokens_if_absent(tokens.access_token.clone(), tokens.refresh_token.clone())
+            if let Some(tokens) = tokens {
+                api.restore_tokens_if_absent(
+                    tokens.access_token.clone(),
+                    tokens.refresh_token.clone(),
+                )
                 .await;
+            }
 
             // MR-2550 (review P469-L1): the session `get_profile` starts
             // with, to tell a renewal during it from a refusal.
@@ -969,7 +1002,7 @@ pub async fn get_auth_state(
             // pair again for nothing (each rotation one more lost-answer
             // window), and an offline launch spent a refresh on every
             // identity retry.
-            match api.get_profile().await {
+            match profile().await {
                 Ok(profile) => Ok(AuthState::of(profile)),
                 Err(e) => {
                     let renewed = matches!(e, ApiError::Unauthorized) && {
@@ -1826,6 +1859,8 @@ mod sign_out_flow_tests {
 /// `src/vpn`.
 #[cfg(test)]
 mod account_boundary_tests {
+    use super::{auth_state, ApiError, BirdoApi, TokenPair, UserProfile};
+
     const SOURCE: &str = include_str!("auth.rs");
 
     /// The body of `pub async fn <name>(`, up to its closing brace at column 0.
@@ -1977,6 +2012,26 @@ mod account_boundary_tests {
             assert_eq!(shown.code, super::IpcErrorCode::ServerError, "{body:?}");
             assert!(shown.retryable, "{body:?}");
             assert_eq!(shown.retry_after_secs, None);
+        }
+    }
+
+    /// A deletion, or the request to hold one, that was not sent again after an
+    /// expired access token is something to try again in both dialogs, never an
+    /// expired session: `session_expired` would sign out whoever is signed in.
+    #[test]
+    fn a_deletion_not_sent_again_reaches_the_dialog_as_a_retry() {
+        let not_sent = super::ApiError::Unknown(crate::api::client::DELETION_NOT_SENT_AGAIN.into());
+        for shown in [
+            super::delete_failure_message(&not_sent),
+            super::hold_failure(&not_sent),
+        ] {
+            assert_eq!(shown.code, super::IpcErrorCode::Unknown);
+            assert!(shown.retryable);
+            assert!(
+                shown.message.contains("nothing was deleted"),
+                "{}",
+                shown.message
+            );
         }
     }
 
@@ -2479,6 +2534,109 @@ mod account_boundary_tests {
         }
     }
 
+    /// The start-up check: `get_auth_state` and the function it is made of.
+    fn startup_check() -> String {
+        body("get_auth_state").to_owned() + body_of("async fn auth_state<")
+    }
+
+    /// A keystore that does not answer, as on Linux for a program started as
+    /// root.
+    async fn no_keystore() -> Result<TokenPair, String> {
+        Err("Failed to retrieve credential: Did not receive a reply".into())
+    }
+
+    /// A keystore that holds an older pair than memory may.
+    async fn older_pair() -> Result<TokenPair, String> {
+        Ok(TokenPair {
+            access_token: "older".into(),
+            refresh_token: "older-refresh".into(),
+        })
+    }
+
+    /// The server's answer for an account without an e-mail and a password.
+    async fn number_account() -> Result<UserProfile, ApiError> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "id": "u4",
+            "email": null,
+            "isAnonymous": true,
+            "hasPassword": false
+        }))
+        .expect("a profile"))
+    }
+
+    async fn offline() -> Result<UserProfile, ApiError> {
+        Err(ApiError::Network("offline".into()))
+    }
+
+    /// MR-3682: a session in memory counts when the keystore does not answer,
+    /// and the profile comes with it (`has_password`: the delete dialog asks a
+    /// number account for no password). On main the answer was "signed out",
+    /// and App ended the session some seconds after every sign-in.
+    #[tokio::test]
+    async fn a_session_in_memory_counts_without_the_keystore() {
+        let api = BirdoApi::new();
+        api.restore_tokens_if_absent("access".into(), "refresh".into())
+            .await;
+
+        let state = auth_state(&api, no_keystore, number_account).await.unwrap();
+        assert!(state.is_authenticated, "signed in, but told signed out");
+        assert_eq!(state.account_id.as_deref(), Some("u4"));
+        assert_eq!(state.is_anonymous, Some(true));
+        assert!(!state.has_password, "asked for a password it does not have");
+
+        // No profile this time: signed in all the same.
+        let state = auth_state(&api, no_keystore, offline).await.unwrap();
+        assert!(state.is_authenticated, "signed out for want of a profile");
+        assert_eq!(state.account_id, None);
+    }
+
+    /// With no session in memory (every start) the keystore decides, as
+    /// before: no answer is "signed out", and the server is not asked.
+    #[tokio::test]
+    async fn without_a_session_in_memory_the_keystore_decides() {
+        let api = BirdoApi::new();
+        let mut asked = 0;
+        let server = || {
+            asked += 1;
+            number_account()
+        };
+        let state = auth_state(&api, no_keystore, server).await.unwrap();
+        assert!(!state.is_authenticated, "signed in without a session");
+        assert_eq!(asked, 0, "asked the server without a session");
+
+        // The stored session becomes the one in memory.
+        let state = auth_state(&api, older_pair, number_account).await.unwrap();
+        assert!(state.is_authenticated);
+        assert_eq!(api.access_token_value().await.as_deref(), Some("older"));
+    }
+
+    /// W1-028: a refresh writes the rotated pair to memory first. An older one
+    /// from the keystore never replaces it: memory held it before the question
+    /// (then the keystore is not even read), or it landed during the read.
+    #[tokio::test]
+    async fn an_older_stored_pair_never_replaces_the_one_in_memory() {
+        let api = BirdoApi::new();
+        let lands_meanwhile = || async {
+            api.restore_tokens_if_absent("rotated".into(), "rotated-refresh".into())
+                .await;
+            older_pair().await
+        };
+        auth_state(&api, lands_meanwhile, number_account)
+            .await
+            .unwrap();
+        assert_eq!(api.access_token_value().await.as_deref(), Some("rotated"));
+
+        let mut reads = 0;
+        let keystore = || {
+            reads += 1;
+            older_pair()
+        };
+        let state = auth_state(&api, keystore, number_account).await.unwrap();
+        assert!(state.is_authenticated);
+        assert_eq!(api.access_token_value().await.as_deref(), Some("rotated"));
+        assert_eq!(reads, 0, "read the keystore beside a session in memory");
+    }
+
     /// MR-2550 (review P469-L1): `get_auth_state` runs no refresh of its own.
     /// `get_profile`'s 401 already ran THE refresh (`request_with_retry`:
     /// detached, adopt-checked, after the "token changed while waiting"
@@ -2488,7 +2646,7 @@ mod account_boundary_tests {
     /// every failure but a 429/503.
     #[test]
     fn the_startup_check_runs_no_refresh_of_its_own() {
-        let state = body("get_auth_state");
+        let state = startup_check();
         for refresh in [
             "refresh_session",
             "refresh_detached",
@@ -2507,7 +2665,7 @@ mod account_boundary_tests {
         let before = state
             .find("let before = api.access_token_value().await;")
             .expect("the session it starts with");
-        let fetched = state.find("api.get_profile().await").expect("the fetch");
+        let fetched = state.find("match profile().await").expect("the fetch");
         assert!(before < fetched);
         assert!(state.contains("after_profile_failure(&e, renewed)"));
         assert_eq!(
@@ -2574,7 +2732,7 @@ mod account_boundary_tests {
     /// and log-grep tooling matches.
     #[test]
     fn the_startup_check_logs_clean_sentences() {
-        let state = body("get_auth_state");
+        let state = startup_check();
         for sentence in [
             "\"Profile fetch failed ({e}) — session kept, identity unknown this cycle\"",
             "\"The session ended while the start-up check ran — nothing restored\"",

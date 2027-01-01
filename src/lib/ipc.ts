@@ -57,6 +57,7 @@ export type IpcErrorCode =
   | 'cancelled'
   | 'server_error'
   | 'settings_unverified'
+  | 'settings_admin_owned'
   | 'client_attestation_required'
   | 'consent_required'
   | 'account_restricted'
@@ -103,6 +104,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'cancelled',
   'server_error',
   'settings_unverified',
+  'settings_admin_owned',
   'client_attestation_required',
   'consent_required',
   'account_restricted',
@@ -245,6 +247,12 @@ export interface VpnStatus {
   connectedAt: string | null;
   serverName: string | null;
   stealthActive: boolean;
+  /**
+   * This session was asked for with Stealth Mode and runs without it, because
+   * the plan does not include it. Every other reason ends the connect in an
+   * error. Home says it while the switch is on (`selectStealthNotInPlan`).
+   */
+  stealthNotInPlan: boolean;
   quantumActive: boolean;
   /** `undefined` = unknown (older backend), never "fine" — see Dashboard's banner. */
   dnsDegraded: string[] | undefined;
@@ -318,6 +326,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     connectedAt: str(pick(raw, 'connectedAt', 'connected_at')),
     serverName: str(pick(raw, 'serverName', 'server_name')),
     stealthActive: bool(pick(raw, 'stealthActive', 'stealth_active')),
+    stealthNotInPlan: bool(pick(raw, 'stealthNotInPlan', 'stealth_not_in_plan')),
     quantumActive: bool(pick(raw, 'quantumActive', 'quantum_active')),
     dnsDegraded: Array.isArray(degraded)
       ? degraded.filter((d): d is string => typeof d === 'string')
@@ -386,6 +395,20 @@ export function parseResumeTarget(raw: unknown): ResumeTarget | null {
     return entryId && exitId ? { kind: 'multiHop', entryId, exitId } : null;
   }
   return null;
+}
+
+/** `take_update_resume`'s answer: the session, and whether the update went in (MR-3026). */
+export interface UpdateResume {
+  target: ResumeTarget;
+  /** The installer could not finish: this is the old version again. */
+  updateFailed: boolean;
+}
+
+/** Null for nothing to resume. Only a plain `true` is a failed update. */
+export function parseUpdateResume(raw: unknown): UpdateResume | null {
+  const target = parseResumeTarget(raw);
+  if (!target) return null;
+  return { target, updateFailed: isObj(raw) && pick(raw, 'updateFailed', 'update_failed') === true };
 }
 
 // ── Servers ────────────────────────────────────────────────────────────────

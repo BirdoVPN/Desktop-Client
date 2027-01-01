@@ -30,3 +30,14 @@ export function selectTunnelActive(
 ): boolean {
   return s.connectionState !== 'disconnected' || s.pendingAction !== null || s.killSwitchBlocking;
 }
+
+/**
+ * The tunnel is up without the Stealth Mode it was asked for, because the plan
+ * does not include it, and the switch is still on. Nobody may believe their
+ * traffic is disguised when it is not, so Home and the announcer say it.
+ */
+export function selectStealthNotInPlan(
+  s: Pick<AppStateSnapshot, 'connectionState' | 'stealthNotInPlan' | 'settings'>,
+): boolean {
+  return s.connectionState === 'connected' && s.stealthNotInPlan === true && s.settings.stealthMode;
+}

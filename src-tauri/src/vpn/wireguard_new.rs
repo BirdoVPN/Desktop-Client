@@ -686,6 +686,11 @@ pub struct WireGuardSession {
     /// A refusal run is open: a send that succeeds reads this one atomic, and
     /// takes the lock only to end a run.
     send_failing: AtomicBool,
+    /// MR-3225: the Windows packet path lost its adapter
+    /// ([`Self::mark_adapter_lost`]). Never cleared: nothing rebuilds a
+    /// Wintun session under a live tunnel, so only a teardown and a re-dial,
+    /// with a session of their own, get past it.
+    adapter_lost: AtomicBool,
 }
 
 impl WireGuardSession {
@@ -866,6 +871,7 @@ impl WireGuardSession {
             responses: FastMutex::new(ResponseWatch::default()),
             send_health: FastMutex::new(SendHealth::default()),
             send_failing: AtomicBool::new(false),
+            adapter_lost: AtomicBool::new(false),
         };
 
         // Perform initial handshake with retry logic (NEW-001 fix)
@@ -1377,6 +1383,23 @@ impl WireGuardSession {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn outbound_done(&self) {
         *self.outbound_since.lock() = None;
+    }
+
+    /// MR-3225: the packet path lost its adapter — the send thread ended
+    /// without being asked to, or Wintun refused a write because the adapter
+    /// is going away (`ERROR_HANDLE_EOF`, a disabled or removed adapter).
+    /// `true` for the first report only, so the data plane logs it and wakes
+    /// the reconnect loop once.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn mark_adapter_lost(&self) -> bool {
+        !self.adapter_lost.swap(true, Ordering::SeqCst)
+    }
+
+    /// Has the packet path lost its adapter ([`Self::mark_adapter_lost`])?
+    /// What the reconnect loop's adapter rule reads.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn adapter_lost(&self) -> bool {
+        self.adapter_lost.load(Ordering::SeqCst)
     }
 
     /// Start a handshake now unless one is already in flight.
@@ -2079,6 +2102,28 @@ mod handshake_tests {
             "one initiation for the connect, one for the new path"
         );
         assert!(!session.peer_unresponsive());
+    }
+
+    /// MR-3225: an adapter loss is reported once (the first report is the one
+    /// the data plane logs and wakes the reconnect loop for), and the session
+    /// never forgets it. A rebuilt socket does not bring the Wintun session
+    /// back: only the teardown and re-dial the loss leads to do.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn an_adapter_loss_is_reported_once_and_outlives_a_rebind() {
+        let r = responder(false, 0).await;
+        let session = connect(&r).await.expect("handshake");
+        assert!(!session.adapter_lost(), "a new session has its adapter");
+
+        assert!(session.mark_adapter_lost(), "the first report");
+        assert!(!session.mark_adapter_lost(), "a second report");
+        assert!(session.adapter_lost());
+
+        session.rebind().await.expect("rebind");
+        assert!(
+            session.adapter_lost(),
+            "a rebuilt socket forgot the lost adapter"
+        );
     }
 
     fn refused(code: i32) -> Result<(), SendError> {

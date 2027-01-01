@@ -1338,7 +1338,7 @@ impl WintunTunnel {
 
     // ===================================================================
     // SECTION: Routing — configure_routes, get_adapter_index, get_default_gateway,
-    //   configure_local_network_routes, parse_cidr (consider future tunnel_routing.rs)
+    //   configure_local_network_routes (the scope's route lists: win_routes.rs)
     // ===================================================================
 
     /// Configure routes to send traffic through the VPN
@@ -1431,18 +1431,7 @@ impl WintunTunnel {
         // /0 default route, so they ALWAYS win the longest-prefix-match
         // regardless of metric.  A plain 0.0.0.0/0 route competes with the
         // system default on metric and often loses.
-        let mut routes_to_add: Vec<(String, String)> = Vec::new();
-        for allowed_ip in &self.config.allowed_ips {
-            if allowed_ip == "0.0.0.0/0" {
-                tracing::info!("Splitting 0.0.0.0/0 into two /1 routes for reliable routing");
-                routes_to_add.push(("0.0.0.0".to_string(), "128.0.0.0".to_string())); // 0.0.0.0/1
-                routes_to_add.push(("128.0.0.0".to_string(), "128.0.0.0".to_string()));
-            // 128.0.0.0/1
-            } else {
-                let (network, mask) = self.parse_cidr(allowed_ip)?;
-                routes_to_add.push((network, mask));
-            }
-        }
+        let routes_to_add = super::win_routes::v4(&self.config.allowed_ips)?;
 
         // Track what actually landed. The success line below used to print
         // routes_to_add.len() — the ATTEMPTED count — so a run that installed
@@ -1479,8 +1468,7 @@ impl WintunTunnel {
             // site); Windows was the odd one out, logging a warning and
             // continuing. Other allowed_ips stay best-effort: a narrower route
             // failing is a reachability problem, not a plaintext leak.
-            let is_default_split =
-                mask == "128.0.0.0" && (network == "0.0.0.0" || network == "128.0.0.0");
+            let is_default_split = super::win_routes::is_half_v4(network, mask);
 
             tracing::debug!("Adding route: {} mask {} IF {}", network, mask, if_index);
 
@@ -1902,19 +1890,9 @@ impl WintunTunnel {
             );
         };
 
-        for cidr in &self.config.allowed_ips_v6 {
-            if cidr == "::/0" {
-                add_route6_native(Ipv6Addr::UNSPECIFIED, 1, if_index, 5)?; // ::/1
-                record_v6(Ipv6Addr::UNSPECIFIED, 1);
-                let upper = Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0);
-                add_route6_native(upper, 1, if_index, 5)?; // 8000::/1
-                record_v6(upper, 1);
-            } else if let Some((net, plen)) = cidr.split_once('/') {
-                if let (Ok(addr), Ok(len)) = (net.parse::<Ipv6Addr>(), plen.parse::<u8>()) {
-                    add_route6_native(addr, len, if_index, 5)?;
-                    record_v6(addr, len);
-                }
-            }
+        for (dest, prefix_len) in super::win_routes::v6(&self.config.allowed_ips_v6)? {
+            add_route6_native(dest, prefix_len, if_index, 5)?;
+            record_v6(dest, prefix_len);
         }
 
         // LOG-001: the per-session tunnel IPv6 is joinable back to a user by
@@ -2045,34 +2023,6 @@ impl WintunTunnel {
         adapter
             .get_adapter_index()
             .map_err(|e| format!("Failed to get adapter index: {}", e))
-    }
-
-    /// Parse CIDR notation into network and mask
-    fn parse_cidr(&self, cidr: &str) -> Result<(String, String), String> {
-        let parts: Vec<&str> = cidr.split('/').collect();
-        if parts.len() != 2 {
-            return Err(format!("Invalid CIDR: {}", cidr));
-        }
-
-        let network = parts[0].to_string();
-        let prefix: u8 = parts[1]
-            .parse()
-            .map_err(|_| format!("Invalid prefix length: {}", parts[1]))?;
-
-        let mask = match prefix {
-            0 => "0.0.0.0".to_string(),
-            1 => "128.0.0.0".to_string(),
-            8 => "255.0.0.0".to_string(),
-            16 => "255.255.0.0".to_string(),
-            24 => "255.255.255.0".to_string(),
-            32 => "255.255.255.255".to_string(),
-            _ => {
-                let mask_bits: u32 = !0u32 << (32 - prefix);
-                Ipv4Addr::from(mask_bits).to_string()
-            }
-        };
-
-        Ok((network, mask))
     }
 
     /// Stop the tunnel
@@ -2335,6 +2285,16 @@ impl WintunTunnel {
             .await
             .as_ref()
             .and_then(|wg| wg.last_progress())
+    }
+
+    /// MR-3225: has the packet path lost its adapter (see
+    /// `WireGuardSession::adapter_lost`)? False with no session.
+    pub async fn adapter_lost(&self) -> bool {
+        self.wg_session
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|wg| wg.adapter_lost())
     }
 
     /// Forget the unanswered-handshake run (after a resume).
@@ -2763,6 +2723,83 @@ mod repath_tests {
                 .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
             last += at + needle.len();
         }
+    }
+}
+
+/// MR-3225: the rebuild after an adapter loss is a new connect, and a new
+/// connect resolves the interface afresh. The manager builds a new tunnel for
+/// every connect; its start opens or creates the adapter, and the wintun
+/// crate reads the interface index from the adapter's LUID when it does (and
+/// keeps it, so only a new `Adapter` reads it again); and every step that
+/// names the interface asks THIS start's adapter: the LUID the kill switch
+/// permits, the address, the /1 routes, IPv6. Windows may hand out a new
+/// index after a disable and enable, so an index kept from the tunnel that
+/// died would name an interface that may not be ours.
+#[cfg(test)]
+mod interface_identity_tests {
+    fn in_order(haystack: &str, needles: &[&str]) {
+        let mut last = 0;
+        for needle in needles {
+            let at = haystack[last..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
+            last += at + needle.len();
+        }
+    }
+
+    fn body<'a>(source: &'a str, head: &str) -> &'a str {
+        let rest = &source[source.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+        &rest[..rest.find("\n    }\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn every_connect_resolves_the_interface_afresh() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        in_order(
+            body(
+                &source,
+                "async fn start_inner(&self, private_key: WgPrivateKey)",
+            ),
+            &[
+                "Adapter::open(&wintun, ADAPTER_NAME)",
+                "*self.adapter.write().await = Some(adapter.clone());",
+                "self.configure_adapter().await?;",
+                "self.configure_routes(",
+            ],
+        );
+        let index = body(&source, "async fn get_adapter_index(&self)");
+        assert!(index.contains("self.adapter.read().await"), "{index}");
+        in_order(
+            body(&source, "async fn configure_adapter(&self)"),
+            &[
+                "let if_index = self.get_adapter_index().await.ok();",
+                "ConvertInterfaceIndexToLuid(",
+                "crate::vpn::wfp::set_tunnel_luid(",
+            ],
+        );
+        for head in [
+            "async fn configure_routes(&self, endpoint_ip: &str)",
+            "async fn configure_ipv6(&self)",
+        ] {
+            assert!(
+                body(&source, head).contains("let if_index = self.get_adapter_index().await?;"),
+                "{head}"
+            );
+        }
+        let tunnel = &source[source.find("pub struct WintunTunnel {").unwrap()..];
+        let tunnel = &tunnel[..tunnel.find("\n}\n").unwrap()];
+        for kept in ["if_index:", "luid:"] {
+            assert!(!tunnel.contains(kept), "the tunnel keeps `{kept}`");
+        }
+
+        let manager = include_str!("manager.rs").replace('\r', "");
+        in_order(
+            &manager,
+            &[
+                "let tunnel = PlatformTunnel::create(config, local_network_sharing)",
+                ".start(private_key)",
+            ],
+        );
     }
 }
 

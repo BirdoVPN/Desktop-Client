@@ -35,6 +35,9 @@ export function formatBytes(bytes: number): string {
 /** One "GB" of a data cap: the backend sends `bandwidthLimitGb × 1_073_741_824`. */
 const CAP_BYTES_PER_GB = 1024 ** 3;
 
+/** What `formatDataCap` says for no cap; MR-3029: shown only with the fair-use note. */
+export const UNLIMITED_DATA = 'Unlimited data';
+
 /**
  * The plan's monthly data cap as the Profile chip shows it: "50 GB / month",
  * or "Unlimited data" when there is none (0, null, or nothing usable).
@@ -46,7 +49,7 @@ const CAP_BYTES_PER_GB = 1024 ** 3;
  * same cap, so one account reads the same number on every screen and client.
  */
 export function formatDataCap(bytes: number | null | undefined): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return 'Unlimited data';
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return UNLIMITED_DATA;
   const gb = bytes / CAP_BYTES_PER_GB;
   return `${Number.isInteger(gb) ? gb : Number(gb.toFixed(1))} GB / month`;
 }

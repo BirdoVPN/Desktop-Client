@@ -127,6 +127,7 @@ mod gdpr_request_tests {
                     step_up_method: None,
                 },
             )
+            .expect("a client")
             .build()
             .expect("request builds");
 
@@ -175,6 +176,7 @@ mod gdpr_request_tests {
                         step_up_method: None,
                     },
                 )
+                .expect("a client")
                 .build()
                 .unwrap();
             serde_json::from_slice(request.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
@@ -203,6 +205,7 @@ mod gdpr_request_tests {
                         step_up_method: None,
                     },
                 )
+                .expect("a client")
                 .build()
                 .unwrap();
             serde_json::from_slice(request.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
@@ -970,29 +973,25 @@ mod gdpr_request_tests {
     }
 
     /// MR-2483, the wiring `delete_account` cannot be driven through without
-    /// a server: the memory is read BEFORE the attempt, a refresh refused
-    /// after it ends as `AlreadyDeleted`, any other refresh failure still
-    /// answers through the session gate, and every answer is concluded
-    /// through `conclude_gdpr_delete`.
+    /// a server: the memory is read BEFORE the attempt, given to it (what a
+    /// refused refresh means then is `send_deletion_tests`'), and every answer
+    /// is concluded through `conclude_gdpr_delete`.
     #[test]
     fn delete_account_reads_the_unreadable_2xx_before_it_sends() {
         const SOURCE: &str = include_str!("client.rs");
         let start = SOURCE.find("pub async fn delete_account(").unwrap();
         let body = &SOURCE[start..];
-        let body = &body[..body.find("\n    }").unwrap()];
+        let body: String = body[..body.find("\n    }").unwrap()]
+            .split_whitespace()
+            .collect();
         let read = body
-            .find("let unconfirmed_before = self.deletion_unconfirmed();")
+            .find("letunconfirmed_before=self.deletion_unconfirmed();")
             .expect("the memory is read");
-        let sent = body.find("self.send_gdpr_delete(").expect("the request");
+        let sent = body
+            .find(".send_deletion(unconfirmed_before,")
+            .expect("the request");
         assert!(read < sent, "read after the attempt that may set it");
-        let squashed: String = body.split_whitespace().collect();
-        // MR-2533: both 401s the API's own.
-        assert!(squashed.contains("GdprDeleteOutcome::SessionExpired{from_api}=>"));
-        assert!(squashed
-            .contains("ifunconfirmed_before&&from_api&&Self::refresh_says_gone(&refused)=>"));
-        assert!(body.contains(".finish_gdpr_delete(GdprDeleteOutcome::AlreadyDeleted)"));
-        assert!(body.contains("session_gate::error_after_failed_refresh(e)"));
-        assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before, outcome)"));
+        assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before,outcome)"));
     }
 
     /// MR-2533, the wiring: the token refresh's answer, and only it, is read
@@ -1168,6 +1167,7 @@ mod deletion_hold_tests {
                         step_up_method: Some("hold"),
                     },
                 )
+                .expect("a client")
                 .build()
                 .unwrap();
             assert_eq!(request.method(), reqwest::Method::DELETE);
@@ -2005,6 +2005,8 @@ mod types_serialization_tests {
             pq_client_public_key: None,
             pq_client_can_decapsulate: None,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: None,
             desktop_attest_kid: None,
             desktop_attest_sig: None,
@@ -2036,6 +2038,8 @@ mod types_serialization_tests {
             pq_client_public_key: None,
             pq_client_can_decapsulate: None,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: None,
             desktop_attest_kid: None,
             desktop_attest_sig: None,
@@ -2062,6 +2066,8 @@ mod types_serialization_tests {
             pq_client_public_key: None,
             pq_client_can_decapsulate: None,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: None,
             desktop_attest_kid: None,
             desktop_attest_sig: None,
@@ -2089,6 +2095,8 @@ mod types_serialization_tests {
             pq_client_public_key: None,
             pq_client_can_decapsulate: None,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: Some("nonce".to_string()),
             desktop_attest_kid: Some("desk-2026-07".to_string()),
             desktop_attest_sig: Some("sig".to_string()),
@@ -2116,6 +2124,8 @@ mod types_serialization_tests {
             pq_client_public_key: None,
             pq_client_can_decapsulate: None,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: None,
             desktop_attest_kid: None,
             desktop_attest_sig: None,
@@ -2148,6 +2158,8 @@ mod types_serialization_tests {
             pq_client_public_key: pq,
             pq_client_can_decapsulate: can,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: None,
             desktop_attest_kid: None,
             desktop_attest_sig: None,
@@ -2168,6 +2180,8 @@ mod types_serialization_tests {
             pq_client_public_key: pq,
             pq_client_can_decapsulate: can,
             dns_filtering: None,
+            rebuild: None,
+            current_key_id: None,
             desktop_attest_nonce: None,
             desktop_attest_kid: None,
             desktop_attest_sig: None,
@@ -2254,6 +2268,63 @@ mod types_serialization_tests {
         assert_eq!(status.plan, "OPERATIVE");
         assert_eq!(status.devices_used, 2);
         assert_eq!(status.bandwidth_limit, Some(10737418240));
+        // MR-2396: a server older than web #1185 sends none of the billing dates.
+        assert_eq!(status.next_billing_date, None);
+        assert_eq!(status.cancel_at_period_end, None);
+        assert_eq!(status.renews, None);
+        assert_eq!(status.credit_days, None);
+        assert_eq!(status.access_until, None);
+    }
+
+    /// MR-2396: `/auth/me`'s billing dates (web #1185, `renews` from #1220)
+    /// reach the UI under the same camelCase names.
+    #[test]
+    fn subscription_status_carries_the_billing_dates() {
+        let json = r#"{
+            "plan": "operative", "status": "active",
+            "expiresAt": "2030-02-10T12:00:00.000Z",
+            "nextBillingDate": "2030-01-31T12:00:00.000Z",
+            "cancelAtPeriodEnd": false, "renews": true,
+            "creditDays": 10, "accessUntil": "2030-02-10T12:00:00.000Z",
+            "devicesUsed": 1, "devicesLimit": 5, "bandwidthLimit": null
+        }"#;
+        let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            status.next_billing_date.as_deref(),
+            Some("2030-01-31T12:00:00.000Z")
+        );
+        assert_eq!(status.cancel_at_period_end, Some(false));
+        assert_eq!(status.renews, Some(true));
+        assert_eq!(status.credit_days, Some(10));
+        assert_eq!(
+            status.access_until.as_deref(),
+            Some("2030-02-10T12:00:00.000Z")
+        );
+
+        let out = serde_json::to_value(&status).unwrap();
+        assert_eq!(out["nextBillingDate"], "2030-01-31T12:00:00.000Z");
+        assert_eq!(out["cancelAtPeriodEnd"], false);
+        assert_eq!(out["renews"], true);
+        assert_eq!(out["creditDays"], 10);
+        assert_eq!(out["accessUntil"], "2030-02-10T12:00:00.000Z");
+    }
+
+    /// A billing date in a shape this build does not know is absent; the plan
+    /// itself still decodes (a failed decode shows "Couldn't load your plan.").
+    #[test]
+    fn subscription_status_reads_the_billing_dates_leniently() {
+        let json = r#"{
+            "plan": "operative", "status": "active", "expiresAt": null,
+            "nextBillingDate": 17, "cancelAtPeriodEnd": "no", "renews": null,
+            "creditDays": -3, "accessUntil": {"at": "later"}
+        }"#;
+        let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
+        assert_eq!(status.plan, "operative");
+        assert_eq!(status.next_billing_date, None);
+        assert_eq!(status.cancel_at_period_end, None);
+        assert_eq!(status.renews, None);
+        assert_eq!(status.credit_days, None);
+        assert_eq!(status.access_until, None);
     }
 
     /// `GET /api/client-config` → `dnsFilteringAvailable` (the BirdoShield

@@ -123,7 +123,7 @@ jobs:
           fetch-depth: 0 # the gate compares with the base's lockfile
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           package-manager-cache: false
@@ -133,6 +133,73 @@ jobs:
         run: |
           node --test scripts/ci/lock-age.node-test.mjs
           node scripts/ci/lock-age.mjs --base auto
+
+  # MR-3047: every crate version a change adds to src-tauri/Cargo.lock must be at
+  # least 7 days old on crates.io, the rule lock-age holds for npm. Dependabot's
+  # cooldown covers only Dependabot's own PRs. The gate asks crates.io's API about
+  # the added versions and those with an exception, at most one request a second. A
+  # job of its own, not a step of lock-age: five jobs need lock-age, and a crates.io
+  # outage must not skip them.
+  # All checks needs it. Skipped on a docs-only PR, like the rest.
+  crate-age:
+    name: Crate age - every added crate version is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's Cargo.lock
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate.
+      - name: Crate age (every added crate version is at least 7 days old)
+        run: |
+          node --test scripts/ci/crate-age.node-test.mjs
+          node scripts/ci/crate-age.mjs --base auto
+
+  # MR-3047: every action a change adds to .github, or moves to another commit, must
+  # have been public for at least 7 days: its tag points to the pinned commit, and by
+  # GitHub's own times its release and the commit are 7 days old. Dependabot's
+  # cooldown covers only Dependabot's own PRs. A job of its own, like crate-age.
+  # All checks needs it. Skipped on a docs-only PR, like the rest.
+  action-age:
+    name: Action age - every added action is at least 7 days old
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate compares with the base's .github
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Self-test first, then the gate. The token only raises GitHub's limit of
+      # requests an hour; the gate asks without it when GitHub refuses it.
+      - name: Action age (every added action is at least 7 days old)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --test scripts/ci/action-age.node-test.mjs
+          node scripts/ci/action-age.mjs --base auto
 
   # rustfmt + clippy, split from the test job so the two run in parallel.
   rust-lint:
@@ -489,7 +556,9 @@ jobs:
           # and MR-654's app_data_removal::tests (--with-app-data removes the
           # account's folders and keystore entries without following a planted
           # link, and the .deb's postrm removes the same folders), a #[cfg(unix)]
-          # module. AUD-DESK-16: and clipboard::tests, whose
+          # module. MR-3170: and quit_signals::tests (a closed Terminal, Ctrl+C
+          # and a plain `kill` run the quit that removes the kill switch's
+          # block), #[cfg(unix)] too. AUD-DESK-16: and clipboard::tests, whose
           # off_windows_the_ui_copies (off Windows the copy command does nothing
           # natively and the UI copies) is #[cfg(not(target_os = "windows"))]; and
           # webview2::tests, whose symlinked-dump-folder refusal is the
@@ -515,7 +584,7 @@ jobs:
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
           # Space-separated: libtest
           # runs every test matching ANY of the filters after `--`.
-          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
+          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
           # The cfg-gated file those tests live in.
           SRC: ${{ matrix.os == 'macos' && 'src/vpn/tunnel_macos.rs' || 'src/vpn/tunnel_linux.rs' }}
           # Every test module in $SRC that some step of THIS job executes -
@@ -672,6 +741,11 @@ jobs:
       # on 443 may get out (github.com and its CDN included), and IPv6 permits
       # no 443 at all. The chains are NEVER hooked into OUTPUT/INPUT/FORWARD,
       # so the runner's own traffic is untouched (the test asserts that too).
+      #
+      # MR-3170: and what an ended app leaves there. That test hooks the block
+      # for real, in a network namespace that it makes for itself: after a
+      # `kill -9` the block holds and the next start removes it; after the
+      # SIGHUP of a closed Terminal the app removes it itself.
       - name: Kill-switch chain build test (Linux, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri
@@ -691,6 +765,17 @@ jobs:
             echo "::error::iptables_chain_tests did not run"
             exit 1
           fi
+          test=a_killed_run_stays_blocked_and_a_signalled_one_cleans_up
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib "$test" -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::$test failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE "^test [a-z0-9_:]*::$test" <<<"$out"; then
+            echo "::error::$test did not run"
+            exit 1
+          fi
 
       # F-008 macOS: the ONE tolerated route failure, proven rather than
       # asserted in a comment. The owner has no Mac, so this runner is the only
@@ -700,8 +785,9 @@ jobs:
       # recovery. MR-2088: teardown leaves an endpoint route it did not add, a
       # start neither takes nor deletes another utun's route at one of its
       # prefixes (TEST-NET-2 through a second utun) and its unwind removes the
-      # endpoint route it pinned, and a dropped tunnel removes it too. Five
-      # tests, all required.
+      # endpoint route it pinned, and a dropped tunnel removes it too. A Stealth
+      # session, whose WireGuard endpoint is a local proxy, keeps the relay that
+      # the proxy dials outside its own routes. Six tests, all required.
       - name: Endpoint-route + route-ownership tests (macOS, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
         working-directory: src-tauri
@@ -713,7 +799,7 @@ jobs:
             exit 1
           }
           echo "$out"
-          if ! grep -qE 'test result: ok\. 5 passed' <<<"$out"; then
+          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
             echo "::error::the macOS endpoint-route root tests did not all run"
             exit 1
           fi
@@ -781,7 +867,9 @@ jobs:
       # was routed there), and a Stealth switch, whose WireGuard endpoint is a
       # local proxy, reaches its upstream relay through the hold (the
       # upstream sits behind a veth pair in a namespace of its own, so the
-      # hold judges it as a real relay). The tests refuse to run outside that
+      # hold judges it as a real relay). A session, with Stealth and without,
+      # carries data there and back to a relay that only the default route
+      # leads to, as every real relay. The tests refuse to run outside that
       # namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
@@ -795,10 +883,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Seventeen tests, all required: an --ignored filter that matches
+          # Nineteen tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 17 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all seventeen tests"
+          if ! grep -qE 'test result: ok\. 19 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all nineteen tests"
             exit 1
           fi
 
@@ -916,7 +1004,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1025,7 +1113,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1103,7 +1191,7 @@ jobs:
   # the published v1.4.45 artifacts when the gate was written.
   xray-gate-selftest-unix:
     name: Bundled-xray gate self-test (${{ matrix.os }})
-    needs: changes
+    needs: [changes, lock-age]
     if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
@@ -1125,6 +1213,25 @@ jobs:
 
       - name: Run the gate against fake packages (pass + must-fail scenarios)
         run: bash scripts/ci/verify-bundled-xray.tests.sh
+
+      # MR-3178: release.yml's other post-bundle gate on the Mac packages, the
+      # signature (scripts/ci/verify-macos-signature.sh). On macOS the locked
+      # Tauri CLI packs a tiny program with this repo's tauri.conf.json, so a
+      # change that loses the signature fails here and not on release day.
+      - name: Setup Node.js
+        if: matrix.os == 'macos'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (the locked @tauri-apps/cli)
+        if: matrix.os == 'macos'
+        run: npm ci
+
+      - name: Run the Mac signature gate (pass + must-fail scenarios)
+        run: bash scripts/ci/verify-macos-signature.tests.sh
 
   # MR-2072 (AUD-DESK-21): release.yml's release job verifies every updater
   # .sig against tauri.conf.json's updater pubkey before it publishes
@@ -1148,7 +1255,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1185,7 +1292,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1469,6 +1576,8 @@ jobs:
     needs:
       - changes
       - lock-age
+      - crate-age
+      - action-age
       - rust-lint
       - rust-tests
       - cross-check

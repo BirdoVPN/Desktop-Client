@@ -240,7 +240,7 @@ pub fn build_vpn_config(
         .map(|n| n.name)
         .unwrap_or_else(|| format!("Server {}", server_id));
 
-    let config = VpnConfig {
+    let mut config = VpnConfig {
         server_id: server_id.to_string(),
         key_id,
         public_key,
@@ -265,8 +265,9 @@ pub fn build_vpn_config(
     // under a green "Protected". This is the single choke point every connect
     // path funnels through (session::prepare_tunnel, which the user connect,
     // Multi-Hop and auto-reconnect all share); the per-platform tunnels
-    // re-check it in validate_config as defense in depth.
-    crate::vpn::validate_tunnel_scope(&config)?;
+    // re-check it in validate_config as defense in depth. What passes is kept
+    // in one spelling, the one the route code of every platform splits.
+    crate::vpn::settle_scope(&mut config)?;
 
     Ok((config, server_name))
 }
@@ -732,15 +733,41 @@ pub(crate) fn derive_quantum_psk(
     Ok(None)
 }
 
+/// `stealthUnavailableReason` for a plan without Stealth Mode: the one reason
+/// a connect that asked for it goes on without ([`stealth_not_in_plan`]).
+const REASON_NOT_IN_PLAN: &str = "entitlement";
+
+/// This connect asked for Stealth Mode, and the server made it without, for
+/// the plan. The saved switch outlives the plan it was turned on with, so a
+/// refusal here left a user whose plan had ended with no connection at all.
+/// The session goes on without Stealth Mode, and it says so
+/// (`VpnStatus::stealth_not_in_plan`, a banner on Home). The switch stays as it
+/// was saved: it counts again with a plan that has it.
+///
+/// Only for this answer, word for word: `stealthEnabled: false` with
+/// `entitlement` beside it. A server with none to give (`unconfigured`), a
+/// reason this build does not know, one that is not a string, or none at all
+/// is refused by [`enforce_requested_protection`].
+pub(crate) fn stealth_not_in_plan(response: &ConnectResponse, stealth_mode: bool) -> bool {
+    stealth_mode
+        && response.stealth_enabled == Some(false)
+        && response.stealth_unavailable_reason.as_deref() == Some(REASON_NOT_IN_PLAN)
+}
+
 /// Fail closed if the user requested a protected mode but the backend response
 /// did not enable that mode. This prevents silent downgrade paths in normal
 /// connect, quick-connect, multi-hop, and auto-reconnect.
+///
+/// Stealth Mode counts as enabled only with an endpoint to run it to: without
+/// one `start_stealth_tunnel` starts nothing. The one way on without it is
+/// [`stealth_not_in_plan`], which the user is told.
 pub(crate) fn enforce_requested_protection(
     response: &ConnectResponse,
     stealth_mode: bool,
     quantum_protection: bool,
 ) -> Result<(), IpcError> {
-    if stealth_mode && !response.stealth_enabled.unwrap_or(false) {
+    let stealth = response.stealth_enabled.unwrap_or(false) && response.xray_endpoint.is_some();
+    if stealth_mode && !stealth && !stealth_not_in_plan(response, stealth_mode) {
         return Err(stealth_failed(
             "Stealth mode was requested but the server did not enable it. Connection aborted to prevent a silent downgrade.",
         ));
@@ -835,6 +862,10 @@ pub struct VpnStatus {
     pub connected_at: Option<String>,
     pub server_name: Option<String>,
     pub stealth_active: bool,
+    /// Stealth Mode was asked for and this session runs without it, because
+    /// the plan does not include it (`SessionLabel::stealth_not_in_plan`).
+    /// Home says so while connected.
+    pub stealth_not_in_plan: bool,
     pub quantum_active: bool,
     pub pq_mode: crate::vpn::birdo_pq::PqMode,
 
@@ -906,6 +937,7 @@ pub(crate) async fn build_vpn_status(
         connected_at: stats.connected_at.map(|t| t.to_rfc3339()),
         server_name: stats.server_name,
         stealth_active: xray_manager.is_running_now(),
+        stealth_not_in_plan: published.stealth_not_in_plan,
         quantum_active: crate::vpn::birdo_pq::current_mode()
             == crate::vpn::birdo_pq::PqMode::Bilateral,
         pq_mode: crate::vpn::birdo_pq::current_mode(),
@@ -1905,6 +1937,106 @@ mod tests {
         }
     }
 
+    /// Spellings of the whole IPv4 space the scope check accepts.
+    const WHOLE_V4: [&[&str]; 9] = [
+        &["0.0.0.0/0"],
+        &["0.0.0.0/00"],
+        &["0.0.0.0/+0"],
+        &["1.2.3.4/0"],
+        &["0.0.0.0/1", "128.0.0.0/1"],
+        &["1.0.0.0/1", "129.0.0.0/1"],
+        &["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"],
+        &["0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/2"],
+        &["0.0.0.0/0", "10.0.0.0/8"],
+    ];
+
+    /// The same for both families.
+    const WHOLE_V4_AND_V6: [&[&str]; 6] = [
+        &["0.0.0.0/0", "::/0"],
+        &["0.0.0.0/0", "::/00"],
+        &["0.0.0.0/0", "0:0::0/0"],
+        &["0.0.0.0/0", "2001:db8::1/0"],
+        &["0.0.0.0/0", "::/1", "8000::/1"],
+        &["0.0.0.0/0", "1::/1", "8001::/1"],
+    ];
+
+    fn config_with_scope(scope: &[&str], client_ipv6: Option<&str>) -> Result<VpnConfig, String> {
+        let mut response = serde_json::json!({
+            "success": true,
+            "keyId": "k1",
+            "publicKey": "cGs=",
+            "assignedIp": "10.8.0.2",
+            "serverPublicKey": "c3BrPQ==",
+            "endpoint": "203.0.113.1:51820",
+            "allowedIps": scope,
+        });
+        if let Some(address) = client_ipv6 {
+            response["clientIpv6"] = address.into();
+        }
+        let response: ConnectResponse = serde_json::from_value(response).unwrap();
+        build_vpn_config(response, "ams-1", None, 0, "auto").map(|(config, _)| config)
+    }
+
+    /// The tunnel scope reaches the platform tunnels in one spelling, however
+    /// the server wrote it, and only after the check: a scope that is not the
+    /// whole address space is still refused.
+    #[test]
+    fn the_config_carries_the_tunnel_scope_in_one_spelling() {
+        for scope in WHOLE_V4 {
+            let config = config_with_scope(scope, None).unwrap();
+            assert_eq!(config.allowed_ips, ["0.0.0.0/0"], "{scope:?}");
+            assert!(config.allowed_ips_v6.is_empty(), "{scope:?}");
+        }
+        for scope in WHOLE_V4_AND_V6 {
+            let config = config_with_scope(scope, Some("fd00::2/128")).unwrap();
+            assert_eq!(config.allowed_ips, ["0.0.0.0/0"], "{scope:?}");
+            assert_eq!(config.allowed_ips_v6, ["::/0"], "{scope:?}");
+
+            // Without a tunnel IPv6 address there is nothing to route.
+            let config = config_with_scope(scope, None).unwrap();
+            assert_eq!(config.allowed_ips, ["0.0.0.0/0"], "{scope:?}");
+            assert!(config.allowed_ips_v6.is_empty(), "{scope:?}");
+        }
+
+        for scope in [&["10.0.0.0/8"][..], &["0.0.0.0/1"], &["0.0.0.0/0/0"]] {
+            assert!(config_with_scope(scope, None).is_err(), "{scope:?}");
+        }
+        let half_v6 = config_with_scope(&["0.0.0.0/0", "::/1"], Some("fd00::2/128"));
+        assert!(half_v6.is_err(), "{half_v6:?}");
+    }
+
+    /// What Windows adds for each of these spellings: the two halves, each of
+    /// them mandatory, and nothing else.
+    #[test]
+    fn every_accepted_scope_gives_windows_both_halves() {
+        use crate::vpn::win_routes;
+        let half = |network: &str| (network.to_string(), "128.0.0.0".to_string());
+
+        let ipv4_only = WHOLE_V4.into_iter().map(|scope| (scope, None));
+        let dual_stack = WHOLE_V4_AND_V6
+            .into_iter()
+            .map(|scope| (scope, Some("fd00::2/128")));
+        for (scope, client_ipv6) in ipv4_only.chain(dual_stack) {
+            let config = config_with_scope(scope, client_ipv6).unwrap();
+            let routes = win_routes::v4(&config.allowed_ips).unwrap();
+            assert_eq!(routes, [half("0.0.0.0"), half("128.0.0.0")], "{scope:?}");
+            assert!(
+                routes
+                    .iter()
+                    .all(|(network, mask)| win_routes::is_half_v4(network, mask)),
+                "{scope:?}"
+            );
+            if client_ipv6.is_some() {
+                let routes: Vec<String> = win_routes::v6(&config.allowed_ips_v6)
+                    .unwrap()
+                    .iter()
+                    .map(|(network, prefix)| format!("{network}/{prefix}"))
+                    .collect();
+                assert_eq!(routes, ["::/1", "8000::/1"], "{scope:?}");
+            }
+        }
+    }
+
     /// AUD-DESK-08: a relay the kill switch could not permit, a host name or
     /// an IPv6 literal, is refused here, the Stealth relay too when Stealth is
     /// used. Before, it was built, and the permit stayed on the previous
@@ -2255,6 +2387,7 @@ mod tests {
             connected_at: None,
             server_name: Some("Frankfurt → Reykjavik".into()),
             stealth_active: false,
+            stealth_not_in_plan: true,
             quantum_active: false,
             pq_mode: crate::vpn::birdo_pq::PqMode::Disabled,
             dns_degraded: vec![],
@@ -2288,11 +2421,13 @@ mod tests {
                 "serverName",
                 "serverOrigin",
                 "state",
-                "stealthActive"
+                "stealthActive",
+                "stealthNotInPlan"
             ]
         );
         assert_eq!(json["phase"], "handshaking");
         assert_eq!(json["serverOrigin"], "user", "MR-2569");
+        assert_eq!(json["stealthNotInPlan"], true);
         assert_eq!(json["gaveUp"], serde_json::json!({ "attempts": 10 }));
         assert_eq!(json["error"]["code"], "server_unreachable");
         assert!(json["error"].get("retry_after_secs").is_some());
@@ -2327,6 +2462,104 @@ mod tests {
         assert!(enforce_requested_protection(&resp, false, false).is_ok());
     }
 
+    /// The answer to a connect, with `fields` in it, as the single-hop and the
+    /// Multi-Hop door read it from the wire.
+    fn answers(fields: serde_json::Value) -> [ConnectResponse; 2] {
+        let mut wire = serde_json::json!({ "success": true, "quantumEnabled": false });
+        wire.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let single: ConnectResponse = serde_json::from_value(wire.clone()).unwrap();
+        let multi: crate::api::types::MultiHopConnectResponse =
+            serde_json::from_value(wire).unwrap();
+        [single, multi.into()]
+    }
+
+    /// The saved Stealth Mode switch outlives the plan it was turned on with.
+    /// The server then answers with a tunnel that has none and says why, and
+    /// the connect goes on: refused, that user could not connect at all.
+    #[test]
+    fn a_plan_without_stealth_mode_connects_without_it() {
+        for answer in answers(serde_json::json!({
+            "stealthEnabled": false,
+            "stealthUnavailableReason": "entitlement",
+        })) {
+            assert_eq!(enforce_requested_protection(&answer, true, false), Ok(()));
+            assert!(stealth_not_in_plan(&answer, true));
+            // Nobody asked for it: nothing is missing, and nothing is said.
+            assert_eq!(enforce_requested_protection(&answer, false, false), Ok(()));
+            assert!(!stealth_not_in_plan(&answer, false));
+            // It excuses Stealth Mode and nothing else.
+            assert_eq!(
+                enforce_requested_protection(&answer, true, true)
+                    .unwrap_err()
+                    .code,
+                IpcErrorCode::PqFailed
+            );
+        }
+    }
+
+    /// Any other answer without Stealth Mode to run is refused, as it always
+    /// was: this app never goes on without it for a reason it cannot name to
+    /// the user. A grant with no endpoint is one of them: nothing would start.
+    #[test]
+    fn every_other_answer_without_stealth_mode_is_refused() {
+        for fields in [
+            serde_json::json!({}),
+            serde_json::json!({ "stealthEnabled": null }),
+            serde_json::json!({ "stealthEnabled": false }),
+            serde_json::json!({ "stealthEnabled": false, "stealthUnavailableReason": null }),
+            serde_json::json!({ "stealthEnabled": false, "stealthUnavailableReason": "" }),
+            serde_json::json!({
+                "stealthEnabled": false, "stealthUnavailableReason": "unconfigured"
+            }),
+            serde_json::json!({ "stealthEnabled": false, "stealthUnavailableReason": "plan" }),
+            serde_json::json!({
+                "stealthEnabled": false, "stealthUnavailableReason": "Entitlement"
+            }),
+            serde_json::json!({
+                "stealthEnabled": false, "stealthUnavailableReason": " entitlement"
+            }),
+            serde_json::json!({ "stealthEnabled": false, "stealthUnavailableReason": 1 }),
+            serde_json::json!({ "stealthEnabled": false, "stealthUnavailableReason": true }),
+            serde_json::json!({
+                "stealthEnabled": false, "stealthUnavailableReason": ["entitlement"]
+            }),
+            // The reason without the answer it belongs to.
+            serde_json::json!({ "stealthUnavailableReason": "entitlement" }),
+            // Granted, and nowhere to run it to.
+            serde_json::json!({ "stealthEnabled": true }),
+            serde_json::json!({
+                "stealthEnabled": true, "stealthUnavailableReason": "entitlement"
+            }),
+        ] {
+            for answer in answers(fields.clone()) {
+                assert!(!stealth_not_in_plan(&answer, true), "{fields}");
+                let refused = enforce_requested_protection(&answer, true, false);
+                assert_eq!(
+                    refused.map_err(|e| e.code),
+                    Err(IpcErrorCode::StealthFailed),
+                    "{fields}"
+                );
+                // Without the wish there is nothing to hold it to.
+                assert_eq!(enforce_requested_protection(&answer, false, false), Ok(()));
+            }
+        }
+    }
+
+    /// Granted with an endpoint: as asked, whatever stands beside it.
+    #[test]
+    fn a_granted_stealth_mode_is_not_missing_from_the_plan() {
+        for answer in answers(serde_json::json!({
+            "stealthEnabled": true,
+            "xrayEndpoint": "203.0.113.7:443",
+            "stealthUnavailableReason": "entitlement",
+        })) {
+            assert_eq!(enforce_requested_protection(&answer, true, false), Ok(()));
+            assert!(!stealth_not_in_plan(&answer, true));
+        }
+    }
+
     // ------------------------------------------------------------------
     // OPEN-WORK G5: with `pqClientCanDecapsulate:true` on the wire the backend
     // withholds `presharedKey`. This proves that a withheld PSK can never
@@ -2343,6 +2576,7 @@ mod tests {
             message: None,
             quota_exceeded: false,
             refusal_reason: None,
+            rebuild_refused: None,
             account_restriction: None,
             device_notice: None,
             key_id: Some("k1".into()),
@@ -2358,6 +2592,7 @@ mod tests {
             persistent_keepalive: None,
             server_node: None,
             stealth_enabled: None,
+            stealth_unavailable_reason: None,
             xray_endpoint: None,
             xray_uuid: None,
             xray_public_key: None,

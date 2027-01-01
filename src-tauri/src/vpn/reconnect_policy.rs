@@ -94,7 +94,8 @@ pub enum DropCause {
     NetworkLost,
     /// The tunnel's own packet path stopped running: it has not ticked
     /// boringtun's timers for `wireguard_new::PACKET_PATH_STALL`, whatever the
-    /// relay is doing (WIN-FIX-3 P0). This client is at fault, not the node:
+    /// relay is doing (WIN-FIX-3 P0), or it lost its adapter (MR-3225: the
+    /// Wintun session ended with it). This client is at fault, not the node:
     /// a one-off is re-dialled without backoff and never counts toward the
     /// breaker, like a moved path — but see [`RECURRING_STALLS`].
     PacketPathStalled,

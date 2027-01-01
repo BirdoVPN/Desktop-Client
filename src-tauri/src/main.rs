@@ -253,6 +253,8 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::updater::install_update,
         commands::updater::get_required_update,
         commands::update_resume::take_update_resume, // MR-1861: the session an update ended
+        commands::update_resume::take_failed_update, // MR-3026: the last update did not go in
+        commands::update_resume::take_old_version_left, // MR-3065: an old MSI is still installed
         // A-M50: Linux new-version notice (no updater endpoint, no apt repo)
         commands::linux_release::check_linux_release,
         commands::linux_release::open_linux_release_page,
@@ -458,15 +460,12 @@ fn main() {
     info!("Birdo VPN Client starting...");
 
     // Install ring as the process-level rustls CryptoProvider. Our own client
-    // configs select ring explicitly (see api/cert_pin.rs), but library code we
+    // configs select it explicitly (`cert_pin::tls_provider`), but library code we
     // don't control (e.g. the updater plugin's reqwest) may build rustls configs
     // from the process default, and rustls panics rather than guessing when a
     // dependency turns a second provider on. Installing one here keeps that
     // from depending on what else is in the graph.
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
+    if api::cert_pin::tls_provider().install_default().is_err() {
         tracing::warn!("rustls CryptoProvider was already installed — continuing");
     }
 
@@ -681,6 +680,23 @@ fn main() {
                 auto_reconnect.set_app_handle(app.handle().clone());
                 app.manage(auto_reconnect);
                 info!("Auto-reconnect service registered");
+            }
+
+            // MR-3170: closing the Terminal that started the app, Ctrl+C and a
+            // plain `kill` end it the way Quit does. They used to end it on
+            // the spot, with the kill switch's block and the tunnel's DNS left
+            // in the system. Here, not earlier: the teardown needs the service
+            // above, and before it there is no session to tear down.
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                utils::quit_signals::quit_on_a_signal(
+                    EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN + EXIT_FALLBACK_MARGIN,
+                    move |signal| {
+                        info!("{signal} received: ending BirdoVPN the way Quit does");
+                        handle.exit(0);
+                    },
+                );
             }
 
             // The OS network signals the reconnect engine reads (default-route

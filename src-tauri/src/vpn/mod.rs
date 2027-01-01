@@ -69,6 +69,11 @@ pub(crate) const EMERGENCY_TEARDOWN_BOUND: std::time::Duration = std::time::Dura
 #[cfg(target_os = "windows")]
 mod tunnel_dns; // netsh DNS reads + their captured-output parsers (Windows only)
 
+// The routes a Windows connect adds for the tunnel scope, as testable data.
+// Compiled into every test build too, so the Linux job runs its tests.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_routes;
+
 // The event-driven Wintun <-> WireGuard packet path (W1-006)
 #[cfg(target_os = "windows")]
 mod data_plane;
@@ -157,8 +162,8 @@ mod tests;
 /// Refuse a server-supplied tunnel scope that leaves part of the address
 /// space OUTSIDE the tunnel.
 ///
-/// The connect response's `allowed_ips` become the routes the client installs
-/// verbatim; everything they do not cover keeps flowing over the physical NIC
+/// The connect response's `allowed_ips` say which routes the client installs;
+/// everything they do not cover keeps flowing over the physical NIC
 /// with the user's real IP while the UI reports Connected. A compromised
 /// backend, a stolen API credential, or a forged connect response could
 /// therefore silently de-anonymise users by shrinking the scope. The backend
@@ -240,6 +245,23 @@ pub fn validate_tunnel_scope(config: &crate::api::types::VpnConfig) -> Result<()
         }
     }
 
+    Ok(())
+}
+
+/// Check the server's tunnel scope and keep it in one spelling.
+///
+/// [`validate_tunnel_scope`] accepts nothing less than the full address space,
+/// so every scope that passes means the same routes. From here on the config
+/// says it one way, which each platform's route code splits into two halves:
+/// `0.0.0.0/0`, and `::/0` when it routes IPv6. Without a tunnel IPv6 address
+/// the client blocks IPv6, and the config names no IPv6 route at all.
+pub(crate) fn settle_scope(config: &mut crate::api::types::VpnConfig) -> Result<(), String> {
+    validate_tunnel_scope(config)?;
+    config.allowed_ips = vec!["0.0.0.0/0".to_string()];
+    config.allowed_ips_v6 = match config.client_ipv6 {
+        Some(_) => vec!["::/0".to_string()],
+        None => Vec::new(),
+    };
     Ok(())
 }
 
@@ -2217,7 +2239,14 @@ pub mod dns_journal {
                     "${EndIf}",
                 ],
             );
-            assert_eq!(HOOKS.matches("WriteRegDWORD").count(), 1);
+            // Written in that one place. The hooks' only other flag is the one
+            // that asks the app to speak (an_old_msi_that_stays_is_said).
+            let dword = r#"WriteRegDWORD HKLM "${BIRDO_STATE_KEY}""#;
+            for flag in ["LEGACY_UPGRADE", "OLD_VERSION_NOTICE"] {
+                let write = format!(r#"{dword} "${{BIRDO_{flag}_VALUE}}" 1"#);
+                assert_eq!(HOOKS.matches(&write).count(), 1, "{write}");
+            }
+            assert_eq!(HOOKS.matches("WriteRegDWORD").count(), 2);
             in_order(
                 hook_macro("NSIS_HOOK_POSTUNINSTALL"),
                 &[
@@ -2322,7 +2351,15 @@ pub mod dns_journal {
                 &[
                     "RSTRTMGR::RmGetList(",
                     "IntOp $3 $3 & ${BIRDO_RM_CANNOT_CLOSE}",
-                    "${If} $3 <> 0",
+                    "${If} $3 = 0",
+                    r#"StrCpy $BirdoExeOpenIn "${BIRDO_RM_NO_NAME}""#,
+                    "${EndIf}",
+                    // Programs that can be closed: named for the log only.
+                    r#"${If} $BirdoExeOpenIn != """#,
+                    "StrCpy $BirdoExeOpenIn $5",
+                    r#"StrCpy $5 """#,
+                    "${EndIf}",
+                    "StrCpy $0 $5",
                 ],
             );
             in_order(
@@ -2343,16 +2380,94 @@ pub mod dns_journal {
                 pre,
                 &[
                     "Call BirdoMsiEraEntries",
-                    "Call BirdoWaitForExe",
+                    r#"!insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
                     "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
-                    "Call BirdoWaitForExe",
+                    r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#,
                 ],
             );
-            assert_eq!(pre.matches("Call BirdoWaitForExe").count(), 2);
-            assert!(pre.trim_end().ends_with("Call BirdoWaitForExe"));
+            assert_eq!(pre.matches("BIRDO_WAIT_FOR_EXE").count(), 2);
+            assert!(pre
+                .trim_end()
+                .ends_with(r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#));
+            assert!(hook_macro("BIRDO_WAIT_FOR_EXE").contains("Call BirdoWaitForExe"));
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
+        }
+
+        /// MR-3027: one answer decides. The template's check starts with the
+        /// hook's own look, and ends there if nobody has the exe open: a second
+        /// question a moment later could have another answer, and most likely that
+        /// stopped an install in 0.2 s on 2026-12-24. "Nobody" is only what
+        /// Restart Manager said, never a question that failed.
+        /// (nsis-msi-era-upgrade.ps1 takes the exe again right after the first
+        /// look.)
+        #[test]
+        fn the_templates_check_takes_the_hooks_answer() {
+            let holders = hook_function("${un}BirdoExeHolders");
+            in_order(
+                holders,
+                &[
+                    "StrCpy $BirdoExeFree 0",
+                    "RSTRTMGR::RmGetList(",
+                    "${If} $0 == 0",
+                    "StrCpy $BirdoExeFree 1",
+                    "${ElseIf} $0 == ${ERROR_MORE_DATA}",
+                    "RSTRTMGR::RmGetList(",
+                    "${If} $0 == 0",
+                    "${If} $2 = 0",
+                    "StrCpy $BirdoExeFree 1",
+                    "${EndIf}",
+                ],
+            );
+            assert_eq!(HOOKS.matches("StrCpy $BirdoExeFree 1").count(), 2);
+            in_order(
+                hook_function("${un}BirdoLastLook"),
+                &[
+                    "StrCpy $BirdoExeFree 0",
+                    "${If} $BirdoInstallWaitedMs < ${BIRDO_INSTALL_WAIT_MAX_MS}",
+                    "Call ${un}BirdoWaitForExe",
+                    // No time left: it still looks once itself.
+                    "${ElseIf} ${FileExists}",
+                    "Call ${un}BirdoExeHolders",
+                    "${EndIf}",
+                ],
+            );
+            in_order(
+                hook_macro("BIRDO_LAST_LOOK"),
+                &[
+                    "!ifdef __UNINSTALL__",
+                    "Call un.BirdoLastLook",
+                    "!else",
+                    "Call BirdoLastLook",
+                    "!endif",
+                    "${If} $BirdoExeFree = 1",
+                    "StrCpy $0 -1",
+                    "${EndIf}",
+                ],
+            );
+            // The hook's own functions keep NSIS's macro: they come first.
+            in_order(
+                HOOKS,
+                &[
+                    r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS """#,
+                    r#"!insertmacro BIRDO_EXE_WAIT_FUNCTIONS "un.""#,
+                    "!macroundef RestartManager_RegisterFile",
+                    "!macro RestartManager_RegisterFile handle path",
+                ],
+            );
+            in_order(
+                hook_macro("RestartManager_RegisterFile"),
+                &[
+                    r#"!if "${path}" != "$INSTDIR\${BIRDO_MAIN_EXE}""#,
+                    "!error",
+                    "!endif",
+                    "RSTRTMGR::RmRegisterResources(",
+                    "${If} $0 = 0",
+                    "!insertmacro BIRDO_LAST_LOOK",
+                    "${EndIf}",
+                ],
+            );
         }
 
         /// MR-3050: the uninstaller waits with the same functions, and does
@@ -2375,8 +2490,109 @@ pub mod dns_journal {
                 .collect();
             assert_eq!(
                 before,
-                [r#"Push "uninstalling""#, "Call un.BirdoWaitForExe"]
+                [
+                    r#"Push "uninstalling""#,
+                    "Call un.BirdoWaitForExe",
+                    "Exch $0",
+                    "Pop $0",
+                ]
             );
+        }
+
+        /// MR-3026: after an in-app update that failed, the installer starts
+        /// BirdoVPN again, once, and only the files that it found: recorded
+        /// before anything changes, dropped before the old MSI is removed, and
+        /// compared right before the start. If BirdoVPN runs by then, there is
+        /// no note and no start. (nsis-msi-era-upgrade.ps1 runs it;
+        /// check-generated-nsis.sh compares the call with the template's.)
+        #[test]
+        fn a_failed_update_starts_only_the_version_it_found() {
+            let pre = hook_macro("NSIS_HOOK_PREINSTALL");
+            in_order(
+                pre,
+                &[
+                    "birdo_update_failed:",
+                    r#"StrCpy $BirdoUpdateFailed """#,
+                    r#"${GetOptions} $CMDLINE "/R" $R0"#,
+                    "${AndIf} $UpdateMode = 1",
+                    "Push $R1",
+                    r#"System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${BUNDLEID}-sim") p .R0 ?e'"#,
+                    "Pop $R1",
+                    "System::Call 'kernel32::CloseHandle(p R0)'",
+                    "${ElseIf} $R1 = 5",
+                    r#"${If} $R1 == "running""#,
+                    "${Else}",
+                    r#""${BIRDO_UPDATE_FAILED_VALUE}" "${VERSION}""#,
+                    "Call BirdoAppStamp",
+                    r#"${If} $R0 != """#,
+                    "${AndIf} $R0 == $BirdoOldApp",
+                    "nsis_tauri_utils::RunAsUser",
+                    "Pop $R1",
+                    "Call BirdoLogInstallWait",
+                    "birdo_update_failed_end:",
+                    "Call BirdoAdoptLegacyRecord",
+                    "Call BirdoAppStamp",
+                    "Pop $BirdoOldApp",
+                    "GetLabelAddress $BirdoUpdateFailed birdo_update_failed",
+                    r#"BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
+                    r#"StrCpy $BirdoOldApp """#,
+                    "Call BirdoMsiEraEntries",
+                    r#"BIRDO_WAIT_FOR_EXE "copying the files""#,
+                ],
+            );
+            assert_eq!(pre.matches("RunAsUser").count(), 1);
+            assert!(!HOOKS.contains("FindProcessCurrentUser"));
+            assert_eq!(pre.matches("${BIRDO_UPDATE_FAILED_VALUE}").count(), 1);
+            in_order(
+                hook_function("BirdoAppStamp"),
+                &[
+                    r#"Push "$INSTDIR\${BIRDO_MAIN_EXE}""#,
+                    r#"Push "$INSTDIR\resources\xray.exe""#,
+                    r#"Push "$INSTDIR\resources\wintun.dll""#,
+                ],
+            );
+            in_order(
+                hook_function(".onInstFailed"),
+                &[
+                    // MR-3027: who had the exe, if the installer could close it.
+                    r#"${If} $BirdoExeOpenIn != """#,
+                    r#"Push "at the last check: open in $BirdoExeOpenIn""#,
+                    "Call BirdoLogInstallWait",
+                    r#"${If} $BirdoUpdateFailed != """#,
+                    "Call $BirdoUpdateFailed",
+                ],
+            );
+            // An install that went in leaves nothing to do, and no old note.
+            in_order(
+                hook_macro("NSIS_HOOK_POSTINSTALL"),
+                &[
+                    r#"StrCpy $BirdoUpdateFailed """#,
+                    r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}""#,
+                ],
+            );
+        }
+
+        /// MR-3026: the installer finds a running BirdoVPN by the mutex that
+        /// tauri-plugin-single-instance holds in the user's session,
+        /// "<identifier>-sim" (src/platform_impl/windows.rs of 2.5.5). Another
+        /// version may name it otherwise: read that file before moving the pin.
+        #[test]
+        fn the_installer_asks_for_the_single_instance_mutex_of_the_pinned_plugin() {
+            let lock = include_str!("../../Cargo.lock").replace('\r', "");
+            let entries: Vec<&str> = lock
+                .split("\n[[package]]\n")
+                .filter(|p| p.starts_with("name = \"tauri-plugin-single-instance\"\n"))
+                .collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "one tauri-plugin-single-instance in Cargo.lock"
+            );
+            assert!(
+                entries[0].contains("\nversion = \"2.5.5\"\n"),
+                "tauri-plugin-single-instance moved: check its mutex name against nsis-hooks.nsh"
+            );
+            assert_eq!(HOOKS.matches(r#"w "${BUNDLEID}-sim")"#).count(), 1);
         }
 
         /// D8: an upgrade from the old publisher adopts its install record
@@ -2481,9 +2697,9 @@ pub mod dns_journal {
                     "MsiQueryProductStateW",
                     "${If} $1 = -1",
                     r#"DeleteRegKey HKLM "${BIRDO_UNINSTALL_ROOT}\$0""#,
-                    // Only an installed product is uninstalled, its code quoted.
+                    // Only an installed product is uninstalled.
                     "${ElseIf} $1 = 5",
-                    r#"msiexec.exe" /x "$0" /qn /norestart"#,
+                    "Call BirdoMsiexecRemove",
                     "${ElseIf} $1 == 3010",
                     "StrCpy $BirdoMsiEraRemoved 1",
                     "SetRebootFlag true",
@@ -2492,6 +2708,10 @@ pub mod dns_journal {
                     "Leaving $0 alone",
                 ],
             );
+            // Its code quoted, and nowhere else in the hooks.
+            let ask = hook_function("BirdoMsiexecRemove");
+            assert!(ask.contains(r#"msiexec.exe" /x "$0" /qn /norestart"#));
+            assert_eq!(HOOKS.matches(r#"msiexec.exe" /x"#).count(), 1);
             // After a 3010, a GUI install's finish page offers the restart in
             // place of the template's "Create desktop shortcut" checkbox, and
             // the MSI took its own shortcut with it: the hook makes it, with
@@ -2512,6 +2732,90 @@ pub mod dns_journal {
             assert!(
                 !HOOKS.contains(r#""UninstallString""#),
                 "the entry's own command is never run"
+            );
+        }
+
+        /// An old MSI that msiexec cannot remove is said, never passed over as
+        /// a plain success. Its entry goes without msiexec only where Windows
+        /// has lost its own copy of that MSI, and only if the entry's folder is
+        /// this install's. Behaviour, with real MSIs:
+        /// scripts/ci/nsis-msi-era-upgrade.ps1.
+        #[test]
+        fn an_old_msi_that_stays_is_said() {
+            // Asked again only while another installation runs, within the
+            // time that this install's waits share.
+            in_order(
+                hook_function("BirdoMsiexecRemove"),
+                &[
+                    "ExecWait",
+                    "${If} $1 != 1618",
+                    "${ExitDo}",
+                    "${If} $3 >= ${BIRDO_INSTALL_WAIT_MAX_MS}",
+                    "${ExitDo}",
+                    "Sleep ${BIRDO_MSI_BUSY_RETRY_MS}",
+                    "${Loop}",
+                ],
+            );
+            in_order(
+                hook_function("BirdoRemoveMsiEraEntry"),
+                &[
+                    "Call BirdoMsiexecRemove",
+                    "${ElseIf} $1 == 1612",
+                    "${OrIf} $1 == 1619",
+                    "${OrIf} $1 == 1620",
+                    "Call BirdoDropGoneMsiEntry",
+                    "${ElseIf} $1 == 1618",
+                    // Whatever is still listed at the end is kept, with why.
+                    r#""DisplayName""#,
+                    r#"StrCpy $BirdoOldVersionLeft "$BirdoOldVersionLeft$0 $2""#,
+                ],
+            );
+            in_order(
+                hook_function("BirdoDropGoneMsiEntry"),
+                &[
+                    r#""InstallLocation""#,
+                    "Call BirdoLongPath",
+                    "Push $INSTDIR",
+                    "Call BirdoLongPath",
+                    r#"${If} $1 != """#,
+                    "${AndIf} $1 == $2",
+                    r#"DeleteRegKey HKLM "${BIRDO_UNINSTALL_ROOT}\$0""#,
+                    "${Else}",
+                ],
+            );
+            let drop_record =
+                r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_LEFT_VALUE}""#;
+            let drop_notice =
+                r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_OLD_VERSION_NOTICE_VALUE}""#;
+            // Recorded, then said in the way the install can be heard: the app
+            // after an update of its own, the exit code of a silent or passive
+            // install, else a message.
+            in_order(
+                hook_macro("NSIS_HOOK_POSTINSTALL"),
+                &[
+                    r#"${If} $BirdoOldVersionLeft != """#,
+                    r#""${BIRDO_OLD_VERSION_LEFT_VALUE}" $BirdoOldVersionLeft"#,
+                    "${If} $UpdateMode = 1",
+                    r#""${BIRDO_OLD_VERSION_NOTICE_VALUE}" 1"#,
+                    "${If} ${Silent}",
+                    "${OrIf} $PassiveMode = 1",
+                    "SetErrorLevel 3",
+                    "${ElseIf} $UpdateMode <> 1",
+                    "MessageBox MB_OK|MB_ICONEXCLAMATION `${BIRDO_OLD_VERSION_LEFT_TEXT}`",
+                    "${Else}",
+                    drop_record,
+                    drop_notice,
+                    "${EndIf}",
+                ],
+            );
+            in_order(
+                hook_macro("NSIS_HOOK_POSTUNINSTALL"),
+                &[
+                    "${If} $UpdateMode <> 1",
+                    drop_record,
+                    drop_notice,
+                    "${EndIf}",
+                ],
             );
         }
 

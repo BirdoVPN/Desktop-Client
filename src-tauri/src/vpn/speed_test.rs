@@ -139,7 +139,7 @@ pub async fn measure_upload(
 
 /// Measure latency by timing multiple small HTTP requests
 pub async fn measure_latency(
-    client: &reqwest::Client,
+    client: &impl Fn() -> Result<reqwest::Client, String>,
     speed_test_url: &str,
     samples: u32,
     token: Option<&str>,
@@ -149,7 +149,7 @@ pub async fn measure_latency(
     for _ in 0..samples {
         let url = format!("{}/ping", speed_test_url);
         let start = Instant::now();
-        let mut req = client.get(&url);
+        let mut req = client()?.get(&url);
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
@@ -174,9 +174,10 @@ pub async fn measure_latency(
     Ok((avg as u32, jitter as u32))
 }
 
-/// Run a complete speed test
+/// Run a complete speed test. `client` is asked again for each request
+/// (`BirdoApi::http_client`).
 pub async fn run_speed_test(
-    client: &reqwest::Client,
+    client: impl Fn() -> Result<reqwest::Client, String>,
     speed_test_url: &str,
     server_endpoint: &str,
     token: Option<&str>,
@@ -184,15 +185,15 @@ pub async fn run_speed_test(
     let start = Instant::now();
 
     // 1. Latency (5 samples)
-    let (latency_ms, jitter_ms) = measure_latency(client, speed_test_url, 5, token).await?;
+    let (latency_ms, jitter_ms) = measure_latency(&client, speed_test_url, 5, token).await?;
 
     // 2. Download test (10MB)
     let (download_mbps, bytes_downloaded) =
-        measure_download(client, speed_test_url, 10 * 1024 * 1024, token).await?;
+        measure_download(&client()?, speed_test_url, 10 * 1024 * 1024, token).await?;
 
     // 3. Upload test (5MB)
     let (upload_mbps, bytes_uploaded) =
-        measure_upload(client, speed_test_url, 5 * 1024 * 1024, token).await?;
+        measure_upload(&client()?, speed_test_url, 5 * 1024 * 1024, token).await?;
 
     let duration_seconds = start.elapsed().as_secs_f64();
 
@@ -206,4 +207,26 @@ pub async fn run_speed_test(
         duration_seconds,
         server_endpoint: server_endpoint.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::connections::counting::{plain, Server};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The app's clients can start over between two pings.
+    #[tokio::test]
+    async fn every_ping_asks_for_the_client_again() {
+        let server = Server::start().await;
+        let asked = AtomicUsize::new(0);
+        let client = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            plain().map_err(|e| e.to_string())
+        };
+        measure_latency(&client, &server.url, 3, None)
+            .await
+            .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
 }

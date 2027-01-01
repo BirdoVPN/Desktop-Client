@@ -13,8 +13,8 @@ import { brand, hairline, motion as motionTokens, status, surface, white } from 
 import { ResetSettingsDialog } from '@/components/ResetSettingsDialog';
 
 export const NOTICE_MS = 4_500;
-/** Long enough to reach the button without hurrying. */
-export const NOTICE_WITH_ACTION_MS = 8_000;
+/** Long enough to reach the button without hurrying, and to read why something failed. */
+export const NOTICE_LONG_MS = 8_000;
 
 export function NoticeHost() {
   const notice = useAppStore((s) => s.notice);
@@ -24,7 +24,7 @@ export function NoticeHost() {
     if (!notice) return;
     const t = setTimeout(
       () => dismissNotice(notice.id),
-      notice.onAction ? NOTICE_WITH_ACTION_MS : NOTICE_MS,
+      notice.onAction || notice.tone === 'danger' ? NOTICE_LONG_MS : NOTICE_MS,
     );
     return () => clearTimeout(t);
   }, [notice, dismissNotice]);

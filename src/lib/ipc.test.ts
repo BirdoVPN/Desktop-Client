@@ -8,7 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { parseQuotaWarning, parseResumeTarget, parseServers, pickBestServer, toIpcError } from './ipc';
+import { parseQuotaWarning, parseResumeTarget, parseUpdateResume, parseServers, pickBestServer, toIpcError } from './ipc';
 
 interface Case {
   name: string;
@@ -76,5 +76,16 @@ describe('the session an update ended, on the wire', () => {
     expect(parseResumeTarget({ kind: 'multiHop', entryId: 'entry-1' })).toBeNull();
     expect(parseResumeTarget({ kind: 'reconnect', serverId: 'node-7' })).toBeNull();
     expect(parseResumeTarget('node-7')).toBeNull();
+  });
+
+  // MR-3026: as Rust's `UpdateResume` sends it (its test pins the same shape).
+  it('carries whether the update failed, and takes only a plain true for it', () => {
+    const target = { kind: 'singleHop', serverId: 'node-7' };
+    expect(parseUpdateResume({ ...target, updateFailed: true })).toEqual({ target, updateFailed: true });
+    expect(parseUpdateResume({ ...target, updateFailed: false })).toEqual({ target, updateFailed: false });
+    expect(parseUpdateResume(target)).toEqual({ target, updateFailed: false });
+    expect(parseUpdateResume({ ...target, updateFailed: 'yes' })).toEqual({ target, updateFailed: false });
+    expect(parseUpdateResume({ updateFailed: true })).toBeNull();
+    expect(parseUpdateResume(null)).toBeNull();
   });
 });

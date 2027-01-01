@@ -68,7 +68,20 @@ export interface AccountInfo {
    * `formatDataCap`. (The Limit tab's `usage.bandwidthLimitGb` IS in GB.)
    */
   bandwidthLimit: number;
-  status: 'active' | 'expired' | 'cancelled' | 'unknown';
+  /** `trialing` renews as `active` does, as on the website. */
+  status: 'active' | 'trialing' | 'expired' | 'cancelled' | 'unknown';
+  // MR-2396: the dates the website's billing page shows, from `/auth/me`
+  // (web #1185; `renews` from web #1220). `expiresAt` above is when access
+  // ends, credit included. All null from an older server.
+  /** The next charge while a card subscription renews; otherwise the plan's end. */
+  nextBillingDate: string | null;
+  /** The plan is set to end at that date. */
+  cancelAtPeriodEnd: boolean | null;
+  /** `false`: nothing is charged at that date. `null` (older server) counts as renewing. */
+  renews: boolean | null;
+  /** Credit days kept for after the card subscription ends, and when access then ends. */
+  creditDays: number | null;
+  accessUntil: string | null;
   /**
    * Whether the account has a password. SSO accounts have none, so the UI must
    * not demand one from them. Defaults to `true` so an unknown identity keeps
@@ -256,6 +269,8 @@ export interface AppState {
   liveServerName: string | null;
   liveMultiHop: LiveMultiHop | null;
   stealthActive: boolean;
+  /** Asked for with Stealth Mode, and without it for the plan (`VpnStatus`). */
+  stealthNotInPlan: boolean;
   connectedAt: string | null;
   /**
    * Byte counters, uptime and latency from `get_vpn_stats`, polled only while
@@ -312,6 +327,8 @@ export interface AppState {
   // Settings
   settings: AppSettings;
   settingsHydrated: boolean;
+  /** The saved settings are root's and this start is not root (`loadSettings`). */
+  settingsAdminOwned: boolean;
   /** A live `reapply_vpn_settings` is in flight (VPN Settings says so). */
   reapplying: boolean;
 
@@ -460,6 +477,11 @@ const defaultAccount: AccountInfo = {
   bandwidthUsed: 0,
   bandwidthLimit: 0,
   status: 'unknown',
+  nextBillingDate: null,
+  cancelAtPeriodEnd: null,
+  renews: null,
+  creditDays: null,
+  accessUntil: null,
   hasPassword: true,
   isAnonymous: null,
   accountNumber: null,
@@ -551,6 +573,7 @@ const idleConnection = {
   liveServerName: null,
   liveMultiHop: null,
   stealthActive: false,
+  stealthNotInPlan: false,
   connectedAt: null,
   liveStats: null,
   pendingAction: null,
@@ -598,6 +621,7 @@ export const useAppStore = create<AppState>()(
 
       settings: { ...defaultSettings },
       settingsHydrated: false,
+      settingsAdminOwned: false,
       reapplying: false,
 
       // See the AppState doc comment: unknown until the server says (owner
@@ -648,6 +672,7 @@ export const useAppStore = create<AppState>()(
         if (st.serverName !== s.liveServerName) patch.liveServerName = st.serverName;
         if (!sameRoute(st.multiHop, s.liveMultiHop)) patch.liveMultiHop = st.multiHop;
         if (st.stealthActive !== s.stealthActive) patch.stealthActive = st.stealthActive;
+        if (st.stealthNotInPlan !== s.stealthNotInPlan) patch.stealthNotInPlan = st.stealthNotInPlan;
         if (st.connectedAt !== s.connectedAt) patch.connectedAt = st.connectedAt;
         if (st.dnsDegraded !== undefined && !sameStrings(st.dnsDegraded, s.dnsDegraded)) {
           patch.dnsDegraded = st.dnsDegraded;

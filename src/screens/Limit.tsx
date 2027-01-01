@@ -20,7 +20,9 @@ import { useEffect } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Gauge, RefreshCw, Zap } from 'lucide-react';
 import { BirdoButton, BirdoCard } from '@/components/birdo';
+import { FairUseNote } from '@/components/FairUseNote';
 import { accentA, brand, hairline, status, surface, white } from '@/lib/birdo-theme';
+import { PLAN_DEVICES, accountDevices, fairUseClause } from '@/lib/fair-use';
 import { planName, resolvePlanPrices, type PlanId, type PlanPrice } from '@/lib/plan';
 import {
   GAUGE_KNOB_INNER,
@@ -84,11 +86,12 @@ function unlimitedPlan(prices: Record<PlanId, PlanPrice>): PlanId | null {
 }
 
 export function Limit() {
-  const { usage, usageStatus, plan, planPrices, pushRoute } = useAppStore(
+  const { usage, usageStatus, plan, maxDevices, planPrices, pushRoute } = useAppStore(
     useShallow((s) => ({
       usage: s.usage,
       usageStatus: s.usageStatus,
       plan: s.account.plan,
+      maxDevices: s.account.maxDevices,
       planPrices: s.planPrices,
       pushRoute: s.pushRoute,
     })),
@@ -149,7 +152,7 @@ export function Limit() {
           ) : !usage ? (
             <LoadingState />
           ) : !hasCap ? (
-            <UnlimitedState />
+            <UnlimitedState devices={accountDevices(maxDevices, planLabel)} />
           ) : (
             <CappedUsage
               usedGb={usedGb}
@@ -206,7 +209,8 @@ function LoadFailedState({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-function UnlimitedState() {
+/** MR-3029: "Unlimited data" with the fair-use note, as on mobile and the website. */
+function UnlimitedState({ devices }: { devices: number }) {
   return (
     <div className="flex flex-col items-center gap-2 py-5 text-center">
       <span
@@ -217,8 +221,9 @@ function UnlimitedState() {
       </span>
       <p className="pt-1 text-[18px] font-semibold text-white">Unlimited data</p>
       <p className="text-[13px]" style={{ color: white.w60 }}>
-        Your plan has no data cap — use as much as you like.
+        Your plan has no monthly data cap.
       </p>
+      <FairUseNote devices={devices} center />
     </div>
   );
 }
@@ -446,8 +451,9 @@ function UpgradeCard({
   unlimitedOn: PlanId | null;
   onUpgrade: () => void;
 }) {
+  // MR-3029: "unlimited" says what it means, with the plan card's device count.
   const offer = unlimitedOn
-    ? `Upgrade to ${planName(unlimitedOn)} for unlimited data on every server.`
+    ? `Upgrade to ${planName(unlimitedOn)} for unlimited data on every server ${fairUseClause(PLAN_DEVICES[unlimitedOn])}.`
     : 'Paid plans include more data.';
   return (
     <BirdoCard>
@@ -467,7 +473,7 @@ function UpgradeCard({
           Free accounts include {wholeGb(limitGb)} GB per month. {offer}
         </p>
         <BirdoButton
-          text={unlimitedOn ? 'Upgrade for unlimited' : 'View plans'}
+          text="View plans"
           variant="primary"
           fullWidth
           onClick={onUpgrade}

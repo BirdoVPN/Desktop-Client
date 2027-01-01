@@ -20,6 +20,9 @@
 #         (NSIS_HOOK_PREUNINSTALL2 must not read as NSIS_HOOK_PREUNINSTALL),
 #         and behind a mixed-case !Macro
 #   fail  the script no longer includes the hook (installerHooks not applied)
+#   fail  the hook's restart after a failed update (MR-3026) is not the
+#         template's: another command, other arguments, a second start, none,
+#         or the template's own call has changed
 #
 # Usage, from the repo root after the build:
 #   check-generated-nsis.tests.sh [nsis-dir] [hook] [bundle-dir]   (defaults as the check's)
@@ -172,6 +175,35 @@ expect() {
   fixture not-included
   sed -i '/^[[:space:]]*!include ".*nsis-hooks\.nsh"/d' "$work/not-included/x64/installer.nsi"
   expect fail not-included 'installerHooks is not reaching the bundler'
+
+  # MR-3026: the restart after a failed update is the template's own call.
+  fixture restart-with-exec
+  mutate "$work/restart-with-exec/nsis-hooks.nsh" \
+    's/nsis_tauri_utils::RunAsUser "\$INSTDIR\\\${MAINBINARYNAME}\.exe" "\$R0"/Exec "$INSTDIR\\${MAINBINARYNAME}.exe"/' \
+    'Exec "$INSTDIR\${MAINBINARYNAME}.exe"'
+  expect fail restart-with-exec 'restart mismatch'
+
+  fixture restart-other-arguments
+  mutate "$work/restart-other-arguments/nsis-hooks.nsh" \
+    's/\(nsis_tauri_utils::RunAsUser "\$INSTDIR\\\${MAINBINARYNAME}\.exe"\) "\$R0"/\1 ""/' \
+    'RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""'
+  expect fail restart-other-arguments 'restart mismatch'
+
+  fixture restart-second-start
+  mutate "$work/restart-second-start/nsis-hooks.nsh" \
+    '/nsis_tauri_utils::RunAsUser "/a\        execshell "" "$INSTDIR\\${MAINBINARYNAME}.exe"' \
+    'execshell "" "$INSTDIR\${MAINBINARYNAME}.exe"'
+  expect fail restart-second-start 'restart mismatch'
+
+  fixture restart-gone
+  sed -i '/nsis_tauri_utils::RunAsUser "/d' "$work/restart-gone/nsis-hooks.nsh"
+  expect fail restart-gone 'restart mismatch'
+
+  fixture restart-template-changed
+  mutate "$work/restart-template-changed/x64/installer.nsi" \
+    's/nsis_tauri_utils::RunAsUser "\$INSTDIR\\\${MAINBINARYNAME}\.exe" "\$R0"/nsis_tauri_utils::RunAsDesktopUser "$INSTDIR\\${MAINBINARYNAME}.exe" "$R0"/' \
+    'RunAsDesktopUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"'
+  expect fail restart-template-changed 'no longer restarts the app'
 }
 
 if [ "$failures" -ne 0 ]; then

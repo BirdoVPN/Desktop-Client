@@ -428,6 +428,10 @@ pub(crate) fn dns_hold_loaded(live_rules: &str) -> bool {
 /// firewall; and a third party's `-X` could stop the pf our block relied on
 /// whenever ours was the anonymous `-e`.
 pub(crate) trait Pf {
+    /// Whether this process runs as root. macOS refuses everyone else every
+    /// use of pf, reading it included (`pfctl: /dev/pf: Permission denied`,
+    /// measured).
+    fn is_root(&self) -> bool;
     /// `pfctl -s info`.
     fn info(&self) -> Result<String, String>;
     /// `pfctl -s rules`: pf's live main ruleset, as pf prints it.
@@ -496,6 +500,10 @@ pub(crate) fn parse_references(listing: &str) -> Vec<PfRef> {
 pub(crate) fn is_dead_token_error(error: &str) -> bool {
     error.contains("token invalid") || error.contains("pf not enabled")
 }
+
+/// How [`PfState::disengage`]'s error starts in a run without root that holds
+/// nothing of ours: "unknown", not "still blocking" (MR-3239).
+pub(crate) const PF_UNCHECKED: &str = "pf could not be checked";
 
 /// The reference journal's one line (N3).
 pub(crate) fn encode_reference(held: PfRef) -> String {
@@ -857,8 +865,22 @@ impl PfState {
     ///     rules are flushed to get the network back, and that is verified too.
     ///
     /// Our pf reference is dropped only once nothing of ours is loaded.
+    ///
+    /// MR-3239: every disarm comes here, so also one in a start without root,
+    /// for example at sign-out. That run can load no block (a connect and an
+    /// arm are refused without root) and cannot read pf. pf's refusal used to
+    /// be recorded as "still blocking", which showed a block that nobody had
+    /// seen and held back updates. pf is not asked then, and the answer is
+    /// [`PF_UNCHECKED`]. As root P2-2 stands, whatever the reason.
     pub(crate) fn disengage(&mut self, pf: &impl Pf) -> Result<(), String> {
         self.wanted = false;
+        let held = self.loaded || self.stale || self.ipv6_baseline;
+        if !held && !pf.is_root() {
+            return Err(format!(
+                "{PF_UNCHECKED}: BirdoVPN is not running as an administrator. This run holds no \
+                 block. Whether an earlier run left one is unknown"
+            ));
+        }
         let to_baseline = self.ipv6_baseline;
         let teardown = if to_baseline {
             self.load_ipv6_baseline(pf)
@@ -1756,6 +1778,10 @@ mod tests {
     /// held, and `-d` stops it for everyone and invalidates every token.
     #[derive(Default)]
     struct FakePf {
+        /// The process does not run as root. Set `unreadable` with it.
+        not_root: bool,
+        /// `pfctl -s info`, `-s rules` and `-f /etc/pf.conf` runs.
+        asked: Cell<u32>,
         refs: RefCell<Vec<PfRef>>,
         /// Someone ran a plain `pfctl -e`.
         anonymous: Cell<bool>,
@@ -1764,6 +1790,9 @@ mod tests {
         references_fail: Cell<bool>,
         /// `pfctl -X` fails for a reason other than a dead token.
         release_fails: Cell<bool>,
+        /// `pfctl -X` answers "token invalid": the reference died between
+        /// `pfctl -s References` listing it and the `-X`.
+        release_finds_it_dead: Cell<bool>,
         /// `pfctl -E` takes a reference but prints no token.
         enable_prints_no_token: bool,
         /// What the reference journal holds (N3).
@@ -1778,6 +1807,8 @@ mod tests {
         load_lost: bool,
         /// `pfctl -f /etc/pf.conf` fails (the file is missing or unreadable).
         default_fails: bool,
+        /// After `pfctl -f /etc/pf.conf`, every read of pf fails.
+        unreadable_after_default: bool,
         /// `pfctl -F rules` fails.
         flush_fails: bool,
         /// `pfctl -E` fails and pf stays off.
@@ -1831,7 +1862,11 @@ mod tests {
     }
 
     impl Pf for FakePf {
+        fn is_root(&self) -> bool {
+            !self.not_root
+        }
         fn info(&self) -> Result<String, String> {
+            self.asked.set(self.asked.get() + 1);
             if self.unreadable.get() {
                 return Err("pfctl: /dev/pf: Permission denied".to_string());
             }
@@ -1842,6 +1877,7 @@ mod tests {
             })
         }
         fn rules(&self) -> Result<String, String> {
+            self.asked.set(self.asked.get() + 1);
             if self.unreadable.get() {
                 return Err("pfctl: /dev/pf: Permission denied".to_string());
             }
@@ -1858,10 +1894,14 @@ mod tests {
             Ok(())
         }
         fn load_default(&self) -> Result<(), String> {
+            self.asked.set(self.asked.get() + 1);
             if self.default_fails {
                 return Err("pfctl: /etc/pf.conf: No such file or directory".to_string());
             }
             *self.live.borrow_mut() = pf_prints(STOCK_PF_CONF);
+            if self.unreadable_after_default {
+                self.unreadable.set(true);
+            }
             Ok(())
         }
         fn flush_rules(&self) -> Result<(), String> {
@@ -1911,6 +1951,9 @@ mod tests {
             self.released.borrow_mut().push(token);
             if self.release_fails.get() {
                 return Err("pfctl -X could not run: Resource temporarily unavailable".to_string());
+            }
+            if self.release_finds_it_dead.get() {
+                return Err("pfctl -X failed: pfctl: pf: token invalid".to_string());
             }
             if !self.running() {
                 return Err("pfctl -X failed: pfctl: pf not enabled".to_string());
@@ -2183,6 +2226,9 @@ mod tests {
         assert_eq!(state.lift_if_loaded(&pf), Ok(true));
         assert!(!state.loaded && !state.wanted);
         assert!(!block_all_loaded(&pf.rules().unwrap()));
+        // The `pfctl -d` killed our token: forgotten, journal and all.
+        assert_eq!(state.token, None);
+        assert_eq!(*pf.journal.borrow(), None);
     }
 
     #[test]
@@ -2226,6 +2272,79 @@ mod tests {
             state.loaded && state.enforcing,
             "unknown is not 'not blocking'"
         );
+    }
+
+    /// pf for a process that is not root: every read is refused.
+    fn refused_pf() -> FakePf {
+        FakePf {
+            not_root: true,
+            unreadable: Cell::new(true),
+            ..Default::default()
+        }
+    }
+
+    /// MR-3239: a disarm in a start without root. No block is recorded, so
+    /// the status shows none, updates go on and the watchdog has nothing to
+    /// lift; and pf is not asked.
+    #[test]
+    fn a_disarm_without_root_is_unknown_not_blocking() {
+        let pf = refused_pf();
+        let mut state = PfState::new();
+        let e = state.disengage(&pf).unwrap_err();
+        assert!(e.starts_with(PF_UNCHECKED), "{e}");
+        assert!(e.contains("administrator") && e.contains("unknown"), "{e}");
+        // The command that shows it is for the log, once a start.
+        assert!(!e.contains("pfctl"), "{e}");
+        assert!(!state.loaded && !state.enforcing && !state.stale);
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        assert_eq!((pf.asked.get(), pf.loads.get()), (0, 0));
+        assert_eq!((pf.flush_calls.get(), pf.take_ref_calls.get()), (0, 0));
+    }
+
+    /// MR-3239 leaves a run that holds something of ours alone. None does
+    /// without root today; if one ever did, unknown is blocking.
+    #[test]
+    fn without_root_something_of_ours_held_still_counts_as_blocking() {
+        for (loaded, stale, ipv6_baseline) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let pf = refused_pf();
+            let mut state = PfState::new();
+            state.loaded = loaded;
+            state.stale = stale;
+            state.ipv6_baseline = ipv6_baseline;
+            let e = state.disengage(&pf).unwrap_err();
+            assert!(e.contains("still in force"), "{e}");
+            assert!(state.loaded && state.enforcing);
+        }
+    }
+
+    /// As root a refused read is not "unknown" (P2-2), also when nothing is
+    /// recorded as held. The path that needs it: the tunnel's stop gives up
+    /// the IPv6 leak block ([`PfState::ipv6_off`]) before the disarm, and pf
+    /// takes neither the restore nor a read. The lift stays owed, and the
+    /// watchdog's next pass lands it.
+    #[test]
+    fn as_root_a_refused_read_counts_as_blocking_with_nothing_held() {
+        let mut pf = FakePf {
+            default_fails: true,
+            ..Default::default()
+        };
+        let mut state = PfState::new();
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        pf.unreadable.set(true);
+        state.ipv6_off(&pf, false);
+        assert!(!state.loaded && !state.stale && !state.ipv6_baseline);
+        let e = state.disengage(&pf).unwrap_err();
+        assert!(e.contains("still in force"), "{e}");
+        assert!(state.loaded && state.enforcing);
+        pf.default_fails = false;
+        pf.unreadable.set(false);
+        assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+        assert!(!state.loaded && !state.enforcing);
+        assert!(!pf.rules().unwrap().contains("inet6"));
     }
 
     #[test]
@@ -2292,6 +2411,8 @@ mod tests {
         assert_eq!(state.disengage(&pf), Ok(()));
         assert_eq!(pf.flush_calls.get(), 1);
         assert!(!state.loaded);
+        assert_eq!(state.token, None, "a flushed lift drops our reference too");
+        assert!(!pf.running());
 
         let (pf, mut state) = engaged();
         let pf = FakePf {
@@ -2636,6 +2757,7 @@ mod tests {
                 .filter(|l| !hold.lines().any(|h| h == *l))
                 .collect();
             assert_eq!(rest, baseline.lines().collect::<Vec<_>>());
+            assert_eq!(held.matches(hold.as_str()).count(), 1, "{held}");
 
             let printed = pf_prints(&held);
             assert!(dns_hold_loaded(&printed) && marker_loaded(&printed));
@@ -3140,6 +3262,7 @@ mod tests {
         assert_eq!(state.reconcile(&pf), None);
         assert_eq!(pf.loads.get(), 0);
         assert_eq!(pf.flush_calls.get(), 0);
+        assert!(!state.enforcing && !state.loaded && !state.stale);
     }
 
     #[test]
@@ -3557,6 +3680,254 @@ PID      Process Name                 TOKEN                    TIMESTAMP
         let mut state = PfState::new();
         assert!(state.release_leftover(&pf, leftover).is_err());
         assert_eq!(*pf.journal.borrow(), Some(leftover));
+    }
+
+    // ── MR-671: what the planted-fault run found no test holding ───────
+
+    /// A ruleset of another tool's, for the tests that must leave it alone.
+    const THEIRS: &str = "pass out quick proto tcp to any port 22 keep state";
+
+    /// A stale block-all whose restore and flush both fail (N8).
+    fn stuck_block_all() -> FakePf {
+        FakePf {
+            default_fails: true,
+            flush_fails: true,
+            ..left_behind(&ruleset(Some("utun4"), &[DOH]), true)
+        }
+    }
+
+    /// The same pf once `/etc/pf.conf` and `pfctl -F` work again.
+    fn unstuck(stuck: FakePf) -> FakePf {
+        FakePf {
+            default_fails: false,
+            flush_fails: false,
+            ..stuck
+        }
+    }
+
+    /// `has_inet6` tells the IPv6 leak block from a ruleset that speaks only
+    /// IPv4: the block-all has `inet` rules and not one `inet6`. A leak block
+    /// that pf left that block-all in place of is not in force.
+    #[test]
+    fn an_ipv4_only_ruleset_has_no_inet6_rules() {
+        let pf = FakePf {
+            load_lost: true,
+            ..Default::default()
+        };
+        *pf.live.borrow_mut() = pf_prints(&ruleset(None, &[DOH]));
+        assert!(pf.rules().unwrap().contains(" inet "));
+        assert!(!Observed::read(&pf).unwrap().has_inet6);
+        let mut state = PfState::new();
+        let e = state.ipv6_on(&pf).unwrap_err();
+        assert!(e.contains("did not take effect"), "{e}");
+    }
+
+    /// Nothing is reported blocking that pf did not report: neither after a
+    /// startup with nothing of ours, nor with only the IPv6 leak block.
+    #[test]
+    fn new_state_is_not_enforcing() {
+        let pf = left_behind(STOCK_PF_CONF, true);
+        let mut state = PfState::new();
+        assert_eq!(state.reconcile(&pf), None);
+        assert!(!state.enforcing);
+        let (_pf, state) = ipv6_only();
+        assert!(!state.enforcing && !state.loaded);
+    }
+
+    /// N5: a stale block-all that would not go covers no control-plane
+    /// generation, so a DoH answer is not dialled into its `block drop all`.
+    #[test]
+    fn stale_block_all_does_not_permit_gen1() {
+        let pf = stuck_block_all();
+        let mut state = PfState::new();
+        assert!(matches!(state.reconcile(&pf), Some(Err(_))));
+        assert!(state.loaded);
+        assert!(!state.permits(1));
+    }
+
+    /// N4: pf cannot list its references, and `-X` answers that pf is not
+    /// enabled (a `pfctl -d` killed every token): ours is forgotten.
+    #[test]
+    fn release_forgets_dead_token() {
+        let (pf, mut state) = engaged();
+        pf.third_party_disables();
+        pf.references_fail.set(true);
+        state.release_reference(&pf);
+        assert_eq!(state.token, None);
+        assert_eq!(*pf.journal.borrow(), None);
+    }
+
+    /// N3: a leftover pf still lists, dead by the time of its `-X`, is gone
+    /// all the same: `Ok`, and the journal cleared.
+    #[test]
+    fn release_leftover_dead_token_ok() {
+        let pf = FakePf::default();
+        let leftover = pf.mint();
+        pf.refs.borrow_mut().push(leftover);
+        *pf.journal.borrow_mut() = Some(leftover);
+        pf.release_finds_it_dead.set(true);
+        let mut state = PfState::new();
+        assert_eq!(state.release_leftover(&pf, leftover), Ok(()));
+        assert_eq!(*pf.released.borrow(), vec![leftover.token]);
+        assert_eq!(*pf.journal.borrow(), None);
+    }
+
+    /// A failed re-load records what pf says is in force: here a block-all
+    /// in a pf another tool stopped — loaded, a lift owed, enforcing nothing.
+    #[test]
+    fn failed_load_records_state() {
+        let (pf, mut state) = engaged();
+        pf.third_party_disables();
+        let pf = FakePf {
+            load_fails: true,
+            ..pf
+        };
+        assert!(state.engage(&pf, &inputs()).is_err());
+        assert!(!state.enforcing, "pf is stopped");
+        assert!(state.loaded, "a lift is still owed");
+    }
+
+    /// N8: a session's own block-all replaces a stale one, and is no longer
+    /// stale: the watchdog must not clean it up as a remainder.
+    #[test]
+    fn engage_clears_stale() {
+        let stuck = stuck_block_all();
+        let mut state = PfState::new();
+        assert!(matches!(state.reconcile(&stuck), Some(Err(_))));
+        assert!(state.stale);
+        let pf = unstuck(stuck);
+        assert_eq!(state.activate(&pf, &inputs(), true), Ok(true));
+        assert!(!state.stale);
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        assert!(block_all_loaded(&pf.rules().unwrap()));
+        assert!(state.wanted && state.enforcing);
+    }
+
+    #[test]
+    fn healthy_watchdog_records_enforcing() {
+        let (pf, mut state) = engaged();
+        state.enforcing = false;
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        assert!(state.enforcing, "the status follows pf's answer");
+    }
+
+    /// N8: a stale remainder the user cleared by hand is no longer owed.
+    #[test]
+    fn reconcile_nothing_ours_clears_stale() {
+        let stuck = stuck_block_all();
+        let mut state = PfState::new();
+        assert!(matches!(state.reconcile(&stuck), Some(Err(_))));
+        assert!(state.stale);
+        let pf = unstuck(stuck);
+        pf.load_default().unwrap();
+        assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+        assert!(!state.stale);
+    }
+
+    /// N8: pf unreadable after the restore: the remainder may still be there,
+    /// so it stays owed.
+    #[test]
+    fn unreadable_readback_sets_stale() {
+        let pf = FakePf {
+            unreadable_after_default: true,
+            ..left_behind(IPV6_RULESET_FULL, true)
+        };
+        let mut state = PfState::new();
+        assert!(matches!(state.reconcile(&pf), Some(Err(_))));
+        assert!(state.stale);
+    }
+
+    /// F-001: a leak block that did not take keeps no pf reference.
+    #[test]
+    fn ipv6_on_failure_releases_reference() {
+        let pf = FakePf {
+            load_lost: true,
+            ..Default::default()
+        };
+        let mut state = PfState::new();
+        assert!(state.ipv6_on(&pf).is_err());
+        assert_eq!(state.token, None);
+        assert!(!pf.running());
+        assert_eq!(*pf.journal.borrow(), None);
+    }
+
+    /// MR-2135: no leak block up (its install failed) and another tool's
+    /// ruleset in force: lifting a hold that never went in leaves theirs.
+    #[test]
+    fn dns_hold_off_leaves_third_party_rules() {
+        let pf = left_behind(THEIRS, true);
+        let mut state = PfState::new();
+        assert!(state
+            .dns_hold_on(&pf, exempt("203.0.113.9:51820", false), 1)
+            .is_err());
+        assert_eq!(state.dns_hold_off(&pf, 1), Ok(()));
+        assert_eq!(pf.rules().unwrap(), pf_prints(THEIRS));
+        assert_eq!(pf.loads.get(), 0);
+    }
+
+    /// MR-2135: pf unreadable at the lift. With no leak block wanted nothing
+    /// is ours to load; with one wanted it is re-loaded without the hold.
+    #[test]
+    fn dns_hold_off_unreadable_pf() {
+        let pf = left_behind(THEIRS, true);
+        let mut state = PfState::new();
+        assert!(state
+            .dns_hold_on(&pf, exempt("203.0.113.9:51820", false), 1)
+            .is_err());
+        pf.unreadable.set(true);
+        assert!(state.dns_hold_off(&pf, 1).is_err());
+        pf.unreadable.set(false);
+        assert_eq!(pf.rules().unwrap(), pf_prints(THEIRS));
+
+        let (pf, mut state) = ipv6_only();
+        assert_eq!(
+            state.dns_hold_on(&pf, exempt("203.0.113.9:51820", false), 1),
+            Ok(())
+        );
+        let loads = pf.loads.get();
+        pf.unreadable.set(true);
+        assert!(state.dns_hold_off(&pf, 1).is_err());
+        assert!(pf.loads.get() > loads, "the leak block is re-loaded");
+        pf.unreadable.set(false);
+        assert!(!holds_dns(&pf) && ipv6_contained(&pf));
+    }
+
+    /// MR-2135: a hold pf refuses never costs a session its IPv6 block, also
+    /// when the block goes up with the hold already set.
+    #[test]
+    fn ipv6_on_plain_fallback_load() {
+        let pf = FakePf {
+            refuses: Some(DNS_HOLD_ANCHOR),
+            ..Default::default()
+        };
+        let mut state = PfState::new();
+        assert!(state
+            .dns_hold_on(&pf, exempt("203.0.113.9:51820", false), 1)
+            .is_err());
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        assert!(ipv6_contained(&pf) && !holds_dns(&pf));
+    }
+
+    /// A hold with its IPv4 half and a long control-plane table is longer
+    /// than the minimal leak block it goes into.
+    #[test]
+    fn with_dns_hold_takes_a_hold_longer_than_the_baseline() {
+        let control_plane: Vec<Ipv4Addr> = (1..=20).map(|i| Ipv4Addr::new(104, 16, 0, i)).collect();
+        let hold =
+            dns_hold_rules(&exempt("203.0.113.9:51820", true).with_ipv4_hold(control_plane, 0));
+        assert!(hold.len() > IPV6_RULESET_MINIMAL.len(), "{hold}");
+        let marker = format!("anchor \"{MARKER_ANCHOR}\"");
+        let want: String = IPV6_RULESET_MINIMAL
+            .lines()
+            .map(|l| {
+                if l == marker {
+                    format!("{hold}{l}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        assert_eq!(with_dns_hold(IPV6_RULESET_MINIMAL, &hold), want);
     }
 }
 

@@ -69,6 +69,7 @@ import {
   SettingsSectionHeader,
   SettingsToggle,
 } from './settings/SettingsRows';
+import { AdminOwnedSettingsNote } from './settings/AdminOwnedSettingsNote';
 import { UpdateChecker } from './UpdateChecker';
 import { brand, status as statusTokens, white } from '@/lib/birdo-theme';
 import { persistSettings, setKillSwitch, showSaveFailure } from '@/session/settings-persist';
@@ -286,6 +287,7 @@ export function Settings() {
       {/* Transparent so the App-level PixelCanvas backdrop shows through. */}
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-3 px-5 pb-8 pt-4">
+          <AdminOwnedSettingsNote />
           {/* ── APPEARANCE ─────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Appearance" />
           <SettingsCard padding="14px">

@@ -5,7 +5,9 @@
 // installed and nothing is downloaded. It does not only look for words in release.yml: it evaluates
 // the jobs' own `if:` expressions for every result a job can have, and runs the release job's own
 // shell steps (the guard, and the asset check on a made-up release folder).
-// RELEASE_YML names another copy of the file (to show these tests failing on an older one).
+// MR-3178: and each of these DMGs holds an app whose signature is complete. build-macos checks that on
+// the finished packages of both processors, and nothing touches them between the check and the upload.
+// RELEASE_YML and TAURI_CONF name other copies of the files (to show these tests failing on older ones).
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -19,6 +21,13 @@ const FILE =
   process.env.RELEASE_YML ||
   fileURLToPath(new URL("../../.github/workflows/release.yml", import.meta.url));
 const yml = readFileSync(FILE, "utf8").replace(/\r\n/g, "\n").split("\n");
+
+const conf = JSON.parse(
+  readFileSync(
+    process.env.TAURI_CONF || fileURLToPath(new URL("../../src-tauri/tauri.conf.json", import.meta.url)),
+    "utf8",
+  ),
+);
 
 const tmp = mkdtempSync(join(tmpdir(), "release-macos-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -221,5 +230,69 @@ test("the GitHub Release uploads both macOS folders", () => {
   const step = stepNamed(release, /^Create GitHub Release$/);
   for (const label of ["arm64", "x64"]) {
     assert.ok(step.includes(`            release-files/macos-${label}/**/*`), `macos-${label} is not uploaded`);
+  }
+});
+
+test("the bundler signs the whole Mac app, with the ad hoc identity", () => {
+  assert.equal(conf.bundle.macOS.signingIdentity, "-", "tauri.conf.json bundle.macOS.signingIdentity");
+  const builds = steps(build).filter((s) => /\btauri build\b/.test(key(s, "run", 8) ?? ""));
+  assert.ok(builds.length > 0, "no tauri build step in build-macos");
+  for (const step of builds) {
+    const name = key(step, "name", 8);
+    assert.doesNotMatch(key(step, "run", 8), /--no-sign/, name);
+    // Only the Developer ID build may name another identity.
+    if (!/have_apple_signing == 'true'/.test(key(step, "if", 8) ?? "")) {
+      assert.ok(!step.some((line) => /^ +APPLE_\w+:/.test(line)), `${name}: sets an APPLE_* variable`);
+    }
+  }
+});
+
+const GATE = "scripts/ci/verify-macos-signature.sh";
+const gateSteps = steps(build).filter((s) => (key(s, "run", 8) ?? "").includes(GATE));
+
+test("build-macos checks the signature in the finished packages, for both processors, before the upload", () => {
+  assert.equal(gateSteps.length, 1, `steps of build-macos that run ${GATE}`);
+  const [gate] = gateSteps;
+  assert.equal(key(gate, "if", 8), null, "the signature check has an if:");
+  assert.equal(key(gate, "continue-on-error", 8), null, "the signature check has continue-on-error");
+  assert.ok(gate.includes("          ARCH: ${{ matrix.arch }}"), "the signature check is not for this leg's processor");
+  const legs = build.map((line) => line.match(/^ {12}arch: (\S+)$/)?.[1]).filter(Boolean);
+  assert.deepEqual(legs.sort(), ["aarch64-apple-darwin", "x86_64-apple-darwin"]);
+
+  const order = steps(build);
+  const at = order.findIndex((s) => (key(s, "run", 8) ?? "").includes(GATE));
+  const upload = order.findIndex((s) => s.some((line) => /bundle\/dmg\/\*\.dmg$/.test(line)));
+  assert.ok(upload > at, "the packages are uploaded before their signature is checked");
+  const writes = /\btauri build\b|\bcodesign\b|\bstapler\b|\bxattr\b|\bhdiutil\b|\/bundle\b/;
+  for (const step of order.slice(at + 1, upload)) {
+    assert.doesNotMatch(key(step, "run", 8) ?? "", writes, `between the check and the upload: ${key(step, "name", 8)}`);
+  }
+});
+
+test("the signature step hands all three packages to the check, and fails with it", () => {
+  assert.equal(gateSteps.length, 1, `steps of build-macos that run ${GATE}`);
+  let n = 0;
+  const run = (drop, code) => {
+    const root = join(tmp, `sign-${n++}`);
+    const bundle = "src-tauri/target/x86_64-apple-darwin/release/bundle";
+    const packages = ["macos/BirdoVPN.app", "macos/BirdoVPN.app.tar.gz", "dmg/BirdoVPN_9.9.9_x64.dmg"];
+    mkdirSync(join(root, bundle, "macos/BirdoVPN.app"), { recursive: true });
+    mkdirSync(join(root, bundle, "dmg"), { recursive: true });
+    for (const name of packages.slice(1)) writeFileSync(join(root, bundle, name), "x");
+    if (drop) rmSync(join(root, bundle, drop), { recursive: true });
+    mkdirSync(join(root, dirname(GATE)), { recursive: true });
+    // Stands in for the real script, which needs macOS; verify-macos-signature.tests.sh tests that one.
+    writeFileSync(join(root, GATE), `printf 'checks %s\\n' "$@"\nexit ${code}\n`);
+    const result = bash(key(gateSteps[0], "run", 8), root, { ARCH: "x86_64-apple-darwin" });
+    return { ...result, checked: packages.filter((name) => result.out.includes(`checks ${bundle}/${name}\n`)), packages };
+  };
+  const good = run(null, 0);
+  assert.equal(good.code, 0, good.out);
+  assert.deepEqual(good.checked, good.packages);
+  assert.notEqual(run(null, 1).code, 0, "the check failed and the step passed");
+  for (const name of good.packages) {
+    const { code, out } = run(name, 0);
+    assert.notEqual(code, 0, `without ${name} it passed`);
+    assert.match(out, /::error::expected one \.app, one \.app\.tar\.gz and one \.dmg/);
   }
 });

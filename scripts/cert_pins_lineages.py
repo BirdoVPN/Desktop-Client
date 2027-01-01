@@ -11,9 +11,9 @@ comment with a shell script around it.
 
 The SSOT states two rules that used to be prose:
 
-  _enforcement_rule  "every host MUST keep at least one pin that is present
-                      in the live chain"  (a pin the server never sends is
-                      dormant and can never satisfy today's handshake)
+  _enforcement_rule  "Every host MUST keep at least one pin with
+                      in_live_chain: true"  (a pin no server was seen to send
+                      is dormant: no measurement shows it can match today)
   _overlap_rule      an intermediate and the root that signed it are ONE
                       lineage; every host must present a second one, or
                       carry an explicit, dated `_overlap_risk` saying why not
@@ -22,7 +22,7 @@ Counting PINS answers the wrong question. doh.rs asserted ">= 2 overlapping
 pins" in a doc comment AND in a unit test while dns.google carried exactly one
 lineage, and both stayed green through the outage; an earlier revision of this
 check counted pins marked in_live_chain and passed "intermediate + its own
-root" - the pre-outage dns.google shape, and birdo.app's shape today.
+root" - the pre-outage dns.google shape, and birdo.app's until 2026-12-22.
 
 So this check counts LIVE LINEAGES per host: the distinct `lineage` labels
 among pins marked in_live_chain. It requires >= 2, or an `_overlap_risk` waiver
@@ -89,7 +89,7 @@ def check(ssot, today=None):
 
         if not live:
             out.append("FAIL  " + host + ": NO pin is marked in_live_chain -- every pin is "
-                       "dormant, so no handshake can ever satisfy this host "
+                       "dormant, so nothing measured shows a handshake can satisfy this host "
                        "(SSOT _enforcement_rule).")
             failed = True
             continue
@@ -116,7 +116,8 @@ def check(ssot, today=None):
                   "); " + str(len(live)) + " of " + str(len(pins)) + " pins presented")
         if dormant_lineages:
             detail += ("; dormant lineages held: " + ", ".join(dormant_lineages) +
-                       " (protect a future migration, cannot satisfy today's handshake)")
+                       " (protect a future migration; never seen sent, so not"
+                       " proven to satisfy today's handshake)")
 
         if not isinstance(waiver, dict):
             out.append("FAIL  " + host + ": " + detail + ".")

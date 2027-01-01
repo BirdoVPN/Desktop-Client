@@ -11,6 +11,7 @@ import { TitleBar } from '@/components/TitleBar';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { LiveAnnouncer } from '@/components/LiveAnnouncer';
 import { NoticeHost } from '@/components/NoticeHost';
+import { OldVersionLeftDialog } from '@/components/OldVersionLeftDialog';
 import { MODAL_ROOT_ID } from '@/components/birdo/Dialog';
 import { UpdateRequired, type RequiredUpdate } from '@/components/UpdateRequired';
 import { VpnSessionController } from '@/session/controller';
@@ -476,6 +477,10 @@ function App() {
             </ErrorBoundary>
           </div>
           <NoticeHost />
+          {/* MR-3065: the installer could not remove an older version. Once,
+              on every screen: it is about the install, not the session. Not
+              over the biometric cover, which nothing may show through. */}
+          <OldVersionLeftDialog held={bioLock !== 'open'} />
         </div>
         {isAuthenticated && <LiveAnnouncer />}
       </div>

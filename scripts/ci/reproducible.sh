@@ -27,7 +27,9 @@
 #       file, sorted, each named <label>/<file name>. A .deb contributes every
 #       file it installs (<label>/deb/data/<path>) and its control files
 #       (<label>/deb/control/<name>), not the .deb itself: its ar/tar headers
-#       are the bundler's, and the claim is about the payload. Refuses an
+#       are the bundler's, and the claim is about the payload. The control
+#       file md5sums is hashed with its lines sorted by path: the bundler
+#       writes them in an order that differs between machines. Refuses an
 #       .exe or .dll that carries an Authenticode signature (Windows), a
 #       symlink or special file inside a .deb, and a name with a newline:
 #       none can be stated in this format, and a silent gap is worse than a
@@ -133,6 +135,10 @@ deb_lines() {
   mkdir -p "$work/data" "$work/control"
   dpkg-deb -x "$deb" "$work/data"
   dpkg-deb -e "$deb" "$work/control"
+  # Same files, other machine: the same lines in another order (MR-2359).
+  if [ -f "$work/control/md5sums" ] && [ ! -L "$work/control/md5sums" ]; then
+    LC_ALL=C sort -k2 -o "$work/control/md5sums" "$work/control/md5sums"
+  fi
   for part in data control; do
     while IFS= read -r -d '' f; do
       f="${f#./}"

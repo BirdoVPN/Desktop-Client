@@ -5,7 +5,8 @@
  *    near-cap, never synced — Profile's old card rendered nothing for most;
  *    and (owner 2026-10-21) mobile's layout with the speed-dial gauge.
  *  - Profile (W2-011, P1-parity-033): an unknown plan is not "Free plan";
- *    the connection status row; "MMM d, yyyy" dates; canonical chips.
+ *    the connection status row; "MMM d, yyyy" dates; canonical chips; the
+ *    plan's date and credit worded as the website's (MR-2396).
  *  - Port Forwarding (W2-030): a failed load is not "No rules yet". A plan
  *    without it (MR-1517) still lists and deletes its rules (MR-1706).
  *  - Kill Switch Exceptions (W2-043): the banner does not claim exceptions
@@ -42,6 +43,7 @@ import {
   useUpdater,
 } from '@/session/updater';
 import { loadSubscription, resetSessionData } from '@/session/session-data';
+import { planDateLine, type PlanDates } from '@/screens/profile/ProfileCards';
 
 vi.mock('@tauri-apps/api/core');
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
@@ -95,11 +97,25 @@ describe('Limit tab', () => {
     await waitFor(() => expect(callsTo('get_usage_stats')).toHaveLength(2));
   });
 
-  it('an uncapped plan reads "Unlimited data"', async () => {
+  it('an uncapped plan reads "Unlimited data", with the fair-use note (MR-3029)', async () => {
     usage({ bandwidthLimitGb: 0, plan: 'SOVEREIGN' });
     render(<Limit />);
     expect(await screen.findByText('Unlimited data')).toBeInTheDocument();
-    expect(screen.getByText('Your plan has no data cap — use as much as you like.')).toBeInTheDocument();
+    expect(screen.getByText('Your plan has no monthly data cap.')).toBeInTheDocument();
+    // The account's limit is not known yet: the count of its plan's card.
+    expect(
+      screen.getByRole('button', { name: 'Fair use; up to 5 devices; some ports blocked (see Terms)' }),
+    ).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/as much as you like/);
+  });
+
+  it("the fair-use note names the account's own device limit (MR-3029)", async () => {
+    useAppStore.setState({ account: { ...useAppStore.getState().account, plan: 'SOVEREIGN', maxDevices: 10 } });
+    usage({ bandwidthLimitGb: 0, plan: 'SOVEREIGN' });
+    render(<Limit />);
+    expect(
+      await screen.findByRole('button', { name: 'Fair use; up to 10 devices; some ports blocked (see Terms)' }),
+    ).toBeInTheDocument();
   });
 
   it('a capped plan shows the gauge, the freshness line, Refresh, and the upgrade card', async () => {
@@ -112,8 +128,10 @@ describe('Limit tab', () => {
     expect(screen.getByText('Need more data?')).toBeInTheDocument();
     await userEvent.click(await screen.findByRole('button', { name: 'Refresh usage' }));
     await waitFor(() => expect(callsTo('get_usage_stats')).toHaveLength(2));
-    await userEvent.click(screen.getByRole('button', { name: 'Upgrade for unlimited' }));
+    await userEvent.click(screen.getByRole('button', { name: 'View plans' }));
     expect(useAppStore.getState().navStack).toEqual(['pricing']);
+    // MR-3029: a capped plan has no fair-use note: it is not unlimited.
+    expect(screen.queryByRole('button', { name: /^Fair use;/ })).not.toBeInTheDocument();
   });
 
   // Owner 2026-10-21: the Limit tab as on mobile (Android LimitScreen.kt /
@@ -150,10 +168,11 @@ describe('Limit tab', () => {
     expect(screen.getByText('38 GB')).toBeInTheDocument();
     expect(screen.getByText('Oct 31')).toBeInTheDocument();
     expect(screen.getByText('Counts uploads and downloads · Updates about every minute')).toBeInTheDocument();
-    // Mobile's upgrade copy, while the server's plan table says Operative is uncapped.
+    // Mobile's upgrade copy, while the server's plan table says Operative is
+    // uncapped, with the fair-use note of Operative's card (MR-3029).
     expect(
       screen.getByText(
-        'Free accounts include 50 GB per month. Upgrade to Operative for unlimited data on every server.',
+        'Free accounts include 50 GB per month. Upgrade to Operative for unlimited data on every server (fair use; up to 3 devices; some ports blocked, see Terms).',
       ),
     ).toBeInTheDocument();
   });
@@ -255,6 +274,10 @@ describe('Profile', () => {
     for (const chip of ['10 devices', 'Unlimited data', 'Premium servers']) {
       expect(screen.getByText(chip)).toBeInTheDocument();
     }
+    // MR-3029: "Unlimited data" with the fair-use note, the account's own limit.
+    expect(
+      screen.getByRole('button', { name: 'Fair use; up to 10 devices; some ports blocked (see Terms)' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('Manage Subscription')).toBeInTheDocument();
     expect(screen.getByText('Delete Account')).toBeInTheDocument();
   });
@@ -272,6 +295,134 @@ describe('Profile', () => {
     });
     render(<Profile />);
     expect(document.body.textContent).not.toMatch(/Renews|Access until/);
+  });
+
+  // MR-2396 (owner 2026-12-13, "mirror the website"): /auth/me's expiresAt is
+  // when access ends, credit included; the next charge is nextBillingDate.
+  it('names the next charge, not the end of access, and the credit after it (MR-2396)', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'get_subscription_status'
+        ? {
+            plan: 'operative',
+            status: 'active',
+            expiresAt: '2099-02-10T12:00:00.000Z',
+            nextBillingDate: '2099-01-31T12:00:00.000Z',
+            cancelAtPeriodEnd: false,
+            renews: true,
+            creditDays: 10,
+            accessUntil: '2099-02-10T12:00:00.000Z',
+            devicesUsed: 1,
+            devicesLimit: 5,
+            bandwidthLimit: null,
+          }
+        : undefined,
+    );
+    await loadSubscription(true);
+    render(<Profile />);
+    expect(screen.getByText('Renews Jan 31, 2099')).toBeInTheDocument();
+    expect(
+      screen.getByText('10 more days from vouchers, referrals or grants are kept for after your card subscription ends.'),
+    ).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Feb 10, 2099/);
+  });
+
+  it('a plan set to end says "Access until", and no credit line (MR-2396)', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'get_subscription_status'
+        ? {
+            plan: 'sovereign',
+            status: 'active',
+            expiresAt: '2099-02-10T12:00:00.000Z',
+            nextBillingDate: '2099-02-10T12:00:00.000Z',
+            cancelAtPeriodEnd: true,
+            renews: false,
+            creditDays: null,
+            accessUntil: null,
+            devicesUsed: 1,
+            devicesLimit: 10,
+            bandwidthLimit: null,
+          }
+        : undefined,
+    );
+    await loadSubscription(true);
+    render(<Profile />);
+    expect(screen.getByText('Access until Feb 10, 2099')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Renews|more days? from vouchers/);
+  });
+
+  it("an older server's answer, without the billing dates, loads and reads as before (MR-2396)", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'get_subscription_status'
+        ? { plan: 'operative', status: 'active', expiresAt: '2099-11-03', devicesUsed: 1, devicesLimit: 5, bandwidthLimit: null }
+        : undefined,
+    );
+    await loadSubscription(true);
+    expect(useAppStore.getState().planStatus).toBe('ready');
+    render(<Profile />);
+    expect(screen.getByText('Renews Nov 3, 2099')).toBeInTheDocument();
+    expect(screen.getByText('ACTIVE')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/more days? from vouchers/);
+  });
+
+  it('a trial is an active plan that renews, as on the website (MR-2396)', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'get_subscription_status'
+        ? {
+            plan: 'operative',
+            status: 'trialing',
+            expiresAt: '2099-01-31T12:00:00.000Z',
+            nextBillingDate: '2099-01-31T12:00:00.000Z',
+            cancelAtPeriodEnd: false,
+            renews: true,
+            creditDays: null,
+            accessUntil: null,
+            devicesUsed: 1,
+            devicesLimit: 5,
+            bandwidthLimit: null,
+          }
+        : undefined,
+    );
+    await loadSubscription(true);
+    render(<Profile />);
+    expect(screen.getByText('Renews Jan 31, 2099')).toBeInTheDocument();
+    expect(screen.getByText('ACTIVE')).toBeInTheDocument();
+  });
+
+  describe('planDateLine, worded as the website (MR-2396)', () => {
+    const NOW = Date.parse('2099-01-15T00:00:00.000Z');
+    const NEXT = '2099-01-31T12:00:00.000Z';
+    const END = '2099-02-10T12:00:00.000Z';
+    const PAST = '2099-01-10T12:00:00.000Z';
+    const base: PlanDates = { plan: 'OPERATIVE', accountStatus: 'active', expiresAt: END };
+
+    it.each<[string, Partial<PlanDates>, string]>([
+      ['a card subscription that renews', { nextBillingDate: NEXT, renews: true }, 'Renews Jan 31, 2099'],
+      ['a trial, as an active plan', { accountStatus: 'trialing', nextBillingDate: NEXT, renews: true }, 'Renews Jan 31, 2099'],
+      ['an older server without renews', { nextBillingDate: NEXT }, 'Renews Jan 31, 2099'],
+      ['a plan set to end', { nextBillingDate: END, cancelAtPeriodEnd: true, renews: false }, 'Access until Feb 10, 2099'],
+      ['a voucher, referral, grant or crypto plan', { nextBillingDate: END, renews: false }, 'Access until Feb 10, 2099'],
+      ['a plan that neither renews nor is set to end', { accountStatus: 'unknown', nextBillingDate: END }, 'Expires Feb 10, 2099'],
+      ['a server older than web #1185: expiresAt', {}, 'Renews Feb 10, 2099'],
+      ['a server older than web #1185, a plan not active: as before', { accountStatus: 'unknown' }, 'Access until Feb 10, 2099'],
+      ['a charge date gone, the credit still running', { nextBillingDate: PAST, accessUntil: END }, 'Access until Feb 10, 2099'],
+      ['every date gone', { nextBillingDate: PAST, expiresAt: PAST }, 'Active subscription'],
+      ['the free plan', { plan: 'RECON', nextBillingDate: NEXT }, 'Free tier — upgrade for premium'],
+    ])('%s', (_name, over, subtitle) => {
+      expect(planDateLine({ ...base, ...over }, NOW).subtitle).toBe(subtitle);
+    });
+
+    it('says how many credit days are kept, one or more, and none on the free plan', () => {
+      const line = (over: Partial<PlanDates>) => planDateLine({ ...base, nextBillingDate: NEXT, ...over }, NOW).credit;
+      expect(line({ creditDays: 10 })).toBe(
+        '10 more days from vouchers, referrals or grants are kept for after your card subscription ends.',
+      );
+      expect(line({ creditDays: 1 })).toBe(
+        '1 more day from vouchers, referrals or grants is kept for after your card subscription ends.',
+      );
+      expect(line({ creditDays: 0 })).toBeNull();
+      expect(line({ creditDays: null })).toBeNull();
+      expect(line({ plan: 'RECON', creditDays: 10 })).toBeNull();
+    });
   });
 
   // Owner 2026-10-21: the free plan read "53687091200 GB / month". `/auth/me`

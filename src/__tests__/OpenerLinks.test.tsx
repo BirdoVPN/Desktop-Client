@@ -174,6 +174,18 @@ describe('every external link goes through openUrl with its URL', () => {
     expect(openedUrls()).toEqual(['https://dashboard.birdo.app/billing']);
   });
 
+  it("Fair use: the note under 'Unlimited data' opens the Terms' Description of Service (MR-3029)", async () => {
+    useAppStore.setState({
+      planStatus: 'ready',
+      account: { ...useAppStore.getState().account, plan: 'SOVEREIGN', status: 'active', maxDevices: 5 },
+    });
+    render(<Profile />);
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Fair use; up to 5 devices; some ports blocked (see Terms)' }),
+    );
+    expect(openedUrls()).toEqual(['https://birdo.app/terms#2-description-of-service']);
+  });
+
   it('account_restricted review page and the device notice open a site path on birdo.app', async () => {
     const { appealUrl } = await import('@/lib/errors');
     const { openWebsite } = await import('@/lib/links');
