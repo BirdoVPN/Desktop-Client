@@ -137,6 +137,7 @@ describe.each([
     what: 'the plan',
     cmd: 'get_subscription_status',
     load: () => loadSubscription(),
+    again: () => loadSubscription(true),
     ofA: { plan: 'sovereign', status: 'active' },
     ofB: { plan: 'operative', status: 'active' },
     shown: () => store().account.plan,
@@ -148,6 +149,7 @@ describe.each([
     what: 'the servers',
     cmd: 'get_servers',
     load: () => loadServers(),
+    again: () => loadServers(true),
     ofA: [rawServer('a')],
     ofB: [rawServer('b')],
     shown: () => store().servers.map((s) => s.id).join(),
@@ -159,6 +161,7 @@ describe.each([
     what: 'the usage',
     cmd: 'get_usage_stats',
     load: () => loadUsage(),
+    again: () => loadUsage(),
     ofA: { bandwidthUsedGb: 7 },
     ofB: { bandwidthUsedGb: 3 },
     shown: () => store().usage?.bandwidthUsedGb ?? null,
@@ -166,7 +169,7 @@ describe.each([
     nothing: null,
     forB: 3,
   },
-])('$what of the session that asked', ({ cmd, load, ofA, ofB, shown, status, nothing, forB }) => {
+])('$what of the session that asked', ({ cmd, load, again, ofA, ofB, shown, status, nothing, forB }) => {
   beforeEach(() => {
     hold(cmd);
   });
@@ -189,6 +192,14 @@ describe.each([
     await own;
     expect(shown()).toBe(forB);
     expect(status()).toBe('ready');
+  });
+
+  it('is asked for again once its answer is here', async () => {
+    const first = load();
+    asked(cmd)[0].resolve(ofA);
+    await first;
+    void again();
+    expect(asked(cmd)).toHaveLength(2);
   });
 
   it('is not an error of the next session when it fails', async () => {
