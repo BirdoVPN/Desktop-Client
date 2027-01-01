@@ -3,6 +3,7 @@
  * tests that replace the store module with a plain object still get the real
  * derivation (a mocked module has no selectors).
  */
+import type { IpcError } from '@/lib/ipc';
 import type { AppStateSnapshot, ConnectionState } from '@/store/app-store';
 
 /**
@@ -29,6 +30,34 @@ export function selectTunnelActive(
   s: Pick<AppStateSnapshot, 'connectionState' | 'pendingAction' | 'killSwitchBlocking'>,
 ): boolean {
   return s.connectionState !== 'disconnected' || s.pendingAction !== null || s.killSwitchBlocking;
+}
+
+/**
+ * The Multi-Hop switch and its two servers cannot be changed now: a session
+ * runs, is being built or is being ended (W2-010).
+ *
+ * Not `selectTunnelActive`: that one also counts a failed connect and a held
+ * block. No tunnel carries traffic then, and a route the server refused is
+ * what the user has to change (MR-3510).
+ */
+export function selectRouteLocked(
+  s: Pick<AppStateSnapshot, 'connectionState' | 'pendingAction'>,
+): boolean {
+  return s.pendingAction !== null || !(s.connectionState === 'disconnected' || s.connectionState === 'error');
+}
+
+/**
+ * The connection error Home and the announcer show, if there is one.
+ *
+ * "Your plan doesn't include this Multi-Hop route" is over once Multi-Hop is
+ * off: the next connect goes to one server.
+ */
+export function selectShownError(
+  s: Pick<AppStateSnapshot, 'vpnError' | 'commandError' | 'settings'>,
+): IpcError | null {
+  const error = s.vpnError ?? s.commandError;
+  if (!error || error.code === 'cancelled') return null;
+  return error.code === 'multi_hop_not_in_plan' && !s.settings.multiHopEnabled ? null : error;
 }
 
 /** The kill switch holds all traffic and no tunnel carries any. */

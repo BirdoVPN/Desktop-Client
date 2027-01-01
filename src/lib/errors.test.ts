@@ -19,6 +19,7 @@ import {
   giveUpMessage,
   isSilentError,
   KILLSWITCH_HOLDING_COPY,
+  MULTI_HOP_NOT_IN_PLAN_COPY,
   PQ_FAILED_COPY,
   PQ_KEY_MISMATCH_COPY,
   QUOTA_EXCEEDED_COPY,
@@ -59,6 +60,7 @@ const ALL: IpcErrorCode[] = [
   'quota_exceeded',
   'device_limit',
   'subscription_required',
+  'multi_hop_not_in_plan',
   'upgrade_required',
   'rate_limited',
   'invalid_credentials',
@@ -266,6 +268,21 @@ describe('errorCopy', () => {
     expect(copy.message).not.toMatch(/plan|upgrade|subscription|your account|raw/i);
     expect(copy.message).toMatch(/hotel or an office/);
     expect(copy.message).toMatch(/Try again later, or use a different network/);
+  });
+
+  it('a Multi-Hop route outside the plan names both ways out, and its button is the free one (MR-3510)', () => {
+    const wire = { code: 'multi_hop_not_in_plan', message: 'raw', retryable: false, retry_after_secs: null };
+    expect(toIpcError(wire).code).toBe('multi_hop_not_in_plan');
+    expect(errorCopy(toIpcError(wire), 'vpn')).toEqual({
+      message: MULTI_HOP_NOT_IN_PLAN_COPY,
+      action: 'turn_off_multi_hop',
+    });
+    expect(MULTI_HOP_NOT_IN_PLAN_COPY).toBe(
+      "Your plan doesn't include this Multi-Hop route. Upgrade to use it, or turn off Multi-Hop to " +
+        'connect to one server.',
+    );
+    // A refusal of one server keeps its own words and its own button.
+    expect(errorCopy(err('subscription_required'), 'vpn').action).toBe('view_plans');
   });
 
   it('words invalid credentials for the place they happened', () => {

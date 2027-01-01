@@ -32,7 +32,7 @@ import { lowestPlanWith, planHasFeature, planName, titleCasePlan } from '@/lib/p
 import { appealUrl, blockedUntilAnotherServer, type ErrorAction } from '@/lib/errors';
 import { openWebsite } from '@/lib/links';
 import { useAppStore, type Server } from '@/store/app-store';
-import { selectDisplayState, selectTunnelActive } from '@/store/selectors';
+import { selectDisplayState, selectRouteLocked, selectTunnelActive } from '@/store/selectors';
 import {
   connectPreferred,
   connectToServer,
@@ -56,6 +56,7 @@ export function Dashboard() {
   const {
     display,
     tunnelActive,
+    routeLocked,
     blocking,
     servers,
     serversStatus,
@@ -80,6 +81,7 @@ export function Dashboard() {
     useShallow((s) => ({
       display: selectDisplayState(s),
       tunnelActive: selectTunnelActive(s),
+      routeLocked: selectRouteLocked(s),
       blocking: s.killSwitchBlocking,
       servers: s.servers,
       serversStatus: s.serversStatus,
@@ -116,11 +118,14 @@ export function Dashboard() {
   // ── Multi-Hop route ─────────────────────────────────────────────────
   // While a session is up (or coming up) the pair shows the LIVE route and
   // cannot be edited: editing it used to relabel the cards while traffic kept
-  // taking the old route (W2-010).
-  const showPair = multiHopEnabled || liveMultiHop !== null;
+  // taking the old route (W2-010). In `error` no traffic takes any route, though
+  // Rust can still name the one of a session that broke off: the pair is the
+  // chosen one again, and free (MR-3510).
+  const liveRoute = routeLocked ? liveMultiHop : null;
+  const showPair = multiHopEnabled || liveRoute !== null;
   const byId = (id: string | null | undefined) => servers.find((s) => s.id === id) ?? null;
-  const entryServer = byId(liveMultiHop?.entryId ?? entryId);
-  const exitServer = byId(liveMultiHop?.exitId ?? exitId);
+  const entryServer = byId(liveRoute?.entryId ?? entryId);
+  const exitServer = byId(liveRoute?.exitId ?? exitId);
   const sameServer = !!(entryServer && exitServer && entryServer.id === exitServer.id);
   const multiHopReady = !!(multiHopEnabled && entryServer && exitServer && !sameServer);
 
@@ -130,7 +135,21 @@ export function Dashboard() {
   const notice: ReturnType<typeof useAppStore.getState>['showNotice'] = (n) =>
     useAppStore.getState().showNotice(n);
 
+  const sayRouteLocked = () => notice({ text: 'Disconnect to change your route.', tone: 'info' });
+
+  // Clears the route too, so the single selector returns clean.
+  const turnOffMultiHop = () => {
+    if (routeLocked) sayRouteLocked();
+    else void persistSettings({ multiHopEnabled: false, multiHopEntryNodeId: null, multiHopExitNodeId: null });
+  };
+
   const handleToggleMultiHop = () => {
+    // Off needs no plan. After a downgrade it is the way back to a connection
+    // through one server, so it comes before the plan check (MR-3510).
+    if (multiHopEnabled) {
+      turnOffMultiHop();
+      return;
+    }
     if (multiHopUnlocked === null) {
       notice({ text: 'Checking your plan…', tone: 'info' });
       void loadSubscription(true);
@@ -141,16 +160,11 @@ export function Dashboard() {
       useAppStore.getState().pushRoute('pricing');
       return;
     }
-    if (tunnelActive) {
-      notice({ text: 'Disconnect to change your route.', tone: 'info' });
+    if (routeLocked) {
+      sayRouteLocked();
       return;
     }
-    // Disarming clears the route so the single selector returns clean.
-    void persistSettings(
-      multiHopEnabled
-        ? { multiHopEnabled: false, multiHopEntryNodeId: null, multiHopExitNodeId: null }
-        : { multiHopEnabled: true },
-    );
+    void persistSettings({ multiHopEnabled: true });
   };
 
   const upsellLocked = (server: Server) => {
@@ -210,7 +224,14 @@ export function Dashboard() {
         break;
       }
       case 'choose_server':
-        setShowServerSheet(true);
+        // With the pair on screen, the server to choose is one of the two: a
+        // pick in the single-server list would change nothing here.
+        if (!showPair) setShowServerSheet(true);
+        else if (routeLocked) sayRouteLocked();
+        else setMultiHopPickerTarget('entry');
+        break;
+      case 'turn_off_multi_hop':
+        turnOffMultiHop();
         break;
       case 'connect':
       case 'retry':
@@ -260,7 +281,7 @@ export function Dashboard() {
         multiHopArmed={multiHopEnabled}
         multiHopUnlocked={multiHopUnlocked}
         multiHopPlan={multiHopPlan}
-        multiHopLocked={tunnelActive}
+        multiHopLocked={routeLocked}
         onToggleMultiHop={handleToggleMultiHop}
         onSignOut={() => setShowSignOut(true)}
       />
@@ -316,7 +337,7 @@ export function Dashboard() {
               exit={exitServer}
               sameServer={sameServer}
               disabled={midTransition}
-              routeLocked={tunnelActive}
+              routeLocked={routeLocked}
               onPickEntry={() => setMultiHopPickerTarget('entry')}
               onPickExit={() => setMultiHopPickerTarget('exit')}
             />

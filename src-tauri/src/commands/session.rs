@@ -885,6 +885,19 @@ fn multi_hop_answer(
     Ok((response, Some(route)))
 }
 
+/// The error of a connect to `target` that the server refused.
+fn refused(target: &ConnectTarget, response: &ConnectResponse) -> IpcError {
+    match target {
+        ConnectTarget::SingleHop { .. } => IpcError::connect_refused_with(
+            response.message.as_deref().unwrap_or("Connection failed"),
+            response.quota_exceeded,
+            response.refusal_reason.as_deref(),
+            response.account_restriction.as_ref(),
+        ),
+        ConnectTarget::MultiHop { .. } => IpcError::multi_hop_refused(response),
+    }
+}
+
 /// Gives the old tunnel's key back once the new tunnel carries the traffic,
 /// beside the session it no longer belongs to. The server also takes it back
 /// by itself within a minute, so a failure is only logged.
@@ -967,17 +980,11 @@ async fn attempt(
         ConnectTarget::MultiHop { entry_id, .. } => entry_id.as_str(),
     };
     if !response.success {
-        let message = response
-            .message
-            .clone()
-            .unwrap_or_else(|| "Connection failed".to_string());
-        tracing::error!("Server rejected connection: {}", message);
-        return Err(IpcError::connect_refused_with(
-            &message,
-            response.quota_exceeded,
-            response.refusal_reason.as_deref(),
-            response.account_restriction.as_ref(),
-        ));
+        tracing::error!(
+            "Server rejected connection: {}",
+            response.message.as_deref().unwrap_or("Connection failed")
+        );
+        return Err(refused(target, &response));
     }
     // `deviceNotice` rides a SUCCESSFUL connect; it is shown once the tunnel
     // is up, and never changes what the connect does.
@@ -1389,15 +1396,7 @@ pub(crate) fn verified_multi_hop_response(
     exit_id: &str,
 ) -> Result<(ConnectResponse, MultiHopStatus), IpcError> {
     if !response.success {
-        return Err(IpcError::connect_refused_with(
-            response
-                .message
-                .as_deref()
-                .unwrap_or("Multi-hop connection failed"),
-            response.quota_exceeded,
-            response.refusal_reason.as_deref(),
-            response.account_restriction.as_ref(),
-        ));
+        return Err(IpcError::multi_hop_refused(&response.into()));
     }
     let Some(route) = response.multi_hop.as_ref() else {
         // P6-CLI-D-03: node ids are connection history and ERROR IS written in
@@ -2533,6 +2532,75 @@ mod lifecycle_tests {
         assert!(
             include_str!("vpn.rs").contains("stealth_not_in_plan: published.stealth_not_in_plan,")
         );
+    }
+
+    /// MR-3510: birdo-web refuses a Multi-Hop route the plan does not include
+    /// with `refusalReason: "plan"`. Both dial paths tell the window so with a
+    /// code of its own, because turning Multi-Hop off is a way out. By its
+    /// wire name, which is what the window reads.
+    #[test]
+    fn a_multi_hop_route_outside_the_plan_reaches_the_window_under_its_own_code() {
+        let refused = super::verified_multi_hop_response(
+            serde_json::from_value(serde_json::json!({
+                "success": false,
+                "refusalReason": "plan",
+                "message": "Multi-Hop routing requires a SOVEREIGN subscription"
+            }))
+            .expect("a refusal"),
+            "a",
+            "b",
+        )
+        .expect_err("no route is built");
+        let wire = serde_json::to_value(&refused).expect("an error for the window");
+        assert_eq!(wire["code"], "multi_hop_not_in_plan");
+        assert_eq!(wire["retryable"], false);
+        // The user's own connect reads its refusal by what it asked for.
+        order(
+            body("async fn attempt("),
+            &[
+                "if !response.success {",
+                "return Err(refused(target, &response));",
+                "prepare_tunnel(",
+            ],
+        );
+    }
+
+    /// MR-3510: the same answer is about the route for a Multi-Hop connect and
+    /// about the server for a connect to one.
+    #[test]
+    fn a_refused_connect_is_read_by_what_was_asked_for() {
+        use super::{refused, ConnectTarget, SelectionOrigin};
+        use crate::api::types::{ConnectResponse, MultiHopConnectResponse};
+        use crate::commands::ipc_error::IpcErrorCode;
+
+        let route = ConnectTarget::MultiHop {
+            entry_id: "a".into(),
+            exit_id: "b".into(),
+        };
+        let one_server = ConnectTarget::SingleHop {
+            server_id: "a".into(),
+            origin: SelectionOrigin::User,
+        };
+        for (reason, on_route, on_server) in [
+            (
+                "plan",
+                IpcErrorCode::MultiHopNotInPlan,
+                IpcErrorCode::SubscriptionRequired,
+            ),
+            (
+                "device_limit",
+                IpcErrorCode::DeviceLimit,
+                IpcErrorCode::DeviceLimit,
+            ),
+        ] {
+            let response: MultiHopConnectResponse = serde_json::from_value(serde_json::json!({
+                "success": false, "refusalReason": reason, "message": "No."
+            }))
+            .expect("a refusal");
+            let response = ConnectResponse::from(response);
+            assert_eq!(refused(&route, &response).code, on_route, "{reason}");
+            assert_eq!(refused(&one_server, &response).code, on_server, "{reason}");
+        }
     }
 
     /// Review L5 of #470: the backend not granting the stealth transport is

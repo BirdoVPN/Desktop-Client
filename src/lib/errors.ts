@@ -16,6 +16,7 @@ export type ErrorAction =
   | 'view_plans'
   | 'open_settings'
   | 'choose_server'
+  | 'turn_off_multi_hop'
   | 'connect'
   | 'retry'
   | 'update'
@@ -83,6 +84,15 @@ export const EVICTED_COPY =
  * ended it: this says that it is over, and not why.
  */
 export const SESSION_LOST_COPY = 'This connection has ended. Click Connect to start a new one.';
+/**
+ * MR-3510: a Multi-Hop connect refused over the plan. Both ways out, and the
+ * banner's button is the one that connects without paying. "This route": the
+ * server says the same of a plan without Multi-Hop and of one that lacks one
+ * of the two servers.
+ */
+export const MULTI_HOP_NOT_IN_PLAN_COPY =
+  "Your plan doesn't include this Multi-Hop route. Upgrade to use it, or turn off Multi-Hop to " +
+  'connect to one server.';
 export const QUOTA_EXCEEDED_COPY =
   "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.";
 export const SESSION_EXPIRED_COPY = 'Your session has expired. Sign in again.';
@@ -191,6 +201,7 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
     message: "Your plan doesn't include this server or feature. Upgrade to unlock.",
     action: 'view_plans',
   },
+  multi_hop_not_in_plan: { message: MULTI_HOP_NOT_IN_PLAN_COPY, action: 'turn_off_multi_hop' },
   upgrade_required: { message: UPDATE_REQUIRED_COPY, action: 'update' },
   rate_limited: { message: 'Too many attempts. Please wait a moment.', action: null },
   invalid_credentials: {

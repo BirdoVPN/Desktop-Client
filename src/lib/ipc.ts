@@ -30,6 +30,8 @@ export type IpcErrorCode =
   | 'quota_exceeded'
   | 'device_limit'
   | 'subscription_required'
+  // MR-3510: the plan does not include the Multi-Hop route.
+  | 'multi_hop_not_in_plan'
   | 'upgrade_required'
   | 'rate_limited'
   | 'invalid_credentials'
@@ -82,6 +84,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'quota_exceeded',
   'device_limit',
   'subscription_required',
+  'multi_hop_not_in_plan',
   'upgrade_required',
   'rate_limited',
   'invalid_credentials',

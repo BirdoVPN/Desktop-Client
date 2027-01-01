@@ -1176,16 +1176,18 @@ fn connect_refusal_codes(body: &Value) -> [IpcErrorCode; 2] {
         .unwrap_or_else(|e| panic!("desktop's ConnectResponse refused {body}: {e}"));
     let multi: MultiHopConnectResponse = serde_json::from_str(&body.to_string())
         .unwrap_or_else(|e| panic!("desktop's MultiHopConnectResponse refused {body}: {e}"));
-    [single, ConnectResponse::from(multi)].map(|response| {
-        assert!(!response.success, "{body}");
+    let multi = ConnectResponse::from(multi);
+    assert!(!single.success && !multi.success, "{body}");
+    [
         IpcError::connect_refused_with(
-            response.message.as_deref().unwrap_or_default(),
-            response.quota_exceeded,
-            response.refusal_reason.as_deref(),
-            response.account_restriction.as_ref(),
+            single.message.as_deref().unwrap_or_default(),
+            single.quota_exceeded,
+            single.refusal_reason.as_deref(),
+            single.account_restriction.as_ref(),
         )
-        .code
-    })
+        .code,
+        IpcError::multi_hop_refused(&multi).code,
+    ]
 }
 
 /// A re-vendored contract with a refusal reason desktop has not decided on
@@ -1232,7 +1234,12 @@ fn each_connect_refusal_body_is_the_contracts_shape_and_maps_as_decided() {
             validator_for(CONNECT_REFUSAL).is_valid(&body["refusalReason"]),
             "{reason}"
         );
-        assert_eq!(connect_refusal_codes(&body), [code, code], "{reason}");
+        // On the Multi-Hop path "plan" is about the route (MR-3510).
+        let multi_hop = match code {
+            IpcErrorCode::SubscriptionRequired => IpcErrorCode::MultiHopNotInPlan,
+            same => same,
+        };
+        assert_eq!(connect_refusal_codes(&body), [code, multi_hop], "{reason}");
     }
 }
 

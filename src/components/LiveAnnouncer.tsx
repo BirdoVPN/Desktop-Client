@@ -9,7 +9,7 @@ import { giveUpCopy, vpnErrorCopy } from '@/lib/errors';
 import { KILL_SWITCH_BLOCKING_TEXT, statusPill } from '@/lib/vpn-display';
 import { STEALTH_NOT_IN_PLAN_COPY } from '@/components/home/HomeBanners';
 import { useAppStore } from '@/store/app-store';
-import { selectDisplayState, selectStealthNotInPlan } from '@/store/selectors';
+import { selectDisplayState, selectShownError, selectStealthNotInPlan } from '@/store/selectors';
 
 export function LiveAnnouncer() {
   // A string, so the selector's result compares by value and an unrelated
@@ -18,10 +18,10 @@ export function LiveAnnouncer() {
     const state = selectDisplayState(s);
     const parts = [`VPN status: ${statusPill(state, !!s.liveMultiHop).text}`];
     if (s.killSwitchBlocking) parts.push(KILL_SWITCH_BLOCKING_TEXT);
-    const err = s.vpnError ?? s.commandError;
+    const err = selectShownError(s);
     if (s.giveUp) {
       parts.push(giveUpCopy(s.giveUp, err, s.killSwitchBlocking).message);
-    } else if (err && err.code !== 'cancelled') {
+    } else if (err) {
       parts.push(vpnErrorCopy(err, s.killSwitchBlocking).message);
     }
     if (selectStealthNotInPlan(s)) parts.push(STEALTH_NOT_IN_PLAN_COPY);

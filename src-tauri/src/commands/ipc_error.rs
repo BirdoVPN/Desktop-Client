@@ -50,6 +50,12 @@ pub enum IpcErrorCode {
     QuotaExceeded,
     DeviceLimit,
     SubscriptionRequired,
+    /// MR-3510: a Multi-Hop connect refused over the plan
+    /// (`refusalReason: "plan"`): the plan has no Multi-Hop, or not one of the
+    /// two servers. Its own code because upgrading is not the only way out:
+    /// with Multi-Hop off the app connects to one server. A hard refusal, like
+    /// `subscription_required`.
+    MultiHopNotInPlan,
     UpgradeRequired,
     RateLimited,
     InvalidCredentials,
@@ -171,6 +177,7 @@ impl IpcErrorCode {
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
+                | IpcErrorCode::MultiHopNotInPlan
                 | IpcErrorCode::UpgradeRequired
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::InvalidCredentials
@@ -202,6 +209,7 @@ impl IpcErrorCode {
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
+                | IpcErrorCode::MultiHopNotInPlan
                 | IpcErrorCode::UpgradeRequired
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::NotElevated
@@ -694,6 +702,24 @@ impl IpcError {
         error
     }
 
+    /// `/vpn/multi-hop/connect` refused: [`Self::connect_refused_with`], except
+    /// that "plan" is about the route there and has a code of its own (MR-3510).
+    pub fn multi_hop_refused(response: &crate::api::types::ConnectResponse) -> Self {
+        let error = Self::connect_refused_with(
+            response
+                .message
+                .as_deref()
+                .unwrap_or("Multi-hop connection failed"),
+            response.quota_exceeded,
+            response.refusal_reason.as_deref(),
+            response.account_restriction.as_ref(),
+        );
+        if error.code == IpcErrorCode::SubscriptionRequired {
+            return Self::new(IpcErrorCode::MultiHopNotInPlan, &error.message);
+        }
+        error
+    }
+
     /// The tunnel stage failed (`VpnManager::connect`). The only distinction
     /// the error text is trusted for is the establish-time handshake, whose
     /// four markers are load-bearing constants in `wireguard_new.rs`; every
@@ -831,6 +857,7 @@ mod tests {
             (IpcErrorCode::QuotaExceeded, "quota_exceeded"),
             (IpcErrorCode::DeviceLimit, "device_limit"),
             (IpcErrorCode::SubscriptionRequired, "subscription_required"),
+            (IpcErrorCode::MultiHopNotInPlan, "multi_hop_not_in_plan"),
             (IpcErrorCode::UpgradeRequired, "upgrade_required"),
             (IpcErrorCode::RateLimited, "rate_limited"),
             (IpcErrorCode::InvalidCredentials, "invalid_credentials"),
@@ -1240,6 +1267,7 @@ mod tests {
             IpcErrorCode::QuotaExceeded,
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
+            IpcErrorCode::MultiHopNotInPlan,
             IpcErrorCode::UpgradeRequired,
             IpcErrorCode::ClientAttestationRequired,
             IpcErrorCode::NotElevated,
@@ -1668,6 +1696,63 @@ mod tests {
             IpcError::connect_refused("Full", false, Some("some_future_reason")).code,
             IpcErrorCode::ServerUnavailable
         );
+    }
+
+    /// MR-3510: a Multi-Hop refusal over the plan has its own code, for both of
+    /// the server's plan refusals (`multi-hop.service.ts`: no Multi-Hop in the
+    /// plan, or not one of the two servers) and whatever the wording. Every
+    /// other refusal of that route reads as it does for one server.
+    #[test]
+    fn a_multi_hop_refusal_over_the_plan_has_its_own_code() {
+        use crate::api::types::{ConnectResponse, MultiHopConnectResponse};
+        let answered = |body: serde_json::Value| {
+            ConnectResponse::from(serde_json::from_value::<MultiHopConnectResponse>(body).unwrap())
+        };
+        for message in [
+            "Multi-Hop routing requires a SOVEREIGN subscription",
+            "Selected server is not included in your SOVEREIGN plan. Upgrade to access more \
+             locations.",
+            "Reworded.",
+        ] {
+            let err = IpcError::multi_hop_refused(&answered(serde_json::json!({
+                "success": false, "refusalReason": "plan", "message": message
+            })));
+            assert_eq!(err.code, IpcErrorCode::MultiHopNotInPlan, "{message}");
+            assert_eq!(err.message, message);
+            assert!(err.code.is_hard_refusal() && !err.retryable, "{message}");
+        }
+        for (reason, code) in [
+            (Some("device_limit"), IpcErrorCode::DeviceLimit),
+            (Some("quota_exceeded"), IpcErrorCode::QuotaExceeded),
+            (Some("account_restricted"), IpcErrorCode::AccountRestricted),
+            (Some("server_capacity"), IpcErrorCode::ServerUnavailable),
+            (Some("server_unavailable"), IpcErrorCode::ServerUnavailable),
+            (Some("some_future_reason"), IpcErrorCode::ServerUnavailable),
+            (None, IpcErrorCode::ServerUnavailable),
+        ] {
+            let mut body = serde_json::json!({ "success": false, "message": "No." });
+            if let Some(reason) = reason {
+                body["refusalReason"] = reason.into();
+            }
+            let response = answered(body);
+            let err = IpcError::multi_hop_refused(&response);
+            assert_eq!(err.code, code, "{reason:?}");
+            assert_eq!(
+                err,
+                IpcError::connect_refused_with(
+                    "No.",
+                    false,
+                    reason,
+                    response.account_restriction.as_ref()
+                ),
+                "{reason:?}"
+            );
+        }
+        // The allowance flag wins over the reason, as for one server.
+        let used_up = IpcError::multi_hop_refused(&answered(serde_json::json!({
+            "success": false, "quotaExceeded": true, "refusalReason": "plan", "message": "x"
+        })));
+        assert_eq!(used_up.code, IpcErrorCode::QuotaExceeded);
     }
 
     /// REVIEW-WIN2-002: birdo-web #590's connect gate, as the backend sends it

@@ -1430,6 +1430,7 @@ mod tests {
         for code in [
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
+            IpcErrorCode::MultiHopNotInPlan,
             IpcErrorCode::SessionExpired,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,
@@ -2973,8 +2974,24 @@ mod tests {
             IpcErrorCode::ServerUnavailable,
             IpcErrorCode::StealthFailed,
             IpcErrorCode::DeviceLimit,
+            IpcErrorCode::MultiHopNotInPlan,
         ] {
             assert!(marks_give_up(failed), "{failed:?}");
+        }
+    }
+
+    /// MR-3510: only the code differs for a route the plan no longer includes.
+    /// The server did not end the session, so always-on keeps its block, as for
+    /// any other plan refusal.
+    #[test]
+    fn a_multi_hop_route_outside_the_plan_keeps_the_always_on_block() {
+        for code in [
+            IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::SubscriptionRequired,
+        ] {
+            assert!(!server_ended(code), "{code:?}");
+            assert!(give_up_keeps_block(code, true), "{code:?}");
+            assert!(!give_up_keeps_block(code, false), "{code:?}");
         }
     }
 
