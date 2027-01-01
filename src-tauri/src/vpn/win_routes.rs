@@ -20,6 +20,12 @@ pub(crate) fn is_half_v4(network: &str, mask: &str) -> bool {
     mask == HALF_MASK_V4 && HALVES_V4.contains(&network)
 }
 
+/// Checks the answer of `route.exe add`: its exit code and what it wrote to
+/// stderr (see `tunnel::add_endpoint_host_route`).
+pub(crate) fn route_exe_added(output: &std::process::Output) -> bool {
+    output.status.success() && output.stderr.trim_ascii().is_empty()
+}
+
 /// The IPv4 routes, as network and mask.
 pub(crate) fn v4(allowed_ips: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut routes = Vec::new();

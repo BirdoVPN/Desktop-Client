@@ -1085,6 +1085,29 @@ fn build_xray_config(
     })
 }
 
+/// The address that a session's host route is for. Without Stealth that is
+/// the WireGuard endpoint, the relay. With Stealth the endpoint is Xray's port
+/// on this computer, and the address is the one of the relay that Xray dials
+/// (`relay_endpoint`, `host:port`).
+///
+/// `Err` when Xray's relay is no IPv4 address: there is no host route to set
+/// then (`prepare_tunnel` refuses such a relay before anything starts for it).
+pub(crate) fn address_outside_the_tunnel(
+    endpoint: std::net::IpAddr,
+    relay_endpoint: &str,
+) -> Result<std::net::IpAddr, String> {
+    if !endpoint.is_loopback() {
+        return Ok(endpoint);
+    }
+    match relay_endpoint.parse::<std::net::SocketAddrV4>() {
+        Ok(relay) if !relay.ip().is_loopback() => Ok((*relay.ip()).into()),
+        _ => Err(
+            "The relay of this Stealth session has no address to keep outside the tunnel"
+                .to_string(),
+        ),
+    }
+}
+
 /// True when something already holds 127.0.0.1:{port}/udp — the Xray
 /// dokodemo-door inbound, in the only place this is called. A bind that
 /// SUCCEEDS proves nobody is listening (the probe socket is dropped at once);
@@ -1249,6 +1272,28 @@ mod stderr_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The route to pin is the relay's, whoever dials it.
+    #[test]
+    fn the_address_outside_the_tunnel_is_the_relays() {
+        let pin = |endpoint: &str, relay: &str| {
+            address_outside_the_tunnel(endpoint.parse().unwrap(), relay).map(|ip| ip.to_string())
+        };
+        // Without Stealth the WireGuard endpoint is the relay.
+        assert_eq!(
+            pin("203.0.113.7", "203.0.113.7:51820").as_deref(),
+            Ok("203.0.113.7")
+        );
+        // With Stealth it is Xray's local port, and Xray dials the relay.
+        assert_eq!(
+            pin("127.0.0.1", "203.0.113.7:443").as_deref(),
+            Ok("203.0.113.7")
+        );
+        // No address, no host route: the start stops.
+        for relay in ["relay.example.com:443", "127.0.0.1:443", "203.0.113.7", ""] {
+            assert!(pin("127.0.0.1", relay).is_err(), "{relay:?}");
+        }
+    }
 
     fn never_resolved(host: String) -> Result<std::net::Ipv4Addr, String> {
         panic!("{host} was resolved")

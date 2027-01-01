@@ -323,6 +323,23 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked --no-fail-fast --lib --test privacy_pins
 
+      # A session's routes, set on this host by the app's own code. Both tests
+      # need an administrator, which the runner is. This starts the test
+      # program that the step above has built: one more cargo call would
+      # compile the crate again (see there). Two tests, both required: an
+      # --ignored filter that matches nothing still exits 0.
+      - name: Session-route tests (Windows, administrator)
+        working-directory: src-tauri
+        run: |
+          $test = (Get-Item target/debug/deps/birdo_vpn_desktop_lib-*.exe).FullName
+          $out = & $test endpoint_route_tests --ignored --nocapture --test-threads=1 2>&1 | Out-String
+          $rc = $LASTEXITCODE
+          Write-Host $out
+          if ($rc -ne 0 -or $out -notmatch 'test result: ok\. 2 passed') {
+            Write-Host "::error::the Windows session-route tests failed or did not both run (exit $rc)"
+            exit 1
+          }
+
   # Cross-platform compile guard. The Windows jobs above only compile the
   # Windows cfg branches, so Linux/macOS-only code (`#[cfg(target_os = ...)]`
   # blocks, and shared code that calls Windows-only modules like vpn::wfp) was

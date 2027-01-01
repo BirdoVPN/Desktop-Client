@@ -814,9 +814,8 @@ Resolve-DnsName example.com -DnsOnly -Server 8.8.8.8 -QuickTimeout
 - `Find-NetRoute` resolves the stealth relay to `$Phys`, not `Birdo VPN`:
   xray's connection, and the probe after it, leave on the physical adapter.
   If it names `Birdo VPN`, record FAIL and file it against MR-1628 (the
-  stealth path): no code pins a route for the stealth relay, because
-  `configure_routes` pins only the WireGuard endpoint, which in a Stealth
-  session is xray's `127.0.0.1`.
+  stealth path): the host route that `configure_routes` sets for the relay
+  xray dials is missing.
 - `TcpTestSucceeded` is `False`. The port is open (xray holds a connection to
   it), so this is the stealth permit's app scoping: only xray.exe may reach
   the relay. This counts only if `Find-NetRoute` named `$Phys`. If it named

@@ -674,7 +674,28 @@ mod windows_route_tests {
         );
     }
 
-    /// The loops that add the routes run on a Windows PC only, not in a test.
+    /// The answer of `route add` is its exit code and what it wrote to stderr.
+    #[test]
+    fn the_answer_of_a_route_command_is_checked() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        let added = |code, stdout: &str, stderr: &str| {
+            win_routes::route_exe_added(&std::process::Output {
+                status: std::process::ExitStatus::from_raw(code),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        };
+        let failed = "The route addition failed: The object already exists.\r\n";
+        let refused = "The requested operation requires elevation.\r\n";
+        assert!(added(0, " OK!\r\n", ""));
+        assert!(!added(0, "", failed));
+        assert!(!added(1, refused, ""));
+    }
+
+    /// The loops that add the routes run on Windows only, as an administrator.
     /// This pins that they take these lists and nothing of their own.
     #[test]
     fn the_windows_tunnel_takes_its_routes_from_the_lists() {
@@ -683,6 +704,7 @@ mod windows_route_tests {
             "let routes_to_add = super::win_routes::v4(&self.config.allowed_ips)?;",
             "for (network, mask) in &routes_to_add {",
             "let is_default_split = super::win_routes::is_half_v4(network, mask);",
+            "Ok(output) if super::win_routes::route_exe_added(&output) => {",
             "for (dest, prefix_len) in super::win_routes::v6(&self.config.allowed_ips_v6)? {",
         ] {
             assert_eq!(tunnel.matches(line).count(), 1, "{line}");

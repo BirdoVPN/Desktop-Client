@@ -799,8 +799,7 @@ impl LinuxTunnel {
         tun_name: &str,
         endpoint_ip: std::net::IpAddr,
     ) -> Result<(), String> {
-        let relay_ip =
-            route_journal::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
+        let relay_ip = super::xray::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
         configure_routes(
             tun_name,
             &relay_ip.to_string(),

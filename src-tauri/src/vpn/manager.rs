@@ -946,7 +946,7 @@ impl VpnManager {
     /// Xray dials. A server switch's hold lets this relay out (MR-2255): Xray
     /// dials it lazily, at the new start()'s handshake, inside the hold. And
     /// it is recorded with the tunnel ([`held_relay`](Self::held_relay)). The
-    /// Unix tunnels keep it outside their own routes.
+    /// tunnel sets its host route.
     ///
     /// `dial`: the session this is for. A user's connect publishes its tunnel
     /// here and commits it afterwards, so the tunnel stays
@@ -1294,7 +1294,6 @@ impl VpnManager {
                 .map_err(|e| format!("Failed to create tunnel: {}", e))?;
             // With Stealth `config.endpoint` is Xray's local port; the host
             // route has to be the one of the relay that Xray dials.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let tunnel = tunnel.with_relay(relay.endpoint);
             tunnel
                 .start(private_key)
@@ -2558,12 +2557,22 @@ mod tests {
         // a whole Stealth session
         // (`a_stealth_session_carries_data_to_a_relay_behind_the_default_route`),
         // on a Mac a root test runs its routes
-        // (`a_stealth_session_keeps_its_relay_outside_the_tunnel`). Nothing runs
-        // this hand-over or the Mac's start(), so their lines are read here.
+        // (`a_stealth_session_keeps_its_relay_outside_the_tunnel`), on Windows
+        // an administrator's does (`a_session_sets_the_host_route_of_its_relay`).
+        // Nothing runs this hand-over or the start() of those two, so their
+        // lines are read here.
         assert_eq!(body.matches(".with_relay(relay.endpoint)").count(), 1);
+        let (_, made) = body
+            .split_once("PlatformTunnel::create(")
+            .expect("the tunnel");
+        let (made, _) = made.split_once(".with_relay(").expect("its relay");
+        assert!(!made.contains("cfg("), "for one system only: {made}");
         let mac = include_str!("tunnel_macos.rs");
         let routed = "self.route_session(&utun_name, endpoint_ip)";
         assert_eq!(mac.matches(routed).count(), 1);
+        let windows = include_str!("tunnel.rs");
+        let routed = "self.route_session(endpoint_ip).await?;";
+        assert_eq!(windows.matches(routed).count(), 1);
         // Nor a name server of the VPN's own, private address or not.
         let typed_in = "if config.custom_dns { &config.dns } else { &[] },";
         assert!(built.contains(typed_in), "{built}");
