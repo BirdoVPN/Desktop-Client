@@ -1592,8 +1592,9 @@ impl ReconnectLoop {
         // which unwinds a half-built tunnel properly. Dropping the future
         // would not.
         let epoch = vm.current_epoch();
-        // MR-2390: the session's server left the pool. Move it off that
-        // server first. The re-dial never goes back to it.
+        // MR-2390: the session's server left the pool, or the last re-dial
+        // was refused and the list says so. Move it off that server
+        // first. The re-dial never goes back to it.
         if let Some(flow) = self.leave_the_server(attempt, epoch).await {
             return flow;
         }
@@ -1741,10 +1742,23 @@ impl ReconnectLoop {
     /// The server that left is never re-dialled meanwhile. When no server
     /// qualifies, the session ends at once as unavailable. A location the
     /// user picked is never moved abroad.
+    ///
+    /// A re-dial that was refused as `server_unavailable` asks the
+    /// list too, because that refusal means either full or gone, and the old
+    /// key's answer may not name the server any more. A server that left moves
+    /// the session in the same way. One that is still offered is dialled
+    /// again, and so is one the list could not be fetched for.
     async fn leave_the_server(&mut self, attempt: u32, epoch: u64) -> Option<Flow> {
-        let leaving = self
+        let marked = self
             .quiet_rebuilds
-            .with(|cap| cap.leaving().map(str::to_string))?;
+            .with(|cap| cap.leaving().map(str::to_string));
+        let refused = self
+            .policy
+            .last_error()
+            .is_some_and(|e| e.code == IpcErrorCode::ServerUnavailable);
+        if marked.is_none() && !refused {
+            return None;
+        }
         let vm = Arc::clone(&self.vpn_manager);
         let api = self.api_after_teardown();
         let listed = match vm
@@ -1761,6 +1775,7 @@ impl ReconnectLoop {
         };
         let servers = match listed {
             Ok(servers) => servers,
+            Err(_) if marked.is_none() => return None,
             Err(error) => {
                 tracing::warn!(
                     "Auto-reconnect attempt {} failed: no server list to move the session off a \
@@ -1773,6 +1788,18 @@ impl ReconnectLoop {
                     .await;
                 return Some(Flow::Again);
             }
+        };
+        let leaving = match marked {
+            Some(leaving) => leaving,
+            None => match self.left_by_the_list(&servers).await {
+                Ok(leaving) => leaving,
+                Err(AfterReply::Continue) => {
+                    relay_retry::remember(&servers);
+                    return None;
+                }
+                Err(AfterReply::End(error)) => return Some(self.end_by_server(error).await),
+                Err(AfterReply::Stop) => return Some(Flow::Stop),
+            },
         };
         // The move is decided now, whatever it comes to.
         self.quiet_rebuilds.with(QuietRebuilds::left);
@@ -1789,6 +1816,40 @@ impl ReconnectLoop {
         match moved {
             Ok(()) => None,
             Err(ending) => Some(self.end_by_server(ending).await),
+        }
+    }
+
+    /// The server on record, when `servers` says that it left the
+    /// pool ([`relay_retry::left_the_pool`]; for a Multi-Hop route, that its
+    /// entry or its exit did). It is the same event as a check-in that says so,
+    /// and it spends the same one move of the episode.
+    ///
+    /// `Err(Continue)`: it is still offered, so dial it again. `Err(End)`: the
+    /// episode's move is spent. `Err(Stop)`: the user is ending the session.
+    /// Apart from the request so a test drives it with a list.
+    async fn left_by_the_list(
+        &self,
+        servers: &[crate::api::types::VpnServer],
+    ) -> Result<String, AfterReply> {
+        let left = self
+            .last_reconnect_info
+            .read()
+            .await
+            .as_ref()
+            .and_then(|info| {
+                let exit = info.multi_hop.as_ref().map(|route| route.exit_id.as_str());
+                std::iter::once(info.server_id.as_str())
+                    .chain(exit)
+                    .any(|id| relay_retry::left_the_pool(id, servers))
+                    .then(|| info.server_id.clone())
+            });
+        let Some(left) = left else {
+            return Err(AfterReply::Continue);
+        };
+        match self.on_release(true).await {
+            OnRelease::Rebuild => Ok(left),
+            OnRelease::End => Err(AfterReply::End(reconnect_policy::server_left_error())),
+            OnRelease::StandDown => Err(AfterReply::Stop),
         }
     }
 
@@ -4049,6 +4110,118 @@ mod tests {
                 "self.end_by_server(ending).await",
             ],
         );
+    }
+
+    /// Driven with lists: a re-dial that was refused moves the session
+    /// only if the list says that its server left, deleted or drained. It
+    /// spends the episode's one move, so a second server that leaves ends the
+    /// session as unavailable. A server that is still offered is left alone
+    /// and nothing is spent, and so is one that an empty list does not name.
+    #[tokio::test]
+    async fn a_refused_re_dial_moves_only_if_the_list_says_the_server_left() {
+        let drained = drained_fleet();
+        let deleted: Vec<_> = drained
+            .iter()
+            .filter(|s| s.id != "node-1")
+            .cloned()
+            .collect();
+        let mut offered = drained.clone();
+        offered[0].is_online = true;
+
+        for fleet in [&drained, &deleted] {
+            let (_tx, shutdown) = watch::channel(false);
+            let cap = QuietRebuildCap::default();
+            let lp = released_loop(Some(session_on_record()), shutdown, cap.clone(), || 0.0).await;
+            for kept in [&offered[..], &[]] {
+                assert_eq!(lp.left_by_the_list(kept).await, Err(AfterReply::Continue));
+            }
+            assert_eq!(
+                cap.with(|cap| (cap.spent(), cap.leaving().is_some())),
+                (0, false)
+            );
+
+            assert_eq!(lp.left_by_the_list(fleet).await, Ok("node-1".to_string()));
+            assert_eq!(
+                cap.with(|cap| (cap.spent(), cap.leaving().is_some())),
+                (1, true)
+            );
+
+            cap.with(QuietRebuilds::left);
+            assert_eq!(
+                lp.left_by_the_list(fleet).await,
+                Err(AfterReply::End(reconnect_policy::server_left_error())),
+                "one move per episode"
+            );
+        }
+
+        let (tx, shutdown) = watch::channel(false);
+        let cap = QuietRebuildCap::default();
+        let lp = released_loop(Some(session_on_record()), shutdown, cap.clone(), || 0.0).await;
+        tx.send(true).unwrap();
+        assert_eq!(lp.left_by_the_list(&deleted).await, Err(AfterReply::Stop));
+        assert_eq!(cap.with(|cap| cap.spent()), 0, "nothing spent");
+    }
+
+    /// A Multi-Hop route whose exit left is a route whose server left.
+    /// The route never moves (`move_record`), so the session ends instead of
+    /// dialling a pair that the server refuses.
+    #[tokio::test]
+    async fn a_refused_route_asks_about_both_of_its_servers() {
+        let mut info = session_on_record();
+        info.server_id = "nl-ams".into();
+        info.multi_hop = Some(MultiHopStatus {
+            entry_id: "nl-ams".into(),
+            entry_name: "Amsterdam".into(),
+            exit_id: "node-1".into(),
+            exit_name: "Frankfurt".into(),
+        });
+        let (_tx, shutdown) = watch::channel(false);
+        let cap = QuietRebuildCap::default();
+        let lp = released_loop(Some(info.clone()), shutdown, cap, || 0.0).await;
+        let mut offered = drained_fleet();
+        offered[0].is_online = true;
+        assert_eq!(
+            lp.left_by_the_list(&offered).await,
+            Err(AfterReply::Continue)
+        );
+        let drained = drained_fleet();
+        assert_eq!(
+            lp.left_by_the_list(&drained).await,
+            Ok("nl-ams".to_string())
+        );
+        assert_eq!(
+            move_record(&mut Some(info), "nl-ams", &drained, None),
+            Err(reconnect_policy::server_left_error())
+        );
+    }
+
+    /// The wiring: before a re-dial, the list is asked if the server
+    /// is marked as gone or the last re-dial was refused as unavailable, and at
+    /// no other time. Without a list, only a marked server holds the dial back.
+    #[test]
+    fn a_refused_re_dial_asks_the_list_before_the_next_one() {
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let code = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let leave = &code[code.find("async fn leave_the_server(").unwrap()..];
+        let leave = &leave[..leave.find("\n    }\n").unwrap()];
+        let mut last = 0;
+        for needle in [
+            ".last_error()",
+            ".is_some_and(|e| e.code == IpcErrorCode::ServerUnavailable);",
+            "if marked.is_none() && !refused {",
+            "return None;",
+            "api.get_servers()",
+            "Err(_) if marked.is_none() => return None,",
+            "self.policy.on_dial_failed(error.clone());",
+            "None => match self.left_by_the_list(&servers).await {",
+            "Err(AfterReply::End(error)) => return Some(self.end_by_server(error).await),",
+            "self.quiet_rebuilds.with(QuietRebuilds::left);",
+        ] {
+            let at = leave[last..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
+            last += at + needle.len();
+        }
     }
 
     /// MR-2369: a reap that arrives while the user ends the session (the

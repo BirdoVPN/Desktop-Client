@@ -34,6 +34,11 @@
 //! another server in its country, else nowhere (unavailable). It used to
 //! move nowhere, whoever chose it.
 //!
+//! A server can also leave while nothing can ask about it: after a long
+//! silence the old key's answer no longer names the server. The re-dial is
+//! then refused, and the list says whether the server left
+//! ([`left_the_pool`]). If it did, the same rule applies.
+//!
 //! A Multi-Hop route is the user's own pair of locations, so it never moves.
 //! A route whose server left ends like a user's pick with nowhere to go.
 //!
@@ -154,6 +159,13 @@ pub fn known_location(id: &str) -> Option<Location> {
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
         .cloned()
+}
+
+/// Whether `list` says that `id` left the pool: the list does not
+/// have it (deleted), or has it as not online (drained). An empty list says
+/// nothing about one server.
+pub fn left_the_pool(id: &str, list: &[VpnServer]) -> bool {
+    !list.is_empty() && !list.iter().any(|s| s.id == id && s.is_online)
 }
 
 /// The server to move to after `left` left the pool, or `None`. The first
@@ -368,6 +380,19 @@ mod tests {
 
     fn picked(choice: Option<Choice>) -> Option<(String, Reach)> {
         choice.map(|c| (c.server.id, c.reach))
+    }
+
+    /// A list that has the server online says it stayed. One that has
+    /// it as not online, or not at all, says it left. A full server is still
+    /// online. An empty list says nothing.
+    #[test]
+    fn the_list_says_whether_a_server_left() {
+        assert!(left_the_pool("drained", &fleet()));
+        assert!(left_the_pool("deleted", &fleet()));
+        assert!(!left_the_pool("nl-ams", &fleet()));
+        let full = [server("full", "DE", "Berlin", 100, true, true)];
+        assert!(!left_the_pool("full", &full));
+        assert!(!left_the_pool("nl-ams", &[]));
     }
 
     /// An automatic pick moves to the best server anywhere. That is the
