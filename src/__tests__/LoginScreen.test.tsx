@@ -248,6 +248,44 @@ describe('SSO', () => {
     expect(screen.getByText('Finish signing in with Apple in your browser, then return here.')).toBeInTheDocument();
   });
 
+  it('Cancel ends the browser sign-in in Rust too, and its late answer signs nobody in', async () => {
+    let finish: (v: unknown) => void = () => {};
+    mockedInvoke.mockImplementation((cmd: string) =>
+      cmd === 'native_oauth_login' ? new Promise((r) => (finish = r)) : Promise.resolve(undefined),
+    );
+    render(<Login />);
+    await userEvent.click(screen.getByRole('tab', { name: 'SSO' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Continue with Google' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_native_oauth');
+    expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeInTheDocument();
+    await act(async () => finish({ success: true }));
+    expect(useAppStore.getState().isAuthenticated).toBe(false);
+    expect(mockedInvoke).not.toHaveBeenCalledWith('get_auth_state');
+  });
+
+  it('Cancel still counts while the page asks who has signed in', async () => {
+    let identity: (v: unknown) => void = () => {};
+    mockedInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'native_oauth_login') return Promise.resolve({ success: true });
+      if (cmd === 'get_auth_state') return new Promise((r) => (identity = r));
+      return Promise.resolve(undefined);
+    });
+    render(<Login />);
+    await userEvent.click(screen.getByRole('tab', { name: 'SSO' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Continue with Google' }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith('get_auth_state'));
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_native_oauth');
+    const before = useAppStore.getState();
+    await act(async () => identity({ is_authenticated: true, email: 'a@example.com', account_id: 'a', plan: null }));
+    const after = useAppStore.getState();
+    expect(after.isAuthenticated).toBe(false);
+    expect(after.userEmail).toBeNull();
+    expect(after.account).toEqual(before.account);
+    expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeEnabled();
+  });
+
   it('the method switcher is a real tablist (W2-035)', () => {
     render(<Login />);
     const tabs = screen.getAllByRole('tab');

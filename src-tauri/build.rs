@@ -27,6 +27,7 @@ const APP_COMMANDS: &[&str] = &[
     "rotate_anonymous_number_confirm",
     "cancel_signup_proof",
     "native_oauth_login",
+    "cancel_native_oauth",
     "logout",
     "get_auth_state",
     "is_sign_in_in_file",

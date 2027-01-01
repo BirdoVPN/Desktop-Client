@@ -718,10 +718,69 @@ impl BirdoApi {
     /// under the same lock, so a refresh or a restore that waited on it sees
     /// the new session.
     async fn begin_session(&self, access: String, refresh: String) {
+        self.begin_session_if(access, refresh, || true).await;
+    }
+
+    /// [`Self::begin_session`], if it is still `wanted`: asked under the
+    /// refresh lock, so no other sign-in comes between the answer and this
+    /// one. Returns whether the session has begun; if not, nothing changed.
+    async fn begin_session_if(
+        &self,
+        access: String,
+        refresh: String,
+        wanted: impl FnOnce() -> bool + Send,
+    ) -> bool {
         let _refreshing = self.refresh_lock.lock().await;
+        if !wanted() {
+            return false;
+        }
         self.signing_out.store(false, Ordering::SeqCst);
         self.retry_gate.session_started();
         self.put_tokens(access, refresh, true).await;
+        true
+    }
+
+    /// End the session that came with sign-in number `sign_in`
+    /// ([`Self::sign_ins`]), if it is still the one on file: that sign-in was
+    /// cancelled after its session had begun (`commands::oauth`). As after a
+    /// Sign Out, nothing refreshes or restores it from here
+    /// ([`Self::begin_sign_out`]), and the server is told. Returns whether
+    /// there was one to end.
+    ///
+    /// `forget` clears the keystore, also when the session itself has ended
+    /// before: its tokens may have been stored since. It runs under the refresh
+    /// lock, which a sign-in takes to begin, so what the next one stores comes
+    /// after it.
+    pub(crate) async fn end_sign_in(
+        &self,
+        sign_in: u64,
+        forget: impl std::future::Future<Output = ()> + Send,
+    ) -> bool {
+        let revoke = |refresh| self.revoke_late_rotation(refresh);
+        self.end_sign_in_with(sign_in, revoke, forget).await
+    }
+
+    /// [`Self::end_sign_in`] with `revoke` telling the server (given, so a test
+    /// sends nothing).
+    async fn end_sign_in_with(
+        &self,
+        sign_in: u64,
+        revoke: impl FnOnce(Zeroizing<String>) + Send,
+        forget: impl std::future::Future<Output = ()> + Send,
+    ) -> bool {
+        let _refreshing = self.refresh_lock.lock().await;
+        if self.sign_ins() != sign_in {
+            return false;
+        }
+        let refresh = self.refresh_token.read().await.clone();
+        let ended = refresh.is_some();
+        if let Some(refresh) = refresh {
+            self.begin_sign_out();
+            self.clear_tokens().await;
+            revoke(refresh);
+        }
+        forget.await;
+        ended
     }
 
     /// How many sign-ins there have been ([`Self::sign_ins`], the field).
@@ -922,6 +981,7 @@ impl BirdoApi {
         code: &str,
         code_verifier: &str,
         device_id: &str,
+        wanted: impl FnOnce() -> bool + Send,
     ) -> Result<LoginResult, ApiError> {
         let payload = NativeExchangeRequest {
             code: code.to_string(),
@@ -934,8 +994,18 @@ impl BirdoApi {
             .await?;
 
         if let LoginResult::Success { ref tokens, .. } = result {
-            self.begin_session(tokens.access_token.clone(), tokens.refresh_token.clone())
+            let begun = self
+                .begin_session_if(
+                    tokens.access_token.clone(),
+                    tokens.refresh_token.clone(),
+                    wanted,
+                )
                 .await;
+            if !begun {
+                tracing::info!("A browser sign-in was answered after it was over; not taken");
+                self.revoke_late_rotation(Zeroizing::new(tokens.refresh_token.clone()));
+                return Err(ApiError::SessionReplaced);
+            }
         }
 
         Ok(result)
@@ -3816,6 +3886,7 @@ mod token_restore_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+    use zeroize::Zeroizing;
 
     async fn refresh_in_memory(api: &BirdoApi) -> Option<String> {
         api.refresh_token
@@ -4296,6 +4367,123 @@ mod token_restore_tests {
         let command = &command[..command.find("\n}").expect("end of fn")];
         assert!(command.contains("api.rotate_number_confirm(&body).await"));
         assert!(!command.contains("store_tokens("));
+    }
+
+    /// A sign-in that is no longer wanted when its turn comes changes nothing:
+    /// not the session on file, not a Sign Out, not the count.
+    #[tokio::test]
+    async fn a_sign_in_that_is_over_takes_no_session() {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh-1".into()).await;
+        api.begin_sign_out();
+        let sign_ins = api.sign_ins();
+        // It waits for the refresh lock, and is over by then.
+        let wanted = Arc::new(AtomicBool::new(true));
+        let lock = Arc::clone(&api.refresh_lock).lock_owned().await;
+        let late = tokio::spawn({
+            let (api, wanted) = (api.clone(), Arc::clone(&wanted));
+            async move {
+                api.begin_session_if("late".into(), "late-refresh".into(), move || {
+                    wanted.load(Ordering::SeqCst)
+                })
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        wanted.store(false, Ordering::SeqCst);
+        drop(lock);
+        assert!(!late.await.unwrap());
+        assert_eq!(api.access_token_value().await.as_deref(), Some("a1"));
+        assert_eq!(api.sign_ins(), sign_ins);
+        assert!(api.signing_out());
+
+        assert!(
+            api.begin_session_if("b1".into(), "b-refresh".into(), || true)
+                .await
+        );
+        assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+        // The next number: `commands::oauth` names its session by it.
+        assert_eq!(api.sign_ins(), sign_ins + 1);
+    }
+
+    /// A sign-in cancelled after its session had begun: that session ends, in
+    /// memory, in the keystore and on the server, and what a command had read
+    /// from the keystore before does not bring it back.
+    #[tokio::test]
+    async fn a_sign_in_cancelled_after_it_began_ends_its_session() {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh-1".into()).await;
+        // Renewed meanwhile: the token on file is the one the server ends.
+        api.set_tokens("a2".into(), "a-refresh-2".into()).await;
+        let revoked = std::sync::Mutex::new(Vec::new());
+        let revoke = |refresh: Zeroizing<String>| revoked.lock().unwrap().push(refresh.to_string());
+        let begins_meanwhile = AtomicBool::new(true);
+        let forget = async {
+            begins_meanwhile.store(api.refresh_lock.try_lock().is_ok(), Ordering::SeqCst);
+        };
+        assert!(
+            api.end_sign_in_with(api.sign_ins(), revoke, forget).await,
+            "it goes on"
+        );
+        assert!(!api.is_authenticated().await);
+        assert_eq!(*revoked.lock().unwrap(), ["a-refresh-2"]);
+        assert!(
+            !begins_meanwhile.load(Ordering::SeqCst),
+            "the keystore is not cleared, or while the next sign-in begins"
+        );
+        assert!(
+            !api.restore_tokens_if_absent("a1".into(), "a-refresh-1".into())
+                .await
+        );
+
+        // Nothing is on file any more, so nothing ends a second time. What was
+        // stored since is cleared: the keystore answered after the Cancel.
+        let again = |_| panic!("revoked again");
+        let cleared = AtomicBool::new(false);
+        let forget = async { cleared.store(true, Ordering::SeqCst) };
+        assert!(!api.end_sign_in_with(api.sign_ins(), again, forget).await);
+        assert!(cleared.load(Ordering::SeqCst), "the stored tokens stay");
+    }
+
+    /// The session of somebody who has signed in since is not the cancelled
+    /// one: it goes on, and so does its keystore entry.
+    #[tokio::test]
+    async fn a_cancelled_sign_in_leaves_the_next_session_alone() {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh".into()).await;
+        let cancelled = api.sign_ins();
+        api.begin_session("b1".into(), "b-refresh".into()).await;
+        let cleared = AtomicBool::new(false);
+        let forget = async { cleared.store(true, Ordering::SeqCst) };
+        let revoke = |_| panic!("the next session is revoked");
+        assert!(!api.end_sign_in_with(cancelled, revoke, forget).await);
+        assert!(!cleared.load(Ordering::SeqCst), "the next one's tokens");
+        assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+        assert!(!api.signing_out());
+    }
+
+    /// The wiring: a browser sign-in's session is taken only if it is still
+    /// wanted; if not, it is answered as no sign-in, and revoked unless
+    /// somebody is signed in (`revoke_late_rotation_with`).
+    #[test]
+    fn a_browser_sign_ins_session_is_taken_only_if_it_is_still_wanted() {
+        const SOURCE: &str = include_str!("client.rs");
+        let start = SOURCE
+            .find("pub async fn native_exchange(")
+            .expect("the exchange");
+        let body = &SOURCE[start..];
+        let body: String = body[..body.find("\n    }").expect("end of fn")]
+            .split_whitespace()
+            .collect();
+        let taken = body
+            .find(".begin_session_if(tokens.access_token.clone(),tokens.refresh_token.clone(),wanted,)")
+            .expect("asked before it is taken");
+        let refused = &body[taken..];
+        assert!(refused.contains("if!begun{"));
+        assert!(refused.contains(
+            "self.revoke_late_rotation(Zeroizing::new(tokens.refresh_token.clone()));returnErr(ApiError::SessionReplaced);}"
+        ));
+        assert!(!body.contains("self.begin_session("));
     }
 
     #[tokio::test]
@@ -5233,10 +5421,11 @@ mod retry_after_tests {
             "pub async fn register_anonymous(",
         ] {
             let body = fn_body(signature);
-            assert!(body.contains("self.begin_session("), "{signature}");
+            assert!(body.contains("self.begin_session"), "{signature}");
             assert!(!body.contains("self.set_tokens("), "{signature}");
         }
-        let begin = fn_body("async fn begin_session(");
+        assert!(fn_body("async fn begin_session(").contains("self.begin_session_if("));
+        let begin = fn_body("async fn begin_session_if(");
         assert!(begin.contains("self.refresh_lock.lock().await"));
         assert!(begin.contains("self.retry_gate.session_started();"));
         assert!(fn_body("pub async fn restore_tokens_if_absent(")
@@ -5254,7 +5443,7 @@ mod retry_after_tests {
         assert_eq!(
             code.matches("self.put_tokens(").count(),
             2,
-            "a pair installed past begin_session and set_tokens"
+            "a pair installed past begin_session_if and set_tokens"
         );
         // A sign-in counts itself, and nothing else does, under the token's lock.
         assert!(begin.contains("self.put_tokens(access, refresh, true).await;"));
@@ -5912,7 +6101,7 @@ mod retry_after_tests {
             restore.contains("ifself.signing_out()||"),
             "a restore during a Sign Out"
         );
-        let begin = flat("async fn begin_session(");
+        let begin = flat("async fn begin_session_if(");
         assert!(
             begin.contains("self.signing_out.store(false,Ordering::SeqCst);"),
             "a sign-in leaves the latch set"

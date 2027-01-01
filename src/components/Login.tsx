@@ -161,10 +161,12 @@ export function Login() {
   // exchange, 2FA, anonymous create), fetch the canonical profile so the app
   // shows the REAL identity immediately. Only what was received is written
   // back: `setAccount` MERGES, and explicit nulls would overwrite a known-good
-  // identity on a transient profile-fetch failure.
-  const hydrateIdentity = async () => {
+  // identity on a transient profile-fetch failure. And nothing for a sign-in
+  // that is no longer `wanted`.
+  const hydrateIdentity = async (wanted = () => true) => {
     try {
       const st = await invoke<AuthStateIdentity>('get_auth_state');
+      if (!wanted()) return;
       if (st?.email) setUserEmail(st.email);
       const patch = st ? identityPatch(st) : {};
       if (Object.keys(patch).length > 0) useAppStore.getState().setAccount(patch);
@@ -317,35 +319,37 @@ export function Login() {
     setSigningIn(true);
     setSsoWaiting(provider);
     const attempt = ++ssoAttemptRef.current;
+    // Not cancelled: asked again after each wait.
+    const wanted = () => attempt === ssoAttemptRef.current;
     try {
       const result = await invoke<LoginResponse>('native_oauth_login', { provider });
-      // Ignore a result the user already cancelled.
-      if (attempt !== ssoAttemptRef.current) return;
+      if (!wanted()) return;
       if (result.requires_two_factor && result.challenge_token) {
         setTwoFactorRequired(true);
         setChallengeToken(result.challenge_token);
       } else if (result.success) {
-        await hydrateIdentity();
-        signedIn();
+        await hydrateIdentity(wanted);
+        if (wanted()) signedIn();
       } else {
         setError(refusedCopy(result, 'sign_in', 'Sign-in was cancelled or did not finish. Please try again.'));
       }
     } catch (err) {
-      if (attempt !== ssoAttemptRef.current) return;
+      if (!wanted()) return;
       setError(signInError(err));
     } finally {
-      if (attempt === ssoAttemptRef.current) {
+      if (wanted()) {
         setSigningIn(false);
         setSsoWaiting(null);
       }
     }
   };
 
-  // Abandon an in-flight SSO attempt and return to the buttons. The backend
-  // loopback keeps waiting harmlessly until it times out; the attempt guard
-  // makes its eventual result a no-op.
+  // Abandon an in-flight SSO attempt and return to the buttons. Rust stops
+  // waiting for the browser and takes no session of it any more, or ends the
+  // one it has just begun; the attempt guard makes its answer a no-op here.
   const cancelSso = () => {
     ssoAttemptRef.current += 1;
+    invoke('cancel_native_oauth').catch(() => {});
     setSsoWaiting(null);
     setSigningIn(false);
     setError(null);

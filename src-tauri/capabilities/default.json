@@ -10,6 +10,7 @@
     "allow-rotate-anonymous-number-confirm",
     "allow-cancel-signup-proof",
     "allow-native-oauth-login",
+    "allow-cancel-native-oauth",
     "allow-logout",
     "allow-get-auth-state",
     "allow-is-sign-in-in-file",

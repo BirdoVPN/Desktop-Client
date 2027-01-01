@@ -280,6 +280,7 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::auth::rotate_anonymous_number_confirm, // MR-1707
         commands::auth::cancel_signup_proof,
         commands::oauth::native_oauth_login, // native Google/GitHub SSO
+        commands::oauth::cancel_native_oauth,
         commands::auth::logout,
         commands::auth::get_auth_state,
         commands::auth::is_sign_in_in_file,

@@ -439,6 +439,7 @@ const FRONTEND_COMMANDS = [
   'rotate_anonymous_number_confirm',
   'cancel_signup_proof',
   'native_oauth_login',
+  'cancel_native_oauth',
   'logout',
   'get_auth_state',
   // MR-3369: the sign-in in a file (Linux without a keyring)
