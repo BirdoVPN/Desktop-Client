@@ -2662,10 +2662,10 @@ pub(crate) mod handshake_tests {
         assert!(watch.observe(Some(last), last + PACKET_PATH_STALL + s(5)));
     }
 
-    /// Linux and Windows refuse to connect a UDP socket to the broadcast address
-    /// (no permission for it, or no route), so this needs no network. Not on
-    /// macOS: it may refuse only the send, which this test does not make.
-    #[cfg(any(windows, target_os = "linux"))]
+    /// Linux refuses to connect a UDP socket to the broadcast address (no
+    /// permission for it, or no route), so this needs no network. macOS may
+    /// refuse only the send, which this test does not make. Windows connects it.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_relay_this_computer_refuses_to_reach_ends_in_the_transport_marker() {
         let err = connected_socket("255.255.255.255:51820".parse().unwrap())
