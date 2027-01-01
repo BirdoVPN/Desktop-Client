@@ -80,6 +80,7 @@ async function run(
   args?: Record<string, unknown>,
 ): Promise<boolean> {
   const token = ++pendingToken;
+  const stillSignedIn = askingSession();
   let failed: IpcError | null = null;
   const s = useAppStore.getState();
   s.setPendingAction(pending);
@@ -90,7 +91,9 @@ async function run(
   } catch (e) {
     const err = toIpcError(e);
     // `cancelled` is the user's own Disconnect landing on an in-flight connect.
-    if (!isSilentError(err)) {
+    // An error that ended the session is said on Login (`command`): kept here,
+    // it stood on Home after the next sign-in (MR-3618).
+    if (!isSilentError(err) && stillSignedIn()) {
       useAppStore.getState().setCommandError(err);
       failed = err;
     }

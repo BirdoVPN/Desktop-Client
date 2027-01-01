@@ -249,6 +249,24 @@ describe('a refusal that says the session has expired', () => {
   });
 });
 
+describe('a connect that finds the session expired (MR-3618)', () => {
+  it.each([
+    ['a connect', () => connectToServer(serverB)],
+    ['a change of server', () => switchToServer(serverB)],
+  ])('%s leaves no error and no server for the next sign-in', async (_what, dial) => {
+    hold('connect_vpn');
+    store().setCurrentServer(serverA);
+    const request = dial();
+    asked('connect_vpn')[0].reject(refusal('session_expired'));
+    expect(await request).toBe(false);
+    expect(store().isAuthenticated).toBe(false);
+    expect(store().sessionEndedReason).toBe('expired');
+    signIn('b');
+    expect(store().commandError).toBeNull();
+    expect(store().currentServer).toBeNull();
+  });
+});
+
 describe('a connect of the session that asked', () => {
   beforeEach(() => {
     hold('connect_vpn');
