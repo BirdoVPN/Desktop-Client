@@ -638,7 +638,16 @@ mod tests {
                 "cache_[redacted-host]_2026.log, [redacted-host]_[redacted-host]",
             ),
             ("my_relay.example.de is old", "my_[redacted-host] is old"),
+            ("route_EXAMPLE.COM is old", "route_[redacted-host] is old"),
             ("srv1.2.3.4.example.com is gone", "[redacted-host] is gone"),
+            (
+                "a1.2.3.4.b5.6.7.8.example.com is gone",
+                "[redacted-host] is gone",
+            ),
+            (
+                "cache_srv1.2.3.4.example.com is old",
+                "cache_[redacted-host] is old",
+            ),
             (
                 "https://dsl-198.51.100.7.dyn.example.net:443 refused",
                 "https://[redacted-host]:443 refused",
@@ -672,6 +681,10 @@ mod tests {
                 "GET https://[redacted-host][redacted-token] failed",
             ),
             (
+                format!("GET https://srv1.2.3.4.example.com/{path} failed"),
+                "GET https://[redacted-host][redacted-token] failed",
+            ),
+            (
                 format!("cache_example.com/{path} is old"),
                 "cache_[redacted-host][redacted-token] is old",
             ),
@@ -685,6 +698,10 @@ mod tests {
             ),
             (
                 format!("jane.{key}@example.com is old"),
+                "[redacted-email] is old",
+            ),
+            (
+                format!("jane@{key}.example.com is old"),
                 "[redacted-email] is old",
             ),
         ] {
