@@ -4917,13 +4917,12 @@ mod owned_route_tests {
 
     /// A config as the server sends it, with IPv6.
     fn sent() -> VpnConfig {
-        VpnConfig {
-            endpoint: "relay-1.example.com:51820".into(),
-            dns: vec!["10.0.0.1".into()],
-            client_ipv6: Some("fd00:f001::2/128".into()),
-            allowed_ips_v6: vec!["::/0".into()],
-            ..config()
-        }
+        let mut config = config();
+        config.endpoint = "relay-1.example.com:51820".into();
+        config.dns = vec!["10.0.0.1".into()];
+        config.client_ipv6 = Some("fd00:f001::2/128".into());
+        config.allowed_ips_v6 = vec!["::/0".into()];
+        config
     }
 
     /// The answer for `sent()` with one thing changed.
