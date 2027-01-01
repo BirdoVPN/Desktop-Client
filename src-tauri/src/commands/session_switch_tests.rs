@@ -11,9 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
+use crate::api::client::scripted::{Server, EXPIRED};
 use crate::api::client::{build_connect_request, build_multi_hop_request};
 use crate::api::connections::{counting::plain, NetworkPath, PathClient};
-use crate::api::ApiError;
 
 /// How long the test's app waits for an answer that never comes.
 const PATIENCE: Duration = Duration::from_millis(600);
@@ -498,6 +498,45 @@ async fn a_wait_is_kept_once_and_the_request_stays_the_same() {
     let mut steps = Script::of([busy(), unknown_key(), busy()]);
     assert!(ask_server(&mut steps, old()).await.is_err());
     assert_eq!(steps.rode, [old(), old(), None]);
+}
+
+/// Somebody signs in while a connect of the session before is still asking.
+/// The app does not ask again in the new session. The connect ends in an error
+/// like any other that failed: not `cancelled`, on which the window would wait
+/// for another connect, and not `session_expired`, which would sign the new
+/// session out.
+#[tokio::test]
+async fn a_connect_that_loses_its_session_ends_in_an_error() {
+    for target in [
+        ConnectTarget::SingleHop {
+            server_id: "srv-fra".into(),
+            origin: SelectionOrigin::User,
+        },
+        ConnectTarget::MultiHop {
+            entry_id: "srv-fra".into(),
+            exit_id: "srv-nyc".into(),
+        },
+    ] {
+        let server = Server::start(&[EXPIRED]).await;
+        let vm = VpnManager::new();
+        let mut asking = AppAsk {
+            api: &server.api,
+            vm: &vm,
+            epoch: vm.begin_attempt(),
+            target: &target,
+            device_name: "test",
+            stealth_mode: false,
+            fallback_reason: None,
+            quantum_protection: false,
+            pq_public_key: None,
+            dns_filtering: false,
+        };
+        let asked = ask_server(&mut asking, None);
+        let failed = server.while_next_signs_in(asked).await.err();
+        let code = failed.expect("an answer of another session").code;
+        assert_eq!(code, IpcErrorCode::Unknown, "{target:?}");
+        assert_eq!(server.sent().len(), 1, "{target:?}");
+    }
 }
 
 /// The server gives the old key and the new one 30 seconds side by side. A

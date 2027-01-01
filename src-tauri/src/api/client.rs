@@ -7352,6 +7352,25 @@ pub(crate) mod scripted {
             .await
             .unwrap_or_else(|_| panic!("{:?}, not {wanted}", self.sent()));
         }
+
+        /// What comes of `asked`, a request of the session `first`, when
+        /// `next` signs in before the app has acted on the answer to it.
+        pub(crate) async fn while_next_signs_in<T>(
+            &self,
+            asked: impl std::future::Future<Output = T>,
+        ) -> T {
+            let api = &self.api;
+            api.set_tokens("first".into(), "first-refresh".into()).await;
+            // A 401 waits for this lock before anything is made of it.
+            let renewing = api.refresh_lock.lock().await;
+            let next = async {
+                self.is_asked(1).await;
+                api.put_tokens("next".into(), "next-refresh".into(), true)
+                    .await;
+                drop(renewing);
+            };
+            tokio::join!(asked, next).0
+        }
     }
 
     /// One whole request, its body included.
@@ -7387,7 +7406,7 @@ pub(crate) mod scripted {
     }
 
     /// The JWT guard's own answer to an access token that has run out.
-    const EXPIRED: (u16, &str) = (401, r#"{"statusCode":401,"message":"Unauthorized"}"#);
+    pub(crate) const EXPIRED: (u16, &str) = (401, r#"{"statusCode":401,"message":"Unauthorized"}"#);
 
     const WRONG_PASSWORD: (u16, &str) = (
         401,
@@ -7460,18 +7479,8 @@ pub(crate) mod scripted {
     #[tokio::test]
     async fn a_request_does_not_go_again_for_the_next_sign_in() {
         let server = Server::start(&[EXPIRED, (200, "{}")]).await;
-        let api = server.api.clone();
-        api.set_tokens("first".into(), "first-refresh".into()).await;
-        let renewing = api.refresh_lock.lock().await;
-        let asked = tokio::spawn({
-            let api = api.clone();
-            async move { api.disconnect_vpn("key-1").await }
-        });
-        server.is_asked(1).await;
-        api.put_tokens("next".into(), "next-refresh".into(), true)
-            .await;
-        drop(renewing);
-        let failed = asked.await.unwrap().unwrap_err();
+        let asked = server.api.disconnect_vpn("key-1");
+        let failed = server.while_next_signs_in(asked).await.unwrap_err();
         assert!(matches!(failed, ApiError::SessionReplaced), "{failed:?}");
         assert_eq!(
             server.sent(),

@@ -24,7 +24,7 @@ use crate::api::session_gate::{EndedSession, StoredSession};
 use crate::api::types::{
     ConnectResponse, MultiHopConnectResponse, VpnConfig, VpnServer, UNKNOWN_CURRENT_KEY,
 };
-use crate::api::BirdoApi;
+use crate::api::{ApiError, BirdoApi};
 use crate::commands::ipc_error::{IpcError, IpcErrorCode, TransportFailure};
 use crate::commands::killswitch;
 use crate::commands::vpn::{
@@ -813,7 +813,7 @@ impl AskSteps for AppAsk<'_> {
                     .await?
                     .map_err(|e| {
                         tracing::error!("API call failed: {}", e);
-                        IpcError::from(e)
+                        ask_failed(e)
                     })?;
                 tracing::info!("API response received: success={}", response.success);
                 (response, None)
@@ -836,7 +836,7 @@ impl AskSteps for AppAsk<'_> {
                         ),
                     )
                     .await?
-                    .map_err(IpcError::from)?;
+                    .map_err(ask_failed)?;
                 multi_hop_answer(response, entry_id, exit_id)?
             }
         };
@@ -852,6 +852,21 @@ impl AskSteps for AppAsk<'_> {
         self.vm
             .run_cancellable(self.epoch, tokio::time::sleep(wait))
             .await
+    }
+}
+
+/// The error of a connect whose request failed.
+///
+/// `SessionReplaced` reads as `cancelled` everywhere else, because nobody
+/// waits for that answer any more. Here the window does, and [`fail_connect`]
+/// leaves a cancelled connect to whatever cancelled it. A sign-in cancels
+/// nothing: the window would say "Connecting" until the user disconnects.
+fn ask_failed(error: ApiError) -> IpcError {
+    match error {
+        ApiError::SessionReplaced => {
+            IpcError::unknown("Somebody signed in while BirdoVPN was connecting. Try again.")
+        }
+        error => IpcError::from(error),
     }
 }
 
