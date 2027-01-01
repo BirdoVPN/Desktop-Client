@@ -25,7 +25,7 @@ const HOLD = { id: 'cmhold0000000000000000001', applyAfter: '2026-11-16T12:00:00
 /** Signed in, with a deletion this session filed on hold. */
 function signedInWithAHold() {
   useAppStore.getState().logout();
-  useAppStore.setState({ isAuthenticated: true });
+  useAppStore.setState({ isAuthenticated: true, sessionEndedReason: null });
   clearHeldDeletion();
   noteHeldDeletion(HOLD, { filedHere: true, generation: heldDeletionGeneration() });
   expect(getHeldDeletion()).toEqual({ ...HOLD, filedHere: true });

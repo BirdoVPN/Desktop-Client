@@ -584,7 +584,7 @@ function scannedCommands(): string[] {
   const found = new Set<string>();
   const patterns = [
     /\b(?:invoke|command)(?:<[^>]*>)?\(\s*'([a-z_][a-z0-9_]*)'/g,
-    /\brun\(\s*'[a-z]+',\s*'([a-z_][a-z0-9_]*)'/g,
+    /\brun\(\s*(?:'[a-z]+'|pending),\s*'([a-z_][a-z0-9_]*)'/g,
   ];
   for (const file of sourceFiles(findUp('src'))) {
     const text = readFileSync(file, 'utf8');

@@ -1623,7 +1623,8 @@ pub struct ConnectResponse {
     pub refusal_reason: Option<String>,
     /// With `success:false`, to a request with `rebuild`: why the server did
     /// not rebuild. It has changed nothing then, and the old tunnel works on.
-    /// One value is acted on, [`UNKNOWN_CURRENT_KEY`].
+    /// One value is acted on, [`UNKNOWN_CURRENT_KEY`], and one has words of its
+    /// own, [`SAME_ENTRY_EXIT_CHANGE`].
     #[serde(default)]
     pub rebuild_refused: Option<String>,
     /// With `refusalReason: "account_restricted"`: when new free-plan
@@ -1707,6 +1708,10 @@ pub struct ConnectResponse {
 /// `rebuildRefused`: the server has no live key of this device under the
 /// `currentKeyId` it was sent (contract `$defs/ConnectResponse`).
 pub(crate) const UNKNOWN_CURRENT_KEY: &str = "unknown-current-key";
+
+/// `rebuildRefused`, Multi-Hop only: the live route has the same entry and
+/// another exit. Two exits cannot share the entry while the old tunnel is up.
+pub(crate) const SAME_ENTRY_EXIT_CHANGE: &str = "same-entry-exit-change";
 
 /// MR-2417: `pqKeyConfirmTag` as the server sent it. A missing key and JSON
 /// `null` are the same, `Absent`: an older server, so the derivation is not

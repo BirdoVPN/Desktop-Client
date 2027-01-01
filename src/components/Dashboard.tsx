@@ -31,6 +31,7 @@ import { connectCta } from '@/lib/vpn-display';
 import { lowestPlanWith, planHasFeature, planName, titleCasePlan } from '@/lib/plan';
 import { appealUrl, blockedUntilAnotherServer, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { openWebsite } from '@/lib/links';
+import { pairFault } from '@/lib/server-choice';
 import { useAppStore, type Server } from '@/store/app-store';
 import { selectDisplayState, selectRouteLocked, selectTunnelActive } from '@/store/selectors';
 import {
@@ -130,8 +131,8 @@ export function Dashboard() {
   const byId = (id: string | null | undefined) => servers.find((s) => s.id === id) ?? null;
   const entryServer = byId(liveRoute?.entryId ?? entryId);
   const exitServer = byId(liveRoute?.exitId ?? exitId);
-  const sameServer = !!(entryServer && exitServer && entryServer.id === exitServer.id);
-  const multiHopReady = !!(multiHopEnabled && entryServer && exitServer && !sameServer);
+  const fault = entryServer && exitServer ? pairFault(entryServer, exitServer) : null;
+  const multiHopReady = !!(multiHopEnabled && entryServer && exitServer && !fault);
 
   const cta = connectCta(display, { blocking, multiHopArmed: showPair, multiHopReady });
   const midTransition = display === 'connecting' || display === 'switching' || display === 'disconnecting';
@@ -353,7 +354,7 @@ export function Dashboard() {
             <MultiHopServerPair
               entry={entryServer}
               exit={exitServer}
-              sameServer={sameServer}
+              fault={fault}
               disabled={midTransition}
               routeLocked={routeLocked}
               onPickEntry={() => setMultiHopPickerTarget('entry')}

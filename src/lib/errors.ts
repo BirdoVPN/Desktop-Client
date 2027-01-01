@@ -93,6 +93,18 @@ export const SESSION_LOST_COPY = 'This connection has ended. Click Connect to st
 export const MULTI_HOP_NOT_IN_PLAN_COPY =
   "Your plan doesn't include this Multi-Hop route. Upgrade to use it, or turn off Multi-Hop to " +
   'connect to one server.';
+/**
+ * The pair says it as soon as it is chosen. The server refuses it
+ * only where nothing had looked at the pair: from the tray, or while the app
+ * has no server list.
+ */
+export const MULTI_HOP_SAME_COUNTRY_COPY = 'Entry and exit must be in different countries.';
+/**
+ * Another exit behind the same entry, on a live route. The server
+ * leaves the old route up, and cannot build the new one beside it.
+ */
+export const MULTI_HOP_EXIT_CHANGE_COPY =
+  'To change only the exit server, disconnect first, then connect again.';
 export const QUOTA_EXCEEDED_COPY =
   "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.";
 export const SESSION_EXPIRED_COPY = 'Your session has expired. Sign in again.';
@@ -202,6 +214,8 @@ const COPY: Record<Exclude<IpcErrorCode, 'cancelled'>, ErrorCopy> = {
     action: 'view_plans',
   },
   multi_hop_not_in_plan: { message: MULTI_HOP_NOT_IN_PLAN_COPY, action: 'turn_off_multi_hop' },
+  multi_hop_same_country: { message: MULTI_HOP_SAME_COUNTRY_COPY, action: 'choose_server' },
+  multi_hop_exit_change: { message: MULTI_HOP_EXIT_CHANGE_COPY, action: 'disconnect' },
   upgrade_required: { message: UPDATE_REQUIRED_COPY, action: 'update' },
   rate_limited: { message: 'Too many attempts. Please wait a moment.', action: null },
   invalid_credentials: {

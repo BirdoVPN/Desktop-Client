@@ -19,7 +19,9 @@ import {
   giveUpMessage,
   isSilentError,
   KILLSWITCH_HOLDING_COPY,
+  MULTI_HOP_EXIT_CHANGE_COPY,
   MULTI_HOP_NOT_IN_PLAN_COPY,
+  MULTI_HOP_SAME_COUNTRY_COPY,
   PQ_FAILED_COPY,
   PQ_KEY_MISMATCH_COPY,
   QUOTA_EXCEEDED_COPY,
@@ -61,6 +63,8 @@ const ALL: IpcErrorCode[] = [
   'device_limit',
   'subscription_required',
   'multi_hop_not_in_plan',
+  'multi_hop_same_country',
+  'multi_hop_exit_change',
   'upgrade_required',
   'rate_limited',
   'invalid_credentials',
@@ -283,6 +287,26 @@ describe('errorCopy', () => {
     );
     // A refusal of one server keeps its own words and its own button.
     expect(errorCopy(err('subscription_required'), 'vpn').action).toBe('view_plans');
+  });
+
+  it.each([
+    [
+      'multi_hop_same_country',
+      MULTI_HOP_SAME_COUNTRY_COPY,
+      'Entry and exit must be in different countries.',
+      'choose_server',
+    ],
+    [
+      'multi_hop_exit_change',
+      MULTI_HOP_EXIT_CHANGE_COPY,
+      'To change only the exit server, disconnect first, then connect again.',
+      'disconnect',
+    ],
+  ])('%s says what to do, not that a server is unavailable', (code, copy, words, action) => {
+    const wire = { code, message: 'raw', retryable: false, retry_after_secs: null };
+    expect(toIpcError(wire).code).toBe(code);
+    expect(errorCopy(toIpcError(wire), 'vpn')).toEqual({ message: copy, action });
+    expect(copy).toBe(words);
   });
 
   it('words invalid credentials for the place they happened', () => {

@@ -1475,6 +1475,7 @@ mod tests {
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
             IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::MultiHopSameCountry,
             IpcErrorCode::SessionExpired,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,

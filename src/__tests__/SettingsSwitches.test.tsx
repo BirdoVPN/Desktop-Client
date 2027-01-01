@@ -83,8 +83,8 @@ const mockStoreState = {
 
 vi.mock('@/store/app-store', () => {
   const useAppStore = vi.fn((selector) => selector(mockStoreState));
-  (useAppStore as unknown as { getState: () => typeof mockStoreState }).getState = () =>
-    mockStoreState;
+  // `setState`: on Linux the note about the sign-in file writes what it read.
+  Object.assign(useAppStore, { getState: () => mockStoreState, setState: vi.fn() });
   return { useAppStore };
 });
 vi.mock('zustand/react/shallow', () => ({ useShallow: (fn: unknown) => fn }));

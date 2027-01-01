@@ -23,14 +23,14 @@ import {
   type UpdateResume,
 } from '@/lib/ipc';
 import { askingSession } from '@/lib/asking-session';
-import { isSilentError, vpnErrorCopy } from '@/lib/errors';
+import { isSilentError, MULTI_HOP_SAME_COUNTRY_COPY, vpnErrorCopy } from '@/lib/errors';
 import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
 import { command } from '@/session/command';
 import { expireSession } from '@/session/session';
 import { windowVisible } from '@/session/window-visible';
 import { useAppStore, type PendingAction, type Server } from '@/store/app-store';
-import { selectDisplayState, selectTunnelActive } from '@/store/selectors';
+import { selectDisplayState, selectPairFault, selectTunnelActive } from '@/store/selectors';
 import { notifyServerNotChanged } from '@/utils/notifications';
 
 /** Re-read Rust's state now. A failed read changes nothing. */
@@ -203,8 +203,15 @@ export async function switchToServer(server: Server): Promise<boolean> {
   return ok;
 }
 
+/**
+ * On a live session a switch, like `switchToServer`: the old tunnel stays up
+ * until the new one is, and through a refusal. Marked as a connect, the refusal
+ * sent "Protected via" the old server.
+ */
 export function connectMultiHop(entryNodeId: string, exitNodeId: string): Promise<boolean> {
-  return run('connecting', 'connect_multi_hop', { entryNodeId, exitNodeId });
+  const d = selectDisplayState(useAppStore.getState());
+  const pending = d === 'connected' || d === 'reconnecting' ? 'switching' : 'connecting';
+  return run(pending, 'connect_multi_hop', { entryNodeId, exitNodeId });
 }
 
 /** Valid in every state (contract §3.1): cancels a connect, stops a reconnect loop, releases the block. */
@@ -217,9 +224,8 @@ export function readyMultiHopPair(): { entry: string; exit: string } | null {
   const { settings, servers } = useAppStore.getState();
   const { multiHopEnabled, multiHopEntryNodeId: entry, multiHopExitNodeId: exit } = settings;
   if (!multiHopEnabled || !entry || !exit || entry === exit) return null;
-  if (servers.length > 0 && !(servers.some((s) => s.id === entry) && servers.some((s) => s.id === exit))) {
-    return null;
-  }
+  // An empty list (the fetch failed) says nothing against the pair.
+  if (servers.length > 0 && selectPairFault({ settings, servers }) !== null) return null;
   return { entry, exit };
 }
 
@@ -315,6 +321,10 @@ const NO_SERVERS_COPY = 'No accessible online servers are available for this acc
 
 const ROUTE_INCOMPLETE_COPY = 'Choose your Multi-Hop entry and exit servers first.';
 
+/** Why the armed route is not one to dial (`readyMultiHopPair`). */
+const routeNotReadyCopy = (s: Parameters<typeof selectPairFault>[0]) =>
+  selectPairFault(s) === 'same-country' ? MULTI_HOP_SAME_COUNTRY_COPY : ROUTE_INCOMPLETE_COPY;
+
 /**
  * Connect the way the user has set things up. A Multi-Hop route that is armed
  * but incomplete is NOT silently replaced by a single hop: the user paid for,
@@ -326,7 +336,7 @@ export async function connectPreferred({ unattended = false } = {}): Promise<boo
   if (s.settings.multiHopEnabled) {
     const pair = readyMultiHopPair();
     if (!pair) {
-      s.showNotice({ text: ROUTE_INCOMPLETE_COPY, tone: 'info' });
+      s.showNotice({ text: routeNotReadyCopy(s), tone: 'info' });
       return false;
     }
     return connectMultiHop(pair.entry, pair.exit);
@@ -361,9 +371,9 @@ export function showQuickConnectRefusal(payload: unknown): void {
   }
   const s = useAppStore.getState();
   s.setTab('home');
-  // Rust refuses a route without both servers under no code of its own.
+  // Rust can refuse a route that is not ready without a code of its own.
   if (err.code === 'unknown' && s.settings.multiHopEnabled && !readyMultiHopPair()) {
-    s.showNotice({ text: ROUTE_INCOMPLETE_COPY, tone: 'info' });
+    s.showNotice({ text: routeNotReadyCopy(s), tone: 'info' });
     return;
   }
   s.setCommandError(err);

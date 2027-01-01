@@ -1,6 +1,7 @@
 /**
  * Multi-Hop can always be turned off, and a route the plan does not include
- * says so (MR-3510).
+ * says so (MR-3510). So does a pair in one country, and a change of
+ * only the exit on a live route.
  *
  * After a downgrade the switch comes before the plan check, and a refusal
  * (state `error`) is no session: the pair and the switch can be changed.
@@ -15,9 +16,14 @@ import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
 import { Dashboard } from '@/components/Dashboard';
 import { LiveAnnouncer } from '@/components/LiveAnnouncer';
-import { MULTI_HOP_NOT_IN_PLAN_COPY } from '@/lib/errors';
+import {
+  MULTI_HOP_EXIT_CHANGE_COPY,
+  MULTI_HOP_NOT_IN_PLAN_COPY,
+  MULTI_HOP_SAME_COUNTRY_COPY,
+} from '@/lib/errors';
 import { parseVpnStatus } from '@/lib/ipc';
 import { cancelScheduledReapply, forgetKillSwitchChoices } from '@/session/settings-persist';
+import { connectMultiHop, connectPreferred } from '@/session/vpn-actions';
 import { defaultSettings, useAppStore, type Server } from '@/store/app-store';
 
 vi.mock('@tauri-apps/api/core');
@@ -26,6 +32,8 @@ const mockedInvoke = vi.mocked(invoke);
 let saveFails = false;
 /** What `get_vpn_status` answers; undefined: the status stays as it is. */
 let rust: Record<string, unknown> | undefined;
+/** The mark the window had set when Rust got `connect_multi_hop`. */
+let marked: unknown;
 
 const server = (id: string, country: string, countryCode: string): Server => ({
   id,
@@ -70,6 +78,7 @@ const mainButton = () => screen.getByTestId('connect-button');
 beforeEach(() => {
   saveFails = false;
   rust = undefined;
+  marked = undefined;
   cancelScheduledReapply();
   forgetKillSwitchChoices();
   useAppStore.getState().logout();
@@ -95,6 +104,7 @@ beforeEach(() => {
     if (cmd === 'save_settings' && saveFails) throw 'disk full';
     if (cmd === 'get_vpn_status') return rust;
     if (cmd === 'connect_multi_hop') {
+      marked = useAppStore.getState().pendingAction;
       // birdo-web's `refusalReason: "plan"`, as Rust sends it on.
       rust = { seq: null, kill_switch_blocking: false, ...REFUSED };
       throw REFUSED.error;
@@ -276,6 +286,133 @@ describe('after a failed connect the route is free', () => {
     await userEvent.click(within(sheet).getByRole('button', { name: /^Connect to Node c,/ }));
     await waitFor(() => expect(saves()).toHaveLength(1));
     expect(saves()[0]).toMatchObject({ multi_hop_entry_node_id: 'c', multi_hop_exit_node_id: 'b' });
+  });
+});
+
+describe('two servers in one country are no route', () => {
+  const US = [server('a', 'United States', 'US'), server('d', 'United States', ' us')];
+  const choose = (entry: string, exit: string | null) =>
+    useAppStore.setState({
+      settings: { ...settings(), multiHopEntryNodeId: entry, multiHopExitNodeId: exit },
+    });
+  const pickExit = async (id: string) => {
+    await userEvent.click(screen.getByRole('button', { name: /^Exit server:/ }));
+    const sheet = await screen.findByRole('dialog', { name: 'Choose exit server' });
+    await userEvent.click(within(sheet).getByRole('button', { name: new RegExp(`^Connect to Node ${id},`) }));
+    await waitFor(() => expect(settings().multiHopExitNodeId).toBe(id));
+  };
+
+  beforeEach(() => {
+    setPlan('SOVEREIGN');
+    useAppStore.setState({ servers: [...US, server('c', 'Japan', 'JP'), server('e', 'Germany', 'DE')] });
+    choose('a', 'c');
+  });
+
+  it('the pair says so as soon as it is picked, and is not dialled', async () => {
+    status({ state: 'disconnected' });
+    render(<Dashboard />);
+    expect(screen.queryByText(MULTI_HOP_SAME_COUNTRY_COPY)).not.toBeInTheDocument();
+    expect(mainButton()).toBeEnabled();
+
+    await pickExit('d');
+    expect(screen.getByText(MULTI_HOP_SAME_COUNTRY_COPY)).toBeInTheDocument();
+    expect(mainButton()).toBeDisabled();
+
+    await pickExit('e');
+    expect(screen.queryByText(MULTI_HOP_SAME_COUNTRY_COPY)).not.toBeInTheDocument();
+    expect(mainButton()).toBeEnabled();
+  });
+
+  it('one server twice still says that it is one server', () => {
+    choose('a', 'a');
+    status({ state: 'disconnected' });
+    render(<Dashboard />);
+    expect(screen.getByText('Entry and exit must be different servers.')).toBeInTheDocument();
+    expect(screen.queryByText(MULTI_HOP_SAME_COUNTRY_COPY)).not.toBeInTheDocument();
+    expect(mainButton()).toBeDisabled();
+  });
+
+  it('Auto-Connect and the other ways to connect say so too, and dial nothing', async () => {
+    choose('a', 'd');
+    await expect(connectPreferred({ unattended: true })).resolves.toBe(false);
+    expect(notice()).toBe(MULTI_HOP_SAME_COUNTRY_COPY);
+    expect(calls('connect_multi_hop')).toHaveLength(0);
+
+    for (const exit of [null, 'a', 'gone']) {
+      choose('a', exit);
+      await expect(connectPreferred()).resolves.toBe(false);
+      expect(notice()).toBe('Choose your Multi-Hop entry and exit servers first.');
+    }
+    expect(calls('connect_multi_hop')).toHaveLength(0);
+  });
+
+  it('with no server list nobody can tell, so the server decides', async () => {
+    choose('a', 'd');
+    useAppStore.setState({ servers: [] });
+    await connectPreferred();
+    expect(calls('connect_multi_hop')).toEqual([['connect_multi_hop', { entryNodeId: 'a', exitNodeId: 'd' }]]);
+  });
+
+  it('a refusal says so until the pair is another one', async () => {
+    choose('a', 'd');
+    status(failed('multi_hop_same_country'));
+    render(
+      <>
+        <Dashboard />
+        <LiveAnnouncer />
+      </>,
+    );
+    // In the banner and at the pair.
+    expect(screen.getAllByText(MULTI_HOP_SAME_COUNTRY_COPY)).toHaveLength(2);
+    expect(screen.getByTestId('vpn-announcer')).toHaveTextContent(MULTI_HOP_SAME_COUNTRY_COPY);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Choose server' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Choose entry server' });
+    await userEvent.click(within(sheet).getByRole('button', { name: /^Connect to Node c,/ }));
+    await waitFor(() => expect(settings().multiHopEntryNodeId).toBe('c'));
+    expect(screen.queryByText(MULTI_HOP_SAME_COUNTRY_COPY)).not.toBeInTheDocument();
+    expect(screen.getByTestId('vpn-announcer')).not.toHaveTextContent(MULTI_HOP_SAME_COUNTRY_COPY);
+  });
+
+  it('and until Multi-Hop is off', async () => {
+    choose('a', 'd');
+    status(failed('multi_hop_same_country'));
+    render(<Dashboard />);
+    await userEvent.click(toggle());
+    await waitFor(() => expect(settings().multiHopEnabled).toBe(false));
+    expect(screen.queryByText(MULTI_HOP_SAME_COUNTRY_COPY)).not.toBeInTheDocument();
+  });
+
+  it('and as long as the list cannot say where the two are', () => {
+    choose('a', 'd');
+    useAppStore.setState({ servers: [] });
+    status(failed('multi_hop_same_country'));
+    render(<Dashboard />);
+    expect(screen.getByText(MULTI_HOP_SAME_COUNTRY_COPY)).toBeInTheDocument();
+  });
+});
+
+describe('another exit on a live route needs a disconnect first', () => {
+  beforeEach(() => setPlan('SOVEREIGN'));
+
+  it('says so, and its button disconnects', async () => {
+    status(failed('multi_hop_exit_change'));
+    render(<Dashboard />);
+    expect(screen.getByText(MULTI_HOP_EXIT_CHANGE_COPY)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
+    await waitFor(() => expect(calls('disconnect_vpn')).toHaveLength(1));
+  });
+
+  // What the notification goes by (SessionController.test.tsx).
+  it.each([
+    ['connected', 'switching'],
+    ['reconnecting', 'switching'],
+    ['disconnected', 'connecting'],
+    ['error', 'connecting'],
+  ])('from %s the connect is marked as %s', async (state, mark) => {
+    status({ state, ...(mark === 'switching' ? { server_id: 'b', ...ROUTE } : {}) });
+    await connectMultiHop('a', 'c');
+    expect(marked).toBe(mark);
   });
 });
 

@@ -910,7 +910,9 @@ fn refused(target: &ConnectTarget, response: &ConnectResponse) -> IpcError {
             response.refusal_reason.as_deref(),
             response.account_restriction.as_ref(),
         ),
-        ConnectTarget::MultiHop { .. } => IpcError::multi_hop_refused(response),
+        ConnectTarget::MultiHop { entry_id, exit_id } => {
+            IpcError::multi_hop_refused(response, entry_id, exit_id)
+        }
     }
 }
 
@@ -1423,7 +1425,11 @@ pub(crate) fn verified_multi_hop_response(
     exit_id: &str,
 ) -> Result<(ConnectResponse, MultiHopStatus), IpcError> {
     if !response.success {
-        return Err(IpcError::multi_hop_refused(&response.into()));
+        return Err(IpcError::multi_hop_refused(
+            &response.into(),
+            entry_id,
+            exit_id,
+        ));
     }
     let Some(route) = response.multi_hop.as_ref() else {
         // P6-CLI-D-03: node ids are connection history and ERROR IS written in
@@ -2666,6 +2672,55 @@ mod lifecycle_tests {
             let response = ConnectResponse::from(response);
             assert_eq!(refused(&route, &response).code, on_route, "{reason}");
             assert_eq!(refused(&one_server, &response).code, on_server, "{reason}");
+        }
+    }
+
+    /// Both dial paths say which two servers they asked for,
+    /// so a refusal of the pair reads as one. A connect to one server never
+    /// does.
+    #[test]
+    fn a_refused_pair_is_read_by_its_two_servers() {
+        use super::{refused, verified_multi_hop_response, ConnectTarget, SelectionOrigin};
+        use crate::api::types::{ConnectResponse, MultiHopConnectResponse, VpnServer};
+        use crate::commands::ipc_error::IpcErrorCode;
+
+        let listed: Vec<VpnServer> = serde_json::from_value(serde_json::json!([
+            { "id": "mr3529-nyc", "name": "x", "country": "United States", "countryCode": "US" },
+            { "id": "mr3529-lax", "name": "x", "country": "United States", "countryCode": "US" },
+            { "id": "mr3529-ams", "name": "x", "country": "Netherlands", "countryCode": "NL" },
+        ]))
+        .expect("a server list");
+        crate::vpn::relay_retry::remember(&listed);
+        let one_server = ConnectTarget::SingleHop {
+            server_id: "mr3529-nyc".into(),
+            origin: SelectionOrigin::User,
+        };
+        let refusal = |rebuild: Option<&str>| -> MultiHopConnectResponse {
+            serde_json::from_value(serde_json::json!({
+                "success": false, "message": "No.", "rebuildRefused": rebuild
+            }))
+            .expect("a refusal")
+        };
+        let change = Some("same-entry-exit-change");
+        for (rebuild, exit, code) in [
+            (None, "mr3529-lax", IpcErrorCode::MultiHopSameCountry),
+            (None, "mr3529-ams", IpcErrorCode::ServerUnavailable),
+            (change, "mr3529-ams", IpcErrorCode::MultiHopExitChange),
+        ] {
+            let redial = verified_multi_hop_response(refusal(rebuild), "mr3529-nyc", exit);
+            let redial = redial.expect_err("no route is built");
+            assert_eq!(redial.code, code, "{exit}");
+            let route = ConnectTarget::MultiHop {
+                entry_id: "mr3529-nyc".into(),
+                exit_id: exit.into(),
+            };
+            let response = ConnectResponse::from(refusal(rebuild));
+            assert_eq!(refused(&route, &response).code, code, "{exit}");
+            assert_eq!(
+                refused(&one_server, &response).code,
+                IpcErrorCode::ServerUnavailable,
+                "{exit}"
+            );
         }
     }
 
@@ -4366,7 +4421,8 @@ mod dial_tests {
             let response = serde_json::json!({
                 "success": false, "refusalReason": reason, "message": "No."
             });
-            IpcError::multi_hop_refused(&serde_json::from_value(response).unwrap())
+            let response = serde_json::from_value(response).unwrap();
+            IpcError::multi_hop_refused(&response, "srv-fra", "srv-nyc")
         };
         let reapply = ConnectPurpose::SettingsReapply {
             fallback_reason: None,

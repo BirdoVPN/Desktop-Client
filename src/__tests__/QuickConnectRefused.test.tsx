@@ -60,7 +60,7 @@ beforeEach(() => {
       case 'get_settings':
         return { auto_connect: false, killswitch_enabled: true, lockdown_mode: true };
       case 'get_servers':
-        return [rawServer('a'), rawServer('b')];
+        return [rawServer('a'), { ...rawServer('b'), country: 'Netherlands', countryCode: 'NL' }, rawServer('c')];
       case 'get_subscription_status':
         return { plan: 'SOVEREIGN', status: 'active' };
       case 'get_admin_status':
@@ -119,6 +119,14 @@ describe("the tray's Quick Connect, refused", () => {
     await refuse('unknown');
     expect(store().tab).toBe('home');
     expect(store().notice?.text).toBe('Choose your Multi-Hop entry and exit servers first.');
+    expect(store().commandError).toBeNull();
+  });
+
+  it('a route within one country says that it needs two', async () => {
+    await openWindow();
+    act(() => store().updateSettings({ multiHopEnabled: true, multiHopEntryNodeId: 'a', multiHopExitNodeId: 'c' }));
+    await refuse('unknown');
+    expect(store().notice?.text).toBe('Entry and exit must be in different countries.');
     expect(store().commandError).toBeNull();
   });
 

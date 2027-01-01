@@ -34,9 +34,10 @@ import {
   setKillSwitch,
 } from '@/session/settings-persist';
 import { CONSENT_VERSION } from '@/lib/consent';
-import { SERVER_UNREACHABLE_COPY } from '@/lib/errors';
+import { MULTI_HOP_EXIT_CHANGE_COPY, SERVER_UNREACHABLE_COPY } from '@/lib/errors';
 import { NoticeHost, NOTICE_LONG_MS, NOTICE_MS } from '@/components/NoticeHost';
 import {
+  connectMultiHop,
   connectToServer,
   switchToServer,
   RESUME_AFTER_FAILED_UPDATE_COPY,
@@ -962,6 +963,49 @@ describe('a switch that failed and kept the old connection', () => {
     act(() => void useAppStore.getState().showNotice({ text: 'Done.', tone: 'info' }));
     act(() => void vi.advanceTimersByTime(NOTICE_MS));
     expect(useAppStore.getState().notice).toBeNull();
+  });
+});
+
+/**
+ * The server takes no other exit behind the entry of a live route. It
+ * leaves the old route up, so this ends like any switch that failed: with what
+ * to do, and without "Protected via" the old route.
+ */
+describe('a change of only the Multi-Hop exit, refused', () => {
+  it('says to disconnect first, and sends no "Protected via" the old route', async () => {
+    const onRoute = {
+      server_id: 'b',
+      multi_hop: { entry_id: 'a', entry_name: 'Node a', exit_id: 'b', exit_name: 'Node b' },
+      connected_at: '2026-12-24T12:00:00+00:00',
+      kill_switch_blocking: false,
+      error: null,
+    };
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().servers).toHaveLength(3));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, ...onRoute });
+    // The first connect is news: notifications work in this test.
+    await waitFor(() =>
+      expect(sendNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Protected', body: expect.stringContaining('Node a → Node b') }),
+      ),
+    );
+    sendNotification.mockClear();
+
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd !== 'connect_multi_hop') return scripted?.(cmd, args, options);
+      emit('vpn-status-changed', { state: 'switching', seq: 6, ...onRoute });
+      status = { state: 'connected', seq: 7, ...onRoute };
+      emit('vpn-status-changed', status);
+      throw { code: 'multi_hop_exit_change', message: 'x', retryable: false, retry_after_secs: null };
+    });
+    await expect(connectMultiHop('a', 'c')).resolves.toBe(false);
+    expect(callsTo('connect_multi_hop')).toEqual([['connect_multi_hop', { entryNodeId: 'a', exitNodeId: 'c' }]]);
+    const { notice, pendingAction, connectionState } = useAppStore.getState();
+    expect(notice).toMatchObject({ text: `${MULTI_HOP_EXIT_CHANGE_COPY} You're still connected.`, tone: 'danger' });
+    expect(pendingAction).toBeNull();
+    expect(connectionState).toBe('connected');
+    expect(sendNotification).not.toHaveBeenCalled();
   });
 });
 

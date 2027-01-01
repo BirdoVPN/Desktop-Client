@@ -161,6 +161,16 @@ pub fn known_location(id: &str) -> Option<Location> {
         .cloned()
 }
 
+/// Whether both servers are in one country, by the last lists that named them.
+/// `false` while no list has said where one of them is.
+pub fn same_country(one: &str, other: &str) -> bool {
+    let country = |id: &str| {
+        let known = known_location(id).map(|at| normalized(&at.country_code));
+        known.filter(|code| !code.is_empty())
+    };
+    country(one).is_some_and(|code| country(other) == Some(code))
+}
+
 /// Whether `list` says that `id` left the pool: the list does not
 /// have it (deleted), or has it as not online (drained). An empty list says
 /// nothing about one server.
@@ -565,6 +575,30 @@ mod tests {
                 city: "Frankfurt".into(),
             })
         );
+    }
+
+    /// Only what the lists say: a server without a country, or in no list, is
+    /// in one country with nothing.
+    #[test]
+    fn two_servers_are_in_one_country_only_if_the_lists_say_so() {
+        remember(&[
+            server("mr3525-fra", "DE", "Frankfurt", 5, true, true),
+            server("mr3525-ber", " de", "Berlin", 5, true, true),
+            server("mr3525-zrh", "CH", "Zurich", 5, true, true),
+            server("mr3525-x", "", "", 5, true, true),
+            server("mr3525-y", " ", "", 5, true, true),
+        ]);
+        for (one, other, same) in [
+            ("mr3525-fra", "mr3525-ber", true),
+            ("mr3525-ber", "mr3525-fra", true),
+            ("mr3525-fra", "mr3525-zrh", false),
+            ("mr3525-x", "mr3525-y", false),
+            ("mr3525-fra", "mr3525-x", false),
+            ("mr3525-fra", "mr3525-nowhere", false),
+            ("mr3525-nowhere", "mr3525-nowhere", false),
+        ] {
+            assert_eq!(same_country(one, other), same, "{one}, {other}");
+        }
     }
 
     /// Ties follow the best-server rule (name, then id), so the answer does

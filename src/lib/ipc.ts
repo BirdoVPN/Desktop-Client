@@ -32,6 +32,10 @@ export type IpcErrorCode =
   | 'subscription_required'
   // MR-3510: the plan does not include the Multi-Hop route.
   | 'multi_hop_not_in_plan'
+  // Its two servers are in one country; only the exit of a
+  // live route was to change.
+  | 'multi_hop_same_country'
+  | 'multi_hop_exit_change'
   | 'upgrade_required'
   | 'rate_limited'
   | 'invalid_credentials'
@@ -85,6 +89,8 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'device_limit',
   'subscription_required',
   'multi_hop_not_in_plan',
+  'multi_hop_same_country',
+  'multi_hop_exit_change',
   'upgrade_required',
   'rate_limited',
   'invalid_credentials',

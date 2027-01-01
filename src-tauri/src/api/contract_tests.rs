@@ -376,7 +376,8 @@ fn a_rebuild_names_the_key_it_rides() {
 
 /// Every reason the server has for not rebuilding is known here. One is
 /// answered with an ordinary request (`commands::session::ask_server`); the
-/// others end the switch, and the old tunnel works on.
+/// others end the switch, and the old tunnel works on. One of those is about
+/// the route, and says what to do.
 #[test]
 fn every_rebuild_refusal_is_decided() {
     use super::types::{ConnectResponse, MultiHopConnectResponse, UNKNOWN_CURRENT_KEY};
@@ -397,6 +398,15 @@ fn every_rebuild_refusal_is_decided() {
     for reason in decided {
         let refused = json!({ "success": false, "message": "No.", "rebuildRefused": reason });
         assert_valid(CONNECT_RESPONSE, &refused);
+        let on_a_route = match reason {
+            "same-entry-exit-change" => IpcErrorCode::MultiHopExitChange,
+            _ => IpcErrorCode::ServerUnavailable,
+        };
+        assert_eq!(
+            connect_refusal_codes(&refused),
+            [IpcErrorCode::ServerUnavailable, on_a_route],
+            "{reason}"
+        );
         let single: ConnectResponse = serde_json::from_value(refused.clone()).unwrap();
         let multi: MultiHopConnectResponse = serde_json::from_value(refused).unwrap();
         for read in [single, multi.into()] {
@@ -1199,7 +1209,7 @@ fn connect_refusal_codes(body: &Value) -> [IpcErrorCode; 2] {
             single.account_restriction.as_ref(),
         )
         .code,
-        IpcError::multi_hop_refused(&multi).code,
+        IpcError::multi_hop_refused(&multi, "a", "b").code,
     ]
 }
 

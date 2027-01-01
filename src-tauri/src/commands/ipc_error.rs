@@ -56,6 +56,16 @@ pub enum IpcErrorCode {
     /// with Multi-Hop off the app connects to one server. A hard refusal, like
     /// `subscription_required`.
     MultiHopNotInPlan,
+    /// A Multi-Hop connect whose two servers are in one country. The
+    /// server gives no reason for that refusal, only a sentence, which nothing
+    /// here reads: the app knows it from the server list
+    /// ([`IpcError::multi_hop_refused`]).
+    MultiHopSameCountry,
+    /// A change of only the exit of a live Multi-Hop route
+    /// (`rebuildRefused: "same-entry-exit-change"`). The server has changed
+    /// nothing and the old route works on; it takes the new one after a
+    /// Disconnect.
+    MultiHopExitChange,
     UpgradeRequired,
     RateLimited,
     InvalidCredentials,
@@ -178,6 +188,8 @@ impl IpcErrorCode {
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
                 | IpcErrorCode::MultiHopNotInPlan
+                | IpcErrorCode::MultiHopSameCountry
+                | IpcErrorCode::MultiHopExitChange
                 | IpcErrorCode::UpgradeRequired
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::InvalidCredentials
@@ -210,6 +222,8 @@ impl IpcErrorCode {
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
                 | IpcErrorCode::MultiHopNotInPlan
+                | IpcErrorCode::MultiHopSameCountry
+                | IpcErrorCode::MultiHopExitChange
                 | IpcErrorCode::UpgradeRequired
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::NotElevated
@@ -702,9 +716,20 @@ impl IpcError {
         error
     }
 
-    /// `/vpn/multi-hop/connect` refused: [`Self::connect_refused_with`], except
-    /// that "plan" is about the route there and has a code of its own (MR-3510).
-    pub fn multi_hop_refused(response: &crate::api::types::ConnectResponse) -> Self {
+    /// `/vpn/multi-hop/connect` refused the route from `entry_id` to `exit_id`:
+    /// [`Self::connect_refused_with`], except for what is about the route. That
+    /// has codes of its own, by the server's fields and never by its wording:
+    ///   * "plan" (MR-3510);
+    ///   * a rebuild with another exit behind the same entry;
+    ///   * two servers in one country. The server names no reason for
+    ///     it, so this goes by the lists the app has fetched
+    ///     (`relay_retry::same_country`). A server that is offline, gone or
+    ///     full is named as such, and stays so.
+    pub fn multi_hop_refused(
+        response: &crate::api::types::ConnectResponse,
+        entry_id: &str,
+        exit_id: &str,
+    ) -> Self {
         let error = Self::connect_refused_with(
             response
                 .message
@@ -714,10 +739,28 @@ impl IpcError {
             response.refusal_reason.as_deref(),
             response.account_restriction.as_ref(),
         );
-        if error.code == IpcErrorCode::SubscriptionRequired {
-            return Self::new(IpcErrorCode::MultiHopNotInPlan, &error.message);
-        }
-        error
+        let code = match error.code {
+            IpcErrorCode::SubscriptionRequired => IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::ServerUnavailable => {
+                let rebuild = response.rebuild_refused.as_deref();
+                let named = matches!(
+                    response.refusal_reason.as_deref(),
+                    Some("server_capacity" | "server_unavailable")
+                );
+                if rebuild == Some(crate::api::types::SAME_ENTRY_EXIT_CHANGE) {
+                    IpcErrorCode::MultiHopExitChange
+                } else if rebuild.is_none()
+                    && !named
+                    && crate::vpn::relay_retry::same_country(entry_id, exit_id)
+                {
+                    IpcErrorCode::MultiHopSameCountry
+                } else {
+                    return error;
+                }
+            }
+            _ => return error,
+        };
+        Self::new(code, &error.message)
     }
 
     /// The tunnel stage failed (`VpnManager::connect`). The only distinction
@@ -858,6 +901,8 @@ mod tests {
             (IpcErrorCode::DeviceLimit, "device_limit"),
             (IpcErrorCode::SubscriptionRequired, "subscription_required"),
             (IpcErrorCode::MultiHopNotInPlan, "multi_hop_not_in_plan"),
+            (IpcErrorCode::MultiHopSameCountry, "multi_hop_same_country"),
+            (IpcErrorCode::MultiHopExitChange, "multi_hop_exit_change"),
             (IpcErrorCode::UpgradeRequired, "upgrade_required"),
             (IpcErrorCode::RateLimited, "rate_limited"),
             (IpcErrorCode::InvalidCredentials, "invalid_credentials"),
@@ -1268,6 +1313,8 @@ mod tests {
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
             IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::MultiHopSameCountry,
+            IpcErrorCode::MultiHopExitChange,
             IpcErrorCode::UpgradeRequired,
             IpcErrorCode::ClientAttestationRequired,
             IpcErrorCode::NotElevated,
@@ -1714,9 +1761,10 @@ mod tests {
              locations.",
             "Reworded.",
         ] {
-            let err = IpcError::multi_hop_refused(&answered(serde_json::json!({
+            let refusal = answered(serde_json::json!({
                 "success": false, "refusalReason": "plan", "message": message
-            })));
+            }));
+            let err = IpcError::multi_hop_refused(&refusal, "a", "b");
             assert_eq!(err.code, IpcErrorCode::MultiHopNotInPlan, "{message}");
             assert_eq!(err.message, message);
             assert!(err.code.is_hard_refusal() && !err.retryable, "{message}");
@@ -1735,7 +1783,7 @@ mod tests {
                 body["refusalReason"] = reason.into();
             }
             let response = answered(body);
-            let err = IpcError::multi_hop_refused(&response);
+            let err = IpcError::multi_hop_refused(&response, "a", "b");
             assert_eq!(err.code, code, "{reason:?}");
             assert_eq!(
                 err,
@@ -1749,10 +1797,76 @@ mod tests {
             );
         }
         // The allowance flag wins over the reason, as for one server.
-        let used_up = IpcError::multi_hop_refused(&answered(serde_json::json!({
+        let used_up = answered(serde_json::json!({
             "success": false, "quotaExceeded": true, "refusalReason": "plan", "message": "x"
-        })));
+        }));
+        let used_up = IpcError::multi_hop_refused(&used_up, "a", "b");
         assert_eq!(used_up.code, IpcErrorCode::QuotaExceeded);
+    }
+
+    /// What `multi-hop.service.ts` answers about the pair
+    /// itself, each with a code of its own, so that the app can say
+    /// what to do.
+    #[test]
+    fn a_multi_hop_refusal_of_the_pair_has_its_own_code() {
+        use crate::api::types::{ConnectResponse, MultiHopConnectResponse, VpnServer};
+        const US: [&str; 2] = ["mr3525-nyc", "mr3525-lax"];
+        const ABROAD: &str = "mr3525-ams";
+        let listed: Vec<VpnServer> = serde_json::from_value(serde_json::json!([
+            { "id": US[0], "name": "x", "country": "United States", "countryCode": "US" },
+            { "id": US[1], "name": "x", "country": "United States", "countryCode": "US" },
+            { "id": ABROAD, "name": "x", "country": "Netherlands", "countryCode": "NL" },
+        ]))
+        .unwrap();
+        crate::vpn::relay_retry::remember(&listed);
+        let refused = |fields: serde_json::Value, exit: &str| {
+            let mut body = serde_json::json!({
+                "success": false,
+                "message": "Entry and exit servers must be in different countries for Multi-Hop \
+                            to provide meaningful privacy"
+            });
+            let fields = fields.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(fields);
+            let response: MultiHopConnectResponse = serde_json::from_value(body).unwrap();
+            IpcError::multi_hop_refused(&ConnectResponse::from(response), US[0], exit)
+        };
+
+        let none = serde_json::json!({});
+        let same = refused(none.clone(), US[1]);
+        assert_eq!(same.code, IpcErrorCode::MultiHopSameCountry);
+        assert!(same.code.is_hard_refusal() && !same.retryable);
+        // A reason newer than this build is as good as none.
+        let newer = refused(serde_json::json!({ "refusalReason": "newer" }), US[1]);
+        assert_eq!(newer.code, IpcErrorCode::MultiHopSameCountry);
+
+        // Not by the sentence: the servers are in two countries, or no list
+        // has said where one of them is.
+        for exit in [ABROAD, "mr3525-unlisted"] {
+            let other = refused(none.clone(), exit);
+            assert_eq!(other.code, IpcErrorCode::ServerUnavailable, "{exit}");
+        }
+        // Nor over a reason that the server names.
+        for (reason, code) in [
+            ("server_unavailable", IpcErrorCode::ServerUnavailable),
+            ("server_capacity", IpcErrorCode::ServerUnavailable),
+            ("plan", IpcErrorCode::MultiHopNotInPlan),
+            ("device_limit", IpcErrorCode::DeviceLimit),
+        ] {
+            let named = refused(serde_json::json!({ "refusalReason": reason }), US[1]);
+            assert_eq!(named.code, code, "{reason}");
+        }
+
+        for (rebuild, code) in [
+            ("same-entry-exit-change", IpcErrorCode::MultiHopExitChange),
+            ("lookup-failed", IpcErrorCode::ServerUnavailable),
+        ] {
+            for exit in [ABROAD, US[1]] {
+                let err = refused(serde_json::json!({ "rebuildRefused": rebuild }), exit);
+                assert_eq!(err.code, code, "{rebuild}, {exit}");
+            }
+        }
+        let change = IpcErrorCode::MultiHopExitChange;
+        assert!(change.is_hard_refusal() && !change.retryable());
     }
 
     /// REVIEW-WIN2-002: birdo-web #590's connect gate, as the backend sends it

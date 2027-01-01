@@ -5,6 +5,7 @@
  */
 import type { IpcError } from '@/lib/ipc';
 import { planHasFeature } from '@/lib/plan';
+import { pairFault, type PairFault } from '@/lib/server-choice';
 import type { AppStateSnapshot, ConnectionState } from '@/store/app-store';
 
 /**
@@ -48,17 +49,38 @@ export function selectRouteLocked(
 }
 
 /**
+ * What is wrong with the chosen Multi-Hop pair: null for nothing, undefined
+ * while the list does not have both servers.
+ */
+export function selectPairFault(
+  s: Pick<AppStateSnapshot, 'settings' | 'servers'>,
+): PairFault | null | undefined {
+  const entry = s.servers.find((server) => server.id === s.settings.multiHopEntryNodeId);
+  const exit = s.servers.find((server) => server.id === s.settings.multiHopExitNodeId);
+  return entry && exit ? pairFault(entry, exit) : undefined;
+}
+
+/**
  * The connection error Home and the announcer show, if there is one.
  *
- * "Your plan doesn't include this Multi-Hop route" is over once Multi-Hop is
- * off: the next connect goes to one server.
+ * What is wrong with the Multi-Hop route is over once the next connect goes
+ * another way: to one server with Multi-Hop off, or to a pair in two
+ * countries.
  */
 export function selectShownError(
-  s: Pick<AppStateSnapshot, 'vpnError' | 'commandError' | 'settings'>,
+  s: Pick<AppStateSnapshot, 'vpnError' | 'commandError' | 'settings' | 'servers'>,
 ): IpcError | null {
   const error = s.vpnError ?? s.commandError;
-  if (!error || error.code === 'cancelled') return null;
-  return error.code === 'multi_hop_not_in_plan' && !s.settings.multiHopEnabled ? null : error;
+  switch (error?.code) {
+    case 'cancelled':
+      return null;
+    case 'multi_hop_not_in_plan':
+      return s.settings.multiHopEnabled ? error : null;
+    case 'multi_hop_same_country':
+      return s.settings.multiHopEnabled && selectPairFault(s) !== null ? error : null;
+    default:
+      return error;
+  }
 }
 
 /** The kill switch holds all traffic and no tunnel carries any. */
