@@ -11,9 +11,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
-use crate::api::client::scripted::{Server, EXPIRED};
+use crate::api::client::scripted::{api_at, Server, EXPIRED};
 use crate::api::client::{build_connect_request, build_multi_hop_request};
 use crate::api::connections::{counting::plain, NetworkPath, PathClient};
+use crate::commands::vpn::FALLBACK_HANDSHAKE_TIMEOUT;
 
 /// How long the test's app waits for an answer that never comes.
 const PATIENCE: Duration = Duration::from_millis(600);
@@ -257,6 +258,7 @@ impl AskSteps for Device<'_> {
                     "test",
                     &public_key,
                     false,
+                    None,
                     false,
                     None,
                     false,
@@ -416,6 +418,52 @@ async fn a_new_exit_behind_the_same_entry_leaves_the_old_tunnel() {
         Some("same-entry-exit-change")
     );
     assert_eq!(stand_in.book.ids(), [OLD]);
+}
+
+/// The app's own request ([`AppAsk`]) as it arrives. A retry over the stealth
+/// transport says why, for one server and for a Multi-Hop route (MR-3520): the
+/// server grants that transport for the reason, whatever the plan. An ordinary
+/// connect names none.
+#[tokio::test]
+async fn a_stealth_retry_tells_the_server_why() {
+    let one_server = ConnectTarget::SingleHop {
+        server_id: "srv-fra".into(),
+        origin: SelectionOrigin::User,
+    };
+    let route = ConnectTarget::MultiHop {
+        entry_id: "srv-fra".into(),
+        exit_id: "srv-nyc".into(),
+    };
+    for target in [&one_server, &route] {
+        for fallback_reason in [None, Some(FALLBACK_HANDSHAKE_TIMEOUT)] {
+            let stand_in = StandIn::empty().await;
+            let api = api_at(stand_in.url.clone());
+            api.set_tokens("access".into(), "refresh".into()).await;
+            let vm = VpnManager::new();
+            let mut asking = AppAsk {
+                api: &api,
+                vm: &vm,
+                epoch: vm.begin_attempt(),
+                target,
+                device_name: "test",
+                stealth_mode: false,
+                fallback_reason,
+                quantum_protection: false,
+                pq_public_key: None,
+                dns_filtering: false,
+            };
+            let answer = ask_server(&mut asking, None).await.unwrap();
+            assert!(answer.response.success, "{target:?}");
+
+            let asked = stand_in.book.asked();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(
+                asked[0].get("fallbackReason"),
+                fallback_reason.map(Value::from).as_ref(),
+                "{target:?}"
+            );
+        }
+    }
 }
 
 /// Answers from a list, for what the stand-in never says.

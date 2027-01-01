@@ -175,6 +175,7 @@ pub(crate) fn reconnect_multi_hop_request(
         device_name,
         client_public_key,
         info.stealth_mode,
+        info.fallback_reason.as_deref(),
         info.quantum_protection,
         pq_client_public_key,
         info.dns_filtering,

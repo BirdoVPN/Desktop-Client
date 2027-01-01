@@ -1778,6 +1778,11 @@ pub struct MultiHopConnectRequest {
     pub client_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stealth_mode: Option<bool>,
+    /// ADAPTIVE TRANSPORT — see `ConnectRequest::fallback_reason`. The
+    /// multi-hop zod schema declares the same property and MultiHopService
+    /// forwards it into the same connect() (MR-3520).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantum_protection: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

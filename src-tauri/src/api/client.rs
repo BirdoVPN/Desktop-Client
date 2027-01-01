@@ -390,6 +390,7 @@ pub(crate) fn build_multi_hop_request(
     device_name: &str,
     client_public_key: &str,
     stealth_mode: bool,
+    fallback_reason: Option<&str>,
     quantum_protection: bool,
     pq_client_public_key: Option<String>,
     dns_filtering: bool,
@@ -404,6 +405,7 @@ pub(crate) fn build_multi_hop_request(
         device_id: Some(crate::utils::get_device_id()),
         client_public_key: Some(client_public_key.to_string()),
         stealth_mode: Some(stealth_mode),
+        fallback_reason: fallback_reason.map(str::to_string),
         quantum_protection: Some(quantum_protection),
         pq_client_public_key,
         pq_client_can_decapsulate,
@@ -2477,8 +2479,8 @@ impl BirdoApi {
         self.get(endpoints::vpn::MULTI_HOP_ROUTES, true).await
     }
 
-    /// Connect via multi-hop (entry + exit nodes). `riding` as in
-    /// [`Self::connect_vpn`].
+    /// Connect via multi-hop (entry + exit nodes). `fallback_reason` and
+    /// `riding` as in [`Self::connect_vpn`].
     #[allow(clippy::too_many_arguments)] // mirrors the backend endpoint's parameter surface 1:1
     pub async fn connect_multi_hop(
         &self,
@@ -2487,6 +2489,7 @@ impl BirdoApi {
         device_name: &str,
         client_public_key: &str,
         stealth_mode: bool,
+        fallback_reason: Option<&str>,
         quantum_protection: bool,
         pq_client_public_key: Option<String>,
         dns_filtering: bool,
@@ -2499,6 +2502,7 @@ impl BirdoApi {
             device_name,
             client_public_key,
             stealth_mode,
+            fallback_reason,
             quantum_protection,
             pq_client_public_key,
             dns_filtering,
@@ -5421,7 +5425,7 @@ mod retry_after_tests {
             "pub async fn register_anonymous(",
         ] {
             let body = fn_body(signature);
-            assert!(body.contains("self.begin_session"), "{signature}");
+            assert!(body.contains(".begin_session"), "{signature}");
             assert!(!body.contains("self.set_tokens("), "{signature}");
         }
         assert!(fn_body("async fn begin_session(").contains("self.begin_session_if("));
@@ -7309,15 +7313,21 @@ pub(crate) mod scripted {
         sent: Arc<Mutex<Vec<Sent>>>,
     }
 
+    /// The client with `server`, a test's own on 127.0.0.1, in place of ours.
+    pub(crate) fn api_at(server: String) -> BirdoApi {
+        static PATH: NetworkPath = NetworkPath::new();
+        let mut api = BirdoApi::new();
+        api.client = HttpClient::Shared(PathClient::on(&PATH, plain));
+        api.test_server = Some(server);
+        api
+    }
+
     impl Server {
         /// Answers the first request with the first of `answers`, a status and
         /// a body, and so on. One more than there are answers gets a 500.
         pub(crate) async fn start(answers: &'static [(u16, &'static str)]) -> Self {
-            static PATH: NetworkPath = NetworkPath::new();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut api = BirdoApi::new();
-            api.client = HttpClient::Shared(PathClient::on(&PATH, plain));
-            api.test_server = Some(format!("http://{}", listener.local_addr().unwrap()));
+            let api = api_at(format!("http://{}", listener.local_addr().unwrap()));
             let sent = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&sent);
             tokio::spawn(async move {

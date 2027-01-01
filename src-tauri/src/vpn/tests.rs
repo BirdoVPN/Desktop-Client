@@ -899,6 +899,9 @@ mod reconnect_request_mapping_tests {
         let mh = reconnect_multi_hop_request(&i, "exit-1", "dev", "cpk", Some("pq".into()), None);
         assert_eq!(mh.stealth_mode, Some(true));
         assert_eq!(mh.quantum_protection, Some(true));
+        // MR-3520: without it the re-dial of a route that runs over the
+        // stealth transport goes out direct, on the network that blocks that.
+        assert_eq!(mh.fallback_reason.as_deref(), Some("handshake_timeout"));
         assert_eq!(mh.pq_client_public_key.as_deref(), Some("pq"));
     }
 }

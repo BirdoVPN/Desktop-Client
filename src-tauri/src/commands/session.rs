@@ -472,7 +472,7 @@ async fn dial<S: DialSteps>(
             Some(TransportFailure::Refused) => !steps.attempted_stealth(),
             Some(TransportFailure::NotSent) | None => false,
         };
-        if let Some(reason) = fallback_reason_for(target, direct, steps.attempted_stealth()) {
+        if let Some(reason) = fallback_reason_for(direct, steps.attempted_stealth()) {
             tracing::warn!(
                 "Adaptive Transport: direct WireGuard failed ({reason}) — rebuilding over the \
                  stealth transport"
@@ -635,19 +635,13 @@ async fn release_rebuild_block(engaged: bool) {
     }
 }
 
-/// `Some(reason)` when a failed direct attempt warrants the stealth retry.
-/// `attempted_stealth`: the Stealth Mode the failed attempt asked for
+/// `Some(reason)` when a failed direct attempt warrants the stealth retry, on
+/// one server and on a Multi-Hop route alike: a network that filters WireGuard
+/// filters the way to the entry too, and both connect requests carry
+/// `fallbackReason` (MR-3520, as Android does). `attempted_stealth`: the
+/// Stealth Mode the failed attempt asked for
 /// ([`AttemptContext::stealth_mode`]).
-fn fallback_reason_for(
-    target: &ConnectTarget,
-    error: &IpcError,
-    attempted_stealth: bool,
-) -> Option<&'static str> {
-    // The Multi-Hop connect contract has no `fallbackReason`: Multi-Hop asks
-    // for stealth up front through the same grant (mirrors Android).
-    if !matches!(target, ConnectTarget::SingleHop { .. }) {
-        return None;
-    }
+fn fallback_reason_for(error: &IpcError, attempted_stealth: bool) -> Option<&'static str> {
     let reason = transport_fallback_reason(error)?;
     // Respect an explicit transport choice: with Stealth Mode forced ON the
     // failed attempt WAS the stealth transport, and it is the last we have.
@@ -830,6 +824,7 @@ impl AskSteps for AppAsk<'_> {
                             self.device_name,
                             &client_public_key,
                             self.stealth_mode,
+                            self.fallback_reason,
                             self.quantum_protection,
                             self.pq_public_key.clone(),
                             self.dns_filtering,
@@ -2638,7 +2633,7 @@ mod lifecycle_tests {
                 "ConnectPurpose::SettingsReapply { fallback_reason } => (fallback_reason, false)",
                 "steps.attempt_once(target, first_transport)",
                 ".filter(|_| adaptive)",
-                "fallback_reason_for(target, direct, steps.attempted_stealth())",
+                "fallback_reason_for(direct, steps.attempted_stealth())",
             ],
         );
         assert!(body("fn attempted_stealth(&self) -> bool {").contains("self.ctx.stealth_mode"));
@@ -2660,7 +2655,7 @@ mod lifecycle_tests {
     /// the connect failed; the retry over Xray now goes ahead.
     #[test]
     fn the_stealth_retry_follows_what_the_failed_attempt_asked_for() {
-        use super::{fallback_reason_for, AttemptContext, ConnectTarget, SelectionOrigin};
+        use super::{fallback_reason_for, AttemptContext};
         use crate::commands::ipc_error::IpcError;
         use crate::commands::settings::AppSettings;
         use crate::commands::vpn::FALLBACK_HANDSHAKE_TIMEOUT;
@@ -2678,26 +2673,17 @@ mod lifecycle_tests {
         };
         assert!(!ctx.stealth_mode, "the attempt went out direct");
 
-        let single_hop = ConnectTarget::SingleHop {
-            server_id: "node-1".into(),
-            origin: SelectionOrigin::User,
-        };
         let unanswered = IpcError::from_tunnel_failure(&format!(
             "Failed to start tunnel: Handshake failed after 3 attempts: {}",
             crate::vpn::ERR_HANDSHAKE_NO_RESPONSE
         ));
         assert_eq!(
-            fallback_reason_for(&single_hop, &unanswered, ctx.stealth_mode),
+            fallback_reason_for(&unanswered, ctx.stealth_mode),
             Some(FALLBACK_HANDSHAKE_TIMEOUT),
             "the retry over Xray goes ahead, whatever the file says now"
         );
         // An attempt that asked for stealth WAS the stealth transport.
-        assert_eq!(fallback_reason_for(&single_hop, &unanswered, true), None);
-        let multi_hop = ConnectTarget::MultiHop {
-            entry_id: "a".into(),
-            exit_id: "b".into(),
-        };
-        assert_eq!(fallback_reason_for(&multi_hop, &unanswered, false), None);
+        assert_eq!(fallback_reason_for(&unanswered, true), None);
 
         // Nothing reads the file again, and the attempt records what it asks
         // for before it can fail.
@@ -3882,6 +3868,15 @@ mod dial_tests {
         }
     }
 
+    /// A Multi-Hop route, and how [`World::dialled`] writes it.
+    fn route() -> ConnectTarget {
+        ConnectTarget::MultiHop {
+            entry_id: "srv-fra".into(),
+            exit_id: "srv-nyc".into(),
+        }
+    }
+    const ROUTE: &str = "srv-fra>srv-nyc";
+
     /// A scripted world: each attempt takes the next answer (none left: no
     /// handshake), and everything the connect does is written down.
     struct World {
@@ -4143,16 +4138,76 @@ mod dial_tests {
             world.log
         );
 
-        let mut world = World::answering([Err(unanswered()), Ok(()), Ok(())]);
-        let route = ConnectTarget::MultiHop {
-            entry_id: "srv-fra".into(),
-            exit_id: "srv-nyc".into(),
-        };
-        assert!(dial(&mut world, &route, ConnectPurpose::User)
+        let mut world = World::answering([Err(unanswered()), Err(unanswered()), Ok(())]);
+        assert!(dial(&mut world, &route(), ConnectPurpose::User)
             .await
             .is_err());
-        assert_eq!(world.dialled(), vec![("srv-fra>srv-nyc", None)]);
+        assert_eq!(world.dialled(), vec![(ROUTE, None), (ROUTE, STEALTH)]);
         assert_eq!(world.list_fetches, 0);
+    }
+
+    /// MR-3520: a network that filters WireGuard filters the way to the entry
+    /// of a Multi-Hop route too. A direct handshake that is not answered, or
+    /// refused, is followed by ONE try over the stealth transport, with its
+    /// reason and under the same gap cover, and the UI is told. It is the same
+    /// pair, and how that try ends is how the connect ends.
+    #[tokio::test]
+    async fn a_multi_hop_route_gets_one_stealth_try_with_the_same_pair() {
+        let refused = IpcError::from_tunnel_failure(&format!(
+            "Failed to start tunnel: Handshake failed: {}",
+            crate::vpn::ERR_HANDSHAKE_RECV
+        ));
+        for (first, reason) in [
+            (unanswered(), FALLBACK_HANDSHAKE_TIMEOUT),
+            (refused, FALLBACK_TRANSPORT_BLOCKED),
+        ] {
+            for (second, ends) in [
+                (Ok(()), None),
+                (Err(unanswered()), Some(IpcErrorCode::ServerUnreachable)),
+                (
+                    Err(IpcError::stealth_not_granted()),
+                    Some(IpcErrorCode::StealthFailed),
+                ),
+            ] {
+                let mut world = World::answering([Err(first.clone()), second, Ok(())]);
+                let result = dial(&mut world, &route(), ConnectPurpose::User).await;
+                assert_eq!(result.err().map(|e| e.code), ends, "{reason}");
+                assert_eq!(world.dialled(), vec![(ROUTE, None), (ROUTE, Some(reason))]);
+                assert_eq!((world.gaps, world.stealth_notices.get()), (1, 1));
+                assert_eq!((world.list_fetches, world.retry_notices.get()), (0, 0));
+            }
+        }
+    }
+
+    /// MR-3520: nothing else starts that try. Not a refusal by our service,
+    /// over the plan or over anything else, which Stealth Mode would meet
+    /// again; not a route that was already dialled over Stealth Mode; and not
+    /// a settings change.
+    #[tokio::test]
+    async fn a_multi_hop_route_is_dialled_once_where_stealth_cannot_help() {
+        let refusal = |reason: &str| {
+            let response = serde_json::json!({
+                "success": false, "refusalReason": reason, "message": "No."
+            });
+            IpcError::multi_hop_refused(&serde_json::from_value(response).unwrap())
+        };
+        let reapply = ConnectPurpose::SettingsReapply {
+            fallback_reason: None,
+        };
+        for (error, stealth_setting, purpose) in [
+            (refusal("plan"), false, ConnectPurpose::User),
+            (refusal("server_unavailable"), false, ConnectPurpose::User),
+            (unanswered(), true, ConnectPurpose::User),
+            (unanswered(), false, reapply),
+        ] {
+            let code = error.code;
+            let mut world = World::answering([Err(error), Ok(()), Ok(())]);
+            world.stealth_setting = stealth_setting;
+            let result = dial(&mut world, &route(), purpose).await;
+            assert_eq!(result.unwrap_err().code, code);
+            assert_eq!(world.dialled(), vec![(ROUTE, None)], "{code:?}");
+            assert_eq!((world.gaps, world.list_fetches), (0, 0));
+        }
     }
 
     /// Only servers the fresh list names online and open to this plan
@@ -4616,43 +4671,35 @@ mod dial_tests {
     }
 
     /// A handshake this computer would not send starts the one Stealth Mode try
-    /// where an unanswered one does, and nowhere else: not when Stealth Mode was
-    /// on already, not for a Multi-Hop route, not for a settings reapply. The
-    /// try runs under the same gap cover, and no other server is tried.
+    /// where an unanswered one does, for one server and for a Multi-Hop route,
+    /// and nowhere else: not when Stealth Mode was on already, not for a
+    /// settings reapply. The try runs under the same gap cover, and no other
+    /// server is tried.
     #[tokio::test]
     async fn a_handshake_not_sent_gets_one_stealth_try_and_only_where_it_applies() {
         let single_hop = || picked_by(SelectionOrigin::Automatic, "srv-fra");
         for (error, code) in not_sent() {
-            for second in [Ok(()), Err(unanswered())] {
-                let connects = second.is_ok();
-                let mut world = World::answering([Err(error.clone()), second, Ok(())]);
-                let result = dial(&mut world, &single_hop(), ConnectPurpose::User).await;
-                assert_eq!(result.is_ok(), connects, "{result:?}");
-                assert_eq!(
-                    world.dialled(),
-                    vec![
-                        ("srv-fra", None),
-                        ("srv-fra", Some(FALLBACK_TRANSPORT_BLOCKED))
-                    ]
-                );
-                assert_eq!((world.gaps, world.stealth_notices.get()), (1, 1));
-                assert_eq!((world.list_fetches, world.retry_notices.get()), (0, 0));
+            for (target, dialled) in [(single_hop(), "srv-fra"), (route(), ROUTE)] {
+                for second in [Ok(()), Err(unanswered())] {
+                    let connects = second.is_ok();
+                    let mut world = World::answering([Err(error.clone()), second, Ok(())]);
+                    let result = dial(&mut world, &target, ConnectPurpose::User).await;
+                    assert_eq!(result.is_ok(), connects, "{result:?}");
+                    assert_eq!(
+                        world.dialled(),
+                        vec![(dialled, None), (dialled, Some(FALLBACK_TRANSPORT_BLOCKED))]
+                    );
+                    assert_eq!((world.gaps, world.stealth_notices.get()), (1, 1));
+                    assert_eq!((world.list_fetches, world.retry_notices.get()), (0, 0));
+                }
             }
-            let route = ConnectTarget::MultiHop {
-                entry_id: "srv-fra".into(),
-                exit_id: "srv-nyc".into(),
-            };
             let reapply = ConnectPurpose::SettingsReapply {
                 fallback_reason: None,
             };
-            for (stealth_setting, target, purpose) in [
-                (true, single_hop(), ConnectPurpose::User),
-                (false, route, ConnectPurpose::User),
-                (false, single_hop(), reapply),
-            ] {
+            for (stealth_setting, purpose) in [(true, ConnectPurpose::User), (false, reapply)] {
                 let mut world = World::answering([Err(error.clone()), Ok(()), Ok(())]);
                 world.stealth_setting = stealth_setting;
-                let result = dial(&mut world, &target, purpose).await;
+                let result = dial(&mut world, &single_hop(), purpose).await;
                 assert_eq!(result.unwrap_err().code, code);
                 assert_eq!(world.dialled().len(), 1, "{:?}", world.dialled());
                 assert_eq!((world.gaps, world.list_fetches), (0, 0));

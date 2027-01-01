@@ -67,10 +67,8 @@ const MULTI_HOP: &str = "MultiHopConnectRequest";
 /// unnoticed for a release.
 const CONNECT_KNOWN_UNSENT: &[&str] = &["integrityToken"];
 
-/// As above for `/vpn/multi-hop/connect`. Adaptive Transport's
-/// `fallbackReason` retry (commands/vpn.rs) only rebuilds single-hop sessions,
-/// so the multi-hop body never carries it.
-const MULTI_HOP_KNOWN_UNSENT: &[&str] = &["integrityToken", "fallbackReason"];
+/// As above for `/vpn/multi-hop/connect`.
+const MULTI_HOP_KNOWN_UNSENT: &[&str] = &["integrityToken"];
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -252,6 +250,7 @@ fn full_multi_hop_request() -> MultiHopConnectRequest {
         &crate::utils::get_device_name(),
         &real_wireguard_public_key(),
         true,
+        Some(crate::commands::vpn::FALLBACK_HANDSHAKE_TIMEOUT),
         true,
         Some(real_pq_public_key()),
         true,
@@ -361,7 +360,7 @@ fn a_rebuild_names_the_key_it_rides() {
                     .riding(riding),
             ),
             body(
-                &build_multi_hop_request("a", "b", "d", "k", false, false, None, false, None)
+                &build_multi_hop_request("a", "b", "d", "k", false, None, false, None, false, None)
                     .riding(riding),
             ),
         ]
@@ -439,6 +438,7 @@ fn minimal_dial_bodies_validate() {
         "Windows Desktop (abcdef)",
         &real_wireguard_public_key(),
         false,
+        None,
         false,
         None,
         false,
@@ -511,7 +511,7 @@ fn every_required_property_is_present_on_the_minimal_bodies() {
         );
     }
     let multi = body(&build_multi_hop_request(
-        "entry", "exit", "d", "k", false, false, None, false, None,
+        "entry", "exit", "d", "k", false, None, false, None, false, None,
     ));
     let required = def_required(MULTI_HOP);
     // The contract does require these two; if it ever stops, this test is no
@@ -559,7 +559,7 @@ fn device_id_is_sent_on_connect_and_multi_hop_and_matches_login() {
         (
             "multi-hop",
             body(&build_multi_hop_request(
-                "entry", "exit", "d", "k", false, false, None, false, None,
+                "entry", "exit", "d", "k", false, None, false, None, false, None,
             )),
         ),
     ] {
@@ -715,34 +715,46 @@ fn value_constraints_are_enforced_not_just_keys() {
 }
 
 /// The Adaptive Transport constants are the contract enum, spelled exactly;
-/// the underscore spelling — the natural Rust slip — is refused.
+/// the underscore spelling — the natural Rust slip — is refused. On both
+/// routes: the Multi-Hop retry sends them too (MR-3520).
 #[test]
 fn fallback_reason_constants_are_the_contract_enum() {
-    let allowed: BTreeSet<String> = def(CONNECT)["properties"]["fallbackReason"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
+    let sent = |reason: &str| {
+        let key = real_wireguard_public_key();
+        let why = Some(reason);
+        [
+            (
+                CONNECT,
+                body(&build_connect_request(
+                    "n", "d", None, None, why, None, None, false, None,
+                )),
+            ),
+            (
+                MULTI_HOP,
+                body(&build_multi_hop_request(
+                    "a", "b", "d", &key, false, why, false, None, false, None,
+                )),
+            ),
+        ]
+    };
     for reason in [
         crate::commands::vpn::FALLBACK_HANDSHAKE_TIMEOUT,
         crate::commands::vpn::FALLBACK_TRANSPORT_BLOCKED,
     ] {
-        assert!(
-            allowed.contains(reason),
-            "{reason} not in contract enum {allowed:?}"
-        );
-        let req =
-            build_connect_request("n", "d", None, None, Some(reason), None, None, false, None);
-        assert_valid(CONNECT, &Value::Object(body(&req)));
+        for (route, body) in sent(reason) {
+            assert_eq!(body.get("fallbackReason"), Some(&json!(reason)), "{route}");
+            assert_valid(route, &Value::Object(body));
+        }
     }
-    let kinds = error_kinds(CONNECT, &json!({ "fallbackReason": "handshake_timeout" }));
-    assert!(
-        kinds
-            .iter()
-            .any(|k| matches!(k, ValidationErrorKind::Enum { .. })),
-        "{kinds:?}"
-    );
+    for (route, body) in sent("handshake_timeout") {
+        let kinds = error_kinds(route, &Value::Object(body));
+        assert!(
+            kinds
+                .iter()
+                .any(|k| matches!(k, ValidationErrorKind::Enum { .. })),
+            "{route}: {kinds:?}"
+        );
+    }
 }
 
 /// The real ML-KEM-1024 public key encoding lands inside the contract's
@@ -824,6 +836,7 @@ fn dns_filtering_true_is_sent_on_both_dial_paths_when_enabled() {
         "d",
         &real_wireguard_public_key(),
         false,
+        None,
         false,
         None,
         true,
@@ -847,7 +860,7 @@ fn dns_filtering_is_absent_on_both_dial_paths_when_off() {
         "OFF must be absent, not false: {connect:?}"
     );
     let multi = body(&build_multi_hop_request(
-        "entry", "exit", "d", "k", false, false, None, false, None,
+        "entry", "exit", "d", "k", false, None, false, None, false, None,
     ));
     assert!(
         !multi.contains_key("dnsFiltering"),
