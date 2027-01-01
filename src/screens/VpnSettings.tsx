@@ -49,7 +49,7 @@ export const LOCAL_NETWORK_SHARING_WARNING = 'While on, devices on your local ne
 export const STEALTH_NO_EFFECT_COPY = "Stealth Mode isn't included in your plan, so this setting has no effect.";
 
 export function VpnSettings() {
-  const { settings, popRoute, pushRoute, plan, planGates, dnsFilteringAvailable } = useAppStore(
+  const { settings, popRoute, pushRoute, plan, planGates, dnsFilteringAvailable, noStealthToEnd } = useAppStore(
     useShallow((s) => ({
       settings: s.settings,
       popRoute: s.popRoute,
@@ -57,9 +57,14 @@ export function VpnSettings() {
       plan: s.account.plan,
       planGates: s.planGates,
       dnsFilteringAvailable: s.dnsFilteringAvailable,
+      noStealthToEnd: s.connectionState === 'connected' && s.stealthNotInPlan === true,
     })),
   );
   const save = (patch: Parameters<typeof persistSettings>[0]) => void persistSettings(patch, { reapply: true });
+  // Turned off in a session that already runs without it (the plan), there is
+  // nothing to rebuild: Home's button does the same.
+  const saveStealth = (on: boolean) =>
+    void persistSettings({ stealthMode: on }, { reapply: on || !noStealthToEnd });
 
   // Stealth Mode is OPERATIVE+ (enforced server-side too). `null` = the plan is
   // not known yet: the row waits instead of showing a paying user a lock.
@@ -146,7 +151,7 @@ export function VpnSettings() {
                   : undefined
             }
             checked={settings.stealthMode}
-            onCheckedChange={(v) => save({ stealthMode: v })}
+            onCheckedChange={saveStealth}
             enabled={!stealthWaits}
             locked={
               !settings.stealthMode && stealthUnlocked === false

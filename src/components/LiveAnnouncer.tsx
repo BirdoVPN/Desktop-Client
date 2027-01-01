@@ -7,9 +7,12 @@
  */
 import { giveUpCopy, vpnErrorCopy } from '@/lib/errors';
 import { KILL_SWITCH_BLOCKING_TEXT, statusPill } from '@/lib/vpn-display';
-import { STEALTH_NOT_IN_PLAN_COPY } from '@/components/home/HomeBanners';
+import {
+  STEALTH_AFTER_RECONNECT_COPY,
+  STEALTH_NOT_IN_PLAN_COPY,
+} from '@/components/home/HomeBanners';
 import { useAppStore } from '@/store/app-store';
-import { selectDisplayState, selectShownError, selectStealthNotInPlan } from '@/store/selectors';
+import { selectDisplayState, selectShownError, selectWithoutStealth } from '@/store/selectors';
 
 export function LiveAnnouncer() {
   // A string, so the selector's result compares by value and an unrelated
@@ -24,7 +27,9 @@ export function LiveAnnouncer() {
     } else if (err) {
       parts.push(vpnErrorCopy(err, s.killSwitchBlocking).message);
     }
-    if (selectStealthNotInPlan(s)) parts.push(STEALTH_NOT_IN_PLAN_COPY);
+    const withoutStealth = selectWithoutStealth(s);
+    if (withoutStealth === 'plan') parts.push(STEALTH_NOT_IN_PLAN_COPY);
+    if (withoutStealth === 'reconnect') parts.push(STEALTH_AFTER_RECONNECT_COPY);
     // Some parts end with a full stop of their own.
     return parts.reduce((said, part) => `${said}${/[.!?…]$/.test(said) ? '' : '.'} ${part}`);
   });

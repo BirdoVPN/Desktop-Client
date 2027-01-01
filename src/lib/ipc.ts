@@ -268,7 +268,7 @@ export interface VpnStatus {
   /**
    * This session was asked for with Stealth Mode and runs without it, because
    * the plan does not include it. Every other reason ends the connect in an
-   * error. Home says it while the switch is on (`selectStealthNotInPlan`).
+   * error. Home says it while the switch is on (`selectWithoutStealth`).
    */
   stealthNotInPlan: boolean;
   quantumActive: boolean;

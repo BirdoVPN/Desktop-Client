@@ -625,6 +625,30 @@ impl AutoReconnectService {
         self.quiet_rebuilds.reset();
     }
 
+    /// The user turned Stealth Mode off, and that is saved. A session that runs
+    /// without it, because its plan does not include it, is not rebuilt for
+    /// this, so what is on record for it follows here: a re-dial does not ask
+    /// for Stealth Mode, and a later change that cannot be applied does not
+    /// bring it back. Any other session is rebuilt, which records it anew.
+    pub async fn stealth_turned_off(&self) {
+        let vm = &self.vpn_manager;
+        if !vm.published().stealth_not_in_plan {
+            return;
+        }
+        let follow = async {
+            if let Some(info) = self.last_reconnect_info.write().await.as_mut() {
+                info.stealth_mode = false;
+            }
+            if let Some(settings) = self.connected_settings.write().await.as_mut() {
+                settings.stealth_mode = false;
+            }
+        };
+        // A connect shows its session a moment before it has it on record. This
+        // waits for that. A newer connect, or a Disconnect, that comes first
+        // settles the records itself.
+        let _ = vm.commit_step(vm.current_epoch(), follow).await;
+    }
+
     /// Start the health check monitoring loop. Idempotent.
     ///
     /// The first start also starts the watchdog, on an OS thread so that a
@@ -1695,11 +1719,12 @@ impl ReconnectLoop {
         .await?;
         // A re-dial can go out without the Stealth Mode that its session had:
         // the plan ended. That session's helper goes first. Left running, it
-        // would read as this one's transport, in the status, in the block's
-        // permit and when it ends. Not once a newer connect has taken over:
-        // the helper may be that one's.
-        if !prepared.started_stealth && vm.is_current(epoch) {
-            app.state::<XrayManager>().stop().await;
+        // would read as this one's transport, in the block's permit and when it
+        // ends. Under the commit lock, like the permit: once a newer connect
+        // has taken over, the helper may be that one's, and this ends here.
+        if !prepared.started_stealth {
+            let helper = app.state::<XrayManager>();
+            vm.commit_step(epoch, helper.stop()).await?;
         }
         // The block `dial` engaged is rebuilt around this relay before the
         // handshake (REVIEW-WIN2-001: in lockdown it used to keep naming the
@@ -3438,9 +3463,9 @@ mod tests {
     }
 
     /// A re-dial that goes out without Stealth Mode ends the helper of the
-    /// session it replaces, before the permit is rebuilt and the tunnel is up.
-    /// The status asks that helper whether this is Stealth, and its end would
-    /// end a healthy direct tunnel. A newer connect's helper is not touched.
+    /// session it replaces, before the permit is rebuilt and the tunnel is up:
+    /// its end would end a healthy direct tunnel. A newer connect's helper is
+    /// not touched: it cannot begin between the look and the stop.
     #[test]
     fn a_direct_re_dial_ends_the_helper_of_a_stealth_session() {
         let source = include_str!("auto_reconnect.rs").replace('\r', "");
@@ -3449,8 +3474,8 @@ mod tests {
         let mut from = 0;
         for step in [
             "crate::commands::session::prepare_tunnel(",
-            "if !prepared.started_stealth && vm.is_current(epoch) {",
-            "app.state::<XrayManager>().stop().await;",
+            "if !prepared.started_stealth {",
+            "vm.commit_step(epoch, helper.stop()).await?;",
             "crate::commands::session::apply_relay_permit(",
             "vm.connect(",
         ] {
@@ -3607,6 +3632,94 @@ mod tests {
             fallback_reason: None,
             multi_hop: None,
             origin: SelectionOrigin::User,
+        }
+    }
+
+    /// A session that was asked for with Stealth Mode, on record as a connect
+    /// puts it there.
+    async fn put_stealth_on_record(svc: &AutoReconnectService) {
+        *svc.last_reconnect_info.write().await = Some(ReconnectInfo {
+            stealth_mode: true,
+            custom_mtu: 1420,
+            ..session_on_record()
+        });
+        *svc.connected_settings.write().await = Some(AppSettings {
+            stealth_mode: true,
+            wireguard_mtu: 1420,
+            ..AppSettings::default()
+        });
+    }
+
+    /// Whether the re-dial, and the way back from a failed change, still have
+    /// Stealth Mode on.
+    async fn stealth_on_record(svc: &AutoReconnectService) -> (bool, bool) {
+        let info = svc.current_info().await.expect("on record");
+        let settings = svc.connected_settings().await.expect("on record");
+        assert_eq!((info.custom_mtu, settings.wireguard_mtu), (1420, 1420));
+        (info.stealth_mode, settings.stealth_mode)
+    }
+
+    /// Stealth Mode turned off in a session that runs without it for the plan.
+    /// Nothing is rebuilt, so the records follow: the re-dial no longer asks
+    /// for it, and nothing else of the session changes.
+    #[tokio::test]
+    async fn stealth_turned_off_follows_into_a_session_that_runs_without_it() {
+        let svc = service();
+        put_stealth_on_record(&svc).await;
+        svc.vpn_manager.connected_for_test(false, true).await;
+
+        svc.stealth_turned_off().await;
+
+        assert_eq!(stealth_on_record(&svc).await, (false, false));
+        let info = svc.current_info().await.unwrap();
+        let request = reconnect_connect_request(&info, "pc", "key".into(), None, None);
+        assert_eq!(request.stealth_mode, None, "the re-dial does not ask");
+    }
+
+    /// Any other session keeps its records: it is rebuilt for the change, and
+    /// the rebuild that fails goes back to what it had. Without a session there
+    /// is nothing to do.
+    #[tokio::test]
+    async fn stealth_turned_off_leaves_every_other_session_on_record() {
+        for over_stealth in [true, false] {
+            let svc = service();
+            put_stealth_on_record(&svc).await;
+            svc.vpn_manager
+                .connected_for_test(over_stealth, false)
+                .await;
+            svc.stealth_turned_off().await;
+            assert_eq!(stealth_on_record(&svc).await, (true, true));
+        }
+
+        let svc = service();
+        svc.vpn_manager.connected_for_test(false, true).await;
+        svc.stealth_turned_off().await;
+        assert!(svc.current_info().await.is_none());
+        assert!(svc.connected_settings().await.is_none());
+    }
+
+    /// A connect shows its session a moment before it has it on record. Turned
+    /// off in that moment, Stealth Mode still goes off in the new record. A
+    /// newer connect that comes first writes its own, which stays.
+    #[tokio::test]
+    async fn stealth_turned_off_waits_for_the_connect_that_is_putting_its_session_on_record() {
+        for superseded in [false, true] {
+            let svc = service();
+            svc.vpn_manager.connected_for_test(false, true).await;
+            let commit = svc.vpn_manager.lock_commit().await;
+            let turned_off = svc.stealth_turned_off();
+            tokio::pin!(turned_off);
+            let early = timeout(Duration::from_millis(50), &mut turned_off).await;
+            assert!(early.is_err(), "the connect is not done");
+
+            put_stealth_on_record(&svc).await;
+            if superseded {
+                svc.vpn_manager.begin_attempt();
+            }
+            drop(commit);
+            turned_off.await;
+            let kept = (superseded, superseded);
+            assert_eq!(stealth_on_record(&svc).await, kept, "{superseded}");
         }
     }
 

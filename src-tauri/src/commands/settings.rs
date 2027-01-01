@@ -1884,7 +1884,19 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> Result<(), String>
 /// Save application settings
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, settings: AppSettings) -> Result<bool, IpcError> {
-    off_the_runtime(move || save_settings_blocking(&app, &settings)).await
+    let stealth_off = !settings.stealth_mode;
+    let session = app.clone();
+    let saved = off_the_runtime(move || save_settings_blocking(&app, &settings)).await?;
+    if stealth_off {
+        // Beside the answer: this may wait for a connect in progress, and a
+        // save never waits for the engine.
+        tauri::async_runtime::spawn(async move {
+            if let Some(ar) = session.try_state::<crate::vpn::AutoReconnectService>() {
+                ar.stealth_turned_off().await;
+            }
+        });
+    }
+    Ok(saved)
 }
 
 /// The whole-object save behind `save_settings`. Holds the settings lock
@@ -4056,6 +4068,54 @@ mod tests {
                 "{command} does its work on the async runtime"
             );
         }
+    }
+
+    /// Stealth Mode turned off reaches the session on record once it is saved:
+    /// a save that failed put the switch back on. The answer does not wait for
+    /// it.
+    #[test]
+    fn stealth_turned_off_reaches_the_session_once_it_is_saved() {
+        // A Windows checkout has CRLF endings (core.autocrlf).
+        let source = include_str!("settings.rs").replace('\r', "");
+        let save = &source[source.find("pub async fn save_settings(").unwrap()..];
+        let save = &save[..save.find("\n}\n").unwrap()];
+        let mut from = 0;
+        for step in [
+            "let stealth_off = !settings.stealth_mode;",
+            "save_settings_blocking(&app, &settings)).await?;",
+            "if stealth_off {",
+            "tauri::async_runtime::spawn(async move {",
+            "ar.stealth_turned_off().await;",
+            "Ok(saved)",
+        ] {
+            let at = save[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {save}"));
+        }
+    }
+
+    /// A session without Stealth Mode, because the plan does not include it.
+    /// The switch is turned off in it, and a later change cannot be applied:
+    /// only that change is put back, and Stealth Mode stays off.
+    #[tokio::test]
+    async fn a_failed_change_does_not_turn_stealth_mode_on_again() {
+        use std::sync::Arc;
+        let vm = Arc::new(crate::vpn::VpnManager::new());
+        let api = Arc::new(crate::api::BirdoApi::new());
+        let ar = crate::vpn::AutoReconnectService::new(Arc::clone(&vm), api);
+        let with = |stealth_mode: bool, wireguard_mtu: u16| AppSettings {
+            stealth_mode,
+            wireguard_mtu,
+            ..AppSettings::default()
+        };
+        vm.connected_for_test(false, true).await;
+        ar.store_connected_settings(Some(with(true, 1420))).await;
+
+        ar.stealth_turned_off().await;
+        let attempted = with(false, 1280);
+        let good = ar.connected_settings().await.expect("on record");
+        let restored = with_tunnel_settings_of(attempted.clone(), &good, &attempted);
+        assert!(!restored.stealth_mode, "as the user left it");
+        assert_eq!(restored.wireguard_mtu, 1420, "the change is put back");
     }
 
     /// For a quarantine that writes nothing: there is nothing to sign.

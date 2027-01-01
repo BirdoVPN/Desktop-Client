@@ -854,6 +854,14 @@ describe('a switch that failed and kept the old connection', () => {
     expect(protectedBodies()).toEqual([]);
   });
 
+  it('nor does it say a second time that the connection has no Stealth Mode (MR-3542)', async () => {
+    rustSettings = { ...rustSettings, stealth_mode: true };
+    await connectedThenSwitch({ state: 'connected', stealth_not_in_plan: true }, unreachable);
+    expect(useAppStore.getState().settings.stealthMode).toBe(true);
+    expect(useAppStore.getState().stealthNotInPlan).toBe(true);
+    expect(sendNotification).not.toHaveBeenCalled();
+  });
+
   it('a switch that works is still news, and has nothing to explain', async () => {
     const after = { state: 'connected', server_id: 'b', connected_at: '2026-12-24T12:05:00+00:00' };
     await expect(connectedThenSwitch(after, null)).resolves.toBe(true);

@@ -12,6 +12,8 @@
  * too (`NotInForceBanner`).
  * And a connection without the Stealth Mode that is switched on, because the
  * plan does not include it (`STEALTH_NOT_IN_PLAN_COPY`).
+ * (`STEALTH_NOT_IN_PLAN_COPY`) or did not when it was made
+ * (`STEALTH_AFTER_RECONNECT_COPY`).
  */
 import { useId, useState } from 'react';
 import { CircleAlert, EyeOff, TriangleAlert, ShieldAlert, type LucideIcon } from 'lucide-react';
@@ -20,7 +22,7 @@ import { giveUpCopy, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { status } from '@/lib/birdo-theme';
 import { MacAdminNotice } from '@/components/MacAdminNotice';
 import { useAppStore } from '@/store/app-store';
-import { selectShownError, selectStealthNotInPlan } from '@/store/selectors';
+import { selectShownError, selectWithoutStealth } from '@/store/selectors';
 import { persistSettings } from '@/session/settings-persist';
 import { isMacPlatform } from '@/utils/helpers';
 import { retryOwed, useNotInForce } from '@/session/settings-persist';
@@ -57,6 +59,11 @@ export const STEALTH_NOT_IN_PLAN_COPY =
   "Stealth Mode isn't included in your plan, so this connection isn't disguised.";
 export const TURN_OFF_STEALTH_LABEL = 'Turn off Stealth';
 
+/** The same connection once the plan includes it: the server decides at a connect. */
+export const STEALTH_AFTER_RECONNECT_COPY =
+  "Your plan includes Stealth Mode now, but this connection isn't disguised until you reconnect.";
+export const RECONNECT_LABEL = 'Reconnect';
+
 /**
  * Turn the saved switch off. No reapply: the session this is about already
  * runs without Stealth Mode, so a rebuild would change nothing.
@@ -64,13 +71,13 @@ export const TURN_OFF_STEALTH_LABEL = 'Turn off Stealth';
 const turnOffStealth = () => void persistSettings({ stealthMode: false });
 
 export function HomeBanners({ onAction }: HomeBannersProps) {
-  const { isAdmin, dnsDegraded, giveUp, blocking, stealthNotInPlan, error } = useAppStore(
+  const { isAdmin, dnsDegraded, giveUp, blocking, withoutStealth, error } = useAppStore(
     useShallow((s) => ({
       isAdmin: s.isAdmin,
       dnsDegraded: s.dnsDegraded,
       giveUp: s.giveUp,
       blocking: s.killSwitchBlocking,
-      stealthNotInPlan: selectStealthNotInPlan(s),
+      withoutStealth: selectWithoutStealth(s),
       error: selectShownError(s),
     })),
   );
@@ -112,13 +119,23 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
         <BannerRow icon={TriangleAlert} tone="warning" text={DNS_DEGRADED_COPY} details={dnsDegraded} />
       )}
 
-      {stealthNotInPlan && (
+      {withoutStealth === 'plan' && (
         <BannerRow
           icon={EyeOff}
           tone="warning"
           text={STEALTH_NOT_IN_PLAN_COPY}
           actionLabel={TURN_OFF_STEALTH_LABEL}
           onAction={turnOffStealth}
+        />
+      )}
+      {/* One rebuild with what is saved. One that fails changes no setting. */}
+      {withoutStealth === 'reconnect' && (
+        <BannerRow
+          icon={EyeOff}
+          tone="warning"
+          text={STEALTH_AFTER_RECONNECT_COPY}
+          actionLabel={RECONNECT_LABEL}
+          onAction={retryOwed}
         />
       )}
 

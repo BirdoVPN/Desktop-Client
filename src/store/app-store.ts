@@ -58,6 +58,8 @@ export interface AccountInfo {
    * through `lib/plan.ts`, whose rank is `null` for unknown.
    */
   plan: string | null;
+  /** When that plan was asked for (`Date.now()`), `null` while it is not known. */
+  planAskedAt: number | null;
   accountId: string | null;
   maxDevices: number;
   activeDevices: number;
@@ -497,6 +499,7 @@ export interface AppState {
 const defaultAccount: AccountInfo = {
   email: null,
   plan: null,
+  planAskedAt: null,
   accountId: null,
   maxDevices: 0,
   activeDevices: 0,

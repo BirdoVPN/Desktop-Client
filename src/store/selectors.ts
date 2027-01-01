@@ -4,6 +4,7 @@
  * derivation (a mocked module has no selectors).
  */
 import type { IpcError } from '@/lib/ipc';
+import { planHasFeature } from '@/lib/plan';
 import type { AppStateSnapshot, ConnectionState } from '@/store/app-store';
 
 /**
@@ -69,11 +70,28 @@ export function selectBlockedWithoutTunnel(
 
 /**
  * The tunnel is up without the Stealth Mode it was asked for, because the plan
- * does not include it, and the switch is still on. Nobody may believe their
+ * did not include it, and the switch is still on. Nobody may believe their
  * traffic is disguised when it is not, so Home and the announcer say it.
+ *
+ * `'plan'`: the plan does not include it. `'reconnect'`: it does by now, and
+ * only a new connection gets it. That takes a plan that was asked for after
+ * this connection came up: an older answer is no news to the server, which
+ * decided when the connection was made. And it takes a plan in force: the
+ * server also names the plan of a payment that failed, and connects as without
+ * one.
  */
-export function selectStealthNotInPlan(
-  s: Pick<AppStateSnapshot, 'connectionState' | 'stealthNotInPlan' | 'settings'>,
-): boolean {
-  return s.connectionState === 'connected' && s.stealthNotInPlan === true && s.settings.stealthMode;
+export function selectWithoutStealth(
+  s: Pick<
+    AppStateSnapshot,
+    'connectionState' | 'connectedAt' | 'stealthNotInPlan' | 'settings' | 'account' | 'planGates'
+  >,
+): 'plan' | 'reconnect' | null {
+  if (s.connectionState !== 'connected' || s.stealthNotInPlan !== true || !s.settings.stealthMode) return null;
+  const { plan, planAskedAt, status } = s.account;
+  const askedSince =
+    planAskedAt !== null && s.connectedAt !== null && planAskedAt > Date.parse(s.connectedAt);
+  const inForce = status === 'active' || status === 'trialing';
+  return askedSince && inForce && planHasFeature(plan, s.planGates, 'stealthMode') === true
+    ? 'reconnect'
+    : 'plan';
 }

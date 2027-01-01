@@ -7,7 +7,8 @@
  *
  * Pinned here: Home and the announcer say it while connected, Home offers the
  * way to turn it off, the saved choice is never changed for the user, and the
- * plan locks only turning it ON.
+ * plan locks only turning it ON. Once the plan includes it, Home says that this
+ * connection still runs without it, and offers a new one (MR-3549).
  *
  * Against the real store, from the status as Rust sends it.
  *
@@ -17,10 +18,17 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
-import { HomeBanners, STEALTH_NOT_IN_PLAN_COPY, TURN_OFF_STEALTH_LABEL } from '@/components/home/HomeBanners';
+import {
+  HomeBanners,
+  RECONNECT_LABEL,
+  STEALTH_AFTER_RECONNECT_COPY,
+  STEALTH_NOT_IN_PLAN_COPY,
+  TURN_OFF_STEALTH_LABEL,
+} from '@/components/home/HomeBanners';
 import { LiveAnnouncer } from '@/components/LiveAnnouncer';
 import { parseVpnStatus } from '@/lib/ipc';
 import { STEALTH_NO_EFFECT_COPY, VpnSettings } from '@/screens/VpnSettings';
+import { loadSubscription } from '@/session/session-data';
 import { cancelScheduledReapply, forgetKillSwitchChoices } from '@/session/settings-persist';
 import { defaultSettings, useAppStore } from '@/store/app-store';
 
@@ -165,6 +173,100 @@ describe('Home, connected without the Stealth Mode that is switched on', () => {
   });
 });
 
+describe('Home, once the plan includes the Stealth Mode this connection does not have', () => {
+  // As Rust writes it, with nanoseconds.
+  const CONNECTED_AT = '2026-12-25T10:00:00.250999999+00:00';
+  const CAME_UP = Date.parse('2026-12-25T10:00:00.250Z');
+  const setPlanAsked = (plan: string | null, planAskedAt: number | null) =>
+    act(() =>
+      useAppStore.setState({
+        account: { ...useAppStore.getState().account, plan, planAskedAt, status: 'active' },
+      }),
+    );
+
+  it('says that it takes a new connection, and offers one', async () => {
+    status({ connectedAt: CONNECTED_AT });
+    render(
+      <>
+        <HomeBanners onAction={() => {}} />
+        <LiveAnnouncer />
+      </>,
+    );
+    setPlanAsked('OPERATIVE', CAME_UP + 1);
+    expect(STEALTH_AFTER_RECONNECT_COPY).toBe(
+      "Your plan includes Stealth Mode now, but this connection isn't disguised until you reconnect.",
+    );
+    expect(screen.getByText(STEALTH_AFTER_RECONNECT_COPY)).toBeInTheDocument();
+    expect(screen.getByTestId('vpn-announcer')).toHaveTextContent(STEALTH_AFTER_RECONNECT_COPY);
+    expect(document.body.textContent).not.toContain(STEALTH_NOT_IN_PLAN_COPY);
+    expect(screen.queryByRole('button', { name: TURN_OFF_STEALTH_LABEL })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: RECONNECT_LABEL }));
+    // Owed: a rebuild that fails leaves Stealth Mode switched on.
+    await waitFor(() => expect(calls('reapply_vpn_settings').map(([, a]) => a)).toEqual([{ owed: true }]));
+    expect(saves()).toHaveLength(0);
+    expect(useAppStore.getState().settings.stealthMode).toBe(true);
+  });
+
+  it.each<[string, string | null, number | null, Record<string, unknown>]>([
+    ['the answer is older than the connection', 'OPERATIVE', CAME_UP - 1, {}],
+    ['nobody knows when the plan was asked for', 'OPERATIVE', null, {}],
+    ['Rust does not say since when it is connected', 'OPERATIVE', CAME_UP + 1, { connectedAt: null }],
+    ['the plan still does not include it', 'RECON', CAME_UP + 1, {}],
+    ['the plan is not known', null, CAME_UP + 1, {}],
+  ])('goes on naming the plan when %s', (_when, plan, askedAt, fields) => {
+    status({ connectedAt: CONNECTED_AT, ...fields });
+    setPlanAsked(plan, askedAt);
+    render(<HomeBanners onAction={() => {}} />);
+    expect(screen.getByText(STEALTH_NOT_IN_PLAN_COPY)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: TURN_OFF_STEALTH_LABEL })).toBeInTheDocument();
+    expect(screen.queryByText(STEALTH_AFTER_RECONNECT_COPY)).not.toBeInTheDocument();
+  });
+
+  // The server names the stored plan whatever its state, and gives nothing for
+  // one that is not paid for: a new connection would come up as this one did.
+  it.each([
+    ['active', STEALTH_AFTER_RECONNECT_COPY],
+    ['trialing', STEALTH_AFTER_RECONNECT_COPY],
+    ['past_due', STEALTH_NOT_IN_PLAN_COPY],
+    ['expired', STEALTH_NOT_IN_PLAN_COPY],
+  ])('goes by the state of the plan: %s', async (planStatus, copy) => {
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'get_subscription_status' ? { plan: 'operative', status: planStatus } : undefined,
+    );
+    status({ connectedAt: new Date(Date.now() - 60_000).toISOString() });
+    render(<HomeBanners onAction={() => {}} />);
+    await act(() => loadSubscription(true));
+    expect(useAppStore.getState().account.plan).toBe('OPERATIVE');
+    expect(screen.getByText(copy)).toBeInTheDocument();
+  });
+
+  it("goes by the server's table of what a plan includes", () => {
+    status({ connectedAt: CONNECTED_AT });
+    setPlanAsked('OPERATIVE', CAME_UP + 1);
+    act(() => useAppStore.setState({ planGates: { OPERATIVE: { stealthMode: false } } }));
+    render(<HomeBanners onAction={() => {}} />);
+    expect(screen.getByText(STEALTH_NOT_IN_PLAN_COPY)).toBeInTheDocument();
+  });
+
+  it('counts a plan from when it was asked for, not from when the answer came', async () => {
+    vi.useFakeTimers({ now: CAME_UP });
+    try {
+      mockedInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd !== 'get_subscription_status') return undefined;
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        return { plan: 'operative', status: 'active' };
+      });
+      const loaded = loadSubscription(true);
+      await vi.advanceTimersByTimeAsync(5000);
+      await loaded;
+      expect(useAppStore.getState().account).toMatchObject({ plan: 'OPERATIVE', planAskedAt: CAME_UP });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('the Stealth Mode row in VPN Settings', () => {
   const row = () => screen.getByRole('switch', { name: 'Stealth Mode' });
 
@@ -211,6 +313,25 @@ describe('the Stealth Mode row in VPN Settings', () => {
     expect(row()).toHaveAccessibleDescription('Checking your plan…');
     await userEvent.click(row());
     expect(saves()).toHaveLength(1);
+  });
+
+  it.each<[string, boolean, number]>([
+    ['a session that already runs without it is left alone', true, 0],
+    ['a session that has it is rebuilt', false, 1],
+  ])('turned off while connected: %s', async (_what, stealthNotInPlan, rebuilds) => {
+    vi.useFakeTimers();
+    try {
+      status({ stealthNotInPlan, stealthActive: !stealthNotInPlan });
+      render(<VpnSettings />);
+      fireEvent.click(row());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(saves().map((s) => s.stealth_mode)).toEqual([false]);
+      expect(calls('reapply_vpn_settings')).toHaveLength(rebuilds);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('on, on a plan with it: says nothing more', () => {

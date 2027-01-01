@@ -116,10 +116,13 @@ export function loadSubscription(force = false): Promise<void> {
   const stillSignedIn = askingSession();
   const request: Promise<void> = (async () => {
     try {
+      // Before the request goes out: the answer is at least as new as this.
+      const planAskedAt = Date.now();
       const sub = await command<RustSubscription>('get_subscription_status');
       const status = sub?.status;
       useAppStore.getState().setAccount({
         plan: sub?.plan ? sub.plan.toUpperCase() : 'RECON',
+        planAskedAt,
         status:
           status === 'active' || status === 'trialing' || status === 'expired' || status === 'cancelled'
             ? status

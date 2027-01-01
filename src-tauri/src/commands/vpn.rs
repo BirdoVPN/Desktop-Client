@@ -900,6 +900,7 @@ pub struct VpnStatus {
     pub bytes_received: u64,
     pub connected_at: Option<String>,
     pub server_name: Option<String>,
+    /// This session goes through the Stealth helper, and the helper runs.
     pub stealth_active: bool,
     /// Stealth Mode was asked for and this session runs without it, because
     /// the plan does not include it (`SessionLabel::stealth_not_in_plan`).
@@ -977,7 +978,7 @@ pub(crate) async fn build_vpn_status(
         bytes_received: stats.bytes_received,
         connected_at: stats.connected_at.map(|t| t.to_rfc3339()),
         server_name: stats.server_name,
-        stealth_active: xray_manager.is_running_now(),
+        stealth_active: published.over_stealth && xray_manager.is_running_now(),
         stealth_not_in_plan: published.stealth_not_in_plan,
         quantum_active: crate::vpn::birdo_pq::current_mode()
             == crate::vpn::birdo_pq::PqMode::Bilateral,
@@ -2376,6 +2377,43 @@ mod tests {
         .expect("the status waited on the engine");
         assert_eq!(status.state, "disconnected");
         assert!(!status.stealth_active);
+    }
+
+    /// The Stealth sign is about this session. After a connect that goes
+    /// direct, the helper of the session before runs a moment longer: no sign.
+    /// The child only waits; nothing leaves the machine.
+    #[tokio::test]
+    async fn a_helper_that_still_runs_does_not_make_a_direct_session_stealth() {
+        let mut waits = if cfg!(target_os = "windows") {
+            let mut waits = std::process::Command::new("cmd.exe");
+            waits.args(["/c", "ping -n 30 127.0.0.1 >nul"]);
+            waits
+        } else {
+            let mut waits = std::process::Command::new("sleep");
+            waits.arg("30");
+            waits
+        };
+        let child = waits
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a long-running child");
+        let vm = VpnManager::new();
+        let xray = XrayManager::new();
+        xray.adopt_for_test(child).await;
+
+        vm.connected_for_test(false, true).await;
+        let direct = build_vpn_status(&vm, &xray).await;
+        assert!(direct.stealth_not_in_plan && !direct.stealth_active);
+
+        vm.connected_for_test(true, false).await;
+        let stealth = build_vpn_status(&vm, &xray).await;
+        assert!(stealth.stealth_active && !stealth.stealth_not_in_plan);
+
+        xray.stop().await;
+        let ended = build_vpn_status(&vm, &xray).await;
+        assert!(!ended.stealth_active, "the helper has ended");
     }
 
     /// The status carries the kill switch mode the session has, which the

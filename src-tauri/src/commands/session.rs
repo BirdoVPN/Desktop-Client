@@ -115,7 +115,8 @@ pub(crate) enum ConnectPurpose {
     /// It is rebuilt on the transport it already runs on — the stealth grant
     /// it was given, if any — and gets no Adaptive Transport retry of its
     /// own: a rebuild that fails over a settings change is reverted to the
-    /// previous settings instead (`vpn::reapply_vpn_settings`).
+    /// previous settings instead (`vpn::reapply_vpn_settings`). Only one that
+    /// had to go direct for the plan gets that retry ([`dial`]).
     SettingsReapply {
         fallback_reason: Option<&'static str>,
     },
@@ -172,6 +173,9 @@ struct AttemptContext {
     /// Mode, for the plan, goes out direct: `false` from its answer on, so a
     /// handshake that fails gets the retry of any other direct attempt.
     stealth_mode: bool,
+    /// The latest attempt asked for Stealth Mode and went out direct, because
+    /// the plan does not include it.
+    direct_for_the_plan: bool,
 }
 
 impl AttemptContext {
@@ -329,6 +333,7 @@ pub(crate) async fn connect_session_for(
         intent_seen,
         // `attempt` records what it asks for before anything can fail.
         stealth_mode: false,
+        direct_for_the_plan: false,
     };
     let result = dial(&mut AppDial { app, ctx: &mut ctx }, &target, purpose).await;
 
@@ -355,6 +360,9 @@ trait DialSteps {
     /// The Stealth Mode the latest attempt asked for
     /// ([`AttemptContext::stealth_mode`]).
     fn attempted_stealth(&self) -> bool;
+    /// The latest attempt went out direct only because the plan does not
+    /// include Stealth Mode ([`AttemptContext::direct_for_the_plan`]).
+    fn direct_for_the_plan(&self) -> bool;
     /// Before another attempt: a session that was live stays behind the
     /// block across the gap. No-op on a fresh first connect.
     async fn cover_the_gap(&mut self);
@@ -389,6 +397,10 @@ impl DialSteps for AppDial<'_> {
 
     fn attempted_stealth(&self) -> bool {
         self.ctx.stealth_mode
+    }
+
+    fn direct_for_the_plan(&self) -> bool {
+        self.ctx.direct_for_the_plan
     }
 
     async fn cover_the_gap(&mut self) {
@@ -441,6 +453,11 @@ impl DialSteps for AppDial<'_> {
 /// A user connect's attempts, in order. A first attempt that fails can be
 /// followed by at most two more, each ONCE: the Adaptive Transport's on the
 /// same server, then the relay retry's on another (MR-2514). Never a loop.
+///
+/// A rebuild for a settings change has one attempt, on the transport of its
+/// session. When the plan has ended since, that attempt goes out direct, and
+/// the network may be why the session was over Stealth Mode: then it gets the
+/// first of the two retries as well, never the second.
 async fn dial<S: DialSteps>(
     steps: &mut S,
     target: &ConnectTarget,
@@ -465,13 +482,17 @@ async fn dial<S: DialSteps>(
     // refused), retry ONCE with the backend's any-plan stealth grant. A single
     // retry cannot loop: the stealth attempt's handshake runs against the
     // local Xray proxy, whose failures do not classify as transport-shaped.
-    // Not for a settings reapply (see `ConnectPurpose`).
-    if let Some(direct) = result.as_ref().err().filter(|_| adaptive) {
-        unanswered = match direct.transport {
-            Some(TransportFailure::NoResponse) => true,
-            Some(TransportFailure::Refused) => !steps.attempted_stealth(),
-            Some(TransportFailure::NotSent) | None => false,
-        };
+    // Not for a settings reapply (see `ConnectPurpose`), unless the plan is why
+    // it went direct.
+    let retries = adaptive || steps.direct_for_the_plan();
+    if let Some(direct) = result.as_ref().err().filter(|_| retries) {
+        // A settings reapply stays on its server.
+        unanswered = adaptive
+            && match direct.transport {
+                Some(TransportFailure::NoResponse) => true,
+                Some(TransportFailure::Refused) => !steps.attempted_stealth(),
+                Some(TransportFailure::NotSent) | None => false,
+            };
         if let Some(reason) = fallback_reason_for(direct, steps.attempted_stealth()) {
             tracing::warn!(
                 "Adaptive Transport: direct WireGuard failed ({reason}) — rebuilding over the \
@@ -927,6 +948,7 @@ async fn attempt(
     // What this attempt asks for, for the Adaptive Transport decision should
     // it fail (`fallback_reason_for`).
     ctx.stealth_mode = settings.stealth_mode;
+    ctx.direct_for_the_plan = false;
     // BirdoShield (D18): the preference goes on the wire only while the fleet
     // gate is known to be on (owner 2026-11-13; `get_client_config` keeps the
     // process-wide copy). Read once, so the retried request below asks for
@@ -1009,6 +1031,7 @@ async fn attempt(
     .unwrap_or_else(|| Err(stealth_too_slow()))?;
     if prepared.stealth_not_in_plan {
         ctx.stealth_mode = false;
+        ctx.direct_for_the_plan = true;
     }
 
     // W1-043: the switch guard engages only NOW, immediately before the old
@@ -1261,9 +1284,8 @@ async fn fail_connect(
                 }
             }
             // A Stealth helper that runs beside a kept DIRECT session was
-            // started for the server this switch gave up on. The status asks
-            // the helper, so it would call the kept connection a Stealth one.
-            // A kept Stealth session has only its own: a start for another
+            // started for the server this switch gave up on, and nothing uses
+            // it. A kept Stealth session has only its own: a start for another
             // server ends that one first, and then nothing is kept.
             if ctx.old_stealth_mark.is_none() {
                 app.state::<XrayManager>().stop().await;
@@ -2472,7 +2494,8 @@ mod lifecycle_tests {
     /// re-dial, after the refusals; both publish it with the server; the
     /// status carries it, and it goes with the session. From the answer on the
     /// connect counts as a direct one (a handshake that fails gets the retry
-    /// over the stealth transport), and the record keeps the wish.
+    /// over the stealth transport, a settings reapply's too), and the record
+    /// keeps the wish. The Stealth sign goes by the transport of this session.
     #[test]
     fn a_session_without_stealth_for_the_plan_says_so_on_both_dial_paths() {
         order(
@@ -2488,9 +2511,11 @@ mod lifecycle_tests {
             body("async fn attempt("),
             &[
                 "ctx.stealth_mode = settings.stealth_mode;",
+                "ctx.direct_for_the_plan = false;",
                 "stealth_mode: settings.stealth_mode,",
                 "if prepared.stealth_not_in_plan {",
                 "ctx.stealth_mode = false;",
+                "ctx.direct_for_the_plan = true;",
                 "let label = SessionLabel {",
                 "stealth_not_in_plan: prepared.stealth_not_in_plan,",
                 "vm.connect(",
@@ -2518,6 +2543,7 @@ mod lifecycle_tests {
                 ".write_state_with(ConnectionState::Connected, |p| {",
                 "p.server_id = Some(label.server_id);",
                 "p.stealth_not_in_plan = label.stealth_not_in_plan;",
+                "p.over_stealth = relay.stealth;",
             ],
         );
         order(
@@ -2616,9 +2642,10 @@ mod lifecycle_tests {
     }
 
     /// WIN-FIX-3: a settings reapply is rebuilt on the session's own
-    /// transport and never runs the Adaptive Transport retry; a user connect
-    /// starts direct and does. The session's settings are recorded at the
-    /// commit, beside its reconnect record, for the reapply's revert.
+    /// transport and does not run the Adaptive Transport retry, unless it had
+    /// to go direct for the plan; a user connect starts direct and does. The
+    /// session's settings are recorded at the commit, beside its reconnect
+    /// record, for the reapply's revert.
     #[test]
     fn a_settings_reapply_keeps_its_transport_and_gets_no_stealth_retry() {
         order(
@@ -2632,11 +2659,14 @@ mod lifecycle_tests {
                 "ConnectPurpose::User => (None, true)",
                 "ConnectPurpose::SettingsReapply { fallback_reason } => (fallback_reason, false)",
                 "steps.attempt_once(target, first_transport)",
-                ".filter(|_| adaptive)",
+                "let retries = adaptive || steps.direct_for_the_plan();",
+                ".filter(|_| retries)",
                 "fallback_reason_for(direct, steps.attempted_stealth())",
             ],
         );
         assert!(body("fn attempted_stealth(&self) -> bool {").contains("self.ctx.stealth_mode"));
+        let for_the_plan = body("fn direct_for_the_plan(&self) -> bool {");
+        assert!(for_the_plan.contains("self.ctx.direct_for_the_plan"));
         order(
             body("async fn attempt("),
             &[
@@ -2670,6 +2700,7 @@ mod lifecycle_tests {
             old_stealth_mark: None,
             intent_seen: 0,
             stealth_mode: AppSettings::default().stealth_mode,
+            direct_for_the_plan: false,
         };
         assert!(!ctx.stealth_mode, "the attempt went out direct");
 
@@ -3329,6 +3360,7 @@ mod lifecycle_tests {
             old_stealth_mark: None,
             intent_seen: 0,
             stealth_mode: false,
+            direct_for_the_plan: false,
         };
 
         let live = guarded(true);
@@ -3777,6 +3809,7 @@ mod lifecycle_tests {
             old_stealth_mark: Some(xray.ended_count()),
             intent_seen: 0,
             stealth_mode: true,
+            direct_for_the_plan: false,
         };
 
         // Refused before XrayManager::start: the old transport is untouched.
@@ -3883,6 +3916,9 @@ mod dial_tests {
         answers: VecDeque<Result<(), IpcError>>,
         servers: Option<Vec<VpnServer>>,
         stealth_setting: bool,
+        /// The plan no longer includes the Stealth Mode the first attempt asks
+        /// for: it goes out direct.
+        direct_for_the_plan: bool,
         current: Cell<bool>,
         /// A Disconnect lands while the list is fetched.
         superseded_by_the_fetch: bool,
@@ -3906,6 +3942,7 @@ mod dial_tests {
                 answers: answers.into_iter().collect(),
                 servers: Some(fleet()),
                 stealth_setting: false,
+                direct_for_the_plan: false,
                 current: Cell::new(true),
                 superseded_by_the_fetch: false,
                 superseded_on_dial: None,
@@ -3955,6 +3992,10 @@ mod dial_tests {
 
         fn attempted_stealth(&self) -> bool {
             self.stealth_setting
+        }
+
+        fn direct_for_the_plan(&self) -> bool {
+            self.direct_for_the_plan
         }
 
         async fn cover_the_gap(&mut self) {
@@ -4411,6 +4452,67 @@ mod dial_tests {
         assert!(result.is_err());
         assert_eq!(world.dialled(), vec![("srv-fra", STEALTH)]);
         assert_eq!(world.list_fetches, 0);
+    }
+
+    /// The two rebuilds of a live session, for a session that has no fallback
+    /// grant.
+    const REBUILDS: [ConnectPurpose; 2] = [
+        ConnectPurpose::SettingsReapply {
+            fallback_reason: None,
+        },
+        ConnectPurpose::OwedSettings {
+            fallback_reason: None,
+        },
+    ];
+
+    /// The plan ended under a session over Stealth Mode, and its rebuild for a
+    /// settings change had to go direct. On a network that blocks WireGuard it
+    /// gets the one retry over the stealth transport, as a connect the user
+    /// makes does: a setting must not cost the connection. It stays on its
+    /// server, or on its Multi-Hop route, whatever the retry comes to.
+    #[tokio::test]
+    async fn a_rebuild_that_went_direct_for_the_plan_is_retried_once_over_stealth() {
+        let one_server = || picked_by(SelectionOrigin::Automatic, "srv-fra");
+        for purpose in REBUILDS {
+            for (target, dialled) in [(one_server(), "srv-fra"), (route(), ROUTE)] {
+                for retry in [Ok(()), Err(unanswered())] {
+                    let comes_up = retry.is_ok();
+                    let mut world = World::answering([Err(unanswered()), retry, Ok(())]);
+                    world.direct_for_the_plan = true;
+                    let result = dial(&mut world, &target, purpose).await;
+                    assert_eq!(result.is_ok(), comes_up, "{purpose:?}: {result:?}");
+                    assert_eq!(
+                        world.dialled(),
+                        vec![(dialled, None), (dialled, STEALTH)],
+                        "{purpose:?}"
+                    );
+                    assert_eq!((world.gaps, world.stealth_notices.get()), (1, 1));
+                    assert_eq!((world.list_fetches, world.retry_notices.get()), (0, 0));
+                }
+            }
+        }
+    }
+
+    /// Any other rebuild has its one attempt: it ran direct before, so a direct
+    /// tunnel works here. Nor is a failure on this computer retried, whatever
+    /// the plan says.
+    #[tokio::test]
+    async fn no_other_rebuild_is_retried_over_stealth() {
+        let adapter = || IpcError::from_tunnel_failure("Failed to create the adapter");
+        let one_server = || picked_by(SelectionOrigin::Automatic, "srv-fra");
+        for purpose in REBUILDS {
+            for (target, dialled) in [(one_server(), "srv-fra"), (route(), ROUTE)] {
+                for (for_the_plan, first) in [(false, unanswered()), (true, adapter())] {
+                    let mut world = World::answering([Err(first), Ok(()), Ok(())]);
+                    world.direct_for_the_plan = for_the_plan;
+                    let result = dial(&mut world, &target, purpose).await;
+                    assert!(result.is_err(), "{purpose:?}");
+                    assert_eq!(world.dialled(), vec![(dialled, None)], "{purpose:?}");
+                    assert_eq!((world.gaps, world.stealth_notices.get()), (0, 0));
+                    assert_eq!(world.list_fetches, 0);
+                }
+            }
+        }
     }
 
     /// With Stealth Mode turned on, the first attempt WAS the stealth

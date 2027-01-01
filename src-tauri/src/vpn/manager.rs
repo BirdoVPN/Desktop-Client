@@ -236,6 +236,10 @@ pub struct PublishedStatus {
     pub multi_hop: Option<MultiHopStatus>,
     /// [`SessionLabel::stealth_not_in_plan`] of the session.
     pub stealth_not_in_plan: bool,
+    /// The session goes through the Stealth helper ([`RelayTarget::stealth`]).
+    /// That a helper runs does not say so: the one of the session before can
+    /// still run beside a session that goes direct.
+    pub over_stealth: bool,
     pub gave_up: Option<GaveUp>,
 }
 
@@ -316,6 +320,7 @@ impl StatusBus {
                 server_origin: None,
                 multi_hop: None,
                 stealth_not_in_plan: false,
+                over_stealth: false,
                 gave_up: None,
             }),
             tx,
@@ -1391,6 +1396,7 @@ impl VpnManager {
                         p.server_origin = Some(label.origin);
                         p.multi_hop = label.multi_hop;
                         p.stealth_not_in_plan = label.stealth_not_in_plan;
+                        p.over_stealth = relay.stealth;
                     })
                     .await;
 
@@ -1629,6 +1635,7 @@ impl VpnManager {
                 p.server_origin = None;
                 p.multi_hop = None;
                 p.stealth_not_in_plan = false;
+                p.over_stealth = false;
                 extra(p);
             })
             .await;
@@ -1928,6 +1935,17 @@ impl VpnManager {
             _state: self.state.write().await,
             _tunnel: self.tunnel.write().await,
         }
+    }
+
+    /// A session that is up, as a connect publishes it: over the Stealth
+    /// helper or direct, and without the Stealth Mode it asked for or not.
+    pub(crate) async fn connected_for_test(&self, over_stealth: bool, stealth_not_in_plan: bool) {
+        let _ = self
+            .write_state_with(ConnectionState::Connected, |p| {
+                p.over_stealth = over_stealth;
+                p.stealth_not_in_plan = stealth_not_in_plan;
+            })
+            .await;
     }
 }
 
@@ -2969,6 +2987,7 @@ mod tests {
                     exit_name: "Reykjavik".into(),
                 });
                 p.stealth_not_in_plan = true;
+                p.over_stealth = true;
             })
             .await;
         assert_eq!(mgr.published().server_id.as_deref(), Some("exit-1"));
@@ -2981,7 +3000,7 @@ mod tests {
             "MR-2569: who chose goes with the server"
         );
         assert_eq!(p.multi_hop, None);
-        assert!(!p.stealth_not_in_plan);
+        assert!(!p.stealth_not_in_plan && !p.over_stealth);
     }
 
     /// A manager whose disconnect waits on `count` (one cleanup "running"
