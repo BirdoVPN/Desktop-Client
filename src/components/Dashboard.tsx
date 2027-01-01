@@ -416,11 +416,7 @@ export function Dashboard() {
         onDismiss={() => setMultiHopPickerTarget(null)}
       />
 
-      <SignOutDialog
-        open={showSignOut}
-        stillConnected={tunnelActive}
-        onClose={() => setShowSignOut(false)}
-      />
+      <SignOutDialog open={showSignOut} onClose={() => setShowSignOut(false)} />
     </div>
   );
 }

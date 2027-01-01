@@ -45,16 +45,26 @@ import {
   refreshHeldDeletion,
 } from '@/session/held-deletion';
 import { signOut } from '@/session/session';
+import { useAppStore, type AppStateSnapshot } from '@/store/app-store';
+import { selectBlockedWithoutTunnel, selectDisplayState } from '@/store/selectors';
 
-export function SignOutDialog({
-  open,
-  stillConnected,
-  onClose,
-}: {
-  open: boolean;
-  stillConnected: boolean;
-  onClose: () => void;
-}) {
+/**
+ * What signing out ends, or the plain question. Asked of the state itself, not
+ * of `selectTunnelActive`, which counts a connection error with no tunnel and
+ * no block too.
+ */
+function selectQuestion(
+  s: Pick<AppStateSnapshot, 'connectionState' | 'pendingAction' | 'killSwitchBlocking'>,
+): string {
+  if (s.connectionState === 'connected') return 'You are still connected. Signing out will disconnect.';
+  if (selectBlockedWithoutTunnel(s)) return 'The Kill Switch is blocking all traffic. Signing out lifts the block.';
+  const d = selectDisplayState(s);
+  return d === 'connecting' || d === 'reconnecting' || d === 'switching'
+    ? 'BirdoVPN is still connecting. Signing out stops it.'
+    : 'Are you sure you want to sign out?';
+}
+
+export function SignOutDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   return (
     <BirdoDialog
@@ -66,22 +76,21 @@ export function SignOutDialog({
       iconColor={status.yellowLight}
     >
       {/* Mounted only while the dialog is open: each opening reads the list once. */}
-      <SignOutConfirm stillConnected={stillConnected} busy={busy} setBusy={setBusy} onClose={onClose} />
+      <SignOutConfirm busy={busy} setBusy={setBusy} onClose={onClose} />
     </BirdoDialog>
   );
 }
 
 function SignOutConfirm({
-  stillConnected,
   busy,
   setBusy,
   onClose,
 }: {
-  stillConnected: boolean;
   busy: boolean;
   setBusy: (busy: boolean) => void;
   onClose: () => void;
 }) {
+  const question = useAppStore(selectQuestion);
   const hold = useHeldDeletion();
   // The read this opening started: still out, answered, or failed / not
   // answered within HOLD_READ_WAIT_MS ("unchecked": the caution, and Sign out
@@ -163,9 +172,7 @@ function SignOutConfirm({
   return (
     <>
       <p className="text-[13px]" style={{ color: white.w60 }}>
-        {stillConnected
-          ? 'You are still connected. Signing out will disconnect.'
-          : 'Are you sure you want to sign out?'}
+        {question}
       </p>
       {hold && (
         <p

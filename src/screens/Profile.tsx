@@ -16,7 +16,6 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { useShallow } from 'zustand/react/shallow';
 import { Gift, LogOut, Trash, Download, CreditCard } from 'lucide-react';
 import { useAppStore } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
 import { BirdoCard, BirdoSectionHeader, BirdoNavRow } from '@/components/birdo';
 import { SignOutDialog } from '@/components/home/SignOutDialog';
 import { brand, status as statusTokens } from '@/lib/birdo-theme';
@@ -47,14 +46,13 @@ export {
 } from './profile/DeleteAccountDialog';
 
 export function Profile() {
-  const { account, planStatus, userEmail, logout, pushRoute, tunnelActive } = useAppStore(
+  const { account, planStatus, userEmail, logout, pushRoute } = useAppStore(
     useShallow((s) => ({
       account: s.account,
       planStatus: s.planStatus,
       userEmail: s.userEmail,
       logout: s.logout,
       pushRoute: s.pushRoute,
-      tunnelActive: selectTunnelActive(s),
     })),
   );
   // Unknown (null) is not free: offer "View plans" only when the plan is KNOWN
@@ -239,11 +237,7 @@ export function Profile() {
           onDismiss={() => setShowReplaceDialog(false)}
         />
       )}
-      <SignOutDialog
-        open={confirmSignOut}
-        stillConnected={tunnelActive}
-        onClose={() => setConfirmSignOut(false)}
-      />
+      <SignOutDialog open={confirmSignOut} onClose={() => setConfirmSignOut(false)} />
       {showDeleteDialog && (
         <DeleteAccountDialog
           open

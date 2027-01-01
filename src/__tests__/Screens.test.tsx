@@ -823,9 +823,11 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
     await waitFor(() => expect(callsTo('disconnect_vpn')).toHaveLength(1));
   });
 
-  it('with no tunnel, there is nothing to disconnect', () => {
+  it('with no tunnel it says so, and there is nothing to disconnect', () => {
     render(<UpdateRequired info={{}} />);
+    expect(screen.getByText("You're not connected")).toBeInTheDocument();
     expect(screen.queryByText("You're still connected")).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Disconnect' })).not.toBeInTheDocument();
     expect(screen.getByText('This version of BirdoVPN is no longer supported. Update to keep connecting.')).toBeInTheDocument();
   });
 
@@ -841,10 +843,11 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
     expect(screen.queryByText("You're still connected")).not.toBeInTheDocument();
 
     act(() => useAppStore.setState({ connectionState: 'reconnecting', killSwitchBlocking: false }));
-    says("You're not connected", 'Reconnecting… Installing the update ends this session.');
+    const endsSession = 'Installing the update disconnects the VPN and lifts any Kill Switch block.';
+    says("You're not connected", `Reconnecting… ${endsSession}`);
     // The block stays up behind a tunnel on macOS and Linux.
     act(() => useAppStore.setState({ connectionState: 'connected', killSwitchBlocking: true }));
-    says("You're still connected", 'Protected. Installing the update ends this session.');
+    says("You're still connected", `Protected. ${endsSession}`);
 
     act(() => useAppStore.setState({ connectionState: 'error' }));
     await userEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
@@ -852,6 +855,7 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
   });
 
   it('asks before installing while only the block is up, and says the block goes', async () => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true });
     useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === 'check_for_updates' ? { version: '9.9.9', currentVersion: '1.0.0' } : undefined,
@@ -896,13 +900,16 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
   });
 
   it('asks before installing while connected (installing ends the session)', async () => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true });
     useAppStore.setState({ connectionState: 'connected' });
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === 'check_for_updates' ? { version: '9.9.9', currentVersion: '1.0.0' } : undefined,
     );
     render(<UpdateChecker />);
     await userEvent.click(await screen.findByRole('button', { name: /Download|Install and restart/ }));
-    expect(screen.getByText('Installing will disconnect the VPN and restart BirdoVPN.')).toBeInTheDocument();
+    expect(
+      screen.getByText('Installing will disconnect the VPN, lift any Kill Switch block and restart BirdoVPN.'),
+    ).toBeInTheDocument();
     expect(callsTo('install_update')).toHaveLength(0);
   });
 
@@ -1015,10 +1022,14 @@ describe('Update held by the kill switch (MR-1824)', () => {
     expect(useUpdater.getState().phase).toBe('available');
     expect(callsTo('install_update')).toHaveLength(1);
 
-    // The next click goes through the confirm: installing ends the session.
+    // The next click goes through the confirm: installing ends the session. On
+    // a Mac: Windows never holds the download.
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Macintosh; Intel Mac OS X 10_15_7', configurable: true });
     render(<UpdateChecker />);
     await userEvent.click(await screen.findByRole('button', { name: /Download|Install and restart/ }));
-    expect(screen.getByText('Installing will disconnect the VPN and restart BirdoVPN.')).toBeInTheDocument();
+    expect(
+      screen.getByText(/^Installing will disconnect the VPN and lift any Kill Switch block\./),
+    ).toBeInTheDocument();
     expect(callsTo('install_update')).toHaveLength(1);
 
     // And a later drop and recovery does not pick the old wait back up.
@@ -1102,7 +1113,10 @@ describe('Update held by the kill switch (MR-1824)', () => {
     rustHolds(1);
     await installUpdate();
     render(<UpdateRequired info={{}} />);
-    expect(screen.getByText(UPDATE_WAITING_COPY)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'The Kill Switch stopped the download. Press Disconnect first. That lifts the block, and the update then starts by itself.',
+    );
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
     const button = screen.getByRole('button', { name: /Update now|Install and restart/ });
     expect(button).toBeEnabled();
     await userEvent.click(button);

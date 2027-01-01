@@ -3,8 +3,9 @@
  * owns the state (so an install survives leaving Settings, W2-024).
  *
  * On Windows the installer exits the app, so the button says "Install and
- * restart" and there is no separate Restart step; while a tunnel is up it asks
- * first, because installing ends the VPN session.
+ * restart" and there is no separate Restart step. On macOS and Linux the app
+ * stays open and the person presses Restart. While a tunnel or a block is up
+ * it asks first, on every system: installing ends both.
  */
 import { useEffect, useState } from 'react';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -16,18 +17,43 @@ import { selectBlockedWithoutTunnel, selectTunnelActive } from '@/store/selector
 import {
   cancelUpdateWait,
   checkForUpdates,
+  heldBlockIsGone,
+  installEnds,
   installExitsApp,
   installUpdate,
+  RESTART_YOURSELF_COPY,
+  UPDATE_WAITING_BLOCK_GONE_COPY,
   UPDATE_WAITING_COPY,
+  updateErrorText,
   useUpdater,
+  type InstallEnds,
 } from '@/session/updater';
 import { connectPreferred } from '@/session/vpn-actions';
+
+/** What the question before an install says, by what it ends (`installEnds`). */
+const CONFIRM_WORDS: Record<'restarts' | 'staysOpen', Record<InstallEnds, string>> = {
+  // Windows
+  restarts: {
+    session: 'Installing will disconnect the VPN, lift any Kill Switch block and restart BirdoVPN.',
+    block: 'Installing will lift the Kill Switch block and restart BirdoVPN.',
+    nothing: 'Installing will restart BirdoVPN.',
+  },
+  // macOS and Linux: the block holds the download back too, until a Disconnect
+  // (session/updater.ts).
+  staysOpen: {
+    session: `Installing will disconnect the VPN and lift any Kill Switch block. ${RESTART_YOURSELF_COPY}`,
+    block: `The Kill Switch is blocking the download. It starts when you press Disconnect, which lifts the block. ${RESTART_YOURSELF_COPY}`,
+    nothing: RESTART_YOURSELF_COPY,
+  },
+};
 
 export function UpdateChecker() {
   const { phase, info, progress, error, reconnectOffered } = useUpdater();
   const [confirmInstall, setConfirmInstall] = useState(false);
   const [restartError, setRestartError] = useState<string | null>(null);
+  const ends = useAppStore(installEnds);
   const blocked = useAppStore(selectBlockedWithoutTunnel);
+  const blockGone = useAppStore(heldBlockIsGone);
   const exitsApp = installExitsApp();
 
   // Once per app run (the daily check in App covers the rest); a revisit of
@@ -48,15 +74,15 @@ export function UpdateChecker() {
     phase === 'checking' ? 'Checking for updates…'
     : phase === 'available' || phase === 'waiting' ? `Update available: v${info?.version ?? ''}`
     : phase === 'installing' ? (exitsApp ? `Installing… ${progress}%` : `Downloading… ${progress}%`)
-    : phase === 'ready' ? 'Update ready to install'
+    : phase === 'ready' ? 'Update installed'
     : phase === 'up-to-date' ? "You're up to date"
     : 'Software Updates';
   const subtitle =
     phase === 'available' ? `Current: v${info?.currentVersion ?? ''}`
     : phase === 'installing' ? (exitsApp ? 'BirdoVPN will close and restart to finish.' : 'Please wait…')
-    : phase === 'waiting' ? UPDATE_WAITING_COPY
+    : phase === 'waiting' ? (blockGone ? UPDATE_WAITING_BLOCK_GONE_COPY : UPDATE_WAITING_COPY)
     : phase === 'ready' ? 'Restart to apply the update'
-    : phase === 'error' ? error ?? ''
+    : phase === 'error' ? updateErrorText(error, blocked)
     // Nothing under an idle row (owner, 2026-10-21: no descriptions): the
     // title and the Check button say it all.
     : restartError ?? '';
@@ -154,9 +180,7 @@ export function UpdateChecker() {
         iconColor={brand.accentLight}
       >
         <p className="text-[13px]" style={{ color: white.w60 }}>
-          {blocked
-            ? 'Installing will lift the Kill Switch block and restart BirdoVPN.'
-            : 'Installing will disconnect the VPN and restart BirdoVPN.'}
+          {CONFIRM_WORDS[exitsApp ? 'restarts' : 'staysOpen'][ends]}
         </p>
         <div className="flex gap-2.5">
           <BirdoButton text="Cancel" variant="secondary" fullWidth onClick={() => setConfirmInstall(false)} />

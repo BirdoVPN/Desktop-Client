@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import { relaunch, exit } from '@tauri-apps/plugin-process';
 import { openUrl as openExternal } from '@tauri-apps/plugin-opener';
 import { TriangleAlert, Download, LoaderCircle, RefreshCw, ShieldOff } from 'lucide-react';
@@ -6,8 +6,17 @@ import { useShallow } from 'zustand/react/shallow';
 import { UPDATE_REQUIRED_COPY } from '@/lib/errors';
 import { KILL_SWITCH_BLOCKING_TEXT, statusPill } from '@/lib/vpn-display';
 import { status, white } from '@/lib/birdo-theme';
-import { disconnectVpn } from '@/session/vpn-actions';
-import { installExitsApp, installUpdate, UPDATE_WAITING_COPY, useUpdater } from '@/session/updater';
+import { disconnectVpn, takeFailedUpdate, UPDATE_NOT_INSTALLED_COPY } from '@/session/vpn-actions';
+import {
+  heldBlockIsGone,
+  installEnds,
+  installExitsApp,
+  installUpdate,
+  RESTART_YOURSELF_COPY,
+  updateErrorText,
+  useUpdater,
+  type InstallEnds,
+} from '@/session/updater';
 import { useAppStore } from '@/store/app-store';
 import { selectBlockedWithoutTunnel, selectDisplayState, selectTunnelActive } from '@/store/selectors';
 
@@ -17,6 +26,40 @@ export interface RequiredUpdate {
   downloadUrl?: string | null;
   message?: string | null;
 }
+
+const INSTALL_ENDS_SESSION = 'Installing the update disconnects the VPN and lifts any Kill Switch block.';
+
+/**
+ * What an install does to the connection, by what it ends (`installEnds`). Said
+ * before the click, whatever the last check found: this page starts the install
+ * without asking.
+ */
+const INSTALL_WORDS: Record<'restarts' | 'staysOpen', Record<InstallEnds, string>> = {
+  // Windows: the download gets through BirdoVPN's own block, and the installer
+  // starts the app again.
+  restarts: {
+    session: INSTALL_ENDS_SESSION,
+    block: 'Installing the update lifts the block.',
+    nothing: '',
+  },
+  // macOS and Linux: the block holds the download back too, and the app stays
+  // open after the install (session/updater.ts).
+  staysOpen: {
+    session: `${INSTALL_ENDS_SESSION} ${RESTART_YOURSELF_COPY}`,
+    block: 'The block stops the update too: press Disconnect first.',
+    nothing: '',
+  },
+};
+
+/** As on Home (`giveUpMessage`), which this page covers. */
+const BLOCK_LIFTED = 'Traffic is no longer being blocked.';
+
+/** A download the kill switch holds back, while its block is up, or for all this window knows. */
+const HELD_BY_BLOCK =
+  'The Kill Switch stopped the download. Press Disconnect first. That lifts the block, and the update then starts by itself.';
+/** The same once that block is gone (`heldBlockIsGone`): the page keeps its Disconnect while it waits. */
+const HELD_BLOCK_GONE =
+  'The Kill Switch stopped the download. Press Disconnect, and the update starts by itself.';
 
 /**
  * Hard block shown when the backend refuses this build with a 426 Upgrade
@@ -31,32 +74,68 @@ export interface RequiredUpdate {
  * so and offers Disconnect, instead of claiming the app "can no longer
  * connect" over a live session the user had no in-app way to end. The session
  * controller keeps running underneath, so the tray works too. "Connected" is
- * said only of a tunnel that is up; a block or a re-dial is called that.
+ * said only of a tunnel that is up. Without one the wall always says that the
+ * app is not connected, and calls a block or a re-dial that. A session that
+ * dies here is not dialled again: when its end lifts the kill switch's block,
+ * the wall says that too, because traffic then goes out without the VPN.
  *
  * "Update now" runs the CERT-PINNED updater (commands/updater.rs); a pin
  * failure surfaces as an error here rather than installing something
- * unverified. The install state lives in `session/updater.ts`.
+ * unverified. The install state lives in `session/updater.ts`. A download the
+ * kill switch holds back waits for a Disconnect, so that button is there for as
+ * long as it waits, also for a block this store knows nothing of (signed out).
+ * No text here goes on speaking of a block that is gone.
+ *
+ * After a failed install Rust may offer the session it ended (`reconnectOffered`).
+ * The wall has no button for that: the server refuses every new connection of
+ * this version, so only the update leads on.
+ *
+ * MR-3026: that the last update was not installed is said here too, signed in
+ * or out. The session controller's notice sends the user to Settings, which
+ * this page covers, so that one goes.
  */
 export function UpdateRequired({ info }: { info: RequiredUpdate }) {
-  const { phase, progress, error } = useUpdater();
-  const { tunnelActive, connected, blocked, stateText, disconnecting } = useAppStore(
+  const { phase, progress, error, notInstalled } = useUpdater();
+  const { tunnelActive, connected, blocked, stateText, blockLifted, blockGone, ends, disconnecting } = useAppStore(
     useShallow((s) => {
       const d = selectDisplayState(s);
+      // "Not connected" stands in the heading already.
+      const pillText = d === 'disconnected' ? '' : statusPill(d).text;
+      const blocked = selectBlockedWithoutTunnel(s);
       return {
         tunnelActive: selectTunnelActive(s),
         connected: s.connectionState === 'connected',
-        blocked: selectBlockedWithoutTunnel(s),
-        stateText: selectBlockedWithoutTunnel(s) ? KILL_SWITCH_BLOCKING_TEXT : statusPill(d).text,
+        blocked,
+        stateText: blocked ? KILL_SWITCH_BLOCKING_TEXT : pillText,
+        // Rust's own word: a block was up when the session ended, and its lift
+        // is over. While it is being lifted (`killSwitchEnding`) it still blocks.
+        blockLifted: d === 'error' && !blocked && s.killSwitchLifted,
+        blockGone: heldBlockIsGone(s),
+        ends: installEnds(s),
         disconnecting: d === 'disconnecting',
       };
     }),
   );
   const exitsApp = installExitsApp();
 
+  const notice = useAppStore((s) => s.notice);
+  useEffect(() => {
+    void takeFailedUpdate();
+  }, []);
+  useEffect(() => {
+    if (notice?.text === UPDATE_NOT_INSTALLED_COPY) useAppStore.getState().dismissNotice(notice.id);
+  }, [notice]);
+
   const version = info.requiredVersion?.trim() || null;
   const downloadUrl = info.downloadUrl?.trim() || null;
   const installing = phase === 'installing';
   const waiting = phase === 'waiting';
+  // Also after a check that found nothing: that may be a day ago, and the button
+  // asks again and installs what it finds. Not while a held install waits (the
+  // text below says what to do), nor when it is done.
+  const installWords = waiting || phase === 'ready' ? '' : INSTALL_WORDS[exitsApp ? 'restarts' : 'staysOpen'][ends];
+  const stateSentence = stateText && !stateText.endsWith('…') ? `${stateText}.` : stateText;
+  const connectionDetail = [stateSentence, blockLifted && BLOCK_LIFTED, installWords].filter(Boolean).join(' ');
 
   // The backend's `updateUrl`: birdo-web sends https://birdo.app/clients on
   // every 426. The opener's scope (capabilities/default.json) refuses any
@@ -93,19 +172,19 @@ export function UpdateRequired({ info }: { info: RequiredUpdate }) {
         )}
       </div>
 
-      {tunnelActive && (
-        <div
-          className="flex w-full max-w-xs flex-col items-center gap-2 rounded-birdo-md px-4 py-3"
-          style={{ backgroundColor: white.w05 }}
-        >
-          <p className="text-sm font-medium text-white">
-            {connected ? "You're still connected" : "You're not connected"}
-          </p>
+      <div
+        className="flex w-full max-w-xs flex-col items-center gap-2 rounded-birdo-md px-4 py-3"
+        style={{ backgroundColor: white.w05 }}
+      >
+        <p className="text-sm font-medium text-white">
+          {connected ? "You're still connected" : "You're not connected"}
+        </p>
+        {connectionDetail && (
           <p className="text-xs" style={{ color: white.w60 }}>
-            {stateText.endsWith('…') ? stateText : `${stateText}.`}
-            {exitsApp &&
-              (blocked ? ' Installing the update lifts the block.' : ' Installing the update ends this session.')}
+            {connectionDetail}
           </p>
+        )}
+        {(tunnelActive || waiting) && (
           <button
             type="button"
             onClick={() => void disconnectVpn()}
@@ -116,7 +195,13 @@ export function UpdateRequired({ info }: { info: RequiredUpdate }) {
             <ShieldOff size={16} aria-hidden />
             {disconnecting ? 'Disconnecting…' : 'Disconnect'}
           </button>
-        </div>
+        )}
+      </div>
+
+      {notInstalled && (
+        <p role="alert" className="max-w-xs text-xs" style={{ color: status.yellowLight }}>
+          The update wasn't installed. You can try again here.
+        </p>
       )}
 
       {installing && (
@@ -139,17 +224,24 @@ export function UpdateRequired({ info }: { info: RequiredUpdate }) {
 
       {waiting && (
         <p role="status" className="max-w-xs text-xs" style={{ color: status.yellowLight }}>
-          {UPDATE_WAITING_COPY}
+          {blockGone ? HELD_BLOCK_GONE : HELD_BY_BLOCK}
+        </p>
+      )}
+      {phase === 'ready' && !exitsApp && (
+        <p role="status" className="max-w-xs text-xs" style={{ color: white.w60 }}>
+          The update is installed. Press Restart to finish.
         </p>
       )}
       {phase === 'error' && error && (
         <p role="alert" className="max-w-xs text-xs" style={{ color: status.yellowLight }}>
-          {error}
+          {updateErrorText(error, blocked)}
         </p>
       )}
+      {/* What the last check found: an earlier one (after the start, then daily),
+          or the one the button makes before it installs. */}
       {phase === 'up-to-date' && (
         <p role="alert" className="max-w-xs text-xs" style={{ color: status.yellowLight }}>
-          No update is being offered for this platform yet. Please download the latest version manually.
+          The last check found no update for this platform. You can try again, or download the latest version manually.
         </p>
       )}
 

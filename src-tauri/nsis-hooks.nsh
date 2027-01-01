@@ -1057,10 +1057,11 @@ FunctionEnd
   ;
   ; If BirdoVPN is running by now, it leaves no note and starts nothing. The user
   ; can open it while this waits, or before closing the installer's window. It
-  ; has then started without the note and dropped the session that the update
-  ; ended. A second start would only be turned away, and the note would wait for
-  ; a later start, which has nothing to do with this update. "Running" means
-  ; running in this Windows session: there BirdoVPN's single-instance plugin
+  ; has then started without the note, and has left the session that the update
+  ; ended for the start after an update (commands/update_resume.rs). A second
+  ; start would only be turned away, and the note would wait for a later start,
+  ; which has nothing to do with this update. "Running" means running in this
+  ; Windows session: there BirdoVPN's single-instance plugin
   ; holds a mutex named "<bundle id>-sim" (tauri-plugin-single-instance; its
   ; version is pinned in src-tauri/src/vpn/mod.rs). A program that only has the
   ; file open holds none, nor does a process that only has the exe's name, and

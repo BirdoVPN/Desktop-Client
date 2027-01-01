@@ -26,6 +26,7 @@ import { askingSession } from '@/lib/asking-session';
 import { isSilentError, MULTI_HOP_SAME_COUNTRY_COPY, vpnErrorCopy } from '@/lib/errors';
 import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
+import { useUpdater } from '@/session/updater';
 import { command } from '@/session/command';
 import { expireSession } from '@/session/session';
 import { windowVisible } from '@/session/window-visible';
@@ -412,10 +413,17 @@ export const RESUME_AFTER_FAILED_UPDATE_COPY = "The update wasn't installed. Rec
 export const UPDATE_NOT_INSTALLED_COPY =
   "The update wasn't installed. You can try again in Settings.";
 
-/** MR-3026: once per run at most; a failed read says nothing. */
+/**
+ * MR-3026: once per run at most; a failed read says nothing. The answer is
+ * also kept for the "Update required" page, which stands where the notice's
+ * "in Settings" cannot be reached. That page asks too: signed out there is no
+ * session controller to do it.
+ */
 export async function takeFailedUpdate(): Promise<boolean> {
   try {
-    return (await invoke('take_failed_update')) === true;
+    const failed = (await invoke('take_failed_update')) === true;
+    if (failed) useUpdater.setState({ notInstalled: true });
+    return failed;
   } catch {
     return false;
   }
