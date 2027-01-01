@@ -40,8 +40,9 @@ static EXIT_TEARDOWN_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static EXIT_TEARDOWN_DONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// A restart was let through without the teardown (see
-/// `RunEvent::ExitRequested`): the end of the run must not run it either.
+/// This exit is a restart into an installed update (see
+/// `RunEvent::ExitRequested`): the teardown at the end of the run then ends the
+/// session as the update does, for the new version to put back.
 static EXIT_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hard cap over the whole exit teardown: quitting must never hang. The steps
@@ -57,13 +58,22 @@ const EXIT_FALLBACK_MARGIN: std::time::Duration = std::time::Duration::from_secs
 /// restore) before it exits regardless (WIN3-006).
 const EXIT_FALLBACK_CLEANUP: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Best-effort teardown run while an exit request is held open. It is the SAME
-/// teardown as a user Disconnect (`session::end_session`): quitting IS the user
-/// ending the session, so the kill switch is disarmed unconditionally — on
-/// macOS/Linux a gate there would leave the machine behind a kernel firewall
-/// with no running app to disarm it.
-async fn teardown_for_exit(app: &tauri::AppHandle) {
-    commands::session::end_session(app, commands::session::EndReason::AppExit).await;
+/// Best-effort teardown run while an exit request is held open, or at the end
+/// of a run that could not be held. It is the SAME teardown as a user
+/// Disconnect (`session::end_session`): quitting IS the user ending the
+/// session, so the kill switch is disarmed unconditionally — on macOS/Linux a
+/// gate there would leave the machine behind a kernel firewall with no running
+/// app to disarm it.
+///
+/// `restarting` (MR-3350 / MR-3170): the restart into an installed update. The
+/// same teardown, but the user did not end the session, so the new version
+/// puts it back.
+async fn teardown_for_exit(app: &tauri::AppHandle, restarting: bool) {
+    if restarting {
+        commands::updater::end_session_to_restart(app).await;
+    } else {
+        commands::session::end_session(app, commands::session::EndReason::AppExit).await;
+    }
 }
 
 /// A birdo:// URL captured from the launch argv at cold start, held until the
@@ -1065,10 +1075,15 @@ fn main() {
                 // Windows, where this path is Restart Manager's installer
                 // shutdown, whose live session the next version resumes
                 // (MR-1861), and the WFP block goes with the process anyway.
-                // Not after a restart was let through (no teardown, by design).
                 //
-                // The order (record, teardown, clear) and the three
-                // conditions are `utils::end_of_run`, driven in
+                // MR-3350 / MR-3170: a restart is torn down here too, because
+                // its request cannot be held open (below). The next start is
+                // not trusted to clean up: without administrator rights it can
+                // undo neither the name servers nor the blocks of a session
+                // that was up.
+                //
+                // The order (record, teardown, clear) and its conditions are
+                // `utils::end_of_run`, driven in
                 // `utils::tests::the_end_of_the_run_records_then_tears_down_then_clears`.
                 let app = app_handle.clone();
                 let ran = utils::end_of_run(
@@ -1081,11 +1096,14 @@ fn main() {
                             app_handle, started,
                         )
                     },
-                    move || {
+                    move |restarting| {
                         tauri::async_runtime::block_on(async move {
-                            if tokio::time::timeout(EXIT_TEARDOWN_CAP, teardown_for_exit(&app))
-                                .await
-                                .is_err()
+                            if tokio::time::timeout(
+                                EXIT_TEARDOWN_CAP,
+                                teardown_for_exit(&app, restarting),
+                            )
+                            .await
+                            .is_err()
                             {
                                 error!("Exit teardown timed out — exiting anyway");
                             }
@@ -1098,7 +1116,7 @@ fn main() {
                 );
                 if let Some(finished) = ran {
                     info!(
-                        "Exit with no exit request — the teardown ran first (finished: {})",
+                        "Exit that was not held open — the teardown ran first (finished: {})",
                         finished
                     );
                 }
@@ -1108,20 +1126,19 @@ fn main() {
                 // relaunch() after an install on macOS/Linux) cannot be held
                 // open — prevent_exit() is a documented no-op for
                 // RESTART_EXIT_CODE — and must not be turned into a plain exit.
-                // Let it through; the startup reconcile (setup(), F-001/F-032)
-                // clears any stale kernel firewall state in the relaunched
-                // instance. (W1-004: the Windows updater never comes through
-                // here — its install calls std::process::exit(0) — which is why
-                // install_update ends the session before installing.)
+                // Let it through: off Windows the teardown runs at the end of
+                // the run (`RunEvent::Exit`, above), and tauri starts the new
+                // program after that. (W1-004: the Windows updater never comes
+                // through here — its install calls std::process::exit(0) — which
+                // is why install_update ends the session before installing.)
                 if *code == Some(tauri::RESTART_EXIT_CODE) {
-                    // MR-1934: nor at the end of the run that follows.
                     EXIT_RESTARTING.store(true, std::sync::atomic::Ordering::SeqCst);
                     // MR-3329: the user asked for this restart, so it is a
-                    // normal end. Without its record the next start removes
-                    // the block, as before, and does not ask.
+                    // normal end. If the teardown does not get to the block,
+                    // the next start removes it, as before, and does not ask.
                     #[cfg(target_os = "macos")]
                     vpn::block_record::set(false);
-                    // The full teardown cannot run here. Nothing this build
+                    // Windows: the full teardown cannot run. Nothing this build
                     // does to DNS outlives the process (the DNS guard is a
                     // dynamic WFP filter, and routes are journaled), but an
                     // adapter an OLDER build parked and this process adopted
@@ -1138,7 +1155,7 @@ fn main() {
                         );
                     }
                     #[cfg(not(target_os = "windows"))]
-                    info!("Restart requested — skipping exit teardown");
+                    info!("Restart requested — the teardown runs at the end of the run");
                     return;
                 }
                 if !EXIT_TEARDOWN_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1186,7 +1203,7 @@ fn main() {
                     tauri::async_runtime::spawn(async move {
                         // Hard cap over the whole teardown: quitting must never
                         // hang. The inner steps carry their own tighter budgets.
-                        if tokio::time::timeout(EXIT_TEARDOWN_CAP, teardown_for_exit(&app))
+                        if tokio::time::timeout(EXIT_TEARDOWN_CAP, teardown_for_exit(&app, false))
                             .await
                             .is_err()
                         {

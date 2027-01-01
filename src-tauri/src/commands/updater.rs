@@ -547,6 +547,43 @@ where
     install()
 }
 
+/// MR-3350 / MR-3170: the end of a session at the restart into an installed
+/// update (macOS and Linux: the buttons "Restart" in Settings and "Restart to
+/// finish" on the "Update required" screen; `main.rs` runs it at the end of the
+/// run). `install_update` ended the session of its time, but the old version
+/// runs on until the restart and can connect again. That session used to end
+/// teardown, so that no name server, IPv6 block or kill switch block of it
+///
+/// It is the update that ends this session too, not the user, so the new
+/// version puts it back (MR-1861): it goes on record, in place of the one
+/// `install_update` put there, and ends with [`EndReason::Update`], the one end
+/// that keeps the record. With no session up, the record stays as it is.
+pub async fn end_session_to_restart(app: &AppHandle) {
+    let up = app
+        .state::<AutoReconnectService>()
+        .current_info()
+        .await
+        .map(|info| ConnectTarget::of(&info));
+    record_then_end(up, crate::commands::update_resume::record, || {
+        end_session(app, EndReason::Update)
+    })
+    .await;
+}
+
+/// [`end_session_to_restart`], apart from the app so a test can drive it:
+/// `record` the session that is `up`, if one is, then `end` it. The end runs
+/// either way: a connection attempt or a block without a tunnel is no session
+/// on record, and must not outlive the app either.
+async fn record_then_end<S, F>(up: Option<S>, record: impl FnOnce(&S), end: impl FnOnce() -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    if let Some(session) = &up {
+        record(session);
+    }
+    end().await;
+}
+
 /// MR-1722: this process's temporary directory, pointed at a fresh
 /// admin-only folder (`%ProgramData%\BirdoVPN\updates`) for as long as the
 /// guard lives.
@@ -754,6 +791,48 @@ mod tests {
             assert!(sequence.contains(wired), "`{wired}` is not in the sequence");
         }
         assert!(!body.contains(&["download", "_and_install"].concat()));
+    }
+
+    /// MR-3350 / MR-3170: at the restart into an installed update the session
+    /// that is up goes on record and is then ended. With none up nothing is
+    /// recorded, so the session `install_update` put on record stays, and the
+    /// teardown runs all the same. Driven with fakes through the function
+    /// `end_session_to_restart` calls.
+    #[tokio::test]
+    async fn a_restart_records_the_session_that_is_up_and_then_ends_it() {
+        for (up, wanted) in [
+            (Some("node-7"), vec!["record node-7", "end"]),
+            (None, vec!["end"]),
+        ] {
+            let log = std::sync::Mutex::new(Vec::<String>::new());
+            super::record_then_end(
+                up,
+                |session| log.lock().unwrap().push(format!("record {session}")),
+                || async {
+                    tokio::task::yield_now().await;
+                    log.lock().unwrap().push("end".into());
+                },
+            )
+            .await;
+            assert_eq!(*log.lock().unwrap(), wanted);
+        }
+    }
+
+    /// What the test above cannot see: which session, which record and which
+    /// end `end_session_to_restart` hands that function. Only an update's end
+    /// keeps the record (`update_resume`, `session::end_session`).
+    #[test]
+    fn a_restart_ends_the_session_as_the_update_does() {
+        let source = include_str!("updater.rs");
+        let body = &source[source.find("pub async fn end_session_to_restart(").unwrap()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        for wired in [
+            ".current_info()",
+            "record_then_end(up, crate::commands::update_resume::record,",
+            "end_session(app, EndReason::Update)",
+        ] {
+            assert!(body.contains(wired), "`{wired}` is not wired");
+        }
     }
 
     /// L4 (MA-DESK-013): a second concurrent install is refused while the

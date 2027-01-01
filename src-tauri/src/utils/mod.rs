@@ -282,24 +282,26 @@ pub fn tear_down_unless_started(
 /// so a test can drive it with fakes (MA-DESK-013): first `record` whether
 /// the exit teardown had `started` (MR-1861: an exit that kept the session
 /// leaves it for the next version to resume), read BEFORE the teardown below
-/// claims the flag; then, when `tears_down` (not on Windows) and no restart
-/// was let through (`restarting`), the teardown for an exit that never asked
-/// first ([`tear_down_unless_started`], at most `limit`); and last `clear`
-/// (MR-2013: the clipboard), which runs whatever the teardown did, however
-/// long it took. Returns what [`tear_down_unless_started`] returned, `None`
-/// when it was not run.
+/// claims the flag; then, when `tears_down` (not on Windows), the teardown for
+/// an exit that never asked first, or that asked and cannot be held open: a
+/// restart (MR-3350 / MR-3170), and `teardown` is told whether it is one, as
+/// `restarting` says ([`tear_down_unless_started`], at most `limit`); and last
+/// `clear` (MR-2013: the clipboard), which runs whatever the teardown did,
+/// however long it took. Returns what [`tear_down_unless_started`] returned,
+/// `None` when it was not run.
 pub fn end_of_run(
     started: &std::sync::atomic::AtomicBool,
     restarting: &std::sync::atomic::AtomicBool,
     tears_down: bool,
     limit: std::time::Duration,
     record: impl FnOnce(bool),
-    teardown: impl FnOnce() + Send + 'static,
+    teardown: impl FnOnce(bool) + Send + 'static,
     clear: impl FnOnce(),
 ) -> Option<bool> {
     record(started.load(std::sync::atomic::Ordering::SeqCst));
-    let ran = if tears_down && !restarting.load(std::sync::atomic::Ordering::SeqCst) {
-        tear_down_unless_started(started, limit, teardown)
+    let restarting = restarting.load(std::sync::atomic::Ordering::SeqCst);
+    let ran = if tears_down {
+        tear_down_unless_started(started, limit, move || teardown(restarting))
     } else {
         None
     };
@@ -687,9 +689,10 @@ mod bounded_process_tests {
 
     /// MR-1934 / MR-1861 / MR-2013 (MA-DESK-013): the end of the run records
     /// whether the exit had already started, THEN runs the teardown (once,
-    /// unless it started, a restart was let through, or this is Windows), and
-    /// clears the clipboard last, whatever the teardown did. Driven with fakes
-    /// through the function `main.rs` calls.
+    /// unless it started, or this is Windows), and clears the clipboard last,
+    /// whatever the teardown did. MR-3350 / MR-3170: a restart is torn down
+    /// too, and the teardown is told that it is one. Driven with fakes through
+    /// the function `main.rs` calls.
     #[test]
     fn the_end_of_the_run_records_then_tears_down_then_clears() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -711,8 +714,13 @@ mod bounded_process_tests {
                 tears_down,
                 Duration::from_millis(if wedged { 100 } else { 5_000 }),
                 move |kept| record_log.lock().unwrap().push(format!("record({kept})")),
-                move || {
-                    teardown_log.lock().unwrap().push("teardown".into());
+                move |restart| {
+                    let step = if restart {
+                        "teardown(restart)"
+                    } else {
+                        "teardown"
+                    };
+                    teardown_log.lock().unwrap().push(step.into());
                     if wedged {
                         let _stuck = wanted.lock();
                     }
@@ -737,17 +745,20 @@ mod bounded_process_tests {
         assert_eq!(ran, None);
         assert_eq!(log, ["record(true)", "clear"]);
 
-        // A restart was let through without the teardown, by design.
+        // A restart: nothing of its session may outlive the app.
         let (ran, log, claimed) = run(false, true, true, false);
-        assert_eq!(ran, None);
-        assert_eq!(log, ["record(false)", "clear"]);
-        assert!(!claimed, "a restart claimed the teardown");
+        assert_eq!(ran, Some(true));
+        assert_eq!(log, ["record(false)", "teardown(restart)", "clear"]);
+        assert!(claimed);
 
-        // Windows: the exit keeps the session for the next version.
-        let (ran, log, claimed) = run(false, false, false, false);
-        assert_eq!(ran, None);
-        assert_eq!(log, ["record(false)", "clear"]);
-        assert!(!claimed);
+        // Windows: the exit keeps the session for the next version, and a
+        // restart is no exception.
+        for restarting in [false, true] {
+            let (ran, log, claimed) = run(false, restarting, false, false);
+            assert_eq!(ran, None);
+            assert_eq!(log, ["record(false)", "clear"]);
+            assert!(!claimed);
+        }
 
         // A wedged teardown costs the limit; the clear still runs after it.
         let (ran, log, _) = run(false, false, true, true);

@@ -2460,13 +2460,13 @@ mod lifecycle_tests {
     /// MR-1934 / MA-DESK-013: macOS's Cmd+Q, the Dock's Quit and logout reach
     /// the end of the run (`RunEvent::Exit`) with no exit request before it.
     /// What the end of the run does, and in which order (record, teardown,
-    /// clear; not on Windows, not after a restart, not twice), is driven with
+    /// clear; not on Windows, not twice; after a restart too), is driven with
     /// fakes in `utils::tests::the_end_of_the_run_records_then_tears_down_then_clears`
     /// and what the teardown helper does in
     /// `utils::tests::an_exit_that_never_asked_first_runs_the_teardown_once`.
     /// Kept, because only the source can say it: `main.rs` hands that function
-    /// the real flags and the real teardown, and a restart says so before it
-    /// returns.
+    /// the real flags and the real teardown, a restart says so before it
+    /// returns, and only a restart's session is kept for the new version.
     #[test]
     fn the_exit_arm_hands_the_end_of_the_run_the_real_flags_and_teardown() {
         let main_rs = include_str!("../main.rs").replace('\r', "");
@@ -2485,12 +2485,12 @@ mod lifecycle_tests {
                 "cfg!(not(target_os = \"windows\")),",
                 "EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN,",
                 "record_if_exit_kept_the_session(",
-                "teardown_for_exit(&app)",
+                "teardown_for_exit(&app, restarting)",
                 "commands::clipboard::clear_on_exit,",
             ],
         );
-        // A restart is let through without the teardown, and says so before
-        // it returns, so the end of its run does not run it either.
+        // MR-3350 / MR-3170: a restart cannot be held open. It says that it is
+        // one before it returns, and the end of its run tears it down.
         let restart = &main_rs[main_rs
             .find("if *code == Some(tauri::RESTART_EXIT_CODE) {")
             .expect("the restart branch")..];
@@ -2500,6 +2500,20 @@ mod lifecycle_tests {
         assert!(restart.contains(
             "#[cfg(target_os = \"macos\")]\n                    vpn::block_record::set(false);"
         ));
+        let teardown = &main_rs[main_rs
+            .find("async fn teardown_for_exit(")
+            .expect("the exit teardown")..];
+        order(
+            &teardown[..teardown.find("\n}").expect("its end")],
+            &[
+                "if restarting {",
+                "commands::updater::end_session_to_restart(app)",
+                "} else {",
+                "EndReason::AppExit",
+            ],
+        );
+        // Every other exit is the user's: the one that is held open says so.
+        assert_eq!(main_rs.matches("teardown_for_exit(&app, false)").count(), 1);
     }
 
     /// MR-2569 (review M1 of #470): the status names who chose the server it

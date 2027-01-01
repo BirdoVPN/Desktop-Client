@@ -15,7 +15,9 @@
 //!
 //! - The in-app updater records it before it ends the session ([`record`]),
 //!   on every platform; the macOS/Linux restart into the installed update
-//!   finds that record.
+//!   finds that record. The old version runs on until that restart, and a
+//!   session begun meanwhile is recorded in its place as the restart ends it
+//!   (`updater::end_session_to_restart`, MR-3350 / MR-3170).
 //! - On WINDOWS ONLY, an exit that skips the teardown records the session
 //!   still on record ([`record_if_exit_kept_the_session`], from `main.rs`):
 //!   Restart Manager's WM_ENDSESSION, which tao turns straight into
@@ -559,7 +561,7 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The in-app updater, before it ends the session to install.
+/// The in-app updater, before it ends the session to install or to restart.
 pub(crate) fn record(target: &ConnectTarget) {
     STORE.record(ResumeTarget::of(target), VERSION, now());
 }
