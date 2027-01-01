@@ -93,11 +93,18 @@ pub enum ApiError {
     Forbidden,
     /// Resource not found (404)
     NotFound,
-    /// Rate limited (429) — EVERY 429, whatever its body says (MR-1808): the
-    /// UI words it by its code, and the wait must travel with it.
-    /// `retry_after_secs` is the response's `Retry-After`, clamped by
-    /// [`retry_after_header`]; `None` when it sent none.
+    /// Rate limited (429) — EVERY 429 but [`Self::ConnectLimited`], whatever
+    /// its body says (MR-1808): the UI words it by its code, and the wait must
+    /// travel with it. `retry_after_secs` is the response's `Retry-After`,
+    /// clamped by [`retry_after_header`]; `None` when it sent none.
     RateLimited { retry_after_secs: Option<u64> },
+    /// MR-3654: a connect (one server, or a Multi-Hop pair) over a limit of
+    /// its own: a 429 in the API's own JSON that names neither a wait nor a
+    /// `details.code`. Carries the backend's sentence, the only thing that
+    /// says which limit it is: this account's connects in a minute, or this
+    /// server's, where another location helps at once. A rate limit in every
+    /// other way.
+    ConnectLimited(String),
     /// 426: this build is below the backend's forced version floor. Carries the
     /// version to move to so the UI can name it. Distinct from every other
     /// variant because it is TERMINAL for this process — retrying cannot help.
@@ -391,6 +398,7 @@ impl fmt::Display for ApiError {
             | ApiError::StepUp { message, .. }
             | ApiError::DeletionAlreadyOnHold(message)
             | ApiError::RegistrationNotAllowed(message)
+            | ApiError::ConnectLimited(message)
             | ApiError::PowRefused { message, .. }
             | ApiError::ClientAttestationRequired(message) => write!(f, "{}", message),
             ApiError::EmailNotVerified => write!(f, "Please verify your email address before signing in"),

@@ -228,6 +228,42 @@ describe('a connection the server has no record of', () => {
 });
 
 /**
+ * MR-3654: a connect over a limit of its own. While auto-reconnect tries again,
+ * the status carries the refusal of the last try, so the server's sentence is
+ * said then too.
+ */
+describe('a connect limit while auto-reconnect tries again', () => {
+  it.each([
+    'Too many connection attempts. Please wait a moment and try again.',
+    'This server is busy. Please try again shortly or pick another location.',
+  ])("says the server's sentence, to a screen reader too, without a button: %s", (sentence) => {
+    render(
+      <>
+        <HomeBanners onAction={() => {}} />
+        <LiveAnnouncer />
+      </>,
+    );
+    act(() => {
+      const st = parseVpnStatus({
+        state: 'reconnecting',
+        kill_switch_blocking: true,
+        error: {
+          code: 'rate_limited',
+          message: sentence,
+          retryable: true,
+          retry_after_secs: null,
+          server_sentence: sentence,
+        },
+      });
+      useAppStore.getState().applyVpnStatus(st!);
+    });
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    expect(screen.getByTestId('vpn-announcer').textContent).toContain(sentence);
+    expect(screen.queryAllByRole('button')).toHaveLength(0);
+  });
+});
+
+/**
  * The automatic reconnect gave up over something another location cannot
  * change. The banner and the announcement name it, with the button that helps.
  */

@@ -1073,12 +1073,14 @@ mod gdpr_request_tests {
         assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before,outcome)"));
     }
 
-    /// MR-2533, the wiring: the token refresh's answer, and only it, is read
-    /// by `classify_refresh_error_after` (which keeps whether its 401 is the
-    /// API's own); every other route, and the web origin's config, by the
+    /// The wiring: the token refresh's answer, and only it, is read by
+    /// `classify_refresh_error_after` (MR-2533; it keeps whether its 401 is the
+    /// API's own), and the two connects', and only theirs, by
+    /// `classify_connect_error_after` (MR-3654; it keeps the sentence of their
+    /// own limits). Every other route, and the web origin's config, by the
     /// classifier they always had.
     #[test]
-    fn only_the_refresh_is_read_by_its_own_classifier() {
+    fn only_the_refresh_and_the_connects_are_read_by_their_own_classifiers() {
         const SOURCE: &str = include_str!("client.rs");
         let fn_body = |signature: &str| {
             let start = SOURCE.find(signature).expect(signature);
@@ -1087,16 +1089,26 @@ mod gdpr_request_tests {
         };
         let squashed: String = fn_body("async fn do_request<").split_whitespace().collect();
         assert!(squashed.contains(
-            "letclassify:Classify=ifpath==endpoints::auth::REFRESH{Self::classify_refresh_error_after}else{Self::classify_error_response_after};"
+            "letclassify:Classify=ifpath==endpoints::auth::REFRESH{Self::classify_refresh_error_after}elseifpath==endpoints::vpn::CONNECT||path==endpoints::vpn::MULTI_HOP_CONNECT{Self::classify_connect_error_after}else{Self::classify_error_response_after};"
         ));
         assert!(squashed.contains("Origin::ControlPlane,classify,)"));
         let code = &SOURCE[..SOURCE.find("mod control_plane_hosts_tests").unwrap()];
-        let uses = code
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .filter(|l| l.contains("Self::classify_refresh_error_after"))
-            .count();
-        assert_eq!(uses, 1, "another route read as the refresh");
+        let uses = |classifier: &str| {
+            code.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(classifier))
+                .count()
+        };
+        assert_eq!(
+            uses("Self::classify_refresh_error_after"),
+            1,
+            "another route read as the refresh"
+        );
+        assert_eq!(
+            uses("Self::classify_connect_error_after"),
+            1,
+            "another route read as a connect"
+        );
     }
 
     /// The password check's 401 is the ANSWER and must reach the user

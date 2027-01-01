@@ -1085,13 +1085,18 @@ impl ReconnectPolicy {
             "attempts"
         };
         match &self.last_error {
-            Some(last) => IpcError::new(
-                last.code,
-                format!(
-                    "BirdoVPN stopped reconnecting after {} {plural}. {}",
-                    self.attempts, last.message
-                ),
-            ),
+            Some(last) => {
+                let mut error = IpcError::new(
+                    last.code,
+                    format!(
+                        "BirdoVPN stopped reconnecting after {} {plural}. {}",
+                        self.attempts, last.message
+                    ),
+                );
+                // MR-3654: the window puts its own words in front of it.
+                error.server_sentence = last.server_sentence.clone();
+                error
+            }
             None => IpcError::new(
                 IpcErrorCode::ServerUnreachable,
                 format!(
@@ -1673,6 +1678,44 @@ mod tests {
         assert_eq!(bare.retry_wait(), None);
         let refused = IpcError::new(IpcErrorCode::DeviceLimit, "x").with_retry_after(30);
         assert_eq!(refused.retry_wait(), None);
+    }
+
+    /// MR-3654: a re-dial that meets a connect limit is made again on the
+    /// plain backoff, as before. It names no wait, and the server's window is
+    /// a minute. The give-up keeps the server's sentence apart, so the window
+    /// can say it once, behind its own words.
+    #[test]
+    fn a_redial_over_a_connect_limit_backs_off_and_the_give_up_keeps_its_sentence() {
+        use crate::api::BirdoApi;
+        const SENTENCE: &str =
+            "This server is busy. Please try again shortly or pick another location.";
+        let mut p = ReconnectPolicy::new(budget());
+        let now = Instant::now();
+        let mut delays = Vec::new();
+        for _ in 0..3 {
+            match p.decide(&not_connected(now)) {
+                Action::Dial { delay, .. } => delays.push(delay.as_secs()),
+                other => panic!("{other:?}"),
+            }
+            p.on_dial_failed(IpcError::from_api(&BirdoApi::classify_connect_error_after(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                &format!(r#"{{"statusCode":429,"message":"{SENTENCE}"}}"#),
+                None,
+            )));
+        }
+        assert_eq!(delays, vec![1, 2, 4]);
+        match p.decide(&not_connected(now)) {
+            Action::GiveUp(err) => {
+                assert_eq!(err.code, IpcErrorCode::RateLimited);
+                assert_eq!(err.server_sentence.as_deref(), Some(SENTENCE));
+                assert_eq!(
+                    err.message,
+                    format!("BirdoVPN stopped reconnecting after 3 attempts. {SENTENCE}")
+                );
+                assert!(marks_give_up(err.code));
+            }
+            other => panic!("expected the give-up, got {other:?}"),
+        }
     }
 
     /// MR-1808: a re-dial answered 429, or a busy 5xx, with `Retry-After` is

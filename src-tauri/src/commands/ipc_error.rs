@@ -274,6 +274,12 @@ pub struct IpcError {
     /// otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restriction: Option<Restriction>,
+    /// `rate_limited` only, for a connect over a limit of its own (MR-3654):
+    /// the server's sentence, which the UI shows in place of its own words.
+    /// Not `message` alone: that one is on every rate limit, and a give-up
+    /// puts words in front of it. Absent from the wire otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_sentence: Option<String>,
 }
 
 /// What the UI is shown beside an `account_restricted` refusal.
@@ -337,6 +343,7 @@ impl IpcError {
             transport: None,
             stealth_not_granted: false,
             restriction: None,
+            server_sentence: None,
         }
     }
 
@@ -441,6 +448,20 @@ impl IpcError {
                     Some(secs) => err.with_retry_after(*secs),
                     None => err,
                 }
+            }
+            // MR-3654: the server's own words, whole or not at all. One that
+            // `new` cut or cleaned (a host, a link, an address, a tag), or one
+            // with a control character, is not shown: then it reads as every
+            // other rate limit.
+            ApiError::ConnectLimited(sentence) => {
+                let mut err = Self::new(IpcErrorCode::RateLimited, sentence);
+                if err.message != *sentence || sentence.chars().any(char::is_control) {
+                    return Self::from_api(&ApiError::RateLimited {
+                        retry_after_secs: None,
+                    });
+                }
+                err.server_sentence = Some(sentence.clone());
+                err
             }
             ApiError::UpgradeRequired(_) => {
                 Self::new(IpcErrorCode::UpgradeRequired, error.to_string())
@@ -2066,6 +2087,140 @@ mod tests {
             BirdoApi::classify_error_response_after(StatusCode::UNAUTHORIZED, "", Some(42)),
             ApiError::Unauthorized
         ));
+    }
+
+    /// What the window is told of a 429 that a connect was answered with.
+    fn connect_429(body: &str, retry_after: Option<u64>) -> IpcError {
+        IpcError::from_api(&crate::api::BirdoApi::classify_connect_error_after(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body,
+            retry_after,
+        ))
+    }
+
+    /// The API's own 429 with `sentence`, as its error filter writes it.
+    fn api_429(sentence: &str) -> serde_json::Value {
+        serde_json::json!({
+            "statusCode": 429,
+            "message": sentence,
+            "error": "TOO_MANY_REQUESTS",
+            "timestamp": "2026-12-24T09:00:00.000Z",
+            "path": "/vpn/connect",
+        })
+    }
+
+    /// MR-3654: a connect over a limit of its own keeps the server's sentence,
+    /// also the one that says another location would work. In every other way it
+    /// is the rate limit it was: the same code, worth another try, no wait, and
+    /// nothing in it that makes the app try Stealth Mode or another server by
+    /// itself.
+    #[test]
+    fn a_connect_limit_keeps_its_sentence_and_is_a_rate_limit_otherwise() {
+        let longest = "busy ".repeat(40);
+        for sentence in [
+            "Too many connection attempts. Please wait a moment and try again.",
+            "This server is busy. Please try again shortly or pick another location.",
+            // Shown, never read: any other words will do.
+            "Trop de connexions à ce serveur.",
+            longest.trim(),
+        ] {
+            let told = connect_429(&api_429(sentence).to_string(), None);
+            assert_eq!(
+                serde_json::to_value(&told).unwrap(),
+                serde_json::json!({
+                    "code": "rate_limited",
+                    "message": sentence,
+                    "retryable": true,
+                    "retry_after_secs": null,
+                    "server_sentence": sentence,
+                })
+            );
+            assert!(!told.code.is_hard_refusal());
+            assert_eq!(told.retry_wait(), None);
+            assert_eq!(told.server_asked_to_wait(), None);
+            assert_eq!(told.transport, None);
+            assert!(!told.stealth_not_granted);
+        }
+    }
+
+    /// Every other 429 of a connect reads as before, with its wait: the limits
+    /// in front of the route name one, and a sentence that cannot be shown
+    /// whole is not shown.
+    #[test]
+    fn every_other_429_of_a_connect_keeps_the_apps_words_and_the_wait() {
+        let mut coded = api_429("Too many requests. Please slow down.");
+        coded["details"] = serde_json::json!({ "code": "rate_limited" });
+        let mut waits = coded.clone();
+        waits["details"]["retryAfter"] = serde_json::json!(17);
+        let own = api_429("Too many requests. Please try again later.").to_string();
+        let mut cases = vec![
+            (own, Some(42), Some(42)),
+            (waits.to_string(), Some(42), Some(42)),
+            (waits.to_string(), None, Some(17)),
+            (coded.to_string(), None, None),
+        ];
+        let not_the_apis = [
+            "",
+            "Too many requests",
+            "<html>Too many requests</html>",
+            r#"{"message":"busy"}"#,
+            r#"{"statusCode":"429","message":"busy"}"#,
+            r#"{"statusCode":503,"message":"busy"}"#,
+            r#"{"statusCode":429,"message":["busy"]}"#,
+            r#"{"statusCode":429,"message":"  "}"#,
+            r#"{"statusCode":429}"#,
+        ];
+        cases.extend(not_the_apis.map(|body| (body.to_owned(), None, None)));
+        let too_long = "busy ".repeat(41);
+        let not_whole = [
+            too_long.trim(),
+            "Busy. Read https://birdo.app/status for more.",
+            "Busy. Ask birdo.app about it.",
+            "The server 203.0.113.7 is busy.",
+            "This server is <b>busy</b>.",
+            "This server\nis busy.",
+            "This server\u{1b}[31m is busy.",
+        ];
+        cases.extend(not_whole.map(|sentence| (api_429(sentence).to_string(), None, None)));
+        for (body, header, wait) in cases {
+            assert_eq!(
+                serde_json::to_value(connect_429(&body, header)).unwrap(),
+                serde_json::json!({
+                    "code": "rate_limited",
+                    "message": "Too many attempts. Please wait a moment.",
+                    "retryable": true,
+                    "retry_after_secs": wait,
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    /// A connect's other refusals are read as on every other route.
+    #[test]
+    fn a_connects_other_refusals_are_read_as_before() {
+        use crate::api::BirdoApi;
+        for (status, body, header) in [
+            (401, r#"{"statusCode":401,"message":"Unauthorized"}"#, None),
+            (402, r#"{"statusCode":402,"message":"Pay first"}"#, None),
+            (403, r#"{"statusCode":403,"message":"Upgrade"}"#, None),
+            (403, "", None),
+            (409, r#"{"statusCode":409,"message":"Conflict"}"#, None),
+            (426, "", None),
+            (503, r#"{"statusCode":503,"message":"Busy"}"#, None),
+            (503, r#"{"statusCode":503,"message":"Busy"}"#, Some(20)),
+            // The status decides, not the body's own.
+            (503, r#"{"statusCode":429,"message":"Busy"}"#, None),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let connect = BirdoApi::classify_connect_error_after(status, body, header);
+            let other = BirdoApi::classify_error_response_after(status, body, header);
+            assert_eq!(
+                IpcError::from_api(&connect),
+                IpcError::from_api(&other),
+                "{status} {body}"
+            );
+        }
     }
 
     /// MR-1944: `client_attestation_required` has its own code and plain

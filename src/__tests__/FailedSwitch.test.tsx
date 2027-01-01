@@ -185,3 +185,52 @@ describe('Choose server while the internet is held', () => {
     expect(dials()).toHaveLength(0);
   });
 });
+
+/**
+ * MR-3654: a connect over a limit of its own shows the server's sentence and
+ * no button, and the sentence can say "pick another location". With the
+ * internet held the main button is Disconnect, so the pick is the way on.
+ */
+describe('a connect over a limit of its own', () => {
+  const BUSY = 'This server is busy. Please try again shortly or pick another location.';
+  /** Rust's end state after such a refusal; without `sentence`, any other rate limit. */
+  const limited = (blocking: boolean, sentence?: string) => ({
+    ...failedLate('rate_limited', blocking),
+    error: { ...refusal('rate_limited'), server_sentence: sentence },
+  });
+
+  /** Home in the state `after`, with Node b on the card. */
+  async function show(after: Record<string, unknown>) {
+    status = after;
+    store().setCurrentServer(S('b'));
+    await act(async () => {
+      await resyncStatus();
+    });
+    render(<Dashboard />);
+  }
+
+  it.each([
+    ['a failed change of server', {}],
+    ['a give-up', { gave_up: { attempts: 10 } }],
+  ])('%s with the internet held: a pick on the server card connects', async (_what, more) => {
+    await show({ ...limited(true, BUSY), ...more });
+    expect(screen.getByText(BUSY, { exact: false })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Choose server' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('server-selector'));
+    await pick('c');
+    await waitFor(() => expect(dials()).toEqual([{ serverId: 'c', origin: 'user' }]));
+    // The block is Rust's to lift, once the new tunnel is up.
+    expect(disconnects()).toHaveLength(0);
+  });
+
+  it.each([
+    ['nothing is held', limited(false, BUSY)],
+    ['the server sent no such sentence', limited(true)],
+  ])('%s: a pick only changes the card, as before', async (_what, after) => {
+    await show(after);
+    await userEvent.click(screen.getByTestId('server-selector'));
+    await pick('c');
+    await waitFor(() => expect(store().currentServer?.id).toBe('c'));
+    expect(dials()).toHaveLength(0);
+  });
+});

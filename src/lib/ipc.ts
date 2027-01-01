@@ -137,6 +137,8 @@ export interface IpcError {
   retry_after_secs: number | null;
   /** `account_restricted` only: when the pause ends and the review page's path. */
   restriction?: { until: string | null; appeal_path: string | null };
+  /** `rate_limited` only, for a connect over a limit of its own: the server's sentence, to be shown (MR-3654). */
+  server_sentence?: string;
 }
 
 type Obj = Record<string, unknown>;
@@ -176,6 +178,8 @@ export function toIpcError(e: unknown): IpcError {
         appeal_path: str(pick(e.restriction, 'appealPath', 'appeal_path')),
       };
     }
+    const sentence = str(pick(e, 'serverSentence', 'server_sentence'))?.trim();
+    if (code === 'rate_limited' && sentence) error.server_sentence = sentence;
     return error;
   }
   const message =

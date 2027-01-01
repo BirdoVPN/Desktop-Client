@@ -173,6 +173,58 @@ describe('hold_unavailable', () => {
   });
 });
 
+/** MR-3654: only the server's sentence says which limit a connect is over. */
+describe('a connect over a limit of its own', () => {
+  const BUSY_SERVER = 'This server is busy. Please try again shortly or pick another location.';
+  const BUSY_ACCOUNT = 'Too many connection attempts. Please wait a moment and try again.';
+  const PLAIN = 'Too many attempts. Please wait a moment.';
+
+  /** Rust's rate limit on the wire, with `server_sentence`. */
+  const limited = (server_sentence: unknown, extra: Record<string, unknown> = {}) =>
+    toIpcError({
+      code: 'rate_limited',
+      message: 'raw',
+      retryable: true,
+      retry_after_secs: null,
+      server_sentence,
+      ...extra,
+    });
+
+  it.each([BUSY_SERVER, BUSY_ACCOUNT])('shows the server sentence without a button: %s', (sentence) => {
+    const copy = { message: sentence, action: null };
+    expect(errorCopy(limited(sentence), 'vpn')).toEqual(copy);
+    expect(vpnErrorCopy(limited(sentence), true)).toEqual(copy);
+  });
+
+  it('says it once when auto-reconnect gave up', () => {
+    const last = limited(BUSY_SERVER, {
+      message: `BirdoVPN stopped reconnecting after 10 attempts. ${BUSY_SERVER}`,
+    });
+    const { message, action } = giveUpCopy({ kind: giveUpKind(last), attempts: 10 }, last, false);
+    expect(message).toBe(
+      `BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ${BUSY_SERVER}`,
+    );
+    expect(action).toBeNull();
+  });
+
+  it.each([undefined, null, '', '  ', 7])('keeps the words of the app when the sentence is %j', (none) => {
+    // `message` is on every rate limit, so it is not the sentence.
+    expect(errorCopy(limited(none, { message: BUSY_SERVER }), 'vpn')).toEqual({ message: PLAIN, action: null });
+  });
+
+  it('says how long to wait when Rust knows', () => {
+    expect(errorCopy(limited(BUSY_SERVER, { retry_after_secs: 30 }), 'vpn').message).toBe(
+      'Too many attempts. Please wait 30 seconds.',
+    );
+  });
+
+  it('reads the sentence on a rate limit only', () => {
+    const other = limited(BUSY_SERVER, { code: 'server_error' });
+    expect(other.server_sentence).toBeUndefined();
+    expect(errorCopy(other, 'vpn')).toEqual(errorCopy(err('server_error'), 'vpn'));
+  });
+});
+
 describe('errorCopy', () => {
   it.each(ALL.filter((c) => c !== 'cancelled'))('%s has canonical copy and never echoes Rust\'s message', (code) => {
     const { message } = errorCopy(err(code));

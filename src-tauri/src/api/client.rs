@@ -2682,9 +2682,13 @@ impl BirdoApi {
 
         let response = request.send().await.map_err(send_failed)?;
         // MR-2533: the refresh's refusals keep whether its 401 was the API's
-        // own (`classify_refresh_error_after`); every other route as before.
+        // own (`classify_refresh_error_after`). MR-3654: a connect's keep the
+        // sentence of its own limits (`classify_connect_error_after`). Every
+        // other route as before.
         let classify: Classify = if path == endpoints::auth::REFRESH {
             Self::classify_refresh_error_after
+        } else if path == endpoints::vpn::CONNECT || path == endpoints::vpn::MULTI_HOP_CONNECT {
+            Self::classify_connect_error_after
         } else {
             Self::classify_error_response_after
         };
@@ -3192,6 +3196,35 @@ impl BirdoApi {
         Self::classify_error_response_after(status, error_text, retry_after)
     }
 
+    /// The refusals of the two connects (`do_request` on `/vpn/connect` and
+    /// `/vpn/multi-hop/connect`): [`Self::classify_error_response_after`],
+    /// except that a 429 with a sentence of its own is `ConnectLimited`
+    /// (MR-3654). The connect limits count an account's connects and a
+    /// server's, and only the sentence says which one was reached. The limits
+    /// in front of the route answer 429 as well, and always name a wait: they
+    /// stay `RateLimited`, like a 429 with a `details.code` or one that is not
+    /// the API's own JSON ([`api_error_message`]). The sentence is shown,
+    /// never read.
+    pub(crate) fn classify_connect_error_after(
+        status: StatusCode,
+        error_text: &str,
+        retry_after: Option<u64>,
+    ) -> ApiError {
+        let error = Self::classify_error_response_after(status, error_text, retry_after);
+        let names_no_wait = matches!(
+            error,
+            ApiError::RateLimited {
+                retry_after_secs: None
+            }
+        );
+        let has_code = serde_json::from_str::<serde_json::Value>(error_text)
+            .is_ok_and(|body| body.pointer("/details/code").is_some());
+        match api_error_message(error_text, 429) {
+            Some(sentence) if names_no_wait && !has_code => ApiError::ConnectLimited(sentence),
+            _ => error,
+        }
+    }
+
     /// [`Self::classify_error_response`], told the response's `Retry-After`
     /// (already parsed and clamped by `error::retry_after_header`; MR-1808).
     ///
@@ -3432,7 +3465,7 @@ impl BirdoApi {
     }
 
     /// Control-plane responses, read as `do_request` reads every route but
-    /// the token refresh. The tests' way in.
+    /// the token refresh and the two connects. The tests' way in.
     #[cfg(test)]
     async fn handle_response<T: DeserializeOwned>(
         &self,
@@ -3455,8 +3488,9 @@ impl BirdoApi {
     /// `upgrade_gate::Origin`.
     ///
     /// `classify` maps a refusal: [`Self::classify_error_response_after`],
-    /// or for the token refresh [`Self::classify_refresh_error_after`]
-    /// (MR-2533; chosen in `do_request`).
+    /// for the token refresh [`Self::classify_refresh_error_after`]
+    /// (MR-2533), or for a connect [`Self::classify_connect_error_after`]
+    /// (MR-3654). `do_request` chooses.
     async fn handle_response_from<T: DeserializeOwned>(
         &self,
         response: reqwest::Response,
@@ -7662,6 +7696,52 @@ pub(crate) mod scripted {
             [
                 sent("DELETE /vpn/connections/key-1", Some("access")),
                 sent("DELETE /vpn/port-forwards/forward-1", Some("access")),
+            ]
+        );
+    }
+
+    /// The connect limit of one server, as the API answers it.
+    const BUSY_SERVER: (u16, &str) = (
+        429,
+        r#"{"statusCode":429,"message":"This server is busy. Please try again shortly or pick another location.","error":"TOO_MANY_REQUESTS","timestamp":"2026-12-24T09:00:00.000Z","path":"/vpn/connect"}"#,
+    );
+
+    /// MR-3654: only the server's sentence says that another location would
+    /// work at once. Both connects keep it, and the next one is not held back. The same
+    /// answer to any other request reads as before.
+    #[tokio::test]
+    async fn both_connects_keep_the_sentence_of_their_own_limits() {
+        let server = Server::start(&[BUSY_SERVER; 4]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let told = |error: ApiError| {
+            serde_json::to_value(crate::commands::ipc_error::IpcError::from_api(&error)).unwrap()
+        };
+        let one = build_connect_request("a", "d", None, None, None, None, None, false, None);
+        let pair =
+            build_multi_hop_request("a", "b", "d", "k", false, None, false, None, false, None);
+        for refused in [
+            api.post_connect_request(&one).await.map(drop),
+            api.post_connect_request(&one).await.map(drop),
+            api.post_multi_hop_request(&pair).await.map(drop),
+        ] {
+            let told = told(refused.unwrap_err());
+            let sentence =
+                "This server is busy. Please try again shortly or pick another location.";
+            assert_eq!(told["message"], sentence);
+            assert_eq!(told["server_sentence"], sentence);
+            assert_eq!(told["code"], "rate_limited");
+        }
+        let told = told(api.disconnect_vpn("key-1").await.unwrap_err());
+        assert_eq!(told["message"], "Too many attempts. Please wait a moment.");
+        assert!(told.get("server_sentence").is_none(), "{told}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /vpn/connect", Some("access")),
+                sent("POST /vpn/connect", Some("access")),
+                sent("POST /vpn/multi-hop/connect", Some("access")),
+                sent("DELETE /vpn/connections/key-1", Some("access")),
             ]
         );
     }

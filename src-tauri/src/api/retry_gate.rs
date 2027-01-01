@@ -33,11 +33,12 @@
 //! Every other route stays held on its own, on purpose. The `vpn` category
 //! (120 per 60 s per account) shares a bucket too, but its
 //! routes also carry limits of their own that say nothing about each other:
-//! the speed test's (vpn/speed-test.ts) and the connect limiter's
-//! (vpn.service.ts) answer 429 with `Retry-After` as well, so a category hold
-//! there would hold the heartbeat hostage to a throttled speed test. Holding
-//! per route costs one more refused request per route when the shared bucket
-//! itself is spent, nothing more.
+//! the speed test's (vpn/speed-test.ts) answers 429 with `Retry-After` as
+//! well, so a category hold there would hold the heartbeat hostage to a
+//! throttled speed test. Holding per route costs one more refused request per
+//! route when the shared bucket itself is spent, nothing more. The connect
+//! limiter's 429 (vpn.service.ts) names no wait, so it holds nothing: after
+//! "pick another location" the next connect goes out at once (MR-3654).
 //!
 //! Holds are the session's: sign-out (`BirdoApi::clear_tokens`) forgets them
 //! ([`RetryGate::forget_session`]), all but the credential bucket, which the

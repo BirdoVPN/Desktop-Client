@@ -386,6 +386,13 @@ export function errorCopy(error: IpcError, context: ErrorContext = 'general'): E
   if (error.code === 'hold_unavailable') {
     return { message: error.message.trim() || HOLD_UNAVAILABLE_COPY, action: null };
   }
+  // A connect over a limit of its own (MR-3654): this account's or this
+  // server's. No button: only the words say which, and over the account's
+  // limit another server is refused as well. While traffic is held, a pick on
+  // the server card connects (Dashboard).
+  if (error.code === 'rate_limited' && error.server_sentence) {
+    return { message: error.server_sentence, action: null };
+  }
   if (error.code === 'account_restricted') {
     const until = untilText(error.restriction?.until);
     const base = error.message.trim() || ACCOUNT_RESTRICTED_COPY;

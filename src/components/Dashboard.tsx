@@ -203,14 +203,16 @@ export function Dashboard() {
     }
     // MR-3617: the same for every error whose button is Choose server, while
     // traffic is held: a switch that failed after the old tunnel was gone, or
-    // a connect refused before it began, which leaves "Not connected".
+    // a connect refused before it began, which leaves "Not connected". And for
+    // a connect over a limit of its own (MR-3654): it has no button, but the
+    // server's sentence can say "pick another location".
     const error = s.vpnError ?? s.commandError;
     if (
       (d === 'error' || d === 'disconnected') &&
       s.killSwitchBlocking &&
       !s.settings.multiHopEnabled &&
       error !== null &&
-      vpnErrorCopy(error, true).action === 'choose_server'
+      (vpnErrorCopy(error, true).action === 'choose_server' || error.server_sentence !== undefined)
     ) {
       void connectToServer(server);
       return;
