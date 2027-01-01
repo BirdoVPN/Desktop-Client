@@ -2372,7 +2372,10 @@ impl OwnedRoute {
 
     /// MR-740: this route's crash-recovery record, when it outlives the
     /// tunnel. A route via the physical gateway (the endpoint host route, the
-    /// LAN-sharing routes) does; one through birdo0 dies with the device.
+    /// LAN-sharing routes) does; one through birdo0 dies with the device. An
+    /// endpoint route on a link without a gateway is not recorded either: it
+    /// names the only way that link has, dies with it, and a later start takes
+    /// an identical one as its own (`adopt_identical_route`).
     fn gateway_record(&self) -> Option<GatewayRoute> {
         Some(GatewayRoute {
             dst: self.dst.clone(),
@@ -2508,11 +2511,13 @@ async fn configure_routes(
     owned: &OwnedRoutes,
 ) -> Result<(), String> {
     // Get current default gateway for endpoint route
-    let default_gw = get_default_gateway()?;
-    let default_iface = get_default_interface()?;
+    let DefaultRoute {
+        via: default_gw,
+        dev: default_iface,
+    } = get_default_route()?;
     tracing::info!(
         "Default gateway: {} via {}",
-        redact_ip(&default_gw),
+        default_gw.as_deref().map_or("none".into(), redact_ip),
         default_iface
     );
 
@@ -2520,7 +2525,7 @@ async fn configure_routes(
     // so WireGuard UDP packets don't get caught in the VPN tunnel
     let endpoint_route = OwnedRoute {
         dst: format!("{}/32", endpoint_ip),
-        via: Some(default_gw.clone()),
+        via: default_gw.clone(),
         dev: default_iface.clone(),
     };
     if let Err(stderr) = add_owned_route(endpoint_route.clone(), owned) {
@@ -2572,8 +2577,11 @@ async fn configure_routes(
         }
     }
 
-    // If local network sharing is enabled, add RFC1918 routes via the real gateway
-    if local_network_sharing {
+    // If local network sharing is enabled, add RFC1918 routes via the real
+    // gateway. A link without one leads to its one other end and to no local
+    // network, so there nothing is added. The networks that this machine is on
+    // itself have routes of their own.
+    if let (true, Some(default_gw)) = (local_network_sharing, default_gw) {
         // 169.254/16 included for mDNS/Bonjour, matching Windows. Without it
         // printer and AirPlay DISCOVERY fails even though the LAN itself is
         // reachable, which reads as "Local Network Sharing is broken".
@@ -3327,8 +3335,10 @@ fn remove_owned_routes(routes: Vec<OwnedRoute>) {
 
 /// Capture current network configuration for later restoration.
 async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
-    let default_gateway = get_default_gateway().ok();
-    let default_interface = get_default_interface().ok();
+    let (default_gateway, default_interface) = match get_default_route() {
+        Ok(route) => (route.via, Some(route.dev)),
+        Err(_) => (None, None),
+    };
 
     // Check if systemd-resolved is active
     let uses_resolved = cmd("systemctl")
@@ -3423,38 +3433,52 @@ async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
     })
 }
 
-/// Get the default gateway IP from the routing table.
-fn get_default_gateway() -> Result<String, String> {
-    let output = cmd("ip")
-        .args(["route", "show", "default"])
-        .output_in_place()
-        .map_err(|e| format!("Failed to get default route: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // default via 192.168.1.1 dev eth0
-    stdout
-        .split_whitespace()
-        .skip_while(|&w| w != "via")
-        .nth(1)
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Could not determine default gateway".to_string())
+/// The route the kernel takes where nothing narrower matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DefaultRoute {
+    /// `None` on a link with one other end (PPPoE, many mobile modems): that
+    /// default route names its interface and no gateway.
+    via: Option<String>,
+    dev: String,
 }
 
-/// Get the default network interface name.
-fn get_default_interface() -> Result<String, String> {
+/// The first default route `ip route show default` prints, the one with the
+/// lowest metric. One with several hops prints them on lines of their own
+/// below it (`nexthop via <gw> dev <if> weight 1`); the first is taken. `None`
+/// without a default route, or with a gateway that is no IPv4 address (`via
+/// inet6 ...`).
+fn parse_default_route(listing: &str) -> Option<DefaultRoute> {
+    let mut lines = listing
+        .lines()
+        .skip_while(|line| !line.starts_with("default"));
+    let first = lines.next()?;
+    let hops = lines.take_while(|line| line.starts_with(char::is_whitespace));
+    let words: Vec<&str> = std::iter::once(first)
+        .chain(hops)
+        .flat_map(str::split_whitespace)
+        .collect();
+    let dev = words.iter().position(|word| *word == "dev")?;
+    let via = match words[..dev].iter().position(|word| *word == "via") {
+        Some(at) => {
+            let gateway = words.get(at + 1)?.parse::<Ipv4Addr>().ok()?;
+            Some(gateway.to_string())
+        }
+        None => None,
+    };
+    Some(DefaultRoute {
+        via,
+        dev: words.get(dev + 1)?.to_string(),
+    })
+}
+
+/// The default route, from the routing table.
+fn get_default_route() -> Result<DefaultRoute, String> {
     let output = cmd("ip")
         .args(["route", "show", "default"])
         .output_in_place()
         .map_err(|e| format!("Failed to get default route: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // default via 192.168.1.1 dev eth0
-    stdout
-        .split_whitespace()
-        .skip_while(|&w| w != "dev")
-        .nth(1)
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Could not determine default interface".to_string())
+    parse_default_route(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "Could not determine default gateway".to_string())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4723,6 +4747,55 @@ mod owned_route_tests {
                 dev: Some("eth0".into()),
             })
         );
+    }
+
+    /// `ip route show default`, as each kind of link prints it.
+    #[test]
+    fn a_default_route_is_read_with_and_without_a_gateway() {
+        use super::{parse_default_route, DefaultRoute};
+        let route = |via: Option<&str>, dev: &str| {
+            Some(DefaultRoute {
+                via: via.map(str::to_string),
+                dev: dev.to_string(),
+            })
+        };
+        assert_eq!(
+            parse_default_route(
+                "default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.20 metric 100 \n\
+                 default via 10.0.0.1 dev wlan0 proto dhcp metric 600 \n"
+            ),
+            route(Some("192.168.1.1"), "eth0")
+        );
+        // PPPoE, a mobile modem. With a second way out below it, the gateway
+        // of that one belongs to that one.
+        assert_eq!(
+            parse_default_route("default dev ppp0 scope link \n"),
+            route(None, "ppp0")
+        );
+        assert_eq!(
+            parse_default_route(
+                "default dev ppp0 proto static scope link metric 50 \n\
+                 default via 192.168.1.1 dev eth0 proto dhcp metric 100 \n"
+            ),
+            route(None, "ppp0")
+        );
+        // Several hops: the first.
+        assert_eq!(
+            parse_default_route(
+                "default proto static metric 100 \n\
+                 \tnexthop via 192.168.1.1 dev eth0 weight 1 \n\
+                 \tnexthop dev ppp0 weight 1 \n"
+            ),
+            route(Some("192.168.1.1"), "eth0")
+        );
+        // No way out, or none this session can name.
+        for none in [
+            "",
+            "unreachable default metric 4278198272 \n",
+            "default via inet6 fe80::1 dev eth0 \n",
+        ] {
+            assert_eq!(parse_default_route(none), None, "{none:?}");
+        }
     }
 
     /// Teardown takes the routes exactly once: stop(), the unwind and Drop
@@ -6869,6 +6942,66 @@ mod netns_teardown_tests {
             "{after:?} {left}"
         );
         assert!(!Path::new("/run/birdovpn/routes.json").exists());
+    }
+
+    /// PPPoE and many mobile modems give the machine a default route that names
+    /// no gateway. A connect works there too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_default_route_without_a_gateway_is_enough_to_connect() {
+        assert_isolated();
+        plain_resolv_conf();
+        // The script's default route, back on the way out whatever happens.
+        const UPLINK: [&str; 5] = ["default", "via", "10.99.0.1", "dev", "uplink0"];
+        struct Uplink;
+        impl Drop for Uplink {
+            fn drop(&mut self) {
+                let _ = ip(&["link", "del", "second0"]);
+                let _ = ip(&["route", "del", "default"]);
+                let _ = ip(&[&["route", "add"][..], &UPLINK[..]].concat());
+            }
+        }
+        let _uplink = Uplink;
+        // A second card beside that link, on a network of its own.
+        for args in [
+            &["link", "add", "second0", "type", "dummy"][..],
+            &["link", "set", "second0", "up"][..],
+            &["addr", "add", "192.168.77.2/24", "dev", "second0"][..],
+        ] {
+            let made = ip(args);
+            assert!(made.0, "precondition: {args:?}: {made:?}");
+        }
+        let _ = ip(&["route", "del", "default"]);
+        let without = ip(&["route", "add", "default", "dev", "uplink0"]);
+        assert!(without.0, "precondition: {without:?}");
+
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let tunnel = LinuxTunnel::create(config(&relay), true)
+            .await
+            .expect("create the tunnel");
+        tunnel
+            .start(key)
+            .await
+            .expect("start() over a default route without a gateway");
+        let connected = net();
+        let own = ip(&["route", "get", "192.168.77.9"]).1;
+        let elsewhere = ip(&["route", "get", "192.168.78.9"]).1;
+        assert!(
+            connected.relay_routes.contains("dev uplink0")
+                && !connected.relay_routes.contains("via")
+                && connected.halves.contains(TUN_DEVICE_NAME),
+            "{connected:?}"
+        );
+        // Local Network Sharing is on. No local network is behind that link, so
+        // the shared ranges get no route there; the second card's own network
+        // stays on that card.
+        assert!(own.contains("dev second0"), "{own}");
+        assert!(elsewhere.contains(TUN_DEVICE_NAME), "{elsewhere}");
+
+        tunnel.stop().await.expect("stop()");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
     }
 
     /// read(2)-family syscalls this process has made (`syscr`), what `perf

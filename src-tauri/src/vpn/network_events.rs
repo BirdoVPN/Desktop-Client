@@ -147,7 +147,10 @@ pub fn default_route() -> Option<PhysicalRoute> {
     #[cfg(target_os = "linux")]
     {
         let table = std::fs::read_to_string("/proc/net/route").ok()?;
-        let (gateway, iface) = parse_proc_net_route(&table)?;
+        let (gateway, iface) = parse_proc_net_route(&table, |card| {
+            std::fs::read_to_string(format!("/sys/class/net/{card}/flags"))
+                .is_ok_and(|flags| one_other_end(&flags))
+        })?;
         let name = std::ffi::CString::new(iface).ok()?;
         // SAFETY: `name` is a valid NUL-terminated C string for the call.
         let interface = unsafe { libc::if_nametoindex(name.as_ptr()) };
@@ -202,17 +205,35 @@ pub fn connectivity_of(route: Option<&PhysicalRoute>) -> Connectivity {
     }
 }
 
-/// The default route in a `/proc/net/route` dump: destination and mask
-/// 0.0.0.0, flags UP|GATEWAY, not our own `birdo0`. Fields are little-endian
-/// hex. Lowest metric wins.
+/// Do a card's flags (`/sys/class/net/<card>/flags`, hex) say that it leads to
+/// one other end and to nobody else? POINTOPOINT or NOARP: PPPoE, a tunnel,
+/// many mobile modems.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_proc_net_route(table: &str) -> Option<(Ipv4Addr, String)> {
+fn one_other_end(flags: &str) -> bool {
+    const IFF_POINTOPOINT: u32 = 0x10;
+    const IFF_NOARP: u32 = 0x80;
+    let digits = flags.trim().trim_start_matches("0x");
+    u32::from_str_radix(digits, 16).is_ok_and(|f| f & (IFF_POINTOPOINT | IFF_NOARP) != 0)
+}
+
+/// The default route in a `/proc/net/route` dump: destination and mask
+/// 0.0.0.0, up, not our own `birdo0`. Fields are little-endian hex. Lowest
+/// metric wins. One without a gateway (printed as 0.0.0.0) counts only on a
+/// card that `leads_to_one`: such a link has no other default route, and a
+/// machine on it read as offline. On any other card it is what avahi-autoipd
+/// and dhcpcd put in when no DHCP server answers, and leads nowhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_net_route(
+    table: &str,
+    leads_to_one: impl Fn(&str) -> bool,
+) -> Option<(Ipv4Addr, String)> {
     const RTF_UP: u32 = 0x1;
     const RTF_GATEWAY: u32 = 0x2;
     let mut best: Option<(u32, Ipv4Addr, String)> = None;
     for line in table.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 8 || f[0] == "birdo0" {
+        // `*`: a default route that refuses or drops, and names no interface.
+        if f.len() < 8 || f[0] == "birdo0" || f[0] == "*" {
             continue;
         }
         let hex = |s: &str| u32::from_str_radix(s, 16).ok();
@@ -225,7 +246,10 @@ fn parse_proc_net_route(table: &str) -> Option<(Ipv4Addr, String)> {
         ) else {
             continue;
         };
-        if dest != 0 || mask != 0 || flags & (RTF_UP | RTF_GATEWAY) != RTF_UP | RTF_GATEWAY {
+        if dest != 0 || mask != 0 || flags & RTF_UP == 0 {
+            continue;
+        }
+        if flags & RTF_GATEWAY == 0 && !leads_to_one(f[0]) {
             continue;
         }
         let gateway = Ipv4Addr::from(gw.to_le_bytes());
@@ -425,9 +449,43 @@ mod tests {
     #[test]
     fn proc_net_route_yields_the_lowest_metric_physical_default() {
         assert_eq!(
-            parse_proc_net_route(TABLE),
+            parse_proc_net_route(TABLE, |_| false),
             Some((Ipv4Addr::new(192, 168, 1, 1), "eth0".to_string()))
         );
+    }
+
+    /// PPPoE: the default route has no gateway, and the machine is online. A
+    /// cable on which no DHCP server answered has one too, and is not.
+    #[test]
+    fn a_default_route_without_a_gateway_is_one() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            birdo0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n\
+            ppp0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n";
+        let leads_to_one = |card: &str| card == "ppp0";
+        assert_eq!(
+            parse_proc_net_route(table, leads_to_one),
+            Some((Ipv4Addr::UNSPECIFIED, "ppp0".to_string()))
+        );
+        let no_answer = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t00000000\t0001\t0\t0\t1002\t00000000\n\
+            eth0\t0000FEA9\t00000000\t0001\t0\t0\t1002\t0000FFFF\n";
+        assert_eq!(parse_proc_net_route(no_answer, leads_to_one), None);
+        // An `unreachable` and a `blackhole` default are no way out.
+        let refused = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            *\t00000000\t00000000\t0201\t0\t0\t0\t00000000\n\
+            *\t00000000\t00000000\t0001\t0\t0\t9\t00000000\n";
+        assert_eq!(parse_proc_net_route(refused, |_| true), None);
+    }
+
+    /// The flags as the kernel prints them for a cable, for PPPoE and for a
+    /// modem that carries plain IP packets.
+    #[test]
+    fn a_card_with_one_other_end_is_told_by_its_flags() {
+        assert!(!one_other_end("0x1003\n"));
+        assert!(one_other_end("0x1011\n"));
+        assert!(one_other_end("0x1081\n"));
+        assert!(!one_other_end(""));
     }
 
     #[test]
@@ -435,7 +493,7 @@ mod tests {
         let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
             eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n\
             birdo0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n";
-        assert_eq!(parse_proc_net_route(table), None);
+        assert_eq!(parse_proc_net_route(table, |_| true), None);
     }
 
     #[test]

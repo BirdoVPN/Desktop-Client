@@ -12,8 +12,9 @@
 # route an earlier session left exactly as a start adds it is taken as ours
 # and removed at the disconnect, while a route NetworkManager put in the place
 # of ours stays there, and one a disconnect could not delete goes before the
-# next handshake; MR-2040: an idle tunnel neither polls birdo0 nor wakes in a
-# loop, and a packet from the relay is decrypted onto birdo0;
+# next handshake; a default route without a gateway is enough to connect;
+# MR-2040: an idle tunnel neither polls birdo0 nor wakes in a loop, and a packet
+# from the relay is decrypted onto birdo0;
 # MR-2115: a failed `resolvectl domain birdo0 ~.` fails the connect, and the
 # unwind leaves nothing behind; MR-782: a server switch through the manager
 # lets no routable IPv6 out of the uplink between the two tunnels, from an
