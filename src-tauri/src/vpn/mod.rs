@@ -1777,6 +1777,7 @@ pub mod dns_journal {
                     v6_was_dhcp: false,
                     dns_servers: vec!["203.0.113.53".into()],
                     dns_servers_v6: vec!["2001:db8::53".into()],
+                    restore_begun: false,
                 }],
                 routes: vec![OwnedRoute {
                     dest: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),

@@ -670,6 +670,10 @@ pub(super) struct AdapterDnsSnapshot {
     /// resolvers (usually a link-local from RA/RDNSS) are neither disabled during
     /// the session nor restored afterwards.
     pub(super) dns_servers_v6: Vec<String>,
+    /// MR-3371: a restore of this entry began and could not be verified, so a
+    /// part of the list on the adapter can be ours. Always false in a reading.
+    #[serde(default)]
+    pub(super) restore_begun: bool,
 }
 
 pub struct WintunTunnel {
