@@ -159,7 +159,7 @@ describe('Custom DNS: draft fields, saved on leave', () => {
       DIRECT,
     ],
     ['Macintosh; Intel Mac OS X 10_15_7', EITHER, DIRECT],
-    ['X11; Linux x86_64', EITHER, EITHER],
+    ['X11; Linux x86_64', EITHER, DIRECT],
   ])('a resolver on your own network says how it is reached (REVIEW-WIN2-006): %s', async (system, without, withSharing) => {
     const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(`Mozilla/5.0 (${system})`);
     try {

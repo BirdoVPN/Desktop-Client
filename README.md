@@ -115,7 +115,9 @@ it back, start BirdoVPN again as an administrator, or restart the computer
 On a Mac that start keeps the block, also after a crash that had removed it, and asks:
 connect again, or turn the internet back on. If another program has rules in the Mac's
 packet filter (`pf`) by then, or `pf` cannot be read, BirdoVPN leaves it alone: it puts
-no block back and does not ask. On Linux the start removes the block. On Windows the
+no block back and does not ask. On Linux the start removes the block. With the kill
+switch off, websites may not open on Linux either after the app was ended by force
+during a connection: start it once, or restart the computer. On Windows the
 block is a dynamic WFP session: Windows removes it if the app is closed or crashes,
 and it does not exist before the app starts.
 

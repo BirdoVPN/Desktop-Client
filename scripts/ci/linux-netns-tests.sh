@@ -32,7 +32,13 @@
 # given, the one of the tunnel held after a switch that failed, and no other;
 # a session, with Stealth and without, carries data there and back to a relay
 # that only the default route leads to - those tests give the namespace a
-# default route of their own and put uplink0's back).
+# default route of their own and put uplink0's back;
+# And during a session no name lookup leaves beside birdo0 to the
+# uplink's own router, this machine's or a guest's, nor through the block
+# while no tunnel is up; with systemd-resolved, a name server the user
+# typed in on the uplink's network is the machine's general one for the length
+# of the session, and is taken back after a disconnect, a failed start and a
+# killed session).
 #
 # Those tests create birdo0, add and delete routes and rewrite
 # /etc/resolv.conf, so they run only in the private namespace built here, and
@@ -42,8 +48,9 @@
 #     relay's address 10.99.0.7 on lo, where the tests run a WireGuard
 #     responder: start() handshakes before it adds a route or touches DNS;
 #   - a private MOUNT namespace: overlays over /etc and /var/lib (upper dirs
-#     on a tmpfs; the DNS journal lives in /var/lib/birdovpn, MR-2050), and a
-#     tmpfs over /run, which also hides the host's D-Bus socket;
+#     on a tmpfs; the DNS journal lives in /var/lib/birdovpn, MR-2050), a
+#     tmpfs over /run, which also hides the host's D-Bus socket, and a sysfs
+#     that shows this namespace's network links, not the host's;
 #   - systemctl / resolvectl stand-ins first on PATH, so the code takes its
 #     plain-resolv.conf path and can never reconfigure the host's
 #     systemd-resolved (which would act on HOST interface indexes).
@@ -80,20 +87,35 @@ touch /var/lib/.birdo-netns-probe
 [ -e "$scratch/varlib-upper/.birdo-netns-probe" ] || die "/var/lib writes do not land in the scratch overlay"
 rm -f /var/lib/.birdo-netns-probe
 mount -t tmpfs birdo-run /run
+mount -t sysfs -o ro birdo-sys /sys
+[ -d /sys/class/net/lo ] || die "/sys does not show the network links"
 
 # systemd-resolved is "inactive" here; resolvectl must never reach the host's.
 # MR-2115: a test that needs resolved "active" writes the resolvectl verbs
 # that are to succeed, one per line, to /run/birdo-netns-resolved (the
 # namespace's private /run, below); every other verb still fails. Either way
-# the stand-ins only exit: nothing reaches the host's systemd-resolved.
+# nothing reaches the host's systemd-resolved.
+# A restart reads the name servers in /run/systemd/resolved.conf.d, as
+# the real one does, into birdo-netns-general, which `resolvectl dns` prints;
+# what a link is told to ask goes to birdo-netns-links.
 cat > "$scratch/bin/systemctl" <<'EOF'
 #!/bin/sh
-[ -f /run/birdo-netns-resolved ] && exit 0
-exit 3
+[ -f /run/birdo-netns-resolved ] || exit 3
+if [ "$1" = restart ]; then
+  cat /run/systemd/resolved.conf.d/*.conf 2>/dev/null |
+    sed -n 's/^DNS=\(..*\)/\1/p' > /run/birdo-netns-general
+fi
+exit 0
 EOF
 cat > "$scratch/bin/resolvectl" <<'EOF'
 #!/bin/sh
 if [ -f /run/birdo-netns-resolved ] && grep -qxF -- "$1" /run/birdo-netns-resolved; then
+  case "$1 $#" in
+    "dns 1") printf 'Global: %s\nLink 2 (uplink0): 10.99.0.1\n' "$(cat /run/birdo-netns-general)" ;;
+    "domain 2") echo "Link 2 ($2): home.example" ;;
+    revert*) ;;
+    *) echo "$*" >> /run/birdo-netns-links ;;
+  esac
   exit 0
 fi
 echo "resolvectl is not available in the test namespace" >&2

@@ -755,6 +755,32 @@ pub fn set_lan_sharing(enabled: bool) {
 pub fn lan_sharing_enabled() -> bool {
     LAN_SHARING_ENABLED.load(Ordering::SeqCst)
 }
+
+/// The user's own name servers on the local network (Custom DNS, a
+/// Pi-hole). With Local Network Sharing on, the Linux block lets lookups out
+/// to these and to nobody else there. A global for [`LAN_SHARING_ENABLED`]'s
+/// reason, and set beside it.
+#[cfg(target_os = "linux")]
+static LAN_RESOLVERS: std::sync::Mutex<Vec<Ipv4Addr>> = std::sync::Mutex::new(Vec::new());
+
+/// Record which of the name servers the user typed in are on the local network.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_lan_resolvers(typed_in: &[String]) {
+    let on_the_lan = crate::vpn::iptables_policy::lan_resolvers(typed_in);
+    *LAN_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = on_the_lan;
+}
+
+/// The name servers on the local network that the block permits.
+#[cfg(target_os = "linux")]
+pub(crate) fn lan_resolvers() -> Vec<Ipv4Addr> {
+    LAN_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 pub async fn set_vpn_server_ip(ip: Option<Ipv4Addr>) {
     *VPN_SERVER_IP
         .lock()
@@ -3684,6 +3710,7 @@ mod tests {
                 control_plane: &control,
                 euid: 0,
                 lan_sharing: false,
+                lan_resolvers: &[],
             });
             let names = ["OUT", "IN", "FWD"].map(|kind| format!("BIRDO_KS_{kind}{gen}"));
             let text = |rules: &Vec<Vec<String>>| -> Vec<String> {

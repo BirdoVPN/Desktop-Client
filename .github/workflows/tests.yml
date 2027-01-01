@@ -642,6 +642,9 @@ jobs:
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
           # MR-3329: and block_record and running_copy, compiled on Linux and
           # macOS only: the kill switch's record and the running copy's lock.
+          # And on Linux general_dns::tests: a typed-in home name server as the
+          # machine's general one. And dns_refusal::tests: what the
+          # DNS guard holds is refused at once.
           # And name_watch_tests: the watch for another program that answers
           # website names, which reads another list on each system.
           # And on Linux manager::tests: the test that counts the
@@ -1018,13 +1021,23 @@ jobs:
       # guest is back on every way out once they are lifted. With it on, the
       # relay the block was last given answers and the one before it does not.
       # A session, with Stealth and without, carries data there and back to a
-      # relay that only the default route leads to, as every real relay. The
-      # tests refuse to run outside that namespace.
+      # relay that only the default route leads to, as every real relay.
+      # With the kill switch off, no lookup to the uplink's own router
+      # leaves during a session, this machine's or a guest's, except to a name
+      # server the user typed in there; with it on, none leaves through the
+      # block while no tunnel is up, Local Network Sharing on.
+      # With systemd-resolved, that typed-in server is the machine's
+      # general one during the session, and no longer after a disconnect, a
+      # failed start or a killed session.
+      # The tests refuse to run outside that namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri
         run: |
           set -euo pipefail
+          # As on a machine with Docker, where lookups between two containers
+          # pass iptables: a name server in one is still asked in a session.
+          sudo modprobe br_netfilter || true
           out=$(sudo -E unshare --net --mount --fork --propagation private \
             bash ../scripts/ci/linux-netns-tests.sh "$(command -v cargo)") || {
             echo "$out"
@@ -1032,10 +1045,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Thirty-three tests, all required: an --ignored filter that matches
+          # Forty-five tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 33 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all thirty-three tests"
+          if ! grep -qE 'test result: ok\. 45 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all forty-five tests"
             exit 1
           fi
 

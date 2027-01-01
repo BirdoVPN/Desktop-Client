@@ -1571,6 +1571,9 @@ impl VpnManager {
 
         #[cfg(target_os = "linux")]
         crate::vpn::tunnel_linux::remove_ipv6_leak_block();
+        // And the DNS guard, which start() puts up before any route.
+        #[cfg(target_os = "linux")]
+        crate::vpn::tunnel_linux::remove_dns_guard();
     }
 
     /// Disconnect from VPN

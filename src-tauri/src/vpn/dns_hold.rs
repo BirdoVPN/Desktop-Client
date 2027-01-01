@@ -153,9 +153,57 @@ pub(crate) fn dns_hold_exempt(
     }
 }
 
+/// What the DNS guard of a whole session lets through on Linux
+/// (`tunnel_linux`'s `install_dns_guard`): its own `relay`, and the name
+/// servers on the local network that the USER typed in (`custom_dns`), with
+/// Local Network Sharing off as well, unlike Windows' `split_resolvers`. A
+/// private name server the VPN itself supplied belongs in the tunnel and is
+/// not let out.
+///
+/// `local_network_sharing` is set whatever the setting is: the guard is for
+/// DNS proper, and leaves the local network's own name ports (mDNS, LLMNR,
+/// NetBIOS) as they are.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn dns_guard_exempt(
+    relay: IpAddr,
+    dns: &[String],
+    custom_dns: bool,
+    local_network_sharing: bool,
+) -> DnsHoldExempt {
+    let typed_in = if custom_dns { dns } else { &[] };
+    DnsHoldExempt {
+        relay: Some(relay),
+        local_network_sharing: true,
+        ..dns_hold_exempt("", typed_in, local_network_sharing || custom_dns)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session's guard lets out a name server on the local
+    /// network only if the user typed it in, and holds DNS proper alone,
+    /// whether Local Network Sharing is on or off.
+    #[test]
+    fn the_guard_lets_out_only_a_home_name_server_the_user_typed_in() {
+        let relay: IpAddr = "203.0.113.9".parse().unwrap();
+        let home: IpAddr = "192.168.1.2".parse().unwrap();
+        let dns = vec![home.to_string(), "9.9.9.9".to_string()];
+        for (custom_dns, sharing, want) in [
+            (true, true, vec![home]),
+            (true, false, vec![home]),
+            (false, true, vec![]),
+            (false, false, vec![]),
+        ] {
+            let exempt = dns_guard_exempt(relay, &dns, custom_dns, sharing);
+            let when = format!("custom {custom_dns}, sharing {sharing}");
+            assert_eq!(exempt.lan_resolvers, want, "{when}");
+            assert_eq!(exempt.relay, Some(relay), "{when}");
+            assert_eq!(exempt.held_ports(), DNS_HOLD_PORTS, "{when}");
+            assert_eq!(exempt.ipv4, None, "{when}");
+        }
+    }
 
     #[test]
     fn the_exemptions_come_from_the_incoming_session() {

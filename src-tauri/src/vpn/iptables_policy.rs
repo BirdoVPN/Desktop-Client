@@ -19,6 +19,9 @@
 //! | the LAN ranges, with Local Network Sharing      | printers, NAS, SSH           |
 //! | our uid's tcp/443 to each control-plane address | the control plane: API and DoH |
 //!
+//! The LAN ranges carry no DNS, except to a name server there that the user
+//! typed in.
+//!
 //! Everything else meets `-j DROP`. IPv6 permits nothing but loopback, the
 //! tunnel, DHCPv6 to its servers' group and link-local ICMPv6: the control
 //! plane is reached over IPv4 only.
@@ -63,6 +66,9 @@ pub(crate) struct BlockAll<'a> {
     pub euid: u32,
     /// Local Network Sharing.
     pub lan_sharing: bool,
+    /// The user's own name servers on the local network ([`lan_resolvers`]):
+    /// with `lan_sharing`, the only ones there a lookup may go to.
+    pub lan_resolvers: &'a [Ipv4Addr],
 }
 
 /// One rule: the arguments that follow `-A <chain>`.
@@ -89,6 +95,31 @@ fn rule(args: &[&str]) -> Rule {
     args.iter().map(|a| (*a).to_string()).collect()
 }
 
+/// Plain DNS, DNS-over-TLS and DNS-over-QUIC, dropped ahead of the
+/// permits for the LAN ranges: the ports of `dns_hold::DNS_HOLD_PORTS`. The
+/// name server at a private address is as a rule the router, which passes the
+/// question on to the provider.
+fn dns_drops() -> Vec<Rule> {
+    let mut drops = Vec::new();
+    for port in crate::vpn::dns_hold::DNS_HOLD_PORTS {
+        for proto in ["udp", "tcp"] {
+            drops.push(rule(&["-p", proto, "--dport", port, "-j", "DROP"]));
+        }
+    }
+    drops
+}
+
+/// Of the name servers the user typed in (Custom DNS), the ones on
+/// the local network (a Pi-hole). Always inside [`LAN_RANGES`], so a permit
+/// for one adds nothing to what Local Network Sharing lets out but its DNS.
+pub(crate) fn lan_resolvers(typed_in: &[String]) -> Vec<Ipv4Addr> {
+    typed_in
+        .iter()
+        .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
+        .filter(|ip| ip.is_private() || ip.is_link_local())
+        .collect()
+}
+
 /// What the block-all lets this machine forward for others: containers, virtual
 /// machines, the guests of a hotspot. With `lan`, between these private ranges.
 ///
@@ -100,18 +131,15 @@ fn rule(args: &[&str]) -> Rule {
 ///   at the top of FORWARD would skip. A kill switch only takes away.
 /// - No permit for established connections: both directions of every forwarded
 ///   connection match it, and one through the tunnel needs none.
-/// - Private to private looks at both ends. DNS is dropped ahead of it: the
-///   resolver at a private address is as a rule the router, which passes the
-///   question on to the provider.
+/// - Private to private looks at both ends. DNS is dropped ahead of it
+///   ([`dns_drops`]).
 fn forward(lan: &[&str]) -> Vec<Rule> {
     let mut rules = vec![
         rule(&["-o", TUNNEL_INTERFACE, "-j", "RETURN"]),
         rule(&["-i", TUNNEL_INTERFACE, "-j", "RETURN"]),
     ];
     if !lan.is_empty() {
-        for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853")] {
-            rules.push(rule(&["-p", proto, "--dport", port, "-j", "DROP"]));
-        }
+        rules.extend(dns_drops());
     }
     for src in lan {
         for dst in lan {
@@ -149,7 +177,16 @@ pub(crate) fn block_all(b: &BlockAll<'_>) -> Chains {
     out_v4.push(rule(&["-o", TUNNEL_INTERFACE, "-j", "ACCEPT"]));
     // LAN PERMIT: honour Local Network Sharing while the block is engaged, so
     // a dropped tunnel does not also take out the printer, the NAS and SSH.
+    //
+    // But no lookup, except to the name server there that the user
+    // typed in. This block is up for the whole session
+    // (`holds_block_while_connected`), also while the app reconnects and the
+    // resolvers are the machine's own again, as a rule the router.
     if b.lan_sharing {
+        for ip in b.lan_resolvers {
+            out_v4.push(rule(&["-d", &ip.to_string(), "-j", "ACCEPT"]));
+        }
+        out_v4.extend(dns_drops());
         for cidr in LAN_RANGES {
             out_v4.push(rule(&["-d", cidr, "-j", "ACCEPT"]));
         }
@@ -322,6 +359,8 @@ pub(crate) fn switch_hold_v4(
         control_plane: &hold.control_plane,
         euid: hold.euid,
         lan_sharing,
+        // The hold's own DNS rules come first and let the user's through.
+        lan_resolvers: &[],
     })
     .out_v4
     .into_iter()
@@ -517,6 +556,9 @@ mod tests {
     const DOH2: Ipv4Addr = Ipv4Addr::new(1, 0, 0, 1);
     const API: Ipv4Addr = Ipv4Addr::new(104, 16, 0, 1);
     const RELAY: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    /// A name server on the local network that the user typed in.
+    const PIHOLE: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 2);
+    const RESOLVER_SETS: [&[Ipv4Addr]; 2] = [&[], &[PIHOLE]];
     const ROOT: u32 = 0;
 
     /// Every shape a session can arm: each input on and off, with and
@@ -526,12 +568,15 @@ mod tests {
         for relay in [None, Some(RELAY)] {
             for lan_sharing in [false, true] {
                 for euid in [ROOT, 1000] {
-                    shapes.push(BlockAll {
-                        relay,
-                        control_plane,
-                        euid,
-                        lan_sharing,
-                    });
+                    for lan_resolvers in RESOLVER_SETS {
+                        shapes.push(BlockAll {
+                            relay,
+                            control_plane,
+                            euid,
+                            lan_sharing,
+                            lan_resolvers,
+                        });
+                    }
                 }
             }
         }
@@ -745,6 +790,73 @@ mod tests {
         );
     }
 
+    /// With the block up, Local Network Sharing lets the local
+    /// network out but no lookup, the home router's included: only a name
+    /// server there that the user typed in is asked. Inside the tunnel, to a
+    /// local stub and to the relay nothing changes.
+    #[test]
+    fn sharing_lets_no_lookup_out_but_to_a_name_server_the_user_typed_in() {
+        let router = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        for shape in every_shape(&[DOH]) {
+            let out = block_all(&shape).out_v4;
+            let typed_in = shape.lan_sharing && !shape.lan_resolvers.is_empty();
+            let on = |yes: bool| Some(if yes { "ACCEPT" } else { "DROP" });
+            for port in [53, 853] {
+                for proto in ["udp", "tcp"] {
+                    let to = |dst| Packet {
+                        proto,
+                        ..udp(40000, dst, port)
+                    };
+                    let what = format!("{proto}/{port}, {:?}", shape.lan_resolvers);
+                    assert_eq!(verdict(&out, &to(router)), Some("DROP"), "{what}");
+                    let own = to(IpAddr::V4(PIHOLE));
+                    assert_eq!(verdict(&out, &own), on(typed_in), "{what}");
+                    let relay = to(IpAddr::V4(RELAY));
+                    assert_eq!(verdict(&out, &relay), on(shape.relay.is_some()), "{what}");
+                    for oif in ["birdo0", "lo"] {
+                        let inside = Packet { oif, ..to(router) };
+                        assert_eq!(verdict(&out, &inside), Some("ACCEPT"), "{what} {oif}");
+                    }
+                }
+            }
+            // The router's own page, and the server's: not DNS.
+            for lan in [router, IpAddr::V4(PIHOLE)] {
+                let page = tcp443(lan, 1000);
+                assert_eq!(verdict(&out, &page), on(shape.lan_sharing), "{lan}");
+            }
+        }
+    }
+
+    /// Only an address on the local network is let out for DNS: a public name
+    /// server the user typed in is asked through the tunnel.
+    #[test]
+    fn a_typed_in_name_server_is_let_out_only_on_the_local_network() {
+        let typed_in = [
+            "192.168.1.2",
+            "9.9.9.9",
+            "169.254.1.1",
+            "100.100.100.100",
+            "127.0.0.1",
+            "fd00::53",
+            "pihole.lan",
+            "",
+        ]
+        .map(String::from);
+        let link_local = Ipv4Addr::new(169, 254, 1, 1);
+        assert_eq!(lan_resolvers(&typed_in), [PIHOLE, link_local]);
+        assert!(lan_resolvers(&[]).is_empty());
+        // The block is built from them, in the step that builds its chains.
+        let code = include_str!("firewall_linux.rs");
+        let arm = &code[code.find("fn activate_locked()").expect("the activation")..];
+        let arm = &arm[..arm.find("\n}").expect("its end")];
+        for needle in [
+            "killswitch::lan_resolvers()",
+            "lan_resolvers: &lan_resolvers",
+        ] {
+            assert!(arm.contains(needle), "{needle}");
+        }
+    }
+
     /// An exhaustive whitelist of the OUT chain, as pf_policy keeps for the
     /// macOS block-all (P3-8): a new permit, or a changed one (a lost `-d`, a
     /// lost uid), fails here rather than slipping through a search for one
@@ -764,7 +876,17 @@ mod tests {
                     want.push(rule(&["-d", &ip.to_string(), "-j", "ACCEPT"]));
                 }
                 want.push(rule(&["-o", "birdo0", "-j", "ACCEPT"]));
+                let mut dns_drops = 0;
                 if shape.lan_sharing {
+                    for ip in shape.lan_resolvers {
+                        want.push(rule(&["-d", &ip.to_string(), "-j", "ACCEPT"]));
+                    }
+                    for port in ["53", "853"] {
+                        for proto in ["udp", "tcp"] {
+                            want.push(rule(&["-p", proto, "--dport", port, "-j", "DROP"]));
+                            dns_drops += 1;
+                        }
+                    }
                     for cidr in LAN_RANGES {
                         want.push(rule(&["-d", cidr, "-j", "ACCEPT"]));
                     }
@@ -788,14 +910,19 @@ mod tests {
                 want.push(rule(&["-j", "DROP"]));
                 assert_eq!(c.out_v4, want);
 
-                for chain in [&c.out_v4, &c.in_v4, &c.out_v6, &c.in_v6] {
+                for (chain, dns_drops) in [
+                    (&c.out_v4, dns_drops),
+                    (&c.in_v4, 0),
+                    (&c.out_v6, 0),
+                    (&c.in_v6, 0),
+                ] {
                     assert_eq!(chain.last(), Some(&rule(&["-j", "DROP"])), "{chain:?}");
                     assert_eq!(
                         chain
                             .iter()
                             .filter(|r| r.contains(&"DROP".to_string()))
                             .count(),
-                        1,
+                        1 + dns_drops,
                         "{chain:?}"
                     );
                 }
@@ -1093,7 +1220,8 @@ mod tests {
                     ..tcp443(printer, 0)
                 };
                 let tcp_dns = Packet { dport: 53, ..dot };
-                for dns in [udp(40000, printer, 53), tcp_dns, dot] {
+                let doq = udp(40000, printer, 853);
+                for dns in [udp(40000, printer, 53), tcp_dns, dot, doq] {
                     assert_eq!(verdict(&c.fwd_v4, &hop(dns)), Some("DROP"), "{dns:?}");
                     let tunnelled = forwarded("docker0", src, "birdo0", dns);
                     assert_eq!(verdict(&c.fwd_v4, &tunnelled), Some("RETURN"), "{dns:?}");
@@ -1118,6 +1246,7 @@ mod tests {
             if shape.lan_sharing {
                 want.push(rule(&["-p", "udp", "--dport", "53", "-j", "DROP"]));
                 want.push(rule(&["-p", "tcp", "--dport", "53", "-j", "DROP"]));
+                want.push(rule(&["-p", "udp", "--dport", "853", "-j", "DROP"]));
                 want.push(rule(&["-p", "tcp", "--dport", "853", "-j", "DROP"]));
                 for src in LAN_RANGES {
                     for dst in LAN_RANGES {
@@ -1222,6 +1351,7 @@ mod tests {
                         control_plane: control,
                         euid: ROOT,
                         lan_sharing,
+                        lan_resolvers: &[],
                     })
                     .out_v4;
                     // RETURN read back as ACCEPT gives the block-all exactly,

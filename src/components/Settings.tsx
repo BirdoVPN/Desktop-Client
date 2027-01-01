@@ -51,7 +51,7 @@ import {
   Scale,
 } from 'lucide-react';
 import { useAppStore } from '@/store/app-store';
-import { isLinuxPlatform, isMacPlatform, isPrivateDnsAddress, isValidDnsAddress, isWindowsPlatform } from '@/utils/helpers';
+import { isMacPlatform, isPrivateDnsAddress, isValidDnsAddress, isWindowsPlatform } from '@/utils/helpers';
 import {
   AppIconMark,
   BirdoTopBar,
@@ -767,12 +767,11 @@ function CustomDnsFields() {
 /**
  * How a DNS server on the user's own network is reached. Local Network Sharing
  * sends that whole network past the tunnel. Without it Windows does not ask the
- * server at all. macOS does, but one behind the router is not reached, and none
- * while the kill switch holds the network. On Linux it depends on the system's
- * own name service, with sharing too. There the note promises neither.
+ * server at all. macOS and Linux do, but one behind the router is not reached,
+ * and none while the kill switch holds the network.
  */
 function ownNetworkDnsNote(lanSharing: boolean): string {
-  if (lanSharing && !isLinuxPlatform()) {
+  if (lanSharing) {
     return 'A DNS server on your own network is reached directly, outside the VPN tunnel.';
   }
   return isWindowsPlatform()

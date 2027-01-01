@@ -119,6 +119,16 @@ pub(crate) mod pf_policy;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod dns_hold;
 
+// A typed-in name server on the home network, as the general one of a
+// Linux machine with systemd-resolved, for the length of a session.
+#[cfg(target_os = "linux")]
+mod general_dns;
+
+// A name server the Linux session's DNS guard holds is refused by TCP
+// at once, so that systemd-resolved does not wait for it.
+#[cfg(target_os = "linux")]
+mod dns_refusal;
+
 // MR-740: the crash-recovery record of the routes a Linux/macOS session puts
 // via the physical gateway, which outlive the tunnel device. Root-only; the
 // next start removes what a killed session left. Compiled into every test
@@ -1030,6 +1040,15 @@ pub mod dns_journal {
             self.unverified += 1;
         }
 
+        /// Both passes as one, for one [`settle`].
+        #[cfg(target_os = "linux")]
+        pub(super) fn and(mut self, other: Self) -> Self {
+            self.restored += other.restored;
+            self.unverified += other.unverified;
+            self.problems.extend(other.problems);
+            self
+        }
+
         /// The rule this type exists to carry: the record may be dropped only
         /// when nothing is left that it alone knows how to put back.
         pub(super) fn may_clear_journal(&self) -> bool {
@@ -1410,7 +1429,15 @@ pub mod dns_journal {
             }
         }
 
+        // A record of its own too, a file systemd-resolved reads.
+        #[cfg(target_os = "linux")]
+        let general = super::general_dns::take_back();
+
         let Some(journal) = read() else {
+            #[cfg(target_os = "linux")]
+            if general != DnsRestoreOutcome::default() {
+                return settle(general, || {});
+            }
             return false;
         };
 
@@ -1442,7 +1469,8 @@ pub mod dns_journal {
                 journal.resolv_conf_backup,
                 journal.resolv_conf_link,
                 journal.uses_systemd_resolved,
-            );
+            )
+            .and(general);
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let outcome = {
                 let _ = &journal;
@@ -3634,10 +3662,7 @@ mod scope_tests {
             };
             let start = from("    pub async fn start(");
             let at = |text: &str| start.find(text).unwrap_or_else(|| panic!("{file}: {text}"));
-            assert!(
-                at("self.route_session(") < at("configure_dns(&self.config.dns"),
-                "{file}"
-            );
+            assert!(at("self.route_session(") < at("configure_dns("), "{file}");
             let routes = from("    async fn route_session(");
             let routes = &routes[..routes.find("\n    }\n").expect("its end")];
             assert!(

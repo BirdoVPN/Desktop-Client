@@ -100,6 +100,18 @@ With the kill switch off, a Mac stays online after BirdoVPN was ended by force,
 but websites may not open over a network that it joins later, for example by
 cable. Start BirdoVPN once as an administrator, or restart the Mac.
 
+With the kill switch off, websites may not open on Linux either after BirdoVPN
+was ended by force during a connection. Start BirdoVPN once with `sudo`, or
+restart the computer. Without the window:
+
+```sh
+sudo birdo-vpn-desktop --reconcile-and-exit
+```
+
+It lets websites open again and puts the name server settings back. It does not
+remove the kill switch's block: start BirdoVPN for that. While BirdoVPN runs,
+this command changes nothing and says so.
+
 ## Windows
 
 Uninstall from Settings > Apps and tick **Delete this user's app data** in the

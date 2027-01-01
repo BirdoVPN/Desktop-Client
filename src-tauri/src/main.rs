@@ -189,14 +189,15 @@ const RECONCILE_AND_EXIT: &str = "--reconcile-and-exit";
 /// parked, routes a crash stranded. The same journal-driven reconcile `setup()`
 /// runs at every start, with no window, tray or single-instance plugin.
 ///
-/// Only for a machine where BirdoVPN is NOT running (REVIEW-WIN2-008). On
-/// Linux it undoes what the journals name, and beside a live session those are
-/// the routes and the DNS in use. On Windows it leaves the journal of a copy
-/// that is still alive alone, and so puts nothing back beside one: the
-/// uninstaller stops the app first (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL).
-/// On macOS, where the user runs it in Terminal and it also lifts the kill
-/// switch's block (MR-3329), it refuses while another copy runs, or when that
-/// cannot be told ([`RECONCILE_REFUSED_EXIT`]).
+/// Only for a machine where BirdoVPN is NOT running (REVIEW-WIN2-008): beside
+/// a live session the journals name the routes and the DNS in use. On Windows
+/// it leaves the journal of a copy that is still alive alone, and so puts
+/// nothing back beside one: the uninstaller stops the app first
+/// (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL). On macOS, where the user runs it
+/// in Terminal and it also lifts the kill switch's block (MR-3329), it refuses
+/// while another copy runs, or when that cannot be told
+/// ([`RECONCILE_REFUSED_EXIT`]). On Linux it also lifts what a session holds
+/// DNS with, and refuses while another copy runs.
 fn reconcile_and_exit() -> ! {
     // MR-808: this run never reaches setup(), so the on-device log is decided
     // here from settings.json: on when it says on, or there is none (the
@@ -207,6 +208,11 @@ fn reconcile_and_exit() -> ! {
         "{}: restoring what a previous session left behind",
         RECONCILE_AND_EXIT
     );
+    #[cfg(target_os = "linux")]
+    if let Err(why) = lift_last_runs_guard() {
+        eprintln!("{RECONCILE_AND_EXIT}: {why}");
+        std::process::exit(RECONCILE_REFUSED_EXIT);
+    }
     // Held until the exit: no second clean-up runs beside this one.
     #[cfg(target_os = "macos")]
     let _alone = match lift_last_runs_block() {
@@ -223,9 +229,30 @@ fn reconcile_and_exit() -> ! {
 
 /// On macOS, `--reconcile-and-exit` or `--remove-leftovers-and-exit
 /// --with-app-data` did nothing, could not lift the block, or cannot say that
-/// it is gone. No app data was removed then.
-#[cfg(target_os = "macos")]
+/// it is gone. No app data was removed then. On Linux, `--reconcile-and-exit`
+/// did nothing.
+#[cfg(not(target_os = "windows"))]
 const RECONCILE_REFUSED_EXIT: i32 = 3;
+
+/// Lift the hold and the guard on DNS that a killed run left, for the
+/// command a user runs in a terminal. The kill switch's block stays: the next
+/// start of the app removes it. `Err`: the line for the user; nothing was
+/// changed. The lock of the running copy is this process's from here on.
+#[cfg(target_os = "linux")]
+fn lift_last_runs_guard() -> Result<(), &'static str> {
+    if !crate::utils::elevation::is_elevated() {
+        return Err("run this command with sudo. Nothing was changed");
+    }
+    if !crate::utils::running_copy::is_the_only_copy(ENDING_COPY_PATIENCE) {
+        return Err(
+            "BirdoVPN is running. Quit it first. If it does not react, restart the computer. \
+             Nothing was changed",
+        );
+    }
+    vpn::tunnel_linux::remove_dns_hold();
+    vpn::tunnel_linux::remove_dns_guard();
+    Ok(())
+}
 
 /// MR-3329: lift the kill switch's block that a run which is over left, and
 /// delete its record, for the commands a user runs in Terminal. What it
@@ -833,6 +860,8 @@ fn main() {
                 // With the kill switch off it would leave the host unable to
                 // resolve anything, with nothing to say why.
                 crate::vpn::tunnel_linux::remove_dns_hold();
+                // And the DNS guard of a session that was killed.
+                crate::vpn::tunnel_linux::remove_dns_guard();
                 // The v6 chain was reconciled here but BIRDO_KILLSWITCH was not —
                 // and that is the one that blocks EVERYTHING. A SIGKILL or power
                 // loss with the kill switch armed left the host with a
@@ -1522,6 +1551,8 @@ fn clean_up_the_system() -> bool {
 
         // MR-2135: and a DNS hold, should the app exit mid-switch.
         vpn::tunnel_linux::remove_dns_hold();
+        // And the session's DNS guard.
+        vpn::tunnel_linux::remove_dns_guard();
 
         // Restore DNS. `resolvectl revert` is only half of it, despite the old
         // comment's "or": configure_dns OVERWRITES /etc/resolv.conf on every

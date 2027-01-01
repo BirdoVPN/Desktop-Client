@@ -443,6 +443,7 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     #[cfg(not(target_os = "windows"))]
     let _ = lockdown_mode;
     apply_exceptions(
+        custom_dns.as_deref(),
         local_network_sharing,
         split_tunneling_enabled,
         split_tunnel_apps,
@@ -461,9 +462,10 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     }
 }
 
-/// The kill switch's exceptions, process-wide: the LAN and, on Windows, the
-/// excepted apps.
+/// The kill switch's exceptions, process-wide: the LAN, on Linux the user's own
+/// name servers there and, on Windows, the excepted apps.
 async fn apply_exceptions(
+    custom_dns: Option<&[String]>,
     local_network_sharing: bool,
     split_tunneling_enabled: bool,
     split_tunnel_apps: Vec<String>,
@@ -473,6 +475,12 @@ async fn apply_exceptions(
     // here rather than at the connect sites so a settings CHANGE takes effect
     // too, matching the Windows call directly below.
     crate::commands::killswitch::set_lan_sharing(local_network_sharing);
+    // The Linux block lets the LAN out but no lookup, except to these.
+    // Windows' DNS guard has them from the session itself.
+    #[cfg(target_os = "linux")]
+    crate::commands::killswitch::set_lan_resolvers(custom_dns.unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
+    let _ = custom_dns;
     #[cfg(target_os = "windows")]
     {
         crate::vpn::wfp::set_local_network_sharing(local_network_sharing);
@@ -513,6 +521,7 @@ async fn reapply_kill_switch_settings(app: &AppHandle, epoch: Option<u64>) {
     let live = app.state::<AutoReconnectService>().current_info().await;
     let (saved, _) = settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref());
     apply_exceptions(
+        saved.custom_dns.as_deref(),
         saved.local_network_sharing,
         saved.split_tunneling_enabled,
         saved.split_tunnel_apps,
@@ -2008,6 +2017,7 @@ mod revert_tests {
         // The command's step after it, with the refresh's own settings half.
         let outcome = keep_owed_change(ConnectionState::Connected, handshake_failed(), || {
             apply_exceptions(
+                saved.custom_dns.as_deref(),
                 saved.local_network_sharing,
                 saved.split_tunneling_enabled,
                 saved.split_tunnel_apps.clone(),
@@ -2183,6 +2193,7 @@ mod tests {
         for needle in [
             "settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref())",
             "apply_exceptions(",
+            "saved.custom_dns.as_deref(),",
             "saved.local_network_sharing,",
             "saved.split_tunneling_enabled,",
             "saved.split_tunnel_apps,",
@@ -2204,6 +2215,7 @@ mod tests {
         let exceptions = of("async fn apply_exceptions(");
         for global in [
             "killswitch::set_lan_sharing(local_network_sharing)",
+            "killswitch::set_lan_resolvers(custom_dns.unwrap_or_default())",
             "wfp::set_local_network_sharing(local_network_sharing)",
             "wfp::set_split_tunnel_apps(split_tunnel_apps)",
         ] {

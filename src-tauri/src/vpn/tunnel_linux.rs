@@ -16,7 +16,9 @@ use tokio::io::Interest;
 use tokio::sync::{mpsc, RwLock};
 
 use super::device_fd::{self, CloseOutcome, DeviceSlot, SharedFd};
+use super::dns_refusal;
 use super::emergency_teardown::{self, ERR_EMERGENCY_CLEANUP_RUNNING};
+use super::general_dns;
 use super::wireguard_new::{WgPrivateKey, WireGuardSession};
 use crate::api::types::VpnConfig;
 use crate::utils::{redact_ip, OutputInPlace};
@@ -32,18 +34,19 @@ fn cmd(program: &str) -> Command {
 /// cleanup's thread (`ip route del`, `resolvectl revert`). A hung resolvectl
 /// (systemd-resolved wedged on D-Bus) used to hold that teardown for good,
 /// and with it — now that start() waits for one — every later connect.
-const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the manager waits for a dropped tunnel's emergency cleanup
 /// (MR-2039), after a failed build and before it ends a disconnect: the
 /// EXPECTED bound, not a hard one. The cleanup deletes every route the tunnel
 /// owned (the endpoint route, the allowed-IP halves, any LAN-sharing CIDRs),
-/// then reverts resolvectl, each step capped at [`SUBPROCESS_TIMEOUT`]. The
-/// route deletes are netlink calls that return in milliseconds, so this
-/// covers the revert at its cap with room for three more; a wedged `ip` on a
-/// tunnel with more routes can run past it. The wait then ends with the
-/// cleanup still running (logged), and the next start() waits for it
-/// ([`START_TEARDOWN_WAIT`]) or refuses retryably.
+/// restarts systemd-resolved if the session set general name servers
+/// (`general_dns`), then reverts resolvectl, each step capped at
+/// [`SUBPROCESS_TIMEOUT`]. The route deletes are netlink calls that return in
+/// milliseconds, so this covers the other two at their cap with room for two
+/// more; a wedged `ip` on a tunnel with more routes can run past it. The wait
+/// then ends with the cleanup still running (logged), and the next start()
+/// waits for it ([`START_TEARDOWN_WAIT`]) or refuses retryably.
 pub(super) const EMERGENCY_TEARDOWN_BOUND: Duration =
     Duration::from_secs(4 * SUBPROCESS_TIMEOUT.as_secs());
 
@@ -500,7 +503,8 @@ fn fill_dns_hold(
     // rules RETURN (loopback, birdo0, the relay, a LAN resolver with sharing
     // on) leaves the chain there and never meets these rules. That changes
     // nothing: each is something the IPv4 rules let through as well (a LAN
-    // resolver is a LAN address, and it is exempt only with sharing on).
+    // resolver is a LAN address, and it is exempt only with sharing on), but
+    // for a LAN resolver's DNS, which only the DNS rules let out.
     // IPv6 is the leak block's.
     let ipv4 = if v6 { None } else { exempt.ipv4.as_ref() };
     if let Some(hold) = ipv4 {
@@ -655,6 +659,159 @@ fn install_v4_hold_with(t: Ip6tables<'_>, exempt: &DnsHoldExempt) -> Result<(), 
 pub(crate) fn remove_dns_hold() {
     remove_dns_hold_with(&mut |a: &[&str]| mangle("iptables", a));
     remove_dns_hold_with(&mut |a: &[&str]| mangle("ip6tables", a));
+}
+
+// ── DNS only through the tunnel, for the whole session ──────────────────────
+//
+// configure_dns points the resolvers at the tunnel. This keeps every lookup in
+// it for the whole session, whichever name server a program, a container or a
+// network manager asks. Windows has done the same since W1-007
+// (`wfp_policy::name_resolution_specs`).
+//
+// mangle, as the switch's hold: it is traversed before filter, so no ACCEPT
+// there, ours or the host's, can let a lookup past it. Chains of its own,
+// because the hold comes down once the new session's start() has put this up.
+
+/// The guard in the mangle table of both families: what this machine sends...
+const DNS_GUARD_OUT: Hooked = Hooked {
+    hook: "OUTPUT",
+    chain: "BIRDO_DNS_GUARD",
+    cover: "BIRDO_DNS_GUARD_COVER",
+};
+
+/// ...and what it forwards for containers, virtual machines and a hotspot's
+/// guests.
+const DNS_GUARD_FWD: Hooked = Hooked {
+    hook: "FORWARD",
+    chain: "BIRDO_DNS_GUARD_FWD",
+    cover: "BIRDO_DNS_GUARD_FWD_COVER",
+};
+
+/// The containers and virtual machines of this machine. A lookup to one of
+/// them does not leave the machine, so the guard lets it through: a name
+/// server there (a Pi-hole in Docker) goes on answering this machine, its
+/// other guests and, at a published port, the home network. What that server
+/// asks in its turn is a guest's lookup like any other.
+#[derive(Debug, Clone, Default)]
+struct OwnGuests {
+    /// The bridges that lead to them alone ([`guest_bridges`]), as they are
+    /// when the guard goes up.
+    bridges: Vec<String>,
+    /// The link that leads out of the machine.
+    uplink: Option<String>,
+    /// [`bridges_meet_iptables`].
+    bridged: bool,
+}
+
+impl OwnGuests {
+    /// As the kernel has them now; `root` is `/`, but in the tests.
+    fn beside(root: &std::path::Path, uplink: Option<String>) -> Self {
+        Self {
+            bridges: guest_bridges(&root.join("sys/class/net"), uplink.as_deref()),
+            uplink,
+            bridged: bridges_meet_iptables(root),
+        }
+    }
+}
+
+/// The bridges in `links` (the kernel's /sys/class/net) that lead to guests of
+/// this machine and nowhere else. Not `uplink`, and none with a network card
+/// in it, or with a link that stands on another one (a VLAN, a bond).
+fn guest_bridges(links: &std::path::Path, uplink: Option<&str>) -> Vec<String> {
+    let names = |dir: std::path::PathBuf| -> Vec<String> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    };
+    let leads_out = |port: &String| {
+        names(links.join(port))
+            .iter()
+            .any(|entry| entry == "device" || entry.starts_with("lower_"))
+    };
+    let mut bridges = names(links.to_path_buf());
+    bridges.retain(|link| {
+        let at = links.join(link);
+        at.join("bridge").is_dir()
+            && Some(link.as_str()) != uplink
+            && !names(at.join("brif")).iter().any(leads_out)
+    });
+    bridges.sort();
+    bridges
+}
+
+/// Let lookups to `guests` through `chain`; `forwarded` if it is FORWARD's.
+/// Best-effort: a rule that iptables refuses (a kernel without that match)
+/// leaves those lookups held, and the session starts all the same.
+fn let_guests_be_asked(t: Ip6tables<'_>, chain: &str, guests: &OwnGuests, forwarded: bool) {
+    let mut rules: Vec<Vec<&str>> = guests
+        .bridges
+        .iter()
+        .map(|bridge| vec!["-o", bridge.as_str()])
+        .collect();
+    // A published port, whatever link its guest is on: the lookup came to this
+    // machine and was sent on. One that is sent on out of the uplink leaves.
+    if let (true, Some(uplink)) = (forwarded, &guests.uplink) {
+        let sent_on = ["-m", "conntrack", "--ctstate", "DNAT"];
+        rules.push([&["!", "-o", uplink.as_str()][..], &sent_on[..]].concat());
+    }
+    for rule in rules {
+        let args = [&["-A", chain][..], &rule[..], &["-j", "RETURN"][..]].concat();
+        if let Err(e) = t(&args) {
+            tracing::warn!("Lookups to a guest of this machine stay held: {e}");
+        }
+    }
+}
+
+/// Put the guard up through `t` (one family), as the hold's chains
+/// ([`install_covered`]).
+fn install_dns_guard_with(
+    t: Ip6tables<'_>,
+    exempt: &DnsHoldExempt,
+    guests: &OwnGuests,
+    v6: bool,
+) -> Result<(), String> {
+    install_covered(t, DNS_GUARD_OUT, &|t: Ip6tables<'_>, chain: &str| {
+        let_guests_be_asked(&mut *t, chain, guests, false);
+        fill_dns_hold(t, chain, exempt, v6)
+    })?;
+    install_covered(t, DNS_GUARD_FWD, &|t: Ip6tables<'_>, chain: &str| {
+        // What comes in through the tunnel is not a lookup leaving here.
+        t(&["-A", chain, "-i", TUN_DEVICE_NAME, "-j", "RETURN"])?;
+        leave_bridged_alone(&mut *t, chain, guests.bridged);
+        let_guests_be_asked(&mut *t, chain, guests, true);
+        fill_dns_hold(t, chain, exempt, v6)
+    })
+}
+
+/// Lift the guard through `t` (one family): both chains and any cover.
+fn remove_dns_guard_with(t: Ip6tables<'_>) {
+    for at in [DNS_GUARD_OUT, DNS_GUARD_FWD] {
+        remove_hooked(t, at);
+    }
+}
+
+/// From here to the end of the session, DNS, DNS-over-TLS and
+/// DNS-over-QUIC leave through birdo0 or not at all, but for `exempt`. What
+/// goes to `guests` does not leave. An error is for the caller to fail the
+/// start on, as on Windows.
+fn install_dns_guard(exempt: &DnsHoldExempt, guests: &OwnGuests) -> Result<(), String> {
+    let (v4, v6) = (false, true);
+    install_dns_guard_with(&mut |a: &[&str]| mangle("iptables", a), exempt, guests, v4)?;
+    install_dns_guard_with(&mut |a: &[&str]| mangle("ip6tables", a), exempt, guests, v6)?;
+    tracing::info!("DNS kept in the tunnel for this session");
+    Ok(())
+}
+
+/// Lift the session's guard, both families. Best-effort and idempotent: the
+/// chain names are ours alone, so the startup reconcile and the exit cleanup
+/// call it unconditionally. Not part of [`remove_dns_hold`]: the hold's guard
+/// drops AFTER the new session's start(), and would take that session's guard
+/// with it.
+pub(crate) fn remove_dns_guard() {
+    dns_refusal::lift();
+    remove_dns_guard_with(&mut |a: &[&str]| mangle("iptables", a));
+    remove_dns_guard_with(&mut |a: &[&str]| mangle("ip6tables", a));
 }
 
 /// Take down what [`install_covered`] put up, a cover it left included.
@@ -901,6 +1058,24 @@ impl LinuxTunnel {
             return Err(e);
         }
 
+        // DNS only through the tunnel from here on, with the kill
+        // switch on or off. Before any route, as on Windows. A session that
+        // cannot be guarded does not start.
+        let exempt = super::dns_hold::dns_guard_exempt(
+            endpoint_ip,
+            &self.config.dns,
+            self.config.custom_dns,
+            self.local_network_sharing,
+        );
+        let snapshot = self.network_snapshot.read().await;
+        let uplink = snapshot.as_ref().and_then(|s| s.default_interface.clone());
+        drop(snapshot);
+        let guests = OwnGuests::beside(std::path::Path::new(HOST), uplink);
+        if let Err(e) = install_dns_guard(&exempt, &guests) {
+            self.unwind_failed_start().await;
+            return Err(format!("Could not keep DNS inside the tunnel: {}", e));
+        }
+
         // Configure routing
         if let Err(e) = self.route_session(&tun_name, endpoint_ip).await {
             // configure_routes can fail MID-LOOP with the endpoint route and
@@ -957,8 +1132,19 @@ impl LinuxTunnel {
         // Configure DNS
         let snapshot = self.network_snapshot.read().await;
         let uses_resolved = snapshot.as_ref().is_some_and(|s| s.uses_systemd_resolved);
+        let uplink = snapshot.as_ref().and_then(|s| s.default_interface.clone());
         drop(snapshot);
-        let pinned = match configure_dns(&self.config.dns, &tun_name, uses_resolved).await {
+        if uses_resolved {
+            dns_refusal::refuse(&self.config.dns, &tun_name, &guests.bridges);
+        }
+        let configured = configure_dns(
+            &self.config.dns,
+            self.config.custom_dns,
+            &tun_name,
+            uplink.as_deref(),
+            uses_resolved,
+        );
+        let pinned = match configured.await {
             Ok(pinned) => pinned,
             Err(e) => {
                 // configure_dns can fail AFTER pinning /etc/resolv.conf (the
@@ -1090,13 +1276,18 @@ impl LinuxTunnel {
         // the journal for anything it could not verify, so the next start
         // retries.
         if let Some(snapshot) = self.network_snapshot.read().await.as_ref() {
-            crate::vpn::dns_journal::settle(restore_dns(snapshot), crate::vpn::dns_journal::clear);
+            let restored = restore_dns(snapshot).and(general_dns::take_back());
+            crate::vpn::dns_journal::settle(restored, crate::vpn::dns_journal::clear);
         }
 
         // F-001: lift the IPv6 block. Best-effort so it can never fail teardown
         // (a stuck block would leave the host without IPv6 after disconnect).
         // MR-782: unless a server switch holds it for the incoming tunnel.
         lift_ipv6_leak_block_at_stop(&mut ip6t, IPV6_BLOCK_HELD.load(Ordering::SeqCst));
+
+        // And the session's DNS guard, now that the machine's own
+        // resolvers are back. A server switch has its own hold up across this.
+        remove_dns_guard();
 
         // Remove the routes this session added — only those, each qualified
         // exactly as it was added, so a route that merely shares a prefix with
@@ -2006,13 +2197,23 @@ fn clean_up_after_drop(left: Leftovers) {
     // before running ever became true — the pinned file outlives the device
     // and leaves every lookup on the machine pointing at tunnel resolvers that
     // no longer exist. Restore the backup, but only when the file is provably
-    // ours.
-    if resolv_conf_is_ours() {
-        if let Some(mut snap) = left.snapshot {
+    // ours. The general name servers have a file of their own.
+    let general = general_dns::take_back();
+    match left.snapshot {
+        Some(mut snap) if resolv_conf_is_ours() => {
             snap.resolv_conf_pinned = true;
-            crate::vpn::dns_journal::settle(restore_dns(&snap), crate::vpn::dns_journal::clear);
+            let restored = restore_dns(&snap).and(general);
+            crate::vpn::dns_journal::settle(restored, crate::vpn::dns_journal::clear);
         }
+        _ if general != DnsRestoreOutcome::default() => {
+            crate::vpn::dns_journal::settle(general, || {});
+        }
+        _ => {}
     }
+    // Left up with no tunnel, the guard would drop every lookup of
+    // the machine. No start() runs beside this cleanup (MR-2039), so it is
+    // never a newer session's.
+    remove_dns_guard();
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -2692,10 +2893,12 @@ fn resolv_conf_uses_resolved() -> bool {
 
 /// Returns `Ok(true)` when /etc/resolv.conf was OVERWRITTEN (the caller must
 /// record that so restore_dns knows to put the backup back), `Ok(false)` when
-/// only resolvectl was configured.
+/// only systemd-resolved was configured.
 async fn configure_dns(
     dns_servers: &[String],
+    custom_dns: bool,
     tun_name: &str,
+    uplink: Option<&str>,
     uses_resolved: bool,
 ) -> Result<bool, String> {
     // Deliberately configure BOTH paths rather than choosing one.
@@ -2773,7 +2976,12 @@ async fn configure_dns(
         }
     }
 
-    if uses_resolved {
+    // A home server is not in the tunnel, so it is no server of the TUN
+    // interface.
+    if uses_resolved && general_dns::needed(dns_servers, custom_dns) {
+        general_dns::set(dns_servers, uplink)?;
+        tracing::info!("systemd-resolved asks the typed-in name servers for the whole machine");
+    } else if uses_resolved {
         // systemd-resolved: set DNS for our TUN interface
         let mut args = vec!["dns".to_string(), tun_name.to_string()];
         args.extend(dns_servers.iter().cloned());
@@ -4666,6 +4874,7 @@ mod resolv_conf_restore_tests {
                 "std::fs::rename(tmp, RESOLV_CONF)",
                 "pinned_file = true;",
                 "if !uses_resolved {\n                    return Err(",
+                "general_dns::set(dns_servers, uplink)?;",
                 "if uses_resolved {\n        // systemd-resolved",
                 "args.extend(dns_servers.iter().cloned());",
                 "if !output.status.success() {",
@@ -5668,6 +5877,388 @@ mod dns_hold_tests {
         );
     }
 
+    // ── The guard of a whole session ───────────────────────────────────
+
+    /// The home router, which is the name server of most homes.
+    const ROUTER: &str = "192.168.1.1";
+
+    /// One family's guard for a session onto 203.0.113.9 whose user typed
+    /// `typed_in` as the name server, with Local Network Sharing on, on a
+    /// machine without guests of its own.
+    fn guarded(typed_in: &str, v6: bool) -> Table {
+        guarded_beside(&OwnGuests::default(), typed_in, v6)
+    }
+
+    /// The same on a machine with `guests`.
+    fn guarded_beside(guests: &OwnGuests, typed_in: &str, v6: bool) -> Table {
+        let relay: IpAddr = "203.0.113.9".parse().expect("an address");
+        let typed_in = [typed_in.to_string()];
+        let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &typed_in, true, true);
+        let mut table = Table::default();
+        install_dns_guard_with(&mut |a: &[&str]| table.run(a), &exempt, guests, v6)
+            .expect("installs");
+        table
+    }
+
+    /// No lookup leaves beside the tunnel, to the home router or anyone else,
+    /// but for the name server the user typed in. The tunnel, a local stub,
+    /// the relay and everything that is not DNS pass, mDNS included.
+    #[test]
+    fn a_sessions_guard_keeps_dns_in_the_tunnel_and_touches_nothing_else() {
+        let t = guarded("192.168.1.2", false);
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                for beside in [ROUTER, RESOLVER] {
+                    assert_eq!(t.verdict(beside, ETH, proto, port), "DROP", "{beside}");
+                    let inside = t.verdict(beside, TUN_DEVICE_NAME, proto, port);
+                    assert_eq!(inside, "ACCEPT", "{beside} through the tunnel");
+                }
+                assert_eq!(t.verdict("192.168.1.2", ETH, proto, port), "ACCEPT");
+                assert_eq!(t.verdict("127.0.0.53", "lo", proto, port), "ACCEPT");
+                assert_eq!(t.verdict("203.0.113.9", ETH, proto, port), "ACCEPT");
+            }
+        }
+        assert_eq!(t.verdict(ROUTER, ETH, "tcp", 443), "ACCEPT");
+        assert_eq!(t.verdict("224.0.0.251", ETH, "udp", 5353), "ACCEPT");
+
+        // An IPv6 router's name server is as a rule at a link-local address,
+        // which the IPv6 leak block accepts.
+        let v6 = guarded("fd00::53", true);
+        assert_eq!(v6.verdict("fe80::1", ETH, "udp", 53), "DROP");
+        assert_eq!(v6.verdict("fd00::53", ETH, "udp", 53), "ACCEPT");
+    }
+
+    /// A guest's lookups too (a container that kept the router's address):
+    /// they pass FORWARD, not OUTPUT. The rest of what a guest sends is left
+    /// to the host's own rules.
+    #[test]
+    fn a_sessions_guard_keeps_a_guests_dns_in_the_tunnel() {
+        let t = guarded("192.168.1.2", false);
+        assert_eq!(t.forward, ["BIRDO_DNS_GUARD_FWD"]);
+        let rules = &t.chains["BIRDO_DNS_GUARD_FWD"];
+        let guest: IpAddr = "172.17.0.2".parse().expect("an address");
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                let hop = |iif: &'static str, oif: &'static str, dst: &str| Packet {
+                    from: Some((iif, guest)),
+                    oif,
+                    ..out(proto, dst, port)
+                };
+                assert_eq!(verdict(rules, &hop("docker0", ETH, ROUTER)), DROPPED);
+                assert_eq!(verdict(rules, &hop("docker0", ETH, "192.168.1.2")), PASSED);
+                let tunnelled = hop("docker0", TUN_DEVICE_NAME, RESOLVER);
+                assert_eq!(verdict(rules, &tunnelled), PASSED);
+                let from_outside = hop(TUN_DEVICE_NAME, "docker0", "172.17.0.2");
+                assert_eq!(verdict(rules, &from_outside), PASSED);
+            }
+        }
+        let web = Packet {
+            from: Some(("docker0", guest)),
+            ..out("tcp", ROUTER, 443)
+        };
+        assert_eq!(verdict(rules, &web), None, "not DNS: the host's own rules");
+    }
+
+    /// Docker's own bridge beside the physical link.
+    fn docker() -> OwnGuests {
+        OwnGuests {
+            bridges: vec!["docker0".to_string()],
+            uplink: Some(ETH.to_string()),
+            bridged: false,
+        }
+    }
+
+    /// Whether the guard `t` lets a forwarded plain DNS query through, from
+    /// `iif` to `dst` out of `oif`; `sent_on` if a published port led it there.
+    /// What a bridge passes on comes in and goes out by that bridge. The shared
+    /// checker does not know these two matches, so they are judged here.
+    fn forwards(t: &Table, (iif, oif): (&str, &str), dst: &str, sent_on: bool) -> bool {
+        let mut rules = t.chains["BIRDO_DNS_GUARD_FWD"].clone();
+        rules.retain_mut(|rule| {
+            let words: Vec<&str> = rule.iter().map(String::as_str).collect();
+            let (hit, judged) = match words.as_slice() {
+                ["!", "-o", out, "-m", "conntrack", "--ctstate", "DNAT", ..] => {
+                    (sent_on && *out != oif, 7)
+                }
+                ["-m", "physdev", "--physdev-is-bridged", ..] => (iif == oif, 3),
+                _ => return true,
+            };
+            rule.drain(..judged);
+            hit
+        });
+        let query = Packet {
+            from: Some((iif, "172.17.0.9".parse().expect("an address"))),
+            oif,
+            ..out("udp", dst, 53)
+        };
+        verdict(&rules, &query) != DROPPED
+    }
+
+    /// A name server in a container of this machine is still asked: by the
+    /// home at a published port, by another container and by this machine.
+    /// The home router is not, by a published port that leads to it neither.
+    #[test]
+    fn a_name_server_in_a_container_of_this_machine_is_still_asked() {
+        const CONTAINER: &str = "172.17.0.2";
+        const BRIDGE: &str = "docker0";
+        let t = guarded_beside(&docker(), "192.168.1.2", false);
+        let without = guarded("192.168.1.2", false);
+        for (hop, dst, sent_on, passes, what) in [
+            ((ETH, BRIDGE), CONTAINER, true, true, "the home"),
+            ((BRIDGE, BRIDGE), CONTAINER, false, true, "a neighbour"),
+            // A bridge made during the session, or a guest without one.
+            ((ETH, "veth7"), CONTAINER, true, true, "a late bridge"),
+            ((ETH, "veth7"), CONTAINER, false, false, "no published port"),
+            ((BRIDGE, ETH), ROUTER, false, false, "the router"),
+            ((BRIDGE, ETH), ROUTER, true, false, "a port to the router"),
+        ] {
+            assert_eq!(forwards(&t, hop, dst, sent_on), passes, "{what}");
+            assert!(!forwards(&without, hop, dst, sent_on), "CONTROL: {what}");
+        }
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                assert_eq!(t.verdict(CONTAINER, BRIDGE, proto, port), "ACCEPT");
+                assert_eq!(without.verdict(CONTAINER, BRIDGE, proto, port), "DROP");
+                assert_eq!(t.verdict(ROUTER, ETH, proto, port), "DROP");
+            }
+        }
+    }
+
+    /// A virtual machine that is bridged to the network card is a computer of
+    /// the home network of its own: the home still asks a name server in it,
+    /// and it asks the router. What this machine sends or routes stays held.
+    /// The match is asked for only where the kernel has it in already.
+    #[test]
+    fn a_virtual_machine_bridged_to_the_network_card_is_left_alone() {
+        const CARD: &str = "br0";
+        const VM: &str = "192.168.1.50";
+        let guard = |bridged: bool| {
+            let guests = OwnGuests {
+                uplink: Some(CARD.to_string()),
+                bridged,
+                ..docker()
+            };
+            guarded_beside(&guests, "192.168.1.2", false)
+        };
+        let (t, without) = (guard(true), guard(false));
+        for (hop, dst, passes, what) in [
+            ((CARD, CARD), VM, true, "home to guest"),
+            ((CARD, CARD), ROUTER, true, "guest to router"),
+            (("docker0", CARD), VM, false, "container to guest"),
+            (("docker0", CARD), ROUTER, false, "container to router"),
+        ] {
+            assert_eq!(forwards(&t, hop, dst, false), passes, "{what}");
+            assert!(!forwards(&without, hop, dst, false), "CONTROL: {what}");
+        }
+        for dst in [VM, ROUTER] {
+            assert_eq!(t.verdict(dst, CARD, "udp", 53), "DROP", "{dst}");
+        }
+        assert!(!format!("{without:?}").contains("physdev"));
+
+        let root = tempfile::tempdir().expect("a folder");
+        let asked_for = || OwnGuests::beside(root.path(), None).bridged;
+        assert!(!asked_for(), "without br_netfilter");
+        let bridge = root.path().join("proc/sys/net/bridge");
+        std::fs::create_dir_all(&bridge).expect("a folder");
+        std::fs::write(bridge.join("bridge-nf-call-iptables"), "0").expect("a file");
+        assert!(asked_for(), "with br_netfilter, switched off");
+    }
+
+    /// An iptables that refuses to let the guests be asked costs no session
+    /// its start and opens nothing.
+    #[test]
+    fn a_refused_way_to_the_guests_leaves_the_guard_up() {
+        let relay: IpAddr = "203.0.113.9".parse().expect("an address");
+        let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &[], false, true);
+        let mut t = Table::default();
+        let mut refused = 0;
+        let up = install_dns_guard_with(
+            &mut |a: &[&str]| {
+                let words = ["docker0", "conntrack", "physdev"];
+                if words.iter().any(|word| a.contains(word)) {
+                    refused += 1;
+                    return Err("injected".into());
+                }
+                t.run(a)
+            },
+            &exempt,
+            &OwnGuests {
+                bridged: true,
+                ..docker()
+            },
+            false,
+        );
+        assert_eq!(up, Ok(()));
+        assert!(refused >= 4, "{refused} refused");
+        assert_eq!(t.verdict(ROUTER, ETH, "udp", 53), "DROP");
+        assert_eq!(t.verdict("172.17.0.2", "docker0", "udp", 53), "DROP");
+        assert!(!forwards(&t, ("docker0", ETH), ROUTER, false));
+    }
+
+    /// Only a bridge that leads to guests alone counts: none with a network
+    /// card in it, by itself or below a VLAN, and never the way out.
+    #[test]
+    fn a_bridge_with_a_way_out_is_no_bridge_to_guests() {
+        let net = tempfile::tempdir().expect("a folder");
+        let make = |dir: &str| std::fs::create_dir_all(net.path().join(dir)).expect("a folder");
+        for dir in [
+            "docker0/bridge",
+            "docker0/brif/veth1",
+            "br-empty/bridge",
+            "br-card/bridge",
+            "br-card/brif/veth2",
+            "br-card/brif/eth1",
+            "br-vlan/bridge",
+            "br-vlan/brif/eth1.5",
+            "br-out/bridge",
+            "br-out/brif/veth3",
+            "veth1",
+            "veth2",
+            "veth3",
+            "eth1/device",
+            "eth1.5/lower_eth1",
+        ] {
+            make(dir);
+        }
+        assert_eq!(
+            guest_bridges(net.path(), Some("br-out")),
+            ["br-empty", "docker0"]
+        );
+        let nowhere = net.path().join("nothing");
+        assert!(guest_bridges(&nowhere, None).is_empty());
+    }
+
+    /// With Local Network Sharing off the name server the user typed in goes on
+    /// answering, this machine and its guests; the router's own, which nobody
+    /// typed in, does not.
+    #[test]
+    fn with_sharing_off_the_typed_in_server_answers_and_the_routers_own_does_not() {
+        let relay: IpAddr = "203.0.113.9".parse().expect("an address");
+        let guest: IpAddr = "172.17.0.2".parse().expect("an address");
+        let guard = |dns: &str, custom_dns: bool| {
+            let dns = [dns.to_string()];
+            let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &dns, custom_dns, false);
+            let mut t = Table::default();
+            let guests = OwnGuests::default();
+            install_dns_guard_with(&mut |a: &[&str]| t.run(a), &exempt, &guests, false)
+                .expect("installs");
+            t
+        };
+        let typed_in = guard("192.168.1.2", true);
+        // A list from the VPN, not the user's: naming the router opens nothing.
+        let nobody = guard(ROUTER, false);
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                // Whether a lookup of this machine leaves, and a guest's.
+                let leaves = |t: &Table, dst: &str| {
+                    let hop = Packet {
+                        from: Some(("docker0", guest)),
+                        ..out(proto, dst, port)
+                    };
+                    let forwarded = verdict(&t.chains["BIRDO_DNS_GUARD_FWD"], &hop);
+                    let own = t.verdict(dst, ETH, proto, port);
+                    (own == "ACCEPT", forwarded != DROPPED)
+                };
+                let what = format!("{proto}/{port}");
+                assert_eq!(leaves(&typed_in, "192.168.1.2"), (true, true), "{what}");
+                assert_eq!(leaves(&typed_in, ROUTER), (false, false), "{what}");
+                assert_eq!(leaves(&nobody, ROUTER), (false, false), "{what}");
+            }
+        }
+    }
+
+    /// A server switch: the hold is lifted after the new session's start()
+    /// put its guard up, and must leave it. Then the guard goes too, a second
+    /// jump of a killed run included, and nothing of ours is left.
+    #[test]
+    fn lifting_the_switchs_hold_leaves_the_sessions_guard() {
+        let mut t = guarded("192.168.1.2", false);
+        install_hold_with(&mut |a: &[&str]| t.run(a), &sharing(true), false, true).expect("holds");
+        remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+        assert_eq!(t.output, ["BIRDO_DNS_GUARD"]);
+        assert_eq!(t.forward, ["BIRDO_DNS_GUARD_FWD"]);
+        assert_eq!(t.verdict(ROUTER, ETH, "udp", 53), "DROP");
+
+        t.output.push("BIRDO_DNS_GUARD".to_string());
+        remove_dns_guard_with(&mut |a: &[&str]| t.run(a));
+        assert_lifted(&t);
+    }
+
+    /// A guard that did not go in whole is an error, which fails the start.
+    #[test]
+    fn a_guard_that_is_refused_is_reported() {
+        for hook in ["OUTPUT", "FORWARD"] {
+            let mut t = Table::default();
+            let up = install_dns_guard_with(
+                &mut |a: &[&str]| {
+                    if a.starts_with(&["-I", hook]) {
+                        return Err("injected".into());
+                    }
+                    t.run(a)
+                },
+                &sharing(true),
+                &OwnGuests::default(),
+                false,
+            );
+            assert!(up.is_err(), "{hook} failed and nothing said so");
+            remove_dns_guard_with(&mut |a: &[&str]| t.run(a));
+            assert_lifted(&t);
+        }
+    }
+
+    /// Everything that ends a session without its stop() lifts the guard: a
+    /// failed connect, the exit cleanup, the next start of the app and
+    /// `--reconcile-and-exit`. Left up, it would drop every lookup of the
+    /// machine.
+    #[test]
+    fn every_end_of_a_session_lifts_the_guard() {
+        let lift = "vpn::tunnel_linux::remove_dns_guard();";
+        for (file, source, times) in [
+            ("main.rs", include_str!("../main.rs"), 3),
+            ("manager.rs", include_str!("manager.rs"), 1),
+        ] {
+            assert_eq!(source.matches(lift).count(), times, "{file}");
+        }
+    }
+
+    /// `--reconcile-and-exit` lifts what a killed session holds DNS with, as
+    /// root and beside no other copy, and before it puts the name servers
+    /// back. The program alone has that code, so its text is read.
+    #[test]
+    fn the_command_line_lifts_a_killed_sessions_guard() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        let body = |head: &str| {
+            let (_, body) = main.split_once(head).expect(head);
+            body.split_once("\n}\n").expect("its end").0
+        };
+        let in_order = |text: &str, steps: &[&str]| {
+            let mut rest = text;
+            for step in steps {
+                let (_, after) = rest.split_once(step).unwrap_or_else(|| panic!("{step}"));
+                rest = after;
+            }
+        };
+        in_order(
+            body("\nfn reconcile_and_exit() -> ! {\n"),
+            &[
+                "#[cfg(target_os = \"linux\")]\n    if let Err(why) = lift_last_runs_guard() {",
+                "std::process::exit(RECONCILE_REFUSED_EXIT);",
+                "let restored = vpn::dns_journal::reconcile();",
+            ],
+        );
+        in_order(
+            body("\nfn lift_last_runs_guard() -> Result<(), &'static str> {\n"),
+            &[
+                "if !crate::utils::elevation::is_elevated() {\n        return Err(",
+                "if !crate::utils::running_copy::is_the_only_copy(ENDING_COPY_PATIENCE) {\n        \
+                 return Err(",
+                "vpn::tunnel_linux::remove_dns_hold();",
+                "vpn::tunnel_linux::remove_dns_guard();",
+                "Ok(())",
+            ],
+        );
+    }
+
     #[test]
     fn an_install_hooks_one_chain_on_top_and_leaves_no_cover() {
         let table = installed(&sharing(false), false);
@@ -6473,6 +7064,9 @@ mod netns_teardown_tests {
             before,
             "Drop did not put /etc/resolv.conf back"
         );
+        // Nor the DNS guard, which would drop every lookup.
+        let guard = mangle_rules_of("BIRDO_DNS_GUARD");
+        assert!(guard.is_empty(), "Drop left the DNS guard: {guard:?}");
     }
 
     /// NEGATIVE CONTROL for the probe above: the same cancel, but the tunnel
@@ -6646,6 +7240,11 @@ mod netns_teardown_tests {
     struct ResolvedStandIn;
 
     const RESOLVED_STAND_IN: &str = "/run/birdo-netns-resolved";
+    /// The general name servers it read at its last restart, and what
+    /// it was told to ask through birdo0.
+    const RESOLVED_GENERAL: &str = "/run/birdo-netns-general";
+    const RESOLVED_LINKS: &str = "/run/birdo-netns-links";
+    const RESOLVED_FILES: &str = "/run/systemd/resolved.conf.d";
 
     impl ResolvedStandIn {
         fn succeeding(verbs: &[&str]) -> Self {
@@ -6653,11 +7252,31 @@ mod netns_teardown_tests {
                 .expect("configure the resolved stand-in");
             ResolvedStandIn
         }
+
+        /// The general name servers it asks now.
+        fn general(&self) -> String {
+            let read = std::fs::read_to_string(RESOLVED_GENERAL).unwrap_or_default();
+            read.trim().to_string()
+        }
+
+        /// It asks what it asked before the session, and at a restart of its
+        /// own it would again.
+        fn assert_as_before(&self, when: &str) {
+            assert_eq!(self.general(), "", "a general name server: {when}");
+            let left: Vec<_> = std::fs::read_dir(RESOLVED_FILES)
+                .into_iter()
+                .flatten()
+                .collect();
+            assert!(left.is_empty(), "{left:?} left: {when}");
+        }
     }
 
     impl Drop for ResolvedStandIn {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(RESOLVED_STAND_IN);
+            for file in [RESOLVED_STAND_IN, RESOLVED_GENERAL, RESOLVED_LINKS] {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir_all(RESOLVED_FILES);
         }
     }
 
@@ -7494,6 +8113,11 @@ mod netns_teardown_tests {
     /// list of the DNS hold (its chains, their covers, the jumps to them).
     /// Empty once DNS is the host's again.
     fn dns_hold_rules() -> Vec<String> {
+        mangle_rules_of("BIRDO_DNS_HOLD")
+    }
+
+    /// The lines of both listings that name a chain starting with `ours`.
+    fn mangle_rules_of(ours: &str) -> Vec<String> {
         let mut rules = Vec::new();
         for tool in ["iptables", "ip6tables"] {
             let out = cmd(tool)
@@ -7504,7 +8128,7 @@ mod netns_teardown_tests {
             rules.extend(
                 String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    .filter(|l| l.contains("BIRDO_DNS_HOLD"))
+                    .filter(|l| l.contains(ours))
                     .map(|l| format!("{tool}: {l}")),
             );
         }
@@ -7565,6 +8189,15 @@ mod netns_teardown_tests {
             held.is_empty(),
             "the switch left its DNS hold in force once B was up: {held:?}"
         );
+        // Lifting the hold must not take the new session's guard.
+        let guard = mangle_rules_of("BIRDO_DNS_GUARD");
+        for jump in [
+            "-A OUTPUT -j BIRDO_DNS_GUARD",
+            "-A FORWARD -j BIRDO_DNS_GUARD_FWD",
+        ] {
+            let hooked = guard.iter().filter(|l| l.ends_with(jump)).count();
+            assert_eq!(hooked, 2, "{jump}, once in each family: {guard:?}");
+        }
         vm.disconnect().await.expect("disconnect");
         let rules = ipv6_leak_block_rules();
         assert!(
@@ -8741,6 +9374,416 @@ mod netns_teardown_tests {
         drop(counters);
     }
 
+    // ── No lookup leaves beside the tunnel during a session ───────────
+
+    /// The namespace's home router: the uplink's gateway, on the network the
+    /// uplink is directly connected to, and the name server of [`FIXTURE`].
+    const HOME_ROUTER: &str = "10.99.0.1";
+
+    /// A lookup to [`HOME_ROUTER`] each way there is, and a counter for each
+    /// in mangle POSTROUTING, which a packet reaches only past every OUTPUT
+    /// chain. Removed on drop: every test here shares the namespace.
+    struct RouterLookups;
+
+    impl RouterLookups {
+        /// The last one is no lookup: the router's own page, which Local
+        /// Network Sharing and the directly connected network keep open.
+        const WAYS: [(&'static str, &'static str); 5] = [
+            ("udp", "53"),
+            ("tcp", "53"),
+            ("udp", "853"),
+            ("tcp", "853"),
+            ("tcp", "80"),
+        ];
+
+        fn count(verb: &str, (proto, port): (&str, &str)) -> bool {
+            cmd("iptables")
+                .args(["-w", "-t", "mangle", verb, "POSTROUTING", "-o", "uplink0"])
+                .args(["-d", HOME_ROUTER, "-p", proto, "--dport", port])
+                .args(["-j", "ACCEPT"])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        fn watch() -> Self {
+            let watch = Self;
+            for way in Self::WAYS {
+                assert!(Self::count("-A", way), "a counter for {way:?}");
+            }
+            watch
+        }
+
+        /// Try each way once, and say which left through the uplink.
+        fn leaving(&self) -> Vec<(&'static str, &'static str)> {
+            let zeroed = cmd("iptables")
+                .args(["-w", "-t", "mangle", "-Z", "POSTROUTING"])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(zeroed, "zero the counters");
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("a socket");
+            for (proto, port) in Self::WAYS {
+                let to: std::net::SocketAddr =
+                    format!("{HOME_ROUTER}:{port}").parse().expect("an address");
+                // Nobody answers there. What counts is whether it left.
+                if proto == "udp" {
+                    let _ = socket.send_to(b"birdo-lookup", to);
+                } else {
+                    let wait = Duration::from_millis(100);
+                    let _ = std::net::TcpStream::connect_timeout(&to, wait);
+                }
+            }
+            let out = cmd("iptables")
+                .args(["-w", "-t", "mangle", "-L", "POSTROUTING", "-n", "-v", "-x"])
+                .output()
+                .expect("read the counters");
+            let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+            let packets = |(proto, port): (&str, &str)| {
+                let way = format!("{proto} dpt:{port}");
+                listing
+                    .lines()
+                    .find(|l| l.contains(HOME_ROUTER) && l.contains(&way))
+                    .and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("no counter for {way} in:\n{listing}"))
+            };
+            Self::WAYS
+                .into_iter()
+                .filter(|way| packets(*way) > 0)
+                .collect()
+        }
+    }
+
+    impl Drop for RouterLookups {
+        fn drop(&mut self) {
+            for way in Self::WAYS {
+                Self::count("-D", way);
+            }
+        }
+    }
+
+    /// The kill switch off: during a session no lookup to the home router
+    /// leaves through the uplink, with Local Network Sharing on or off, while
+    /// the router itself stays reachable. Before the session and after its
+    /// stop() they all leave (the CONTROL), and nothing is left in mangle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_lets_no_lookup_out_to_the_home_router() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for sharing in [true, false] {
+            let before = router.leaving();
+            let key = WgPrivateKey::generate();
+            let relay = relay(key.public_key()).await;
+            let tunnel = LinuxTunnel::create(config(&relay), sharing)
+                .await
+                .expect("create the tunnel");
+            tunnel.start(key).await.expect("start the tunnel");
+            let during = router.leaving();
+            tunnel.stop().await.expect("stop the tunnel");
+            let left = mangle_rules_of("BIRDO_DNS_");
+            seen.push((sharing, before, during, router.leaving(), left));
+        }
+        drop(router);
+
+        for (sharing, before, during, after, left) in seen {
+            let when = format!("local network sharing {sharing}");
+            assert_eq!(before, RouterLookups::WAYS, "CONTROL, before: {when}");
+            assert_eq!(during, [("tcp", "80")], "during the session, {when}");
+            assert_eq!(after, RouterLookups::WAYS, "after the stop, {when}");
+            assert!(left.is_empty(), "left in mangle, {when}: {left:?}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// The user's own name server on the home network (a Pi-hole) is still
+    /// asked during the session once it is typed in, with Local Network
+    /// Sharing on or off. The test above is the other half: typed in by
+    /// nobody, the router is not asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_name_server_typed_in_on_the_home_network_is_still_asked() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for sharing in [true, false] {
+            let key = WgPrivateKey::generate();
+            let relay = relay(key.public_key()).await;
+            let mut typed_in = config(&relay);
+            typed_in.dns = vec![HOME_ROUTER.into()];
+            typed_in.custom_dns = true;
+            let tunnel = LinuxTunnel::create(typed_in, sharing)
+                .await
+                .expect("create the tunnel");
+            tunnel.start(key).await.expect("start the tunnel");
+            seen.push((sharing, router.leaving()));
+            tunnel.stop().await.expect("stop the tunnel");
+        }
+        drop(router);
+
+        for (sharing, during) in seen {
+            let when = format!("local network sharing {sharing}");
+            assert_eq!(during, RouterLookups::WAYS, "{when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A tunnel whose user typed in [`HOME_SERVER`], a name server on the home
+    /// network beside the router, and what [`tunnel`] gives with one.
+    async fn tunnel_with_a_home_server(sharing: bool) -> (LinuxTunnel, WgPrivateKey, Relay) {
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let mut typed_in = config(&relay);
+        typed_in.dns = vec![HOME_SERVER.into()];
+        typed_in.custom_dns = true;
+        let tunnel = LinuxTunnel::create(typed_in, sharing)
+            .await
+            .expect("create the tunnel");
+        (tunnel, key, relay)
+    }
+
+    const HOME_SERVER: &str = "10.99.0.53";
+    const RESOLVED_WORKS: [&str; 3] = ["dns", "domain", "revert"];
+
+    /// With systemd-resolved, a home name server the user typed in is
+    /// the machine's general one for the length of the session, and no server
+    /// of birdo0's. After stop() names are asked as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_typed_in_home_server_is_the_general_one_until_the_disconnect() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        tunnel.start(key).await.expect("start the tunnel");
+        let general = resolved.general();
+        tunnel.stop().await.expect("stop the tunnel");
+
+        assert_eq!(general, HOME_SERVER, "during the session");
+        resolved.assert_as_before("after the stop");
+        assert!(
+            !Path::new(RESOLVED_LINKS).exists(),
+            "birdo0 got name servers of its own"
+        );
+        assert_eq!(resolv_conf(), before);
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// With such a server no lookup leaves to the home router either:
+    /// not during the session, with Local Network Sharing on or off, and not
+    /// through the kill switch's block while no tunnel is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn no_lookup_leaves_to_the_home_router_with_a_typed_in_home_server() {
+        use crate::commands::killswitch::{
+            disarm, netns_kill_switch, set_lan_resolvers, set_lan_sharing,
+        };
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let _resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for sharing in [true, false] {
+            let (tunnel, key, _relay) = tunnel_with_a_home_server(sharing).await;
+            tunnel.start(key).await.expect("start the tunnel");
+            let during = router.leaving();
+            tunnel.stop().await.expect("stop the tunnel");
+            let when = format!("a session, local network sharing {sharing}");
+            seen.push((when, during, router.leaving()));
+        }
+        set_lan_sharing(true);
+        set_lan_resolvers(&[HOME_SERVER.to_string()]);
+        let armed = netns_kill_switch::arm().await;
+        let blocked = router.leaving();
+        let lifted = disarm().await;
+        drop(armed);
+        set_lan_resolvers(&[]);
+        set_lan_sharing(false);
+        lifted.expect("lift the block-all, as a Disconnect does");
+        seen.push(("the block".to_string(), blocked, router.leaving()));
+        drop(router);
+
+        for (when, during, after) in seen {
+            assert_eq!(during, [("tcp", "80")], "{when}");
+            assert_eq!(after, RouterLookups::WAYS, "CONTROL, after {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A lookup the guard holds is refused by TCP at once, since
+    /// systemd-resolved waits for it otherwise, with a home server typed in or
+    /// not. The router's own page is not refused, and after stop(), or for a
+    /// killed session at the next start, nothing is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_held_lookup_by_tcp_is_refused_at_once() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_dns_guard();
+        let _resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let refused = || {
+            ["53", "853", "80"].map(|port| {
+                let to: std::net::SocketAddr =
+                    format!("{HOME_ROUTER}:{port}").parse().expect("an address");
+                std::net::TcpStream::connect_timeout(&to, Duration::from_millis(100))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            })
+        };
+        let mut seen = Vec::new();
+        for typed_in in [true, false] {
+            let (tunnel, key, relay) = tunnel_with_a_home_server(true).await;
+            let tunnel = if typed_in {
+                tunnel
+            } else {
+                LinuxTunnel::create(config(&relay), true)
+                    .await
+                    .expect("create the tunnel")
+            };
+            tunnel.start(key).await.expect("start the tunnel");
+            let during = refused();
+            tunnel.stop().await.expect("stop the tunnel");
+            seen.push((typed_in, during, refused()));
+        }
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(true).await;
+        tunnel.start(key).await.expect("start the tunnel");
+        // What the next start of a killed session's app runs.
+        remove_dns_guard();
+        let at_the_next_start = refused();
+        tunnel.stop().await.expect("stop the tunnel");
+
+        for (typed_in, during, after) in seen {
+            assert_eq!(during, [true, true, false], "typed in: {typed_in}");
+            assert_eq!(after, [false; 3], "after the stop, typed in: {typed_in}");
+        }
+        assert_eq!(at_the_next_start, [false; 3], "at the next start");
+        assert!(net().nothing_of_ours());
+    }
+
+    /// A session killed with its general name server set. What the
+    /// next start runs takes it back; it reads only the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_killed_sessions_general_name_server_is_taken_back_at_the_next_start() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        tunnel.start(key).await.expect("start the tunnel");
+        assert_eq!(resolved.general(), HOME_SERVER, "precondition");
+
+        assert!(
+            crate::vpn::dns_journal::reconcile(),
+            "the recovery restored nothing"
+        );
+        let general = resolved.general();
+        let pinned = resolv_conf();
+        // As with a stub resolv.conf, which leaves no journal: the file alone
+        // is enough.
+        general_dns::set(&[HOME_SERVER.into()], None).expect("set once more");
+        let restored = crate::vpn::dns_journal::reconcile();
+        // Cleanup: the disconnect finds nothing more of it.
+        tunnel.stop().await.expect("stop()");
+
+        assert_eq!(general, "", "still asked after the recovery");
+        assert_eq!(pinned, before, "resolv.conf was not put back");
+        assert!(restored, "without a journal, nothing was taken back");
+        resolved.assert_as_before("after the recovery");
+        assert!(net().nothing_of_ours());
+    }
+
+    /// A start() that is dropped with everything in, and one whose
+    /// name server systemd-resolved does not take, leave it as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_failed_start_takes_the_general_name_server_back() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        let snapshot = Arc::clone(&tunnel.network_snapshot);
+        let (task, guard) = spawn_parked_after_dns_pin(snapshot, async move {
+            let result = tunnel.start(key).await;
+            eprintln!("start() was meant to be cancelled, but returned {result:?}");
+        })
+        .await;
+        let parked = resolved.general();
+        task.abort();
+        let _ = task.await;
+        drop(guard);
+        assert!(super::emergency_teardowns().settled().await);
+        assert_eq!(parked, HOME_SERVER, "precondition: it was set");
+        resolved.assert_as_before("after the dropped start");
+        assert_eq!(resolv_conf(), before);
+        drop(resolved);
+
+        // It cannot be asked what it took.
+        let resolved = ResolvedStandIn::succeeding(&["domain", "revert"]);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        let result = tunnel.start(key).await;
+        if result.is_ok() {
+            let _ = tunnel.stop().await;
+        }
+        assert!(result.is_err(), "connected without the typed-in server");
+        resolved.assert_as_before("after the failed start");
+        assert_eq!(resolv_conf(), before);
+        assert!(net().nothing_of_ours());
+    }
+
+    /// The kill switch's block with no tunnel up (the app is reconnecting) and
+    /// Local Network Sharing on: the local network stays reachable, but no
+    /// lookup to the home router leaves, unless the user typed it in as the
+    /// name server. Lifted, everything leaves again (the CONTROL).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_block_lets_no_lookup_out_to_the_home_router_while_reconnecting() {
+        use crate::commands::killswitch::{
+            disarm, netns_kill_switch, set_lan_resolvers, set_lan_sharing,
+        };
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for typed_in in [Vec::new(), vec![HOME_ROUTER.to_string()]] {
+            set_lan_sharing(true);
+            set_lan_resolvers(&typed_in);
+            let armed = netns_kill_switch::arm().await;
+            let blocked = router.leaving();
+            let lifted = disarm().await;
+            drop(armed);
+            set_lan_resolvers(&[]);
+            set_lan_sharing(false);
+            lifted.expect("lift the block-all, as a Disconnect does");
+            seen.push((blocked, router.leaving()));
+        }
+        drop(router);
+
+        let ways = RouterLookups::WAYS.to_vec();
+        for ((blocked, lifted), (want, when)) in seen.into_iter().zip([
+            (vec![("tcp", "80")], "the router is not the user's choice"),
+            (ways.clone(), "the user typed the router in"),
+        ]) {
+            assert_eq!(blocked, want, "with the block up: {when}");
+            assert_eq!(lifted, ways, "CONTROL, once it is lifted: {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
     // ── Packets this machine forwards: containers, virtual machines, hotspot guests ──
 
     /// Another machine: a network namespace of its own at the far end of a
@@ -8826,19 +9869,7 @@ mod netns_teardown_tests {
 
         /// A UDP socket on this machine, talking to `to`.
         fn socket(&self, to: &'static str) -> std::net::UdpSocket {
-            self.on(move || {
-                let any = if to.starts_with('[') {
-                    "[::]:0"
-                } else {
-                    "0.0.0.0:0"
-                };
-                let socket = std::net::UdpSocket::bind(any).expect("a socket on the machine");
-                socket.connect(to).expect("a route from the machine");
-                socket
-                    .set_read_timeout(Some(Duration::from_millis(100)))
-                    .expect("a read timeout");
-                socket
-            })
+            self.on(move || socket_to(to))
         }
 
         /// Answer every datagram to `at` with the same datagram.
@@ -8870,6 +9901,21 @@ mod netns_teardown_tests {
             }
             let _ = ip(&["link", "del", self.near]);
         }
+    }
+
+    /// A UDP socket where the calling thread is, talking to `to`.
+    fn socket_to(to: &str) -> std::net::UdpSocket {
+        let any = if to.starts_with('[') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = std::net::UdpSocket::bind(any).expect("a socket on the machine");
+        socket.connect(to).expect("a route from the machine");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("a read timeout");
+        socket
     }
 
     fn ip_ok(args: &[&str]) {
@@ -8952,23 +9998,26 @@ mod netns_teardown_tests {
         "[2001:db8:77::77]:9",
     ];
 
-    /// Which of [`GUEST_SENDS_TO`] answer on `sockets`, one for each, in that
-    /// order. Every datagram is its own, so a late answer counts for nothing.
-    fn answering(sockets: &[std::net::UdpSocket]) -> Vec<&'static str> {
+    /// Whether what `socket` talks to answers. Every datagram is its own, so a
+    /// late answer counts for nothing.
+    fn answers(socket: &std::net::UdpSocket) -> bool {
         static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let answers = |socket: &std::net::UdpSocket| {
-            let mut buf = [0u8; 64];
-            (0..3).any(|_| {
-                let datagram = SENT.fetch_add(1, Ordering::SeqCst).to_be_bytes();
-                let _ = socket.send(&datagram);
-                while let Ok(n) = socket.recv(&mut buf) {
-                    if buf[..n] == datagram {
-                        return true;
-                    }
+        let mut buf = [0u8; 64];
+        (0..3).any(|_| {
+            let datagram = SENT.fetch_add(1, Ordering::SeqCst).to_be_bytes();
+            let _ = socket.send(&datagram);
+            while let Ok(n) = socket.recv(&mut buf) {
+                if buf[..n] == datagram {
+                    return true;
                 }
-                false
-            })
-        };
+            }
+            false
+        })
+    }
+
+    /// Which of [`GUEST_SENDS_TO`] answer on `sockets`, one for each, in that
+    /// order.
+    fn answering(sockets: &[std::net::UdpSocket]) -> Vec<&'static str> {
         GUEST_SENDS_TO
             .into_iter()
             .zip(sockets)
@@ -9185,6 +10234,371 @@ mod netns_teardown_tests {
             assert!(rules.is_empty(), "left in mangle, {when}: {rules:?}");
             assert!(open, "a guest's way out stayed shut, {when}");
         }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// With the kill switch off, a session's DNS guard holds a
+    /// guest's lookup to the home router, on a socket in use before it as on a
+    /// new one, and nothing else the guest sends. Lifted, it leaves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_dns_guard_holds_a_guests_lookup_to_the_home_router() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let neighbours = Neighbours::start();
+        let before = neighbours.all_answering("with nothing guarded").await;
+
+        let relay: std::net::IpAddr = "203.0.113.7".parse().expect("an address");
+        let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &[], false, true);
+        let up = install_dns_guard(&exempt, &OwnGuests::default());
+        let old = answering(&before);
+        let new = answering(&neighbours.sockets());
+        remove_dns_guard();
+        let rules = mangle_rules_of("BIRDO_DNS_GUARD");
+        let back = still_answering(&before).await;
+        drop(neighbours);
+
+        up.expect("the guard");
+        let want: Vec<_> = GUEST_SENDS_TO
+            .into_iter()
+            .filter(|to| *to != "192.168.1.1:53")
+            .collect();
+        assert_eq!(new, want, "new sockets, with the guard up");
+        assert_eq!(old, want, "sockets in use before the guard");
+        assert!(rules.is_empty(), "left in mangle: {rules:?}");
+        assert!(back, "a guest's lookups stayed shut");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A bridge of this machine, as Docker has one for its containers. Deleted
+    /// on drop.
+    struct Bridge(&'static str);
+
+    impl Bridge {
+        fn start(name: &'static str, address: &str) -> Self {
+            ip_ok(&["link", "add", name, "type", "bridge", "forward_delay", "0"]);
+            let bridge = Self(name);
+            Machine::address(name, &[address]);
+            bridge
+        }
+
+        /// A machine on it, with the address `there` and its way out `via`.
+        fn machine(
+            &self,
+            near: &'static str,
+            far: &'static str,
+            there: &'static [&'static str],
+            via: &'static [&'static str],
+        ) -> Machine {
+            let machine = Machine::start(near, &[], far, there, via);
+            ip_ok(&["link", "set", near, "master", self.0]);
+            machine
+        }
+    }
+
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            let _ = ip(&["link", "del", self.0]);
+        }
+    }
+
+    /// Lookups that come in by one link for a port of this machine are sent on
+    /// to `to`, as Docker publishes a container's port. Undone on drop.
+    struct Published {
+        iif: &'static str,
+        port: &'static str,
+        to: &'static str,
+    }
+
+    impl Published {
+        fn start(iif: &'static str, port: &'static str, to: &'static str) -> Self {
+            let published = Self { iif, port, to };
+            assert!(published.rule("-A"), "send {iif}, port {port} on to {to}");
+            published
+        }
+
+        fn rule(&self, verb: &str) -> bool {
+            cmd("iptables")
+                .args(["-w", "-t", "nat", verb, "PREROUTING", "-i", self.iif])
+                .args(["-p", "udp", "--dport", self.port])
+                .args(["-j", "DNAT", "--to-destination", self.to])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    impl Drop for Published {
+        fn drop(&mut self) {
+            self.rule("-D");
+        }
+    }
+
+    /// The default route through the home router beside `dev`. Dropped, it is
+    /// as scripts/ci/linux-netns-tests.sh made it.
+    struct WayOut;
+
+    impl WayOut {
+        fn through_home(dev: &str) -> Self {
+            let way_out = Self;
+            let home = ["default", "via", "192.168.1.1", "dev", dev];
+            ip_ok(&[&["route", "replace"][..], &home[..]].concat());
+            way_out
+        }
+    }
+
+    impl Drop for WayOut {
+        fn drop(&mut self) {
+            let uplink = ["default", "via", "10.99.0.1", "dev", "uplink0"];
+            let _ = ip(&[&["route", "replace"][..], &uplink[..]].concat());
+        }
+    }
+
+    /// Lookups between two machines on a bridge pass iptables only where
+    /// Docker, or anyone, has the kernel's br_netfilter in.
+    fn bridges_pass_iptables() {
+        let shown = ["iptables", "ip6tables"].map(|tool| {
+            std::fs::write(format!("/proc/sys/net/bridge/bridge-nf-call-{tool}"), "1").is_ok()
+        });
+        let filtered = shown == [true; 2];
+        println!("lookups on the bridge pass iptables here: {filtered}");
+    }
+
+    /// Who is answered during a session, by `answered`. Before it and after it
+    /// `everyone` is (the CONTROL), and it leaves no guard behind.
+    async fn answered_in_a_session(
+        everyone: usize,
+        answered: impl Fn() -> Vec<&'static str>,
+    ) -> Vec<&'static str> {
+        let all = || answered().len() == everyone;
+        let before = wait_until(Duration::from_secs(10), all).await;
+        assert!(before, "CONTROL, before the session: only {:?}", answered());
+
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let tunnel = LinuxTunnel::create(config(&relay), false)
+            .await
+            .expect("create the tunnel");
+        tunnel.start(key).await.expect("start the tunnel");
+        let during = answered();
+        tunnel.stop().await.expect("stop the tunnel");
+        let left = mangle_rules_of("BIRDO_DNS_");
+        let after = wait_until(Duration::from_secs(10), all).await;
+
+        assert!(after, "CONTROL, after the stop: only {:?}", answered());
+        assert!(left.is_empty(), "left in mangle: {left:?}");
+        during
+    }
+
+    /// With the kill switch off, a name server in a container of this machine
+    /// is asked during a session as before it: by the home at a published
+    /// port, by another container and by this machine. A container's lookup to
+    /// the home router is held, by a published port that leads there as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_lets_a_name_server_in_a_container_be_asked() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let _forwarding = Forwarding::start();
+        bridges_pass_iptables();
+
+        let mut home = Machine::start(
+            "home0",
+            &["192.168.1.2/24"],
+            "home1",
+            &["192.168.1.1/24"],
+            &["192.168.1.2"],
+        );
+        home.serve("192.168.1.1:53");
+        let _way_out = WayOut::through_home("home0");
+        let bridge = Bridge::start("box0", "172.18.0.1/24");
+        let mut server = bridge.machine("box1", "box2", &["172.18.0.2/24"], &["172.18.0.1"]);
+        server.serve("172.18.0.2:53");
+        let neighbour = bridge.machine("box3", "box4", &["172.18.0.3/24"], &["172.18.0.1"]);
+        // A guest on no bridge: only its published port leads to it.
+        let mut guest = Machine::start(
+            "guest0",
+            &["172.17.0.1/24"],
+            "guest1",
+            &["172.17.0.2/24"],
+            &["172.17.0.1"],
+        );
+        guest.serve("172.17.0.2:53");
+        let _published = [
+            Published::start("home0", "53", "172.18.0.2:53"),
+            Published::start("home0", "5300", "172.17.0.2:53"),
+            Published::start("box0", "5300", "192.168.1.1:53"),
+        ];
+
+        // Who is answered, each on a new socket.
+        let answered = || -> Vec<&'static str> {
+            [
+                ("the home", home.socket("192.168.1.2:53")),
+                ("the home, no bridge", home.socket("192.168.1.2:5300")),
+                ("a neighbour", neighbour.socket("172.18.0.2:53")),
+                ("this machine", socket_to("172.18.0.2:53")),
+                ("the router", neighbour.socket("192.168.1.1:53")),
+                ("the router, by a port", neighbour.socket("172.18.0.1:5300")),
+            ]
+            .into_iter()
+            .filter(|(_, socket)| answers(socket))
+            .map(|(who, _)| who)
+            .collect()
+        };
+        let during = answered_in_a_session(6, answered).await;
+
+        assert_eq!(
+            during,
+            [
+                "the home",
+                "the home, no bridge",
+                "a neighbour",
+                "this machine"
+            ],
+            "during the session"
+        );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// The home of a machine that has its network card in a bridge: `lan0` has
+    /// the way to the home in it, a virtual machine and this machine's own
+    /// address. A container is behind a bridge of its own.
+    struct BridgedCard {
+        container: Machine,
+        _bridge: Bridge,
+        _way_out: WayOut,
+        guest: Machine,
+        home: Machine,
+        _lan: Bridge,
+        _forwarding: Forwarding,
+    }
+
+    impl BridgedCard {
+        /// Who `lan0` passes on, and so stays answered in every hold of ours.
+        const PASSED_ON: [&'static str; 4] = [
+            "home to guest",
+            "guest to router",
+            "home to guest, IPv6",
+            "guest outside, IPv6",
+        ];
+
+        fn start() -> Self {
+            let forwarding = Forwarding::start();
+            bridges_pass_iptables();
+            let lan = Bridge::start("lan0", "192.168.1.2/24");
+            Machine::address("lan0", &["2001:db8:98::2/64"]);
+            let mut home = lan.machine(
+                "home0",
+                "home1",
+                &["192.168.1.1/24", "2001:db8:98::1/64", "2001:db8:5::1/128"],
+                &["192.168.1.2", "2001:db8:98::2"],
+            );
+            home.serve("192.168.1.1:53");
+            home.serve("[2001:db8:5::1]:9");
+            let mut guest = lan.machine(
+                "vm0",
+                "vm1",
+                &["192.168.1.50/24", "2001:db8:98::50/64"],
+                &["192.168.1.1", "2001:db8:98::1"],
+            );
+            guest.serve("192.168.1.50:53");
+            guest.serve("[2001:db8:98::50]:9");
+            let way_out = WayOut::through_home("lan0");
+            ip_ok(&["route", "add", "2001:db8:5::1", "via", "2001:db8:98::1"]);
+            let bridge = Bridge::start("box0", "172.18.0.1/24");
+            Machine::address("box0", &["fd00:18::1/64"]);
+            let container = bridge.machine(
+                "box1",
+                "box2",
+                &["172.18.0.2/24", "fd00:18::2/64"],
+                &["172.18.0.1", "fd00:18::1"],
+            );
+            Self {
+                container,
+                _bridge: bridge,
+                _way_out: way_out,
+                guest,
+                home,
+                _lan: lan,
+                _forwarding: forwarding,
+            }
+        }
+
+        /// Who is answered, each on a new socket.
+        fn answered(&self) -> Vec<&'static str> {
+            let (router, guest) = ("192.168.1.1:53", "192.168.1.50:53");
+            let (outside, guest_v6) = ("[2001:db8:5::1]:9", "[2001:db8:98::50]:9");
+            [
+                ("home to guest", self.home.socket(guest)),
+                ("guest to router", self.guest.socket(router)),
+                ("container to router", self.container.socket(router)),
+                ("this machine to router", socket_to(router)),
+                ("home to guest, IPv6", self.home.socket(guest_v6)),
+                ("guest outside, IPv6", self.guest.socket(outside)),
+                ("container outside, IPv6", self.container.socket(outside)),
+                ("this machine outside, IPv6", socket_to(outside)),
+            ]
+            .into_iter()
+            .filter(|(_, socket)| answers(socket))
+            .map(|(who, _)| who)
+            .collect()
+        }
+    }
+
+    /// With the kill switch off, a virtual machine that is bridged to the
+    /// network card stays as it is during a session without IPv6: the home's
+    /// lookups to a name server in it, its own to the router, and its IPv6. A
+    /// container's, which this machine routes, are held, and this machine's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_leaves_a_bridged_virtual_machine_alone() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let card = BridgedCard::start();
+        let during = answered_in_a_session(8, || card.answered()).await;
+        drop(card);
+
+        assert_eq!(during, BridgedCard::PASSED_ON, "during the session");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// The same between the two sessions of a server switch, with the leak
+    /// block and the switch's hold up as the manager puts them up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_server_switch_leaves_a_bridged_virtual_machine_alone() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let card = BridgedCard::start();
+        let all = || card.answered().len() == 8;
+        let before = wait_until(Duration::from_secs(10), all).await;
+
+        let exempt = super::super::dns_hold::dns_hold_exempt("203.0.113.7:51820", &[], false)
+            .with_ipv4_hold(Vec::new(), 0);
+        let (block, blocked) = hold_ipv6_leak_block();
+        let (hold, held) = hold_dns(&exempt);
+        let during = card.answered();
+        drop(hold);
+        drop(block);
+        remove_ipv6_leak_block();
+        let left = [dns_hold_rules(), ipv6_leak_block_rules()].concat();
+        let after = wait_until(Duration::from_secs(10), all).await;
+        drop(card);
+
+        assert!(before && after, "CONTROL: {before} {after}");
+        blocked.expect("the leak block");
+        held.expect("the hold");
+        assert_eq!(during, BridgedCard::PASSED_ON, "during the switch");
+        assert!(left.is_empty(), "left behind: {left:?}");
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
     }

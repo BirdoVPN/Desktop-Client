@@ -528,11 +528,13 @@ fn activate_locked() -> Result<(), String> {
     // previous relay finishes first and is re-armed. So the last re-arm is
     // always built from the latest relay, as macOS's (P3-3).
     let (control_plane, control_plane_gen) = crate::api::doh_resolver::control_plane();
+    let lan_resolvers = crate::commands::killswitch::lan_resolvers();
     let inputs = iptables_policy::BlockAll {
         relay: crate::commands::killswitch::vpn_server_ip(),
         control_plane: &control_plane,
         euid: unsafe { libc::geteuid() },
         lan_sharing: crate::commands::killswitch::lan_sharing_enabled(),
+        lan_resolvers: &lan_resolvers,
     };
     // Review of #259 (L3): `permits` is lock-free, and PERMITTED_GEN is
     // u64::MAX while nothing is live — so on a FIRST activation an address
@@ -1035,6 +1037,7 @@ mod iptables_chain_tests {
             control_plane: &control,
             euid,
             lan_sharing: true,
+            lan_resolvers: &[Ipv4Addr::new(192, 168, 1, 2)],
         };
         let want = iptables_policy::block_all(&inputs);
         // Not 0 or 1, the generations the kill switch itself swaps between,
@@ -1172,6 +1175,15 @@ mod iptables_chain_tests {
             oif: "eth0",
             uid: euid,
         };
+        // As the kernel holds it: with Local Network Sharing on, a
+        // lookup goes to the user's own name server and not to the router.
+        for port in [53, 853] {
+            for (last, want) in [(1, "DROP"), (2, "ACCEPT")] {
+                let to = IpAddr::V4(Ipv4Addr::new(192, 168, 1, last));
+                let got = check::verdict(&rules, &udp(40000, to, port));
+                assert_eq!(got, Some(want), "{to}:{port}\n{v4}");
+            }
+        }
         let google = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
         for (sport, to, want) in [
             (40000, google, "DROP"),
