@@ -36,6 +36,12 @@
 //!   session the user just ended. A user who chose to be disconnected is never
 //!   connected again by it. A sign-in typed in by hand discards it too: the
 //!   session belonged to whoever was signed in before.
+//! - A quit leaves a record on disk that this run could not read at its start
+//!   ([`discard_at_exit`], MR-3661). An app that runs as root records its
+//!   session as root, and the restart into the installed update runs as the
+//!   user: it can neither read that record nor bring the session back, and
+//!   quitting it, to start BirdoVPN as root again, ends no session. The start
+//!   as root finds the record then, under the limits below.
 //!
 //! At start ([`load_at_start`]) the record is read and DELETED (one exception
 //! below): it is used once, and one that cannot be deleted, or is larger than
@@ -245,6 +251,10 @@ struct ResumeStore {
     /// This start was not the one after the update and left the record on disk
     /// for it. A session of this run takes the record's place.
     left: AtomicBool,
+    /// MR-3661: at its start this run was refused the record on disk (root's,
+    /// and this run is not root), and no session of its own is on record yet.
+    /// Never on Windows, where every run has the same rights.
+    unread: AtomicBool,
 }
 
 impl ResumeStore {
@@ -258,6 +268,7 @@ impl ResumeStore {
             update_failed: AtomicBool::new(false),
             failure_untold: AtomicBool::new(false),
             left: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
         }
     }
 
@@ -349,9 +360,22 @@ impl ResumeStore {
     }
 
     fn discard(&self) {
+        self.end(false);
+    }
+
+    /// MR-3661: a quit. A record this run could not read stays where it is.
+    fn discard_at_exit(&self) {
+        self.end(self.unread.load(Ordering::SeqCst));
+    }
+
+    fn end(&self, leave_the_file: bool) {
         let mut pending = self.pending();
         self.ended_by_choice.store(true, Ordering::SeqCst);
         *pending = None;
+        if leave_the_file {
+            tracing::info!("Left the VPN session record of another user's run where it is");
+            return;
+        }
         if let Some(dir) = &self.dir {
             if dir.remove_file(FILE_NAME).is_ok() {
                 tracing::info!(
@@ -370,6 +394,8 @@ impl ResumeStore {
                 let _ = crate::utils::in_place(|| dir.remove_file(FILE_NAME));
             }
         }
+        // From here on a quit ends this run's own session.
+        self.unread.store(false, Ordering::SeqCst);
     }
 }
 
@@ -414,9 +440,15 @@ impl ResumeStore {
         // before the delete. Both through checked handles (MR-1945): a
         // junction planted on the folder neither feeds this a file from
         // elsewhere nor has the delete remove one.
-        dir.open_rw(FILE_NAME)
-            .ok()?
-            .take(MAX_RECORD_BYTES + 1)
+        let file = match dir.open_rw(FILE_NAME) {
+            Ok(file) => file,
+            Err(e) => {
+                let refused = e.kind() == std::io::ErrorKind::PermissionDenied;
+                self.unread.store(cfg!(unix) && refused, Ordering::SeqCst);
+                return None;
+            }
+        };
+        file.take(MAX_RECORD_BYTES + 1)
             .read_to_end(&mut bytes)
             .ok()?;
         let oversized = bytes.len() as u64 > MAX_RECORD_BYTES;
@@ -691,6 +723,12 @@ pub fn load_at_start() {
 /// Nothing is recorded again until [`session_started`].
 pub fn discard() {
     crate::utils::in_place(|| STORE.discard());
+}
+
+/// The end of a session by quitting the app (`session::end_session`): as
+/// [`discard`], but a record this run could not read stays (MR-3661).
+pub fn discard_at_exit() {
+    crate::utils::in_place(|| STORE.discard_at_exit());
 }
 
 /// A new session is on record (`AutoReconnectService::store_last_config`):
@@ -1185,6 +1223,68 @@ mod tests {
         found.load(None, "1.4.48", T + 5);
         found.discard();
         assert_eq!(found.take("1.4.48", T + 6), None);
+
+        // A quit too: this run's own session, or a record it has read.
+        let quits = store(&dir);
+        quits.record(single("node-7"), "1.4.47", T);
+        quits.discard_at_exit();
+        assert!(!dir.path().join(FILE_NAME).exists());
+        quits.record(single("node-7"), "1.4.47", T);
+        assert!(!dir.path().join(FILE_NAME).exists(), "recorded after a quit");
+    }
+
+    /// A run that is refused the record on disk, as one without root is
+    /// refused root's: mode 0 keeps the file's own user out as well (not
+    /// root, which these tests do not run as).
+    #[cfg(unix)]
+    fn refused_the_record(dir: &tempfile::TempDir) -> ResumeStore {
+        store(dir).record(single("node-7"), "1.4.58", T);
+        open_to(dir, 0);
+        let run = store(dir);
+        run.load(None, "1.4.59", T + 30);
+        assert_eq!(run.take("1.4.59", T + 31), None);
+        assert!(dir.path().join(FILE_NAME).exists());
+        run
+    }
+
+    #[cfg(unix)]
+    fn open_to(dir: &tempfile::TempDir, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(dir.path().join(FILE_NAME), mode).unwrap();
+    }
+
+    /// MR-3661: the app updated itself as root, and the restart runs as the
+    /// user. Quitting that run, to start BirdoVPN as root again, leaves root's
+    /// record for the start that can read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_leaves_a_record_this_run_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        refused_the_record(&dir).discard_at_exit();
+        assert!(dir.path().join(FILE_NAME).exists());
+
+        open_to(&dir, 0o600);
+        let root = store(&dir);
+        root.load(None, "1.4.59", T + 120);
+        assert_eq!(root.take("1.4.59", T + 121), Some(single("node-7")));
+        assert!(!dir.path().join(FILE_NAME).exists(), "used once");
+    }
+
+    /// MR-3661: every other end of a session (a sign-out, a sign-in typed in
+    /// by hand) ends that record too, and so does a quit once this run has had
+    /// a session of its own.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_quit_without_a_session_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        refused_the_record(&dir).discard();
+        assert!(!dir.path().join(FILE_NAME).exists());
+
+        let run = refused_the_record(&dir);
+        run.session_started();
+        run.discard_at_exit();
+        assert!(!dir.path().join(FILE_NAME).exists());
     }
 
     /// Review of #276, L1: Disconnect discards first and clears the session on
@@ -1605,6 +1705,15 @@ mod tests {
             .expect("discard");
         let teardown = end.find("spawn(tear_down(").expect("teardown");
         assert!(guard < discard && discard < teardown);
+        // MR-3661: a quit, and nothing else, may leave a record on disk.
+        let quit = end
+            .find("if reason == EndReason::AppExit {")
+            .expect("the quit");
+        let leaves = end
+            .find("crate::commands::update_resume::discard_at_exit();")
+            .expect("its own discard");
+        assert!(quit < leaves && leaves < guard);
+        assert_eq!(end.matches("discard_at_exit").count(), 1);
     }
 
     /// main.rs loads the record at start, records at an exit that skipped the

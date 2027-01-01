@@ -1810,8 +1810,11 @@ const RELEASE_DEADLINE: Duration = Duration::from_secs(40);
 pub async fn end_session(app: &AppHandle, reason: EndReason) {
     tracing::info!("Ending the VPN session ({reason:?})");
     // MR-1861: only the session an update ends is put back by the version it
-    // installs; any other end is the user's (or the server's) choice.
-    if reason != EndReason::Update {
+    // installs; any other end is the user's (or the server's) choice. MR-3661:
+    // but a quit leaves a record that this run could not read.
+    if reason == EndReason::AppExit {
+        crate::commands::update_resume::discard_at_exit();
+    } else if reason != EndReason::Update {
         crate::commands::update_resume::discard();
     }
     let (over, teardown) = oneshot::channel();
