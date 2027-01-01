@@ -59,6 +59,7 @@ const APP_COMMANDS: &[&str] = &[
     // Kill switch
     "get_killswitch_status",
     "set_killswitch_live",
+    "kill_switch_hold_shown",
     // Split Tunneling
     "list_installed_apps",
     // Auto-updater

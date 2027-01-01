@@ -125,6 +125,12 @@ pub(crate) mod dns_hold;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod route_journal;
 
+// MR-3329: the record that the macOS kill switch's block was up when a run
+// ended, so the next start puts it back instead of opening the machine.
+// Compiled into the Linux test build too, so its tests run there.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub mod block_record;
+
 // Re-export the new boringtun-based implementation
 pub use manager::VpnManager;
 #[allow(unused_imports)]

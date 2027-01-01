@@ -52,7 +52,7 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 #[cfg(target_os = "linux")]
 const RECORD_DIR: &str = "/run/birdovpn";
 #[cfg(target_os = "macos")]
-const RECORD_DIR: &str = "/var/run/birdovpn";
+pub(crate) const RECORD_DIR: &str = "/var/run/birdovpn";
 
 /// Linux deletes a route by `dst via gw dev if`, so an entry without its
 /// interface cannot be deleted exactly and is refused. macOS names none.
@@ -517,7 +517,7 @@ fn current_boot() -> Option<String> {
 
 /// The boot this process runs in.
 #[cfg(target_os = "macos")]
-fn current_boot() -> Option<String> {
+pub(crate) fn current_boot() -> Option<String> {
     let out = crate::utils::hidden_cmd("sysctl")
         .args(["-n", "kern.bootsessionuuid"])
         .output()

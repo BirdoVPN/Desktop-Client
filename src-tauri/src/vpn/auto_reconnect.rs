@@ -3324,6 +3324,7 @@ mod tests {
             blocking: false,
             holds_block_while_connected: false,
             permits_tunnel: false,
+            held_over: false,
         }));
         vm.set_state(ConnectionState::Connected).await.unwrap();
         let cfg = AutoReconnectConfig::default();

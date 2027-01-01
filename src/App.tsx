@@ -5,6 +5,7 @@ import { ConsentScreen } from '@/components/ConsentScreen';
 import { Login } from '@/components/Login';
 import { AppShell } from '@/components/AppShell';
 import { OfflineBanner } from '@/components/OfflineBanner';
+import { HeldBlock } from '@/components/HeldBlock';
 import { LinuxUpdateNotice } from '@/components/LinuxUpdateNotice';
 import { PixelCanvas } from '@/components/PixelCanvas';
 import { TitleBar } from '@/components/TitleBar';
@@ -455,6 +456,14 @@ function App() {
             bottom navigation out of the window (W2-021). */}
         <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
           <OfflineBanner />
+          {/* Over every screen, the biometric cover included: a block the last
+              run left keeps this Mac offline whichever is up (MR-3329). */}
+          <HeldBlock
+            signedIn={isAuthenticated && hasAcceptedConsent}
+            canConnect={
+              isAuthenticated && hasAcceptedConsent && !initializing && bioLock === 'open' && !requiredUpdate
+            }
+          />
           {/* A-M50: Linux has no updater feed; Rust asks GitHub Releases. Not before consent. */}
           {hasAcceptedConsent && !requiredUpdate && <LinuxUpdateNotice />}
           <div className="relative min-h-0 flex-1">

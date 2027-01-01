@@ -40,14 +40,35 @@ If BirdoVPN is ended by force while its kill switch is on (Force Quit on a Mac,
 offline until they are removed. Do this before you remove the app:
 
 1. Start BirdoVPN again as an administrator (with `sudo`, or `pkexec` on
-   Linux). At its start it removes what the ended run left.
+   Linux). At its start it puts the name server settings back. On Linux it also
+   removes the block. On a Mac the block stays, and the window asks: choose
+   **Turn the internet back on**. You do not need to sign in for that.
 2. Quit BirdoVPN.
+
+The Mac app asks once for each time it was ended by force. If BirdoVPN closes
+again before you could answer, start it once more: that start removes the block
+without asking. If the window opens but stays empty, wait one minute: BirdoVPN
+then removes the block by itself.
+
+Without the window, on a Mac:
+
+```sh
+sudo /Applications/BirdoVPN.app/Contents/MacOS/birdo-vpn-desktop --reconcile-and-exit
+```
+
+It removes the block and puts the name server settings back. Quit BirdoVPN
+first: while it runs, this command changes nothing and says so. If BirdoVPN
+does not react, or if the command says that it could not remove or check the
+block, restart your Mac.
 
 Restarting the computer removes the block as well. If websites still do not open
 after a restart, start BirdoVPN once as above: that puts the name server
 settings back.
 
 On a Mac without the app, `sudo /sbin/pfctl -f /etc/pf.conf` removes the block.
+It does not put the name server settings back. If websites do not open after
+that, open System Settings > Network > your network > Details > DNS, remove the
+servers in the list, and enter your own again if you had any.
 
 ## Windows
 
@@ -110,6 +131,8 @@ the app to the Bin:
 sudo /Applications/BirdoVPN.app/Contents/MacOS/birdo-vpn-desktop --remove-leftovers-and-exit --with-app-data
 ```
 
+Quit BirdoVPN first: while it runs, this command changes nothing and says so.
+
 ## What the cleanup prints
 
 ```
@@ -118,4 +141,5 @@ sudo /Applications/BirdoVPN.app/Contents/MacOS/birdo-vpn-desktop --remove-leftov
 
 Anything it could not remove is listed above that line, with the reason (for
 example a keychain it could not reach). It deletes nothing else, and it does
-not start the app.
+not start the app. If that line is missing on a Mac, no app data was deleted:
+do what the message says, then run the command again.

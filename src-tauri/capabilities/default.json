@@ -38,6 +38,7 @@
     "allow-delete-logs",
     "allow-get-killswitch-status",
     "allow-set-killswitch-live",
+    "allow-kill-switch-hold-shown",
     "allow-list-installed-apps",
     "allow-get-app-version",
     "allow-check-for-updates",

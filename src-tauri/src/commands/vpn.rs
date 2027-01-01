@@ -879,6 +879,9 @@ pub struct VpnStatus {
     /// The mode the session has, not the saved switch: the block stays up while
     /// connected (`PublishedStatus::kill_switch_always_on`).
     pub kill_switch_always_on: bool,
+    /// MR-3329: the block is the one this start put back after a run that did
+    /// not end normally (macOS). The UI asks the user while it is set.
+    pub kill_switch_held_over: bool,
     pub error: Option<IpcError>,
     pub server_id: Option<String>,
     /// MR-2569: who chose `server_id`, `"user"` or `"automatic"` (the word
@@ -962,6 +965,7 @@ pub(crate) async fn build_vpn_status(
         reconnect_max: published.reconnect_max,
         kill_switch_blocking: published.kill_switch_blocking,
         kill_switch_always_on: published.kill_switch_always_on,
+        kill_switch_held_over: published.kill_switch_held_over,
         error,
         server_id: published.server_id,
         server_origin: published.server_origin.map(SelectionOrigin::as_str),
@@ -2356,6 +2360,7 @@ mod tests {
                 blocking: false,
                 holds_block_while_connected: false,
                 permits_tunnel: false,
+                held_over: false,
             }
         }
         let vm = VpnManager::with_block_probe(not_blocking);
@@ -2384,6 +2389,7 @@ mod tests {
                 blocking: false,
                 holds_block_while_connected: HOLDS.load(Ordering::SeqCst),
                 permits_tunnel: false,
+                held_over: false,
             }
         }
         let vm = VpnManager::with_block_probe(probe);
@@ -2657,6 +2663,7 @@ mod tests {
             reconnect_max: Some(10),
             kill_switch_blocking: true,
             kill_switch_always_on: true,
+            kill_switch_held_over: false,
             error: Some(IpcError::new(IpcErrorCode::ServerUnreachable, "x")),
             server_id: Some("exit-1".into()),
             server_origin: Some(SelectionOrigin::User.as_str()),
@@ -2697,6 +2704,7 @@ mod tests {
                 "gaveUp",
                 "killSwitchAlwaysOn",
                 "killSwitchBlocking",
+                "killSwitchHeldOver",
                 "multiHop",
                 "phase",
                 "pqMode",

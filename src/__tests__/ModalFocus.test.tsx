@@ -8,10 +8,10 @@
  * Run: npx vitest run src/__tests__/ModalFocus.test.tsx
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { BirdoDialog } from '@/components/birdo';
+import { BirdoDialog, ServerSelectorSheet } from '@/components/birdo';
 import { AppShell } from '@/components/AppShell';
 import { useAppStore } from '@/store/app-store';
 import { isModalOpen } from '@/lib/modal';
@@ -65,6 +65,25 @@ function Harness({ busy = false }: { busy?: boolean }) {
   );
 }
 
+/** A dialog that names what takes the focus: its text, not its first button. */
+function NamedFocusHarness() {
+  const [open, setOpen] = useState(false);
+  const textRef = useRef<HTMLParagraphElement>(null);
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen(true)}>
+        Open
+      </button>
+      <BirdoDialog open={open} onClose={() => setOpen(false)} title="Read me first" initialFocusRef={textRef}>
+        <button type="button">Do it</button>
+        <p ref={textRef} tabIndex={-1}>
+          The text
+        </p>
+      </BirdoDialog>
+    </div>
+  );
+}
+
 describe('BirdoDialog', () => {
   it('is a labelled modal dialog that takes focus on open', async () => {
     render(<Harness />);
@@ -73,6 +92,31 @@ describe('BirdoDialog', () => {
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(screen.getByRole('button', { name: 'First' })).toHaveFocus();
     expect(isModalOpen()).toBe(true);
+  });
+
+  it('gives the focus to the element it names, not to its first button', async () => {
+    render(<NamedFocusHarness />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(screen.getByText('The text')).toHaveFocus();
+  });
+
+  it('opens the server list with the search field ready to type in (MR-3362)', () => {
+    const nothing = () => {};
+    render(
+      <ServerSelectorSheet
+        open
+        servers={[]}
+        status="ready"
+        pings={{}}
+        favoriteServers={[]}
+        onSelect={nothing}
+        onSelectLocked={nothing}
+        onToggleFavorite={nothing}
+        onRetry={nothing}
+        onDismiss={nothing}
+      />,
+    );
+    expect(screen.getByRole('textbox', { name: 'Search countries or cities' })).toHaveFocus();
   });
 
   it('traps Tab and Shift+Tab inside', async () => {

@@ -106,7 +106,10 @@ const RECONCILE_AND_EXIT: &str = "--reconcile-and-exit";
 /// the journal names and rewrites the journal, and beside a live session
 /// those are that session's routes — its tunnel dies and its record is lost
 /// (REVIEW-WIN2-008). The uninstaller therefore stops the app first
-/// (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL).
+/// (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL). On macOS, where the user runs it
+/// in Terminal and it also lifts the kill switch's block (MR-3329), it refuses
+/// while another copy runs, or when that cannot be told
+/// ([`RECONCILE_REFUSED_EXIT`]).
 fn reconcile_and_exit() -> ! {
     // MR-808: this run never reaches setup(), so the on-device log is decided
     // here from settings.json: on when it says on, or there is none (the
@@ -117,9 +120,63 @@ fn reconcile_and_exit() -> ! {
         "{}: restoring what a previous session left behind",
         RECONCILE_AND_EXIT
     );
+    // Held until the exit: no second clean-up runs beside this one.
+    #[cfg(target_os = "macos")]
+    let _alone = match lift_last_runs_block() {
+        Ok(alone) => alone,
+        Err(why) => {
+            eprintln!("{RECONCILE_AND_EXIT}: {why}");
+            std::process::exit(RECONCILE_REFUSED_EXIT);
+        }
+    };
     let restored = vpn::dns_journal::reconcile();
     info!("{} done (DNS restored: {})", RECONCILE_AND_EXIT, restored);
     std::process::exit(0)
+}
+
+/// On macOS, `--reconcile-and-exit` or `--remove-leftovers-and-exit
+/// --with-app-data` did nothing, could not lift the block, or cannot say that
+/// it is gone. No app data was removed then.
+#[cfg(target_os = "macos")]
+const RECONCILE_REFUSED_EXIT: i32 = 3;
+
+/// MR-3329: lift the kill switch's block that a run which is over left, and
+/// delete its record, for the commands a user runs in Terminal. What it
+/// returns turns a second such command away for as long as the caller works.
+/// `Err`: the line for the user; nothing was changed, or a restart is left.
+#[cfg(target_os = "macos")]
+fn lift_last_runs_block() -> Result<std::fs::File, &'static str> {
+    use commands::killswitch::{settle_last_run, Settled};
+    if !crate::utils::elevation::is_elevated() {
+        return Err("run this command with sudo. Nothing was changed");
+    }
+    let alone = match crate::utils::running_copy::alone() {
+        Ok(Some(alone)) => alone,
+        Ok(None) => {
+            return Err(
+                "BirdoVPN is running. Quit it first. If it does not react, restart your Mac. \
+                 Nothing was changed",
+            )
+        }
+        Err(_) => {
+            return Err(
+                "could not check whether BirdoVPN is running. Nothing was changed. \
+                 Restart your Mac, then start BirdoVPN once",
+            )
+        }
+    };
+    // `false`: whatever the last run's record says, this lifts.
+    match settle_last_run(false) {
+        Settled::StillLoaded => Err(
+            "the kill switch's block could not be removed. Restart your Mac, then start \
+             BirdoVPN once",
+        ),
+        Settled::Unread => Err(
+            "could not check whether the kill switch's block is gone. Restart your Mac, then \
+             start BirdoVPN once",
+        ),
+        Settled::Clean | Settled::BlockHeld => Ok(alone),
+    }
 }
 
 /// The uninstaller's PREUNINSTALL hook (nsis-hooks.nsh) runs the exe with this
@@ -171,6 +228,18 @@ fn remove_leftovers_and_exit() -> ! {
     #[cfg(unix)]
     {
         if std::env::args().any(|arg| arg == WITH_APP_DATA) {
+            // MR-3329: and the block of a run that was killed, which would
+            // outlive the app until the next restart of the Mac. As in
+            // `reconcile_and_exit`: held until the exit, and refused beside a
+            // running copy.
+            #[cfg(target_os = "macos")]
+            let _alone = match lift_last_runs_block() {
+                Ok(alone) => alone,
+                Err(why) => {
+                    eprintln!("{REMOVE_LEFTOVERS_AND_EXIT}: {why}");
+                    std::process::exit(RECONCILE_REFUSED_EXIT);
+                }
+            };
             let done = crate::utils::app_data_removal::remove_app_data();
             eprintln!(
                 "{} {}: removed {} folder(s) and {} keystore entr(ies); {} failed",
@@ -245,6 +314,7 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         // Kill switch
         commands::killswitch::get_killswitch_status,
         commands::killswitch::set_killswitch_live,
+        commands::killswitch::kill_switch_hold_shown,
         // Split Tunneling
         commands::split_tunnel::list_installed_apps,
         // Auto-updater (pinned client — see commands/updater.rs)
@@ -628,8 +698,21 @@ fn main() {
             // exit, so a crash, a SIGKILL or a power loss mid-session would
             // otherwise leave this host firewalled off or without IPv6 forever.
             // No tunnel can be up this early, so anything we find is stale.
+            //
+            // MR-3329: but a block whose run did not end normally is put back
+            // up, not removed, and the window asks the user (macOS). A
+            // preference that cannot be read counts as ON, as when arming.
             #[cfg(target_os = "macos")]
-            crate::commands::killswitch::reconcile_stale_pf_state();
+            let block_held = {
+                use crate::commands::killswitch::{set_lan_sharing, settle_last_run, Settled};
+                crate::utils::running_copy::note_running();
+                let saved = startup_settings.as_ref();
+                set_lan_sharing(saved.is_some_and(|s| s.local_network_sharing));
+                let switch_on = saved.is_none_or(|s| s.killswitch_enabled);
+                settle_last_run(switch_on) == Settled::BlockHeld
+            };
+            #[cfg(not(target_os = "macos"))]
+            let block_held = false;
             #[cfg(target_os = "linux")]
             {
                 crate::vpn::tunnel_linux::remove_ipv6_leak_block();
@@ -709,6 +792,15 @@ fn main() {
             {
                 let vpn_manager = app.state::<VpnManager>().inner().clone();
                 commands::killswitch::set_blocking_observer(move || vpn_manager.refresh_status());
+            }
+            // MR-3329: the block this start put back was up before there was
+            // anyone to tell. And it goes again if the window never says so.
+            #[cfg(target_os = "macos")]
+            if block_held {
+                app.state::<VpnManager>().refresh_status();
+                tauri::async_runtime::spawn(commands::killswitch::watch_held_block(
+                    app.handle().clone(),
+                ));
             }
 
             // A session that could not hold the always-on block runs on the
@@ -858,13 +950,15 @@ fn main() {
             // not movable by the user — we anchor it here once at startup.
             // Honor the "Start Minimized" setting: when enabled the app stays
             // in the tray (the tray click / "Show Window" item restores it).
+            // Not while the kill switch's block is up from the last run: the
+            // window has to say why there is no internet (MR-3329).
             let start_minimized = startup_settings
                 .as_ref()
                 .map(|s| s.start_minimized)
                 .unwrap_or(false);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_position(LogicalPosition::new(0.0, 0.0));
-                if start_minimized {
+                if start_minimized && !block_held {
                     info!("start_minimized enabled — staying in tray");
                 } else {
                     let _ = window.show();
@@ -1010,6 +1104,11 @@ fn main() {
                 if *code == Some(tauri::RESTART_EXIT_CODE) {
                     // MR-1934: nor at the end of the run that follows.
                     EXIT_RESTARTING.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // MR-3329: the user asked for this restart, so it is a
+                    // normal end. Without its record the next start removes
+                    // the block, as before, and does not ask.
+                    #[cfg(target_os = "macos")]
+                    vpn::block_record::set(false);
                     // The full teardown cannot run here. Nothing this build
                     // does to DNS outlives the process (the DNS guard is a
                     // dynamic WFP filter, and routes are journaled), but an
@@ -1180,6 +1279,11 @@ fn cleanup_on_crash() {
 
     #[cfg(target_os = "macos")]
     {
+        // MR-3329: if the kill switch's block was up, the next start puts it
+        // back and asks. Here it goes down: with no app running, nothing on
+        // the screen could say why the Mac is offline, or end it.
+        vpn::block_record::note_crash();
+
         // F-032: restore pf's MAIN RULESET, not a named anchor.
         //
         // This used to run `pfctl -a com.birdo.vpn.killswitch -F all`, which flushes

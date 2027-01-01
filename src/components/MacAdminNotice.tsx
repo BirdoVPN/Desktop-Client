@@ -71,7 +71,7 @@ export function MacAdminNotice() {
       </p>
       <p className="mt-2">
         Keep the Terminal window open while you use BirdoVPN. If your internet stopped when BirdoVPN was closed,
-        starting it this way once brings it back.
+        start it this way and choose Turn the internet back on.
       </p>
     </section>
   );

@@ -583,9 +583,11 @@ jobs:
           # default route read from the routing table is the one
           # `route -n get default` reports, and reads as online), a
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
+          # MR-3329: and block_record and running_copy, compiled on Linux and
+          # macOS only: the kill switch's record and the running copy's lock.
           # Space-separated: libtest
           # runs every test matching ANY of the filters after `--`.
-          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests held_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests held_relay_tests' }}
+          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests held_relay_tests macos_route_tests block_record::tests running_copy::tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests held_relay_tests block_record::tests running_copy::tests' }}
           # The cfg-gated file those tests live in.
           SRC: ${{ matrix.os == 'macos' && 'src/vpn/tunnel_macos.rs' || 'src/vpn/tunnel_linux.rs' }}
           # Every test module in $SRC that some step of THIS job executes -

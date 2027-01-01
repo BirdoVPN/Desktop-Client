@@ -30,7 +30,7 @@ use std::net::{IpAddr, Ipv4Addr};
 /// Marker anchor in EVERY ruleset we load (this block-all and the IPv6 leak
 /// block in `resources/pf/`). Declaring an empty anchor is a no-op for packet
 /// processing but shows up in `pfctl -s rules`, which is how
-/// `reconcile_stale_pf_state` (and the panic hook in main.rs) tell OUR ruleset
+/// `settle_last_run` (and the panic hook in main.rs) tell OUR ruleset
 /// apart from a third party's before reverting anything. Rulesets older builds
 /// left behind carry only this one, so the block-all keeps it too.
 pub(crate) const MARKER_ANCHOR: &str = "com.birdo.vpn";
@@ -436,6 +436,9 @@ pub(crate) trait Pf {
     fn info(&self) -> Result<String, String>;
     /// `pfctl -s rules`: pf's live main ruleset, as pf prints it.
     fn rules(&self) -> Result<String, String>;
+    /// `pfctl -s nat`: that ruleset's translation rules, which `rules` leaves
+    /// out and a load replaces all the same.
+    fn nat(&self) -> Result<String, String>;
     /// `pfctl -f -`: `rules` becomes pf's main ruleset. All or nothing — a
     /// failed load leaves whatever was loaded before in force.
     fn load(&self, rules: &str) -> Result<(), String>;
@@ -453,6 +456,71 @@ pub(crate) trait Pf {
     /// Persist the reference we hold (`None`: none) where a crash cannot lose
     /// it (N3): XNU frees a token only on `-X` or `-d`, never on exit.
     fn record_reference(&self, held: Option<PfRef>);
+    /// Persist that a session's block goes up (`true`), or that it is about to
+    /// be lifted, for the start after a run that did not end normally
+    /// (MR-3329, `block_record`).
+    fn record_block(&self, up: bool);
+}
+
+/// MR-3329: how the last run ended that had the block up, as its record says
+/// (`block_record`). A run that lifted its block has no record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LastEnd {
+    /// It never got to say: killed, or a fault. Its block is still loaded.
+    Killed,
+    /// It panicked, and its panic hook restored `/etc/pf.conf`.
+    Crashed,
+}
+
+/// MR-3329: whose main ruleset pf has when a start asks, before that start puts
+/// a block over it ([`PfState::live`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Live {
+    /// Our block-all, and pf is running it.
+    OurBlock,
+    /// Nothing that anyone would miss: the system's own anchors, no rules at
+    /// all, or a remainder of ours.
+    NobodysRules,
+    /// Rules of the user or of another tool, or pf could not be read.
+    SomeonesRules,
+}
+
+/// MR-3329: whether this start puts the block of the last run back, or cleans
+/// up after it.
+///
+/// `live`: whose rules pf has right now. Someone else's stay, however the last
+/// run ended: a block takes the place of pf's whole main ruleset and lifting it
+/// loads `/etc/pf.conf`, so the rules of another VPN or firewall would be gone
+/// for good. For a run that was killed, our own block still being there is also
+/// what tells it from a user who has freed the machine since, with the
+/// `pfctl -f /etc/pf.conf` our own documentation gives: that choice stands.
+/// After a crash the panic hook is what lifted the block (or failed to), so its
+/// absence says nothing about the user there.
+///
+/// `switch_on`: the saved kill switch preference. OFF is newer than the
+/// record: nobody wants that block any more.
+pub(crate) fn holds_over(ended: Option<LastEnd>, live: Live, switch_on: bool) -> bool {
+    switch_on
+        && match ended {
+            Some(LastEnd::Crashed) => live != Live::SomeonesRules,
+            Some(LastEnd::Killed) => live == Live::OurBlock,
+            None => false,
+        }
+}
+
+/// Whether `listing` (`pfctl -s rules` or `-s nat`) has nothing but the anchors
+/// macOS declares for itself: `com.apple/*` in its `/etc/pf.conf`, and those of
+/// its own services. An empty one has nothing to lose either.
+///
+/// Rules a user has written into `/etc/pf.conf` count as someone's: from the
+/// listing they cannot be told from another tool's.
+fn only_the_systems(listing: &str) -> bool {
+    listing.lines().all(|line| {
+        line.trim().is_empty()
+            || line
+                .split_once("anchor \"com.apple")
+                .is_some_and(|(_, rest)| rest.starts_with(['/', '.', '"']))
+    })
 }
 
 /// One reference on pf: its token and the pid of the `pfctl -E` that took it
@@ -576,6 +644,11 @@ impl Observed {
     pub(crate) fn enforcing(&self) -> bool {
         self.enabled && self.block_all_loaded
     }
+
+    /// The main ruleset is one of ours, enforced or not.
+    pub(crate) fn ours(&self) -> bool {
+        self.marker_loaded || self.block_all_loaded
+    }
 }
 
 /// ` (<why>)` for an error worth carrying into another message.
@@ -639,6 +712,10 @@ pub(crate) struct PfState {
     /// The generation of the hold `dns_hold` belongs to, so a late release
     /// of an older hold cannot lift a newer one.
     pub dns_hold_gen: u64,
+    /// MR-3329: the block in force is the one this start put back after a run
+    /// that did not end normally ([`hold_over`](Self::hold_over)), and no
+    /// connection has taken it over yet. The user is asked while this is set.
+    pub held_over: bool,
 }
 
 impl PfState {
@@ -654,6 +731,7 @@ impl PfState {
             table_gen: 0,
             dns_hold: None,
             dns_hold_gen: 0,
+            held_over: false,
         }
     }
 
@@ -872,14 +950,25 @@ impl PfState {
     /// be recorded as "still blocking", which showed a block that nobody had
     /// seen and held back updates. pf is not asked then, and the answer is
     /// [`PF_UNCHECKED`]. As root P2-2 stands, whatever the reason.
+    ///
+    /// MR-3329: whatever took the place of a block that a start put back is the
+    /// user's, or another tool's, and stays. Nobody was connected behind that
+    /// block, so there is nothing to go back to.
     pub(crate) fn disengage(&mut self, pf: &impl Pf) -> Result<(), String> {
-        self.wanted = false;
+        let put_back = self.held_over;
+        self.no_longer_wanted(pf);
         let held = self.loaded || self.stale || self.ipv6_baseline;
         if !held && !pf.is_root() {
             return Err(format!(
                 "{PF_UNCHECKED}: BirdoVPN is not running as an administrator. This run holds no \
                  block. Whether an earlier run left one is unknown"
             ));
+        }
+        if put_back && !self.ipv6_baseline && Self::ours_loaded(pf) == Ok(false) {
+            self.loaded = false;
+            self.enforcing = false;
+            self.release(pf);
+            return Ok(());
         }
         let to_baseline = self.ipv6_baseline;
         let teardown = if to_baseline {
@@ -936,9 +1025,32 @@ impl PfState {
         }
     }
 
+    /// The block is not wanted any more, whether or not lifting it works. Its
+    /// record goes first (MR-3329): a run that dies during the lift is cleaned
+    /// up after, never held. Without root there is none, nor access to it.
+    fn no_longer_wanted(&mut self, pf: &impl Pf) {
+        self.wanted = false;
+        self.held_over = false;
+        if pf.is_root() {
+            pf.record_block(false);
+        }
+    }
+
+    /// MR-3329: the block this start put back is not in force any more, so the
+    /// user, or a tool the user runs, took it away. Nobody is connected behind
+    /// it, and `pfctl -f /etc/pf.conf` is the way out our documentation gives
+    /// for a Mac without internet: it stays away. An unreadable pf says
+    /// nothing.
+    fn taken_away(&self, pf: &impl Pf) -> bool {
+        self.held_over && Observed::read(pf).is_ok_and(|seen| !seen.enforcing())
+    }
+
     /// A held block, re-verified on a timer (P2-3). pf is shared: another
     /// tool's `pfctl -d` or `pfctl -f` takes our block away without telling
     /// us, and before this nothing noticed until the next reconnect.
+    ///
+    /// MR-3329: not so the block a start put back: see
+    /// [`taken_away`](Self::taken_away).
     ///
     /// A block held but no longer WANTED (N1) is a lift that failed — the
     /// give-up's included — so that lift is retried instead, and a block
@@ -961,6 +1073,9 @@ impl PfState {
             return self.watch_ipv6_baseline(pf);
         }
         if !self.wanted {
+            return Some(self.disengage(pf));
+        }
+        if self.taken_away(pf) {
             return Some(self.disengage(pf));
         }
         let seen = Observed::read(pf);
@@ -1004,7 +1119,7 @@ impl PfState {
     /// loaded, and the IPv6 block stayed. Now a remainder of ours is `stale`,
     /// and the watchdog keeps at it. `None`: nothing of ours, or unreadable.
     pub(crate) fn reconcile(&mut self, pf: &impl Pf) -> Option<Result<(), String>> {
-        let ours = |s: &Observed| s.marker_loaded || s.block_all_loaded;
+        let ours = Observed::ours;
         match Observed::read(pf) {
             Ok(s) if ours(&s) => {}
             Ok(_) => {
@@ -1022,6 +1137,7 @@ impl PfState {
             seen = Observed::read(pf);
         }
         self.wanted = false;
+        self.held_over = false;
         self.ipv6_baseline = false;
         self.record(&seen);
         match seen {
@@ -1073,7 +1189,15 @@ impl PfState {
     /// Engage the block-all if the kill switch is armed — `intent` read under
     /// the same lock as this state (P3-3), so a `set_killswitch_live(false)`
     /// that cleared it while this call waited for the lock is not undone.
-    /// `Ok(false)`: not armed, pf untouched.
+    /// `Ok(false)`: not armed, pf untouched (or the block a start put back is
+    /// gone by the user's own hand, [`taken_away`](Self::taken_away)).
+    ///
+    /// MR-3329: recorded before it goes up, for the start after a run that
+    /// does not end normally. Not while the block is the one this start put
+    /// back and the connection behind it has no tunnel yet: a dial re-loads
+    /// that block for its relay, and a record written then would hold the
+    /// machine a second time for one end that went wrong. The tunnel is what
+    /// takes the block over.
     pub(crate) fn activate(
         &mut self,
         pf: &impl Pf,
@@ -1083,8 +1207,66 @@ impl PfState {
         if !intent {
             return Ok(false);
         }
+        if self.held_over && self.tunnel.is_none() {
+            if self.taken_away(pf) {
+                return self.disengage(pf).map(|()| false);
+            }
+        } else {
+            self.held_over = false;
+            pf.record_block(true);
+        }
         self.wanted = true;
         self.engage(pf, inputs).map(|()| true)
+    }
+
+    /// Whether pf is running a block-all of ours right now. `false` when it
+    /// cannot be read: only a block that was seen is one to put back.
+    pub(crate) fn block_in_force(pf: &impl Pf) -> bool {
+        Observed::read(pf).is_ok_and(|seen| seen.enforcing())
+    }
+
+    /// Whether pf's main ruleset is one of ours, enforced or not. `Err`: pf
+    /// could not be read, which is not an answer.
+    pub(crate) fn ours_loaded(pf: &impl Pf) -> Result<bool, String> {
+        Observed::read(pf).map(|seen| seen.ours())
+    }
+
+    /// MR-3329: whose rules a block that this start puts up would replace.
+    pub(crate) fn live(pf: &impl Pf) -> Live {
+        if Self::block_in_force(pf) {
+            return Live::OurBlock;
+        }
+        let systems = |read: Result<String, String>| read.is_ok_and(|l| only_the_systems(&l));
+        match Self::ours_loaded(pf) {
+            Ok(true) => Live::NobodysRules,
+            Ok(false) if systems(pf.rules()) && systems(pf.nat()) => Live::NobodysRules,
+            _ => Live::SomeonesRules,
+        }
+    }
+
+    /// MR-3329: put the block of the last run back ([`holds_over`]), until a
+    /// connection takes it over ([`activate`](Self::activate)) or the user
+    /// lifts it.
+    ///
+    /// It is a new block-all, loaded in one step over whatever is there, so
+    /// there is no moment without one: `inputs` name no relay and no tunnel is
+    /// recorded, so nothing of the dead session is let through. Our own
+    /// reference on pf is taken with it; the caller releases the dead run's
+    /// afterwards, so pf never stops in between.
+    ///
+    /// `Err`: it could not be verified. Then it is taken down again and the
+    /// caller cleans up as after any other end. A Mac that is offline behind a
+    /// block the app cannot vouch for is worse than the gap.
+    pub(crate) fn hold_over(&mut self, pf: &impl Pf, inputs: &Inputs) -> Result<(), String> {
+        self.wanted = true;
+        self.held_over = true;
+        let engaged = self.engage(pf, inputs);
+        if engaged.is_err() {
+            if let Err(e) = self.disengage(pf) {
+                tracing::warn!("Kill switch: taking down the block that was put back: {e}");
+            }
+        }
+        engaged
     }
 
     /// The kill switch turned off (N2): no longer wanted, and lifted if a
@@ -1093,8 +1275,8 @@ impl PfState {
     /// than from a lock-free read of the status: that missed a block-all held
     /// by a disabled pf, and an activation still in flight.
     pub(crate) fn lift_if_loaded(&mut self, pf: &impl Pf) -> Result<bool, String> {
-        self.wanted = false;
         if !self.loaded {
+            self.no_longer_wanted(pf);
             return Ok(false);
         }
         self.disengage(pf).map(|()| true)
@@ -1107,8 +1289,9 @@ impl PfState {
         if !self.loaded {
             return Ok(());
         }
-        if !self.wanted {
-            // A failed lift: re-loading would re-impose what nobody wants.
+        if !self.wanted || self.taken_away(pf) {
+            // A failed lift, or the user's own: re-loading would re-impose
+            // what nobody wants.
             return self.disengage(pf);
         }
         self.engage(pf, inputs)
@@ -1647,7 +1830,7 @@ mod tests {
         let marker = lines
             .iter()
             .position(|l| *l == "anchor \"com.birdo.vpn\"")
-            .expect("marker anchor: reconcile_stale_pf_state greps for it");
+            .expect("marker anchor: settle_last_run greps for it");
         let own = lines
             .iter()
             .position(|l| *l == "anchor \"com.birdo.vpn.blockall\"")
@@ -1798,6 +1981,9 @@ mod tests {
         /// What the reference journal holds (N3).
         journal: RefCell<Option<PfRef>>,
         live: RefCell<String>,
+        /// What `pfctl -s nat` prints, and whether it fails.
+        nat: &'static str,
+        nat_fails: bool,
         /// `pfctl -s info` / `-s rules` fail (not root, /dev/pf busy).
         unreadable: Cell<bool>,
         /// `pfctl -f -` exits non-zero (and, being atomic, changes nothing).
@@ -1821,6 +2007,10 @@ mod tests {
         take_ref_calls: Cell<u32>,
         released: RefCell<Vec<u64>>,
         flush_calls: Cell<u32>,
+        /// What the block record says (MR-3329), and whether our block-all was
+        /// loaded at each write of it.
+        block_record: Cell<bool>,
+        record_writes: RefCell<Vec<(bool, bool)>>,
     }
 
     impl FakePf {
@@ -1882,6 +2072,12 @@ mod tests {
                 return Err("pfctl: /dev/pf: Permission denied".to_string());
             }
             Ok(self.live.borrow().clone())
+        }
+        fn nat(&self) -> Result<String, String> {
+            if self.nat_fails {
+                return Err("pfctl: /dev/pf: Resource busy".to_string());
+            }
+            Ok(self.nat.to_string())
         }
         fn load(&self, rules: &str) -> Result<(), String> {
             self.loads.set(self.loads.get() + 1);
@@ -1967,6 +2163,12 @@ mod tests {
         }
         fn record_reference(&self, held: Option<PfRef>) {
             *self.journal.borrow_mut() = held;
+        }
+        fn record_block(&self, up: bool) {
+            assert!(self.is_root(), "only root can reach the record");
+            self.block_record.set(up);
+            let loaded = block_all_loaded(&self.live.borrow());
+            self.record_writes.borrow_mut().push((up, loaded));
         }
     }
 
@@ -3253,6 +3455,397 @@ mod tests {
         *pf.live.borrow_mut() = pf_prints(rules);
         pf.anonymous.set(running);
         pf
+    }
+
+    // ── MR-3329: the start after a run that did not end normally ───────
+
+    /// The inputs at a start: no session, so no relay.
+    fn inputs_at_start() -> Inputs {
+        Inputs {
+            relay: None,
+            ..inputs()
+        }
+    }
+
+    /// pf as a killed run leaves it: its block-all around its relay and its
+    /// tunnel, running on the reference it took, which its journal names.
+    fn killed() -> (FakePf, PfRef) {
+        let pf = left_behind(&ruleset(Some("utun4"), &[DOH]), false);
+        let leftover = pf.mint();
+        pf.refs.borrow_mut().push(leftover);
+        *pf.journal.borrow_mut() = Some(leftover);
+        (pf, leftover)
+    }
+
+    /// A start that put the block back.
+    fn held_over() -> (FakePf, PfState) {
+        let (pf, leftover) = killed();
+        let mut state = PfState::new();
+        assert_eq!(state.hold_over(&pf, &inputs_at_start()), Ok(()));
+        assert_eq!(state.release_leftover(&pf, leftover), Ok(()));
+        (pf, state)
+    }
+
+    #[test]
+    fn a_start_holds_exactly_after_an_end_nobody_wanted() {
+        use LastEnd::{Crashed, Killed};
+        use Live::{NobodysRules, OurBlock, SomeonesRules};
+        let on = |ended, live| holds_over(ended, live, true);
+        assert!(on(Some(Killed), OurBlock), "killed, its block is there");
+        assert!(!on(Some(Killed), NobodysRules), "killed, freed by hand");
+        assert!(on(Some(Crashed), NobodysRules), "the hook lifted it");
+        assert!(on(Some(Crashed), OurBlock), "the hook could not lift it");
+        // An older build's block, or the second start after one end.
+        assert!(!on(None, OurBlock), "no record");
+        assert!(!on(None, NobodysRules), "a normal end");
+        for ended in [None, Some(Killed), Some(Crashed)] {
+            assert!(!on(ended, SomeonesRules), "not ours to replace");
+            for live in [NobodysRules, OurBlock, SomeonesRules] {
+                assert!(!holds_over(ended, live, false), "switched off");
+            }
+        }
+    }
+
+    /// Another tool's rules, as pf prints them.
+    const ANOTHER_VPN: &str = "block drop all\npass out on utun9 all flags S/SA keep state";
+
+    /// The crash hook leaves the system's rules, and between the crash and the
+    /// next start another VPN or firewall can load its own. A block put over
+    /// those would cost them for good.
+    #[test]
+    fn a_start_tells_the_systems_rules_from_someone_elses() {
+        let stock = "scrub-anchor \"com.apple/*\" all fragment reassemble\n\
+                     anchor \"com.apple/*\" all";
+        let services = "anchor \"com.apple\" all\nanchor \"com.apple.internet-sharing\" all";
+        let block = ruleset(Some("utun4"), &[DOH]);
+        assert_eq!(PfState::live(&left_behind(&block, true)), Live::OurBlock);
+        for (what, pf) in [
+            ("our block, pf off", left_behind(&block, false)),
+            ("our IPv6 block", left_behind(IPV6_RULESET_FULL, true)),
+            ("/etc/pf.conf", left_behind(STOCK_PF_CONF, true)),
+            ("as macOS prints it", left_behind(stock, true)),
+            ("services of the system", left_behind(services, true)),
+            ("nothing loaded", left_behind("", false)),
+            (
+                "and the system's translation rules",
+                FakePf {
+                    nat: "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n\n",
+                    ..left_behind(stock, true)
+                },
+            ),
+        ] {
+            assert_eq!(PfState::live(&pf), Live::NobodysRules, "{what}");
+        }
+        let added = |rule: &str| left_behind(&format!("{stock}\n{rule}"), true);
+        for (what, pf) in [
+            ("another VPN", left_behind(ANOTHER_VPN, true)),
+            ("and not running", left_behind(ANOTHER_VPN, false)),
+            ("one rule more", added("pass in proto tcp to any port 22")),
+            ("its own anchor", added("anchor \"org.example/*\" all")),
+            ("a name like Apple's", added("anchor \"com.applejack\" all")),
+            (
+                "translation rules only",
+                FakePf {
+                    nat: "rdr pass on lo0 inet proto tcp to any port 80 -> 127.0.0.1 port 8080",
+                    ..left_behind(stock, true)
+                },
+            ),
+            (
+                "translation rules unread",
+                FakePf {
+                    nat_fails: true,
+                    ..left_behind(stock, true)
+                },
+            ),
+        ] {
+            assert_eq!(PfState::live(&pf), Live::SomeonesRules, "{what}");
+        }
+        let unread = left_behind(stock, true);
+        unread.unreadable.set(true);
+        assert_eq!(PfState::live(&unread), Live::SomeonesRules, "unread");
+    }
+
+    /// Another tool loads its rules while a block that a start put back is up:
+    /// they are left as they are, whoever notices first, and the user's own
+    /// "turn it back on" included.
+    #[test]
+    fn what_took_the_place_of_a_held_block_is_left_alone() {
+        type Next = fn(&mut PfState, &FakePf);
+        let next: [(&str, Next); 6] = [
+            ("the watchdog", |s, pf| {
+                assert_eq!(s.watchdog(pf, inputs, 1), Some(Ok(())));
+                assert_eq!(s.watchdog(pf, inputs, 1), None);
+            }),
+            ("the button", |s, pf| {
+                assert_eq!(s.disengage(pf), Ok(()));
+            }),
+            ("the switch", |s, pf| {
+                assert_eq!(s.lift_if_loaded(pf), Ok(true));
+            }),
+            ("a new API address", |s, pf| {
+                assert_eq!(s.control_plane_learned(pf, inputs_with_api, 2), Ok(()));
+            }),
+            ("a dial", |s, pf| {
+                assert_eq!(s.activate(pf, &inputs(), true), Ok(false));
+            }),
+            ("its tunnel", |s, pf| {
+                assert_eq!(s.tunnel_up(pf, &inputs(), "utun7"), Ok(()));
+            }),
+        ];
+        for (what, look) in next {
+            let (pf, mut state) = held_over();
+            let theirs = pf.third_party_takes_a_ref();
+            *pf.live.borrow_mut() = ANOTHER_VPN.to_string();
+            look(&mut state, &pf);
+            assert_eq!(*pf.live.borrow(), ANOTHER_VPN, "{what}");
+            assert!(!state.held_over && !state.loaded, "{what}");
+            assert!(!state.enforcing && !state.wanted, "{what}");
+            assert_eq!(state.token, None, "{what}");
+            let left: Vec<u64> = pf.refs.borrow().iter().map(|r| r.token).collect();
+            assert_eq!(left, [theirs], "{what}: only our own reference goes");
+        }
+        // A connection on its way still gets its IPv6 block.
+        let (pf, mut state) = held_over();
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        *pf.live.borrow_mut() = ANOTHER_VPN.to_string();
+        assert_eq!(state.disengage(&pf), Ok(()));
+        assert!(marker_loaded(&pf.live.borrow()));
+    }
+
+    /// "Nothing of ours is loaded" is said only after pf has said so.
+    #[test]
+    fn an_unread_pf_is_not_a_clean_one() {
+        let block = ruleset(Some("utun4"), &[DOH]);
+        for (rules, ours) in [
+            (block.as_str(), true),
+            (IPV6_RULESET_FULL, true),
+            (STOCK_PF_CONF, false),
+            (ANOTHER_VPN, false),
+        ] {
+            for running in [true, false] {
+                let pf = left_behind(rules, running);
+                assert_eq!(PfState::ours_loaded(&pf), Ok(ours), "{rules}");
+                pf.unreadable.set(true);
+                assert!(PfState::ours_loaded(&pf).is_err(), "{rules}");
+            }
+        }
+        // Nor is a block that was put back gone because pf cannot be read.
+        let (pf, mut state) = held_over();
+        pf.unreadable.set(true);
+        assert!(state.disengage(&pf).is_err());
+        assert!(state.loaded && state.enforcing);
+    }
+
+    #[test]
+    fn only_a_block_that_was_seen_running_is_in_force() {
+        let (pf, leftover) = killed();
+        assert!(PfState::block_in_force(&pf));
+        pf.unreadable.set(true);
+        assert!(!PfState::block_in_force(&pf));
+        pf.unreadable.set(false);
+        pf.third_party_releases(leftover.token);
+        assert!(!PfState::block_in_force(&pf), "pf is off");
+        assert!(!PfState::block_in_force(&left_behind(STOCK_PF_CONF, true)));
+        let v6_only = left_behind(IPV6_RULESET_FULL, true);
+        assert!(!PfState::block_in_force(&v6_only));
+    }
+
+    /// The block is replaced in one load, never taken down first; it lets
+    /// nothing of the dead session through; and pf runs on our own reference
+    /// before the dead run's is released.
+    #[test]
+    fn the_block_put_back_is_a_fresh_one_without_a_gap() {
+        let (pf, leftover) = killed();
+        let mut state = PfState::new();
+        assert_eq!(state.hold_over(&pf, &inputs_at_start()), Ok(()));
+        assert!(state.held_over && state.loaded && state.enforcing && state.wanted);
+        assert_eq!(pf.loads.get(), 1);
+        assert_eq!(pf.asked.get(), 2, "one read-back, and no /etc/pf.conf");
+        let live = pf.live.borrow().clone();
+        assert!(block_all_loaded(&live), "{live}");
+        assert!(!live.contains("203.0.113.7"), "{live}");
+        assert_eq!(tunnel_permits(&live), Vec::<String>::new(), "{live}");
+
+        let ours = state.token.expect("our own reference");
+        assert!(ours != leftover && pf.holds(ours) && pf.holds(leftover));
+        assert_eq!(state.release_leftover(&pf, leftover), Ok(()));
+        assert!(!pf.holds(leftover) && pf.holds(ours) && pf.running());
+        assert_eq!(*pf.journal.borrow(), Some(ours));
+        assert!(PfState::block_in_force(&pf));
+    }
+
+    /// After a crash the hook had restored /etc/pf.conf: the block goes up new.
+    #[test]
+    fn the_block_goes_back_up_after_a_crash_opened_the_machine() {
+        let pf = left_behind(STOCK_PF_CONF, false);
+        let mut state = PfState::new();
+        assert_eq!(state.hold_over(&pf, &inputs_at_start()), Ok(()));
+        assert!(state.held_over && PfState::block_in_force(&pf));
+    }
+
+    /// A block that cannot be put back, or not be vouched for, is taken down.
+    #[test]
+    fn a_block_that_cannot_be_put_back_leaves_the_machine_open() {
+        for (what, pf) in [
+            (
+                "the load is refused",
+                FakePf {
+                    load_fails: true,
+                    ..left_behind(&ruleset(Some("utun4"), &[DOH]), true)
+                },
+            ),
+            (
+                "pf does not start",
+                FakePf {
+                    enable_fails: true,
+                    ..left_behind(&ruleset(Some("utun4"), &[DOH]), false)
+                },
+            ),
+        ] {
+            let mut state = PfState::new();
+            assert!(state.hold_over(&pf, &inputs_at_start()).is_err(), "{what}");
+            assert!(!state.held_over && !state.wanted && !state.loaded, "{what}");
+            assert!(!marker_loaded(&pf.rules().unwrap()), "{what}");
+            assert_eq!(state.token, None, "{what}");
+        }
+    }
+
+    /// One end that went wrong, one held block: nothing on the way writes a
+    /// new record before a connection has taken the block over.
+    #[test]
+    fn a_held_block_writes_no_record_until_a_tunnel_carries_it() {
+        let (pf, mut state) = held_over();
+        // The dial re-loads the block for its relay, before it has a tunnel.
+        assert_eq!(state.activate(&pf, &inputs(), true), Ok(true));
+        assert!(pf.live.borrow().contains("203.0.113.7"));
+        assert!(state.held_over && !pf.block_record.get());
+        // That dial fails: the block stays, and so does the question.
+        assert_eq!(state.tunnel_up(&pf, &inputs(), "utun7"), Ok(()));
+        assert_eq!(state.tunnel_down(&pf, &inputs(), "utun7"), Ok(()));
+        assert!(state.held_over && !pf.block_record.get());
+        assert!(PfState::block_in_force(&pf));
+        assert!(pf.record_writes.borrow().iter().all(|(up, _)| !up));
+        // The next one connects, and arms.
+        assert_eq!(state.tunnel_up(&pf, &inputs(), "utun7"), Ok(()));
+        assert_eq!(state.activate(&pf, &inputs(), true), Ok(true));
+        assert!(!state.held_over && pf.block_record.get());
+        assert!(PfState::block_in_force(&pf));
+    }
+
+    /// Recorded before it goes up and forgotten before it comes down, so a run
+    /// that dies between the two is cleaned up after, not held.
+    #[test]
+    fn the_record_is_written_first_and_removed_first() {
+        let (pf, mut state) = engaged();
+        assert_eq!(*pf.record_writes.borrow(), [(true, false)]);
+        assert_eq!(state.disengage(&pf), Ok(()));
+        assert_eq!(*pf.record_writes.borrow(), [(true, false), (false, true)]);
+
+        let (pf, mut state) = engaged();
+        assert_eq!(state.lift_if_loaded(&pf), Ok(true));
+        assert_eq!(pf.record_writes.borrow()[1], (false, true));
+        assert!(!pf.block_record.get());
+    }
+
+    /// Kept through the reconnects of a session, whose block is down for none.
+    #[test]
+    fn the_record_stays_while_a_session_reconnects() {
+        let (pf, mut state) = engaged();
+        assert_eq!(state.tunnel_down(&pf, &inputs(), "utun4"), Ok(()));
+        assert_eq!(state.activate(&pf, &inputs(), true), Ok(true));
+        assert!(pf.block_record.get());
+        assert!(pf.record_writes.borrow().iter().all(|(up, _)| *up));
+    }
+
+    #[test]
+    fn a_disarmed_activation_records_nothing() {
+        let pf = FakePf::default();
+        let mut state = PfState::new();
+        assert_eq!(state.activate(&pf, &inputs(), false), Ok(false));
+        assert!(pf.record_writes.borrow().is_empty());
+    }
+
+    /// Without root there is no record of ours, and no reaching one.
+    #[test]
+    fn a_run_without_root_leaves_the_record_alone() {
+        let pf = FakePf {
+            not_root: true,
+            ..FakePf::default()
+        };
+        pf.unreadable.set(true);
+        assert!(PfState::new().disengage(&pf).is_err());
+        assert_eq!(PfState::new().lift_if_loaded(&pf), Ok(false));
+        assert!(pf.record_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn every_lift_ends_a_held_block() {
+        let (pf, mut state) = held_over();
+        assert_eq!(state.disengage(&pf), Ok(()));
+        assert!(!state.held_over && !state.loaded && !pf.running());
+
+        let (pf, mut state) = held_over();
+        assert_eq!(state.lift_if_loaded(&pf), Ok(true));
+        assert!(!state.held_over && !state.loaded && !pf.running());
+    }
+
+    /// `sudo pfctl -f /etc/pf.conf`, the way out our documentation gives, and
+    /// `pfctl -d`: a held block does not come back, whatever looks at it next.
+    #[test]
+    fn a_held_block_the_user_removed_stays_away() {
+        type Next = fn(&mut PfState, &FakePf);
+        let next: [(&str, Next); 4] = [
+            ("the watchdog", |s, pf| {
+                assert_eq!(s.watchdog(pf, inputs, 1), Some(Ok(())));
+                assert_eq!(s.watchdog(pf, inputs, 1), None);
+            }),
+            ("a new API address", |s, pf| {
+                assert_eq!(s.control_plane_learned(pf, inputs_with_api, 2), Ok(()));
+            }),
+            ("a dial", |s, pf| {
+                assert_eq!(s.activate(pf, &inputs(), true), Ok(false));
+            }),
+            ("its tunnel", |s, pf| {
+                assert_eq!(s.tunnel_up(pf, &inputs(), "utun7"), Ok(()));
+            }),
+        ];
+        for (what, look) in next {
+            for by_disabling in [false, true] {
+                let (pf, mut state) = held_over();
+                if by_disabling {
+                    pf.third_party_disables();
+                } else {
+                    pf.load_default().unwrap();
+                }
+                look(&mut state, &pf);
+                assert!(!state.held_over && !state.loaded, "{what}");
+                assert!(!block_all_loaded(&pf.live.borrow()), "{what}");
+            }
+        }
+    }
+
+    /// An unreadable pf is no proof that somebody removed the block.
+    #[test]
+    fn a_held_block_that_cannot_be_read_is_kept() {
+        let (pf, mut state) = held_over();
+        pf.unreadable.set(true);
+        assert!(!state.taken_away(&pf));
+        let _ = state.watchdog(&pf, inputs, 1);
+        assert!(state.held_over && state.loaded);
+        pf.unreadable.set(false);
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        assert!(state.held_over && PfState::block_in_force(&pf));
+    }
+
+    /// A session's block is re-imposed as before, once one has taken over.
+    #[test]
+    fn a_session_that_took_the_block_over_keeps_its_watchdog() {
+        let (pf, mut state) = held_over();
+        assert_eq!(state.tunnel_up(&pf, &inputs(), "utun7"), Ok(()));
+        assert_eq!(state.activate(&pf, &inputs(), true), Ok(true));
+        pf.load_default().unwrap();
+        assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+        assert!(PfState::block_in_force(&pf));
     }
 
     #[test]

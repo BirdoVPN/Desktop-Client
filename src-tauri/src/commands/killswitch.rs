@@ -280,6 +280,80 @@ pub fn platform_is_blocking() -> bool {
     }
 }
 
+/// MR-3329: is the block that is up the one this start put back after a run
+/// that did not end normally? Only macOS does that ([`settle_last_run`]).
+pub fn block_held_over() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        PF_HELD_OVER.load(Ordering::SeqCst)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Does that block let the tunnel interface through, so that a tunnel which is
+/// up carries traffic under it? On Windows the installed filters answer, not
+/// the mode: a server change puts the saved mode in force before it touches the
+/// block (`wfp::permits_tunnel`). On macOS and Linux the block of an armed kill
+/// switch passes the tunnel in every case.
+pub fn block_permits_tunnel() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        wfp::permits_tunnel()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        holds_block_while_connected()
+    }
+}
+
+/// Raised once the window shows the question about a block this start put back.
+static HELD_BLOCK_SHOWN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// MR-3329: the window shows the user that this start put the block back, and
+/// the way out of it. Called by the page once the question is on it.
+#[tauri::command]
+pub async fn kill_switch_hold_shown() -> Result<(), IpcError> {
+    HELD_BLOCK_SHOWN.notify_one();
+    Ok(())
+}
+
+/// How long the window has to show that question.
+#[cfg(any(target_os = "macos", test))]
+const HELD_BLOCK_NOTICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// MR-3329: lift a block this start put back if the window never shows it. A
+/// page that stays white must not keep a Mac offline: without the question
+/// there is nothing on the screen that says why, and no button that ends it.
+#[cfg(target_os = "macos")]
+pub async fn watch_held_block(app: AppHandle) {
+    use crate::commands::session::{end_session, EndReason};
+    lift_unless_shown(HELD_BLOCK_SHOWN.notified(), block_held_over, async {
+        end_session(&app, EndReason::UserDisconnect).await;
+    })
+    .await;
+}
+
+/// [`watch_held_block`], apart from the app so a test can drive it.
+#[cfg(any(target_os = "macos", test))]
+async fn lift_unless_shown(
+    shown: impl std::future::Future<Output = ()>,
+    held_over: impl FnOnce() -> bool,
+    lift: impl std::future::Future<Output = ()>,
+) {
+    let in_time = tokio::time::timeout(HELD_BLOCK_NOTICE_DEADLINE, shown).await;
+    if in_time.is_ok() || !held_over() {
+        return;
+    }
+    tracing::error!(
+        "The window did not show within {} s that the kill switch's block is up again; lifting it",
+        HELD_BLOCK_NOTICE_DEADLINE.as_secs()
+    );
+    lift.await;
+}
+
 /// Activate the kill switch (block all non-VPN traffic).
 ///
 /// DT-7: Not a Tauri IPC command — called internally by the auto-reconnect
@@ -1746,10 +1820,15 @@ static PF_LOADED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static PF_PERMITTED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// `PfState::held_over`: the block is the one this start put back (MR-3329).
+#[cfg(target_os = "macos")]
+static PF_HELD_OVER: AtomicBool = AtomicBool::new(false);
+
 #[cfg(target_os = "macos")]
 fn mirror(state: &PfState) {
     PF_BLOCKING.store(state.enforcing, Ordering::SeqCst);
     PF_LOADED.store(state.loaded, Ordering::SeqCst);
+    PF_HELD_OVER.store(state.held_over, Ordering::SeqCst);
     PF_PERMITTED_GEN.store(
         if state.loaded {
             state.table_gen
@@ -1827,6 +1906,9 @@ impl Pf for Pfctl {
     fn rules(&self) -> Result<String, String> {
         pfctl(&["-s", "rules"])
     }
+    fn nat(&self) -> Result<String, String> {
+        pfctl(&["-s", "nat"])
+    }
     fn load(&self, rules: &str) -> Result<(), String> {
         pf_load_ruleset(rules)
     }
@@ -1874,6 +1956,9 @@ impl Pf for Pfctl {
     }
     fn record_reference(&self, held: Option<pf_policy::PfRef>) {
         pf_reference_journal::write(held);
+    }
+    fn record_block(&self, up: bool) {
+        crate::vpn::block_record::set(up);
     }
 }
 
@@ -2193,7 +2278,7 @@ static DNS_HOLD_NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// connect dropped half way) lifts it too: in place when the lock is free,
 /// else on the runtime, and only if no newer hold has replaced it. A process
 /// that dies holding it leaves it in the leak block's ruleset, which carries
-/// our marker: `reconcile_stale_pf_state` and the panic hook remove it.
+/// our marker: `settle_last_run` and the panic hook remove it.
 #[cfg(target_os = "macos")]
 pub(crate) struct DnsHold {
     generation: u64,
@@ -2264,7 +2349,56 @@ pub(crate) async fn hold_dns(
     (hold, result)
 }
 
-/// F-001: remove a leak-block / kill-switch ruleset left behind by a crash.
+/// What a start (or `--reconcile-and-exit`) did about the run before it.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The kill switch's block is up again, and the user must be asked.
+    BlockHeld,
+    /// Nothing of a previous run is in force: pf was asked, and said so.
+    Clean,
+    /// A ruleset of ours is still loaded.
+    StillLoaded,
+    /// pf could not be read, so nobody knows whether one is.
+    Unread,
+}
+
+/// MR-3329: put the block of a run that did not end normally back up. `false`
+/// if it could not be verified: it is down again then, and the start cleans up
+/// as after any other end.
+#[cfg(target_os = "macos")]
+fn put_block_back(pf: &mut PfState) -> bool {
+    // The intent every later re-load of the block asks for, and that a
+    // Disconnect or an OFF clears.
+    if !intent_on_since(intent_seq()) {
+        return false;
+    }
+    match pf.hold_over(&Pfctl, &pf_inputs()) {
+        Ok(()) => {
+            tracing::warn!(
+                "The last run did not end normally with the kill switch on: its block is up again \
+                 until the user connects or lifts it"
+            );
+            ensure_pf_watchdog();
+            true
+        }
+        Err(e) => {
+            intent_off();
+            tracing::error!("The kill switch's block could not be put back: {e}");
+            false
+        }
+    }
+}
+
+/// What this start does about the run before it: put the kill switch's block
+/// back if that run did not end normally (MR-3329, `pf_policy::holds_over`),
+/// else clean up after it.
+///
+/// `switch_on`: the saved kill switch preference. Local Network Sharing must
+/// have been handed over ([`set_lan_sharing`]) before this.
+///
+/// F-001, the clean-up: remove a leak-block / kill-switch ruleset left behind
+/// by a crash.
 ///
 /// pf rules loaded with `pfctl -f` live in the kernel and survive process exit —
 /// unlike Windows WFP dynamic sessions, which self-clean. Without this, a panic
@@ -2275,15 +2409,34 @@ pub(crate) async fn hold_dns(
 /// a third party's pf configuration is never clobbered. Runs at startup, before
 /// anything else can take the lock.
 #[cfg(target_os = "macos")]
-pub fn reconcile_stale_pf_state() {
+pub fn settle_last_run(switch_on: bool) -> Settled {
     let Ok(mut pf) = PF.try_lock() else {
         tracing::error!("Kill switch state is locked at startup; stale pf state not reconciled");
-        return;
+        return Settled::StillLoaded;
     };
-    let reconciled = pf.reconcile(&Pfctl);
+    // Both records are the last run's: read before anything here writes one of
+    // its own, and the block's deleted before it is acted on.
+    let ended = if is_elevated() {
+        crate::vpn::block_record::take()
+    } else {
+        None
+    };
+    let leftover = pf_reference_journal::read();
+    let held = ended.is_some() && {
+        let live = PfState::live(&Pfctl);
+        if switch_on && live == pf_policy::Live::SomeonesRules {
+            tracing::warn!(
+                "The last run did not end normally with the kill switch on, but pf has rules that \
+                 are not ours, or could not be read: they stay, and the block is not put back"
+            );
+        }
+        pf_policy::holds_over(ended, live, switch_on) && put_block_back(&mut pf)
+    };
+    let reconciled = if held { None } else { pf.reconcile(&Pfctl) };
     // N3: the pf reference a crashed earlier run left behind. Released only if
-    // pf still lists it as that run's — token AND pid.
-    if let Some(leftover) = pf_reference_journal::read() {
+    // pf still lists it as that run's — token AND pid. After the block went
+    // back up, on a reference of our own, so pf runs throughout.
+    if let Some(leftover) = leftover {
         match pf.release_leftover(&Pfctl, leftover) {
             Ok(()) => tracing::warn!("Released the pf reference a previous run left behind"),
             Err(e) => tracing::warn!(
@@ -2293,6 +2446,16 @@ pub fn reconcile_stale_pf_state() {
             ),
         }
     }
+    let settled = match &reconciled {
+        _ if held => Settled::BlockHeld,
+        Some(Err(_)) => Settled::StillLoaded,
+        // An unreadable pf looks like a clean one up to here.
+        _ => match PfState::ours_loaded(&Pfctl) {
+            Ok(false) => Settled::Clean,
+            Ok(true) => Settled::StillLoaded,
+            Err(_) => Settled::Unread,
+        },
+    };
     match reconciled {
         None => {}
         Some(Ok(())) => {
@@ -2309,6 +2472,7 @@ pub fn reconcile_stale_pf_state() {
         }
     }
     mirror(&pf);
+    settled
 }
 
 /// Activate pf blocking: block everything except what
@@ -2398,18 +2562,22 @@ fn ensure_pf_watchdog() {
 #[cfg(target_os = "macos")]
 async fn pf_watchdog_tick() {
     let pass = on_pf(|pf| {
-        let (loaded, wanted) = (pf.loaded, pf.wanted);
+        let (loaded, wanted, held_over) = (pf.loaded, pf.wanted, pf.held_over);
         let outcome = pf.watchdog(
             &Pfctl,
             pf_inputs,
             crate::api::doh_resolver::control_plane_generation(),
         );
-        outcome.map(|result| (loaded, wanted, result))
+        let let_go = held_over && !pf.held_over;
+        outcome.map(|result| (loaded, wanted, let_go, result))
     });
-    let Ok(Some((loaded, wanted, result))) = pass.await else {
+    let Ok(Some((loaded, wanted, let_go, result))) = pass.await else {
         return;
     };
     match result {
+        Ok(()) if let_go => tracing::warn!(
+            "Kill switch watchdog: the block this start put back was removed by hand; it stays off"
+        ),
         Ok(()) if !loaded => tracing::warn!(
             "Kill switch watchdog: something else had disabled or replaced the IPv6 leak block; restored"
         ),
@@ -4088,6 +4256,137 @@ mod tests {
         );
         assert!(code.contains("crate::utils::blocking_on(&PF, |pf| {"));
         assert!(code.matches("on_pf(").count() >= 12);
+    }
+
+    /// MR-3329: a page that never shows the question must not keep a Mac
+    /// offline; one that does keeps the block, however long the user thinks.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_block_is_lifted_unless_the_window_shows_it_in_time() {
+        use std::future::{pending, ready};
+        let lifted = AtomicBool::new(false);
+        let lift = || async { lifted.store(true, Ordering::SeqCst) };
+        let before = tokio::time::Instant::now();
+
+        lift_unless_shown(ready(()), || true, lift()).await;
+        assert!(!lifted.load(Ordering::SeqCst), "shown at once");
+        lift_unless_shown(
+            tokio::time::sleep(HELD_BLOCK_NOTICE_DEADLINE - std::time::Duration::from_secs(1)),
+            || true,
+            lift(),
+        )
+        .await;
+        assert!(!lifted.load(Ordering::SeqCst), "shown just in time");
+        // The user connected, or removed the block, before the page said so.
+        lift_unless_shown(pending(), || false, lift()).await;
+        assert!(!lifted.load(Ordering::SeqCst), "nothing is held any more");
+
+        lift_unless_shown(pending(), || true, lift()).await;
+        assert!(lifted.load(Ordering::SeqCst), "never shown");
+        assert!(before.elapsed() < std::time::Duration::from_secs(181));
+    }
+
+    /// MR-3329: only macOS compiles the start's decision, so its order is read
+    /// here. Both records of the last run are read before anything writes one
+    /// of this run; whose rules pf has is asked before they are replaced; the
+    /// last run's reference on pf goes only after ours is taken; and the clean
+    /// end is called one only after pf was asked again.
+    #[test]
+    fn a_start_reads_the_last_run_before_it_changes_anything() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let settle = fn_body(
+            non_test(&source),
+            "pub fn settle_last_run(switch_on: bool) -> Settled {",
+        );
+        let mut from = 0;
+        for step in [
+            "crate::vpn::block_record::take",
+            "pf_reference_journal::read()",
+            "let live = PfState::live(&Pfctl);",
+            "pf_policy::holds_over(ended, live, switch_on) && put_block_back(&mut pf)",
+            "if held { None } else { pf.reconcile(&Pfctl) }",
+            "pf.release_leftover(&Pfctl, leftover)",
+            "_ => match PfState::ours_loaded(&Pfctl) {",
+            "Ok(false) => Settled::Clean,",
+            "Ok(true) => Settled::StillLoaded,",
+            "Err(_) => Settled::Unread,",
+            "mirror(&pf)",
+        ] {
+            let at = settle[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {settle}"));
+        }
+        // Another tool's rules can be translation rules only.
+        let pfctl = &source[source.find("impl Pf for Pfctl {").expect("the real pf")..];
+        let nat = &pfctl[pfctl.find("fn nat(").expect("its nat")..][..100];
+        assert!(nat.contains("pfctl(&[\"-s\", \"nat\"])"), "{nat}");
+    }
+
+    /// MR-3329: whatever became of the block (put back, removed by the user's
+    /// own hand, lifted), the DNS and the routes of the last run are restored
+    /// as after any other end. The call stands in setup()'s own body, after the
+    /// decision: no branch on it, and no early end in between.
+    #[test]
+    fn dns_and_routes_are_restored_whatever_became_of_the_block() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        let decided = "settle_last_run(switch_on) == Settled::BlockHeld\n            };\n";
+        let (_, after) = main.split_once(decided).expect("the start decides");
+        let (between, _) = after
+            .split_once("\n            if crate::vpn::dns_journal::reconcile() {\n")
+            .expect("restored in setup()'s own body");
+        for skips in ["return", "?;", "if block_held"] {
+            assert!(!between.contains(skips), "`{skips}` in between: {between}");
+        }
+    }
+
+    /// MR-3329: `--reconcile-and-exit` ends without a word only when pf has
+    /// said that no block of ours is left. Only macOS compiles it, so its text
+    /// is read here.
+    #[test]
+    fn the_command_line_says_so_when_the_block_may_be_left() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        let lift = fn_body(
+            &main,
+            "fn lift_last_runs_block() -> Result<std::fs::File, &'static str> {",
+        );
+        let (_, answers) = lift
+            .split_once("match settle_last_run(false) {")
+            .expect("it settles the last run");
+        for refused in ["Settled::StillLoaded => Err(", "Settled::Unread => Err("] {
+            assert!(answers.contains(refused), "`{refused}`: {answers}");
+        }
+        assert_eq!(answers.matches("=> Ok(alone)").count(), 1, "{answers}");
+        assert!(answers.contains("Settled::Clean | Settled::BlockHeld => Ok(alone),"));
+    }
+
+    /// MR-3329: neither command does its work beside a running copy, or while
+    /// the block may be left, and it keeps the lock until it is done. Only
+    /// macOS compiles that, so its text is read here.
+    #[test]
+    fn a_refused_command_line_changes_nothing() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        for (command, work) in [
+            (
+                "fn reconcile_and_exit() -> ! {",
+                "vpn::dns_journal::reconcile()",
+            ),
+            (
+                "fn remove_leftovers_and_exit() -> ! {",
+                "app_data_removal::remove_app_data()",
+            ),
+        ] {
+            let body = fn_body(&main, command);
+            let mut from = 0;
+            for step in [
+                "let _alone = match lift_last_runs_block() {",
+                "Ok(alone) => alone,",
+                "Err(why) => {",
+                "std::process::exit(RECONCILE_REFUSED_EXIT);",
+                work,
+            ] {
+                let at = body[from..].find(step);
+                from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {body}"));
+            }
+            assert_eq!(body.matches(work).count(), 1, "{command}");
+        }
     }
 
     /// MR-3239: `PfState` learns from the real `Pf` whether this process may

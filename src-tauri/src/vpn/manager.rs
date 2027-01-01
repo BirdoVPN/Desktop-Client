@@ -227,6 +227,9 @@ pub struct PublishedStatus {
     /// as blocked (`kill_switch_blocking`), with Disconnect as the way out.
     /// Dropped with the `Error` state or the tunnel, whichever goes first.
     pub tunnel_kept: bool,
+    /// MR-3329: that block is the one this start put back after a run that did
+    /// not end normally, and no connection has taken it over: the UI asks.
+    pub kill_switch_held_over: bool,
     pub server_id: Option<String>,
     /// Who chose `server_id` (MR-2569, [`SessionLabel::origin`]).
     pub server_origin: Option<crate::vpn::relay_retry::SelectionOrigin>,
@@ -250,6 +253,8 @@ pub struct BlockProbe {
     /// two differ while a session moves: its new mode is in force at once, and
     /// the block it held stays as it is until the new relay replaces it.
     pub permits_tunnel: bool,
+    /// The block is one this start put back (macOS, MR-3329).
+    pub held_over: bool,
 }
 
 fn platform_block_probe() -> BlockProbe {
@@ -257,6 +262,7 @@ fn platform_block_probe() -> BlockProbe {
         blocking: crate::commands::killswitch::platform_is_blocking(),
         holds_block_while_connected: crate::commands::killswitch::holds_block_while_connected(),
         permits_tunnel: crate::commands::killswitch::block_permits_tunnel(),
+        held_over: crate::commands::killswitch::block_held_over(),
     }
 }
 
@@ -305,6 +311,7 @@ impl StatusBus {
                 kill_switch_blocking: false,
                 kill_switch_always_on: false,
                 tunnel_kept: false,
+                kill_switch_held_over: false,
                 server_id: None,
                 server_origin: None,
                 multi_hop: None,
@@ -342,6 +349,9 @@ impl StatusBus {
         p.kill_switch_blocking =
             p.tunnel_kept || kill_switch_blocking(probe, &p.state, tunnel_present);
         p.kill_switch_always_on = probe.holds_block_while_connected;
+        // Not once a tunnel carries traffic: Connected is published a moment
+        // before its arm takes the block over.
+        p.kill_switch_held_over = probe.held_over && p.kill_switch_blocking;
         p.seq = before.seq;
         if *p != before {
             p.seq = before.seq.wrapping_add(1);
@@ -1920,6 +1930,7 @@ mod tests {
             blocking: false,
             holds_block_while_connected: false,
             permits_tunnel: false,
+            held_over: false,
         }
     }
 
@@ -1928,6 +1939,7 @@ mod tests {
             blocking: true,
             holds_block_while_connected: false,
             permits_tunnel: false,
+            held_over: false,
         }
     }
 
@@ -1966,6 +1978,7 @@ mod tests {
             blocking: true,
             holds_block_while_connected: true,
             permits_tunnel: true,
+            held_over: false,
         };
         // A healthy lockdown session carries its traffic through the permit.
         assert!(!kill_switch_blocking(
@@ -2084,6 +2097,7 @@ mod tests {
                 blocking: BLOCKING.load(AtomicOrdering::SeqCst),
                 holds_block_while_connected: false,
                 permits_tunnel: false,
+                held_over: false,
             }
         }
         let mgr = VpnManager::with_block_probe(probe);
@@ -2164,6 +2178,35 @@ mod tests {
         let committed = apply.find(")?;").expect("a commit that can fail");
         let noted = apply.find("TUNNEL_PERMITTED.store(next.permits_tunnel(), Ordering::SeqCst);");
         assert!(noted.is_some_and(|noted| committed < noted), "{apply}");
+    }
+
+    /// MR-3329: the question about a block a start put back stands for as long
+    /// as it blocks, through a connect that is under way and one that failed,
+    /// and is over with the tunnel that carries traffic, before its arm has
+    /// taken the block over.
+    #[tokio::test]
+    async fn a_block_put_back_is_asked_about_until_a_tunnel_carries_traffic() {
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: true,
+            holds_block_while_connected: true,
+            permits_tunnel: true,
+            held_over: true,
+        });
+        mgr.refresh_status();
+        assert!(mgr.published().kill_switch_held_over);
+        for (state, asks) in [
+            (ConnectionState::Connecting, true),
+            (ConnectionState::Error(IpcError::unknown("x")), true),
+            (ConnectionState::Connected, false),
+        ] {
+            mgr.set_state(state.clone()).await.unwrap();
+            assert_eq!(mgr.published().kill_switch_held_over, asks, "{state:?}");
+        }
+        // A block of a session of this run is no question.
+        let mgr = VpnManager::with_block_probe(reactive_blocking);
+        mgr.refresh_status();
+        assert!(mgr.published().kill_switch_blocking);
+        assert!(!mgr.published().kill_switch_held_over);
     }
 
     /// MR-2070: a failed connect that keeps its tunnel because the kill

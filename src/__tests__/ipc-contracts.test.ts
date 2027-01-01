@@ -55,6 +55,7 @@ const V2_STATUS_SNAKE = {
   reconnect_max: 10,
   kill_switch_blocking: true,
   kill_switch_always_on: true,
+  kill_switch_held_over: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
   server_id: 'de-fra-1',
   server_origin: 'user',
@@ -79,6 +80,7 @@ const V2_STATUS_CAMEL = {
   reconnectMax: 10,
   killSwitchBlocking: true,
   killSwitchAlwaysOn: true,
+  killSwitchHeldOver: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retryAfterSecs: null },
   serverId: 'de-fra-1',
   serverOrigin: 'user',
@@ -107,6 +109,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       reconnectMax: 10,
       killSwitchBlocking: true,
       killSwitchAlwaysOn: true,
+      killSwitchHeldOver: true,
       error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
       serverId: 'de-fra-1',
       serverOrigin: 'user',
@@ -162,6 +165,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
     expect(st.dnsDegraded).toBeUndefined();
     expect(st.killSwitchBlocking).toBe(false);
     expect(st.killSwitchAlwaysOn).toBeNull();
+    expect(st.killSwitchHeldOver).toBe(false);
   });
 
   it('rejects what is not a status instead of throwing or guessing', () => {
@@ -455,6 +459,8 @@ const FRONTEND_COMMANDS = [
   'set_killswitch_live',
   // Rust's intent, checked after every dial (round 5 of the review of #222)
   'get_killswitch_status',
+  // The question about a block the last run left is on the screen (MR-3329)
+  'kill_switch_hold_shown',
   // Kill Switch Exceptions
   'list_installed_apps',
   // Updater (pinned Rust client — commands/updater.rs)

@@ -1726,6 +1726,9 @@ const RELEASE_DEADLINE: Duration = Duration::from_secs(40);
 /// past the deadline carries on behind the release; it cannot re-engage the
 /// block (`disarm` clears the kill switch's intent), and a new connect waits
 /// for it on the commit lock it holds.
+///
+/// Except the block a start put back, when the sign-in ended under it
+/// ([`keeps_held_block`]).
 pub async fn end_session(app: &AppHandle, reason: EndReason) {
     tracing::info!("Ending the VPN session ({reason:?})");
     // MR-1861: only the session an update ends is put back by the version it
@@ -1739,8 +1742,11 @@ pub async fn end_session(app: &AppHandle, reason: EndReason) {
         // ending the session is the user releasing the block, and
         // is_lockdown_mode() is hard false off-Windows, so any gate here would
         // leave macOS/Linux behind a kernel firewall with no session to own it.
-        // A no-op if never armed.
-        let _ = killswitch::disarm().await;
+        // (The one exception is a block no session of this run put up, which
+        // the window names and lifts.) A no-op if never armed.
+        if !keeps_held_block(reason, killswitch::block_held_over()) {
+            let _ = killswitch::disarm().await;
+        }
         // `disconnect()` returns early when no tunnel is held (an Error after a
         // give-up), so the end state is written here, whatever came before.
         let _ = app
@@ -1801,9 +1807,33 @@ async fn tear_down(app: AppHandle, reason: EndReason) {
     // Connecting the same way. Past RELEASE_DEADLINE, end_session does both.
     // After the steps, however they end (round 8): end_session trusts a
     // finished teardown to have done this, so no early return in the steps
-    // may skip it.
-    let _ = killswitch::disarm().await;
+    // may skip it. Asked now, not before the steps: a connection that got its
+    // tunnel meanwhile has taken the block over, and its end lifts it.
+    if !keeps_held_block(reason, killswitch::block_held_over()) {
+        let _ = killswitch::disarm().await;
+    }
     let _ = vm.set_state(ConnectionState::Disconnected).await;
+}
+
+/// MR-3329: whether this end leaves the block up that a start put back after a
+/// run that did not end normally (`held_over`). The window says that it stays
+/// until the user connects or turns the internet back on, so an end the user
+/// did not ask for, a sign-in the server no longer knows, must not open the
+/// machine behind that sentence. Nobody is locked out by it: the question and
+/// its button are above the sign-in screen, and signing in works under the
+/// block. Every other end is the user's own, and lifts it.
+fn keeps_held_block(reason: EndReason, held_over: bool) -> bool {
+    let sign_in_gone = matches!(
+        reason,
+        EndReason::SessionExpired | EndReason::AccountDeleted
+    );
+    if held_over && sign_in_gone {
+        tracing::warn!(
+            "The sign-in is over while the kill switch's block of the last run is up; it stays \
+             until the user connects or lifts it"
+        );
+    }
+    held_over && sign_in_gone
 }
 
 /// The steps of [`tear_down`], under its commit lock, before it releases the
@@ -2088,6 +2118,31 @@ mod lifecycle_tests {
         );
     }
 
+    /// MR-3329: a sign-in that turns out to be over leaves the block a start
+    /// put back, or the machine would open while the window says it is
+    /// blocked. Without such a block, and for every end the user asks for,
+    /// nothing is kept.
+    #[test]
+    fn a_dead_sign_in_leaves_the_block_a_start_put_back() {
+        use super::{keeps_held_block, EndReason::*};
+        for reason in [SessionExpired, AccountDeleted] {
+            assert!(keeps_held_block(reason, true), "{reason:?}");
+            assert!(!keeps_held_block(reason, false), "{reason:?}");
+        }
+        for reason in [UserDisconnect, SignOut, AppExit, Update] {
+            assert!(!keeps_held_block(reason, true), "{reason:?}");
+        }
+        // Both places that release at a session's end ask, and the teardown
+        // only once its steps are over.
+        let ask = "if !keeps_held_block(reason, killswitch::block_held_over()) {";
+        let (steps, lift) = ("end_the_tunnel(&app, reason)", "killswitch::disarm()");
+        order(body("pub async fn end_session("), &[ask, lift]);
+        order(body("async fn tear_down("), &[steps, ask, lift]);
+        for release in ["pub async fn end_session(", "async fn tear_down("] {
+            assert_eq!(body(release).matches(lift).count(), 1, "{release}");
+        }
+    }
+
     /// MR-2255 (review of #445, LOW): every Disconnect lifts a server-switch
     /// hold left in the kernel on Linux, after the tunnel and the stealth
     /// transport are down and before the block is released. With the IPv4
@@ -2192,6 +2247,10 @@ mod lifecycle_tests {
             .expect("the restart branch")..];
         let restart = &restart[..restart.find("return;").expect("the branch's return")];
         assert!(restart.contains("EXIT_RESTARTING.store(true"));
+        // MR-3329: and it is a normal end, so the next start does not ask.
+        assert!(restart.contains(
+            "#[cfg(target_os = \"macos\")]\n                    vpn::block_record::set(false);"
+        ));
     }
 
     /// MR-2569 (review M1 of #470): the status names who chose the server it

@@ -183,6 +183,7 @@ mod tests {
             reconnect_max: None,
             kill_switch_blocking: false,
             kill_switch_always_on: false,
+            kill_switch_held_over: false,
             error: None,
             server_id: None,
             server_origin: None,

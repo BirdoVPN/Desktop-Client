@@ -228,6 +228,11 @@ export interface VpnStatus {
    */
   killSwitchAlwaysOn: boolean | null;
   /**
+   * MR-3329: that block is one this start put back after a run that ended
+   * without lifting it (macOS), and no connection has taken it over yet.
+   */
+  killSwitchHeldOver: boolean;
+  /**
    * `undefined` = the field was ABSENT (a pre-v2 backend), which must not be
    * read as "no error": it would wipe the error a failed command just reported.
    */
@@ -324,6 +329,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     reconnectMax: num(pick(raw, 'reconnectMax', 'reconnect_max')),
     killSwitchBlocking: bool(blocking, legacy?.blocking ?? false),
     killSwitchAlwaysOn: typeof alwaysOn === 'boolean' ? alwaysOn : null,
+    killSwitchHeldOver: bool(pick(raw, 'killSwitchHeldOver', 'kill_switch_held_over')),
     error,
     serverId: str(pick(raw, 'serverId', 'server_id')),
     serverOrigin: parseOrigin(pick(raw, 'serverOrigin', 'server_origin')),

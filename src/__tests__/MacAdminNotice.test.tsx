@@ -56,7 +56,11 @@ describe('Home on a Mac without administrator rights', () => {
     expect(screen.getByText(/Quit BirdoVPN, open Terminal, paste this command and press Return/)).toBeInTheDocument();
     expect(screen.getByText(MAC_ADMIN_COMMAND)).toBeInTheDocument();
     expect(screen.getByText(/Keep the Terminal window open/)).toBeInTheDocument();
-    expect(screen.getByText(/If your internet stopped when BirdoVPN was closed/)).toBeInTheDocument();
+    // MR-3329: starting it does not bring the internet back by itself; the user
+    // chooses it.
+    expect(
+      screen.getByText(/If your internet stopped when BirdoVPN was closed, start it this way and choose Turn the internet back on\./),
+    ).toBeInTheDocument();
   });
 
   it('copies the whole command, and says so only when it was copied', async () => {
