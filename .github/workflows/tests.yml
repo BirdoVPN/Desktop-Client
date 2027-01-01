@@ -648,9 +648,12 @@ jobs:
           # connections before and after a connect is compiled there only.
           # MR-3661: and update_resume, for its #[cfg(unix)] tests: a record of
           # root's that a run as the user leaves alone when it quits.
+          # kept_tunnel_tests and lost_route_tests, Linux only, over a real
+          # WireGuard session, and network_events::tests, for the reading of
+          # Linux's own route table: no other job builds those.
           # Space-separated: libtest
           # runs every test matching ANY of the filters after `--`.
-          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests update_resume::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests held_relay_tests macos_route_tests block_record::tests running_copy::tests name_watch_tests' || 'manager::tests resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests update_resume::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests held_relay_tests block_record::tests running_copy::tests name_watch_tests' }}
+          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests update_resume::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests held_relay_tests macos_route_tests block_record::tests running_copy::tests name_watch_tests' || 'manager::tests resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests update_resume::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests held_relay_tests block_record::tests running_copy::tests name_watch_tests kept_tunnel_tests lost_route_tests network_events::tests' }}
           # The cfg-gated file those tests live in.
           SRC: ${{ matrix.os == 'macos' && 'src/vpn/tunnel_macos.rs' || 'src/vpn/tunnel_linux.rs' }}
           # Every test module in $SRC that some step of THIS job executes -
@@ -1027,10 +1030,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Twenty-seven tests, all required: an --ignored filter that matches
+          # Thirty-one tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 27 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all twenty-seven tests"
+          if ! grep -qE 'test result: ok\. 31 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all thirty-one tests"
             exit 1
           fi
 

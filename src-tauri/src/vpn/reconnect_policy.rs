@@ -65,6 +65,13 @@ pub const BREAKER_DROPS: usize = 4;
 /// and counts toward the breaker like any other drop.
 pub const RECURRING_STALLS: usize = 3;
 
+/// Lost routes inside [`BREAKER_WINDOW`] that end the session: what
+/// took a route from three tunnels takes it from the next one too. On Linux
+/// and macOS the end of a session also lifts the kill switch's block
+/// (`killswitch::holds_after_give_up`), so there it comes with the sixth and
+/// no earlier. Three is for them too once that end keeps the block.
+pub const LOST_ROUTES: usize = if cfg!(target_os = "windows") { 3 } else { 6 };
+
 /// What the OS says about getting off this machine. Read from the routing
 /// table, never from a probe: see `network_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +106,14 @@ pub enum DropCause {
     /// a one-off is re-dialled without backoff and never counts toward the
     /// breaker, like a moved path — but see [`RECURRING_STALLS`].
     PacketPathStalled,
+    /// A route into the tunnel is gone from the kernel's table (Linux
+    /// and macOS): another program took it, or the device was set down or
+    /// deleted. The node is not at fault, so it is no drop
+    /// of the breaker's, and the re-dial, which puts the route back, goes out
+    /// at once, from the third on ([`RECURRING_STALLS`]) after the backoff —
+    /// until [`LOST_ROUTES`] of them end the session.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    RouteLost,
     /// MR-2369: a LIVE check-in said server housekeeping released this
     /// session's key (`reaped`), and the episode's cap allowed a quiet
     /// rebuild ([`QuietRebuilds`]); its random wait ([`release_wait`]) has
@@ -116,6 +131,7 @@ impl DropCause {
             DropCause::PathChanged
                 | DropCause::NetworkLost
                 | DropCause::PacketPathStalled
+                | DropCause::RouteLost
                 | DropCause::ServerReleased
         )
     }
@@ -124,7 +140,10 @@ impl DropCause {
     fn redials_at_once(self) -> bool {
         matches!(
             self,
-            DropCause::PathChanged | DropCause::PacketPathStalled | DropCause::ServerReleased
+            DropCause::PathChanged
+                | DropCause::PacketPathStalled
+                | DropCause::RouteLost
+                | DropCause::ServerReleased
         )
     }
 }
@@ -948,6 +967,8 @@ pub struct ReconnectPolicy {
     drops: VecDeque<Instant>,
     /// Packet-path stalls inside the breaker's window (WIN3-007).
     stalls: VecDeque<Instant>,
+    /// Lost routes inside the breaker's window.
+    lost_routes: VecDeque<Instant>,
     tripped: bool,
     /// The cause of the teardown decided last, until a look finds the tunnel
     /// gone. A teardown the kill switch could not cover keeps the tunnel, and
@@ -974,6 +995,7 @@ impl ReconnectPolicy {
             last_error: None,
             drops: VecDeque::new(),
             stalls: VecDeque::new(),
+            lost_routes: VecDeque::new(),
             tripped: false,
             pending_teardown: None,
             rng,
@@ -1025,18 +1047,34 @@ impl ReconnectPolicy {
         // its cause pins a runtime worker, one more worker per cycle.
         let recurring = cause == DropCause::PacketPathStalled
             && record_in_window(&mut self.stalls, now) >= RECURRING_STALLS;
-        self.immediate = cause.redials_at_once() && !recurring;
+        let lost = match cause {
+            DropCause::RouteLost => record_in_window(&mut self.lost_routes, now),
+            _ => 0,
+        };
+        self.immediate = cause.redials_at_once() && !recurring && lost < RECURRING_STALLS;
         if (cause.counts_toward_breaker() || recurring)
             && record_in_window(&mut self.drops, now) >= BREAKER_DROPS
         {
+            self.tripped = true;
+        }
+        if lost >= LOST_ROUTES {
             self.tripped = true;
         }
     }
 
     fn give_up_error(&self) -> IpcError {
         if self.tripped {
+            // The server was reached each time a route was lost here: not
+            // the code the window words as "never reached this server". This
+            // one names no cause, so the window says that the connection
+            // keeps dropping, as the message below does.
+            let code = if self.lost_routes.len() >= LOST_ROUTES {
+                IpcErrorCode::Unknown
+            } else {
+                IpcErrorCode::ServerUnreachable
+            };
             return IpcError::new(
-                IpcErrorCode::ServerUnreachable,
+                code,
                 "BirdoVPN stopped reconnecting: the connection to this server keeps \
                  dropping. Connect again to retry, or choose another location.",
             );
@@ -1867,6 +1905,63 @@ mod tests {
             assert_eq!(p.decide(&tick(now, Observed::Connected)), Action::Recovered);
         }
         assert!(!asks_the_old_key(DropCause::PacketPathStalled));
+    }
+
+    /// Two lost routes are re-dialled at once, the next ones after the
+    /// backoff, and the last of [`LOST_ROUTES`] inside the window ends the
+    /// session, by a code that names no cause. Lost routes further apart never
+    /// add up, nor do they with other drops.
+    #[test]
+    fn the_last_lost_route_of_the_window_ends_the_session() {
+        type Next = Result<Duration, IpcErrorCode>;
+        const AT_ONCE: Next = Ok(Duration::ZERO);
+        // A drop, and what comes of it: the dial's delay, or how it ended.
+        fn after(p: &mut ReconnectPolicy, now: Instant, cause: DropCause) -> Next {
+            let mut t = tick(now, Observed::Connected);
+            t.liveness = Liveness::Dead(cause);
+            assert_eq!(p.decide(&t), Action::TearDown { cause });
+            match p.decide(&not_connected(now)) {
+                Action::Dial { delay, .. } => {
+                    let up = p.decide(&tick(now, Observed::Connected));
+                    assert_eq!(up, Action::Recovered);
+                    Ok(delay)
+                }
+                Action::GiveUp(error) => Err(error.code),
+                other => panic!("{other:?}"),
+            }
+        }
+        let (lost, stale) = (DropCause::RouteLost, DropCause::HandshakeStale);
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+
+        // Written out, not taken from the constant: off Windows an end at the
+        // third loss would lift the kill switch's block with it.
+        let wait: Next = Ok(budget().initial_delay);
+        let mut all = vec![AT_ONCE; 2];
+        if !cfg!(target_os = "windows") {
+            all.extend([wait; 3]);
+        }
+        all.push(Err(IpcErrorCode::Unknown));
+        let mut p = ReconnectPolicy::new(budget());
+        for (n, next) in (0..).zip(all) {
+            assert_eq!(after(&mut p, at(20 * n), lost), next, "after loss {n}");
+        }
+
+        // Six of them, never three inside ten minutes.
+        let mut p = ReconnectPolicy::new(budget());
+        for n in 0..6 {
+            assert_eq!(after(&mut p, at(301 * n), lost), AT_ONCE, "loss {n}");
+        }
+
+        // Two of them beside three other drops; the fourth of those ends it.
+        let mut p = ReconnectPolicy::new(budget());
+        for cause in [lost, stale, lost, stale, stale] {
+            assert!(after(&mut p, start, cause).is_ok(), "{cause:?}");
+        }
+        let ended = Err(IpcErrorCode::ServerUnreachable);
+        assert_eq!(after(&mut p, start, stale), ended);
+
+        assert!(!asks_the_old_key(lost));
     }
 
     /// WIN3-007: a stall that recurs — the third inside the breaker's window —

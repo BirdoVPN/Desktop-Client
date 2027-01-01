@@ -1927,6 +1927,28 @@ impl VpnManager {
         }
     }
 
+    /// Is a route into the live tunnel gone from the kernel's table
+    /// (see the tunnel's `lost_a_route`)? False with no tunnel, or when the
+    /// tunnel lock is not free in time: the next look asks again.
+    #[cfg(not(target_os = "windows"))]
+    pub async fn lost_a_route(&self) -> bool {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => guard.as_ref().is_some_and(PlatformTunnel::lost_a_route),
+            Err(_) => false,
+        }
+    }
+
+    /// Put the live tunnel's missing routes back (see the tunnel's
+    /// `put_routes_back`). True if all of them are there now; false with no
+    /// tunnel, or when the tunnel lock is not free in time.
+    #[cfg(not(target_os = "windows"))]
+    pub async fn put_routes_back(&self) -> bool {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => guard.as_ref().is_some_and(PlatformTunnel::put_routes_back),
+            Err(_) => false,
+        }
+    }
+
     /// Forget unanswered handshakes sent before a resume.
     #[cfg(target_os = "windows")]
     pub async fn restart_response_watch(&self) {
@@ -2043,6 +2065,15 @@ impl VpnManager {
                 p.stealth_not_in_plan = stealth_not_in_plan;
             })
             .await;
+    }
+
+    /// Put a route on the held tunnel's record, as its start does once the
+    /// add succeeded. The record only: no route of this machine is touched.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn own_route_for_test(&self, dst: &str, via: Option<&str>, dev: &str) {
+        let mut held = self.tunnel.write().await;
+        let tunnel = held.as_mut().expect("a tunnel");
+        tunnel.own_route_for_test(dst, via, dev);
     }
 
     /// Hold a tunnel that is this live `session` and nothing else: no device,

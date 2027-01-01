@@ -1169,6 +1169,42 @@ impl LinuxTunnel {
             .map(|session| session.proof_age())
     }
 
+    /// Is a route this session put into the tunnel gone from the
+    /// kernel's table? The kernel drops them all when birdo0 is set down or
+    /// deleted, and another program can delete one. The relay's own host
+    /// route is not one of them: it is on the physical link, and where that
+    /// link has no gateway (PPPoE, a mobile modem) only its device says so.
+    pub fn lost_a_route(&self) -> bool {
+        !self.routes_gone().is_empty()
+    }
+
+    fn routes_gone(&self) -> Vec<OwnedRoute> {
+        let owned = self.owned_routes.lock().unwrap_or_else(|e| e.into_inner());
+        owned
+            .iter()
+            .filter(|route| route.dev == TUN_DEVICE_NAME)
+            .filter(|route| super::network_events::route_is_gone(&route.dst, &route.dev))
+            .cloned()
+            .collect()
+    }
+
+    /// Put those routes back, for a dead tunnel that is held because
+    /// no block goes up. They never left this session's record, so the add is
+    /// all. A device that is down or deleted takes none. True if none is
+    /// missing any more.
+    pub fn put_routes_back(&self) -> bool {
+        for route in self.routes_gone() {
+            let added = cmd("ip").args(route.ip_args("add")).output_in_place();
+            let why = match added {
+                Ok(o) if o.status.success() => continue,
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!("A route into the tunnel could not be put back: {}", why);
+        }
+        !self.lost_a_route()
+    }
+
     /// Start a handshake now unless one is in flight (see
     /// `WireGuardSession::force_handshake`).
     pub async fn force_handshake(&self) {
@@ -1861,6 +1897,22 @@ impl LinuxTunnel {
             teardown: TeardownHooks::system(),
         };
         (tunnel, session)
+    }
+
+    /// Put a route on this tunnel's record. Drop then has something to undo,
+    /// so its cleanup is one that does nothing, with a counter of its own.
+    pub(crate) fn own_route_for_test(&mut self, dst: &str, via: Option<&str>, dev: &str) {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        self.teardown = TeardownHooks {
+            cleanup: |_| {},
+            in_flight: &IN_FLIGHT,
+            start_wait: Duration::ZERO,
+        };
+        self.owned_routes.lock().unwrap().push(OwnedRoute {
+            dst: dst.to_string(),
+            via: via.map(str::to_string),
+            dev: dev.to_string(),
+        });
     }
 }
 
@@ -7608,6 +7660,181 @@ mod netns_teardown_tests {
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
         assert_eq!(resolv_conf(), before);
+    }
+
+    /// What the kernel does to a live tunnel's routes, and that the
+    /// tunnel says so: birdo0 set down, one route deleted by another program,
+    /// birdo0 deleted. The relay's own route stays each time. The stop and the
+    /// new start of a re-dial work after each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_live_tunnel_says_when_its_routes_are_gone() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        for loss in [
+            &["link", "set", TUN_DEVICE_NAME, "down"][..],
+            &["route", "del", "128.0.0.0/1", "dev", TUN_DEVICE_NAME],
+            &["link", "del", TUN_DEVICE_NAME],
+        ] {
+            let (tunnel, key, _relay) = tunnel().await;
+            tunnel.start(key).await.expect("start the tunnel");
+            assert!(!tunnel.lost_a_route(), "before {loss:?}");
+
+            let (ok, out) = ip(loss);
+            assert!(ok, "ip {loss:?}: {out}");
+            assert!(tunnel.lost_a_route(), "after {loss:?}");
+            let left = net();
+            assert!(left.relay_routes.contains("uplink0"), "{loss:?}: {left:?}");
+
+            tunnel.stop().await.expect("stop the tunnel");
+            let after = net();
+            assert!(after.nothing_of_ours(), "{loss:?}: {after:?}");
+            assert_eq!(resolv_conf(), before, "{loss:?}");
+        }
+    }
+
+    /// A session over `vm` as the reconnect loop dials one. Keep its relay.
+    async fn dialled(vm: &crate::vpn::manager::VpnManager) -> Relay {
+        let (config, key, relay) = session(false).await;
+        let dial = crate::vpn::manager::DialFor::SessionOnRecord {
+            epoch: vm.begin_attempt(),
+        };
+        vm.connect(
+            config,
+            key,
+            label("netns-lost"),
+            direct(&relay.endpoint),
+            false,
+            dial,
+        )
+        .await
+        .expect("the dial");
+        relay
+    }
+
+    /// What another program does to one of birdo0's two routes.
+    const TAKEN: &[&str] = &["route", "del", "128.0.0.0/1", "dev", TUN_DEVICE_NAME];
+
+    /// Another program takes a route of birdo0's away again and again.
+    /// Each look takes the tunnel down and a dial brings the route back, but
+    /// the last loss ends the session in an error, with nothing of ours left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_route_taken_again_and_again_ends_in_an_error() {
+        use crate::commands::ipc_error::IpcErrorCode;
+        use crate::vpn::auto_reconnect::lost_route_tests::Looks;
+        use crate::vpn::manager::{ConnectionState, VpnManager};
+        use crate::vpn::reconnect_policy::LOST_ROUTES;
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let vm = Arc::new(VpnManager::new());
+        let mut looks = Looks::over(Arc::clone(&vm)).await;
+        for loss in 1..=LOST_ROUTES {
+            let _relay = dialled(&vm).await;
+            looks.look().await;
+            let up = vm.get_state().await;
+            assert_eq!(up, ConnectionState::Connected, "before loss {loss}");
+
+            let (ok, out) = ip(TAKEN);
+            assert!(ok, "loss {loss}: {out}");
+            looks.look().await;
+            let down = vm.get_state().await;
+            assert!(
+                matches!(down, ConnectionState::Reconnecting { .. }),
+                "loss {loss}: {down:?}"
+            );
+        }
+        looks.look().await;
+        let end = vm.get_state().await;
+        assert!(
+            matches!(&end, ConnectionState::Error(e) if e.code == IpcErrorCode::Unknown),
+            "{end:?}"
+        );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// With the kill switch on: its block is still there after the third
+    /// loss, and nothing left the uplink from the first loss on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_third_lost_route_leaves_the_block_up() {
+        use crate::commands::killswitch::{disarm, netns_kill_switch, platform_is_blocking};
+        use crate::vpn::auto_reconnect::lost_route_tests::Looks;
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let (counters, probe) = probing().await;
+        let armed = netns_kill_switch::arm().await;
+        let vm = Arc::new(crate::vpn::manager::VpnManager::new());
+        let mut looks = Looks::over(Arc::clone(&vm)).await;
+        for loss in 1..=3 {
+            let _relay = dialled(&vm).await;
+            looks.look().await;
+            if loss == 1 {
+                UplinkCounters::zero();
+            }
+            let (ok, out) = ip(TAKEN);
+            assert!(ok, "loss {loss}: {out}");
+            looks.look().await;
+        }
+        // What follows the third loss: a re-dial, which has no app here and
+        // fails, or the end of the session.
+        looks.look().await;
+        let blocking = platform_is_blocking();
+        let escaped = UplinkCounters::RULES.map(|(_, dst)| UplinkCounters::escaped(dst));
+        let ended = vm.disconnect().await;
+        drop(probe);
+        let lifted = disarm().await;
+        drop(armed);
+        drop(counters);
+
+        assert!(blocking, "the third loss lifted the block");
+        assert_eq!(escaped, [0; 4], "packets to {:?}", UplinkCounters::RULES);
+        assert_eq!((ended, lifted), (Ok(()), Ok(())));
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// No block goes up, so the dead tunnel is held. It reads
+    /// "Reconnecting", with the kill switch's error, and has its missing route
+    /// back, unless birdo0 is down and takes none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_held_tunnel_gets_its_route_back() {
+        use crate::commands::ipc_error::IpcErrorCode;
+        use crate::vpn::auto_reconnect::lost_route_tests::Looks;
+        use crate::vpn::manager::{ConnectionState, VpnManager};
+        assert_isolated();
+        plain_resolv_conf();
+        for (loss, back) in [
+            (TAKEN, true),
+            (&["link", "set", TUN_DEVICE_NAME, "down"][..], false),
+        ] {
+            let vm = Arc::new(VpnManager::new());
+            let mut looks = Looks::over(Arc::clone(&vm)).await;
+            let _relay = dialled(&vm).await;
+            let (ok, out) = ip(loss);
+            assert!(ok, "ip {loss:?}: {out}");
+            assert!(vm.lost_a_route().await, "{loss:?}");
+
+            looks.hold().await;
+            assert_eq!(vm.lost_a_route().await, !back, "{loss:?}");
+            let state = vm.get_state().await;
+            let ConnectionState::Reconnecting { last_error, .. } = &state else {
+                panic!("{loss:?}: {state:?}");
+            };
+            let code = last_error.as_ref().map(|e| e.code);
+            assert_eq!(code, Some(IpcErrorCode::KillswitchFailed), "{loss:?}");
+
+            vm.disconnect().await.expect("disconnect");
+            let after = net();
+            assert!(after.nothing_of_ours(), "{loss:?}: {after:?}");
+        }
     }
 
     /// MR-782, a switch that FAILS, kill switch OFF: the next relay never

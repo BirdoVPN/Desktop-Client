@@ -303,10 +303,10 @@ const RTF_IFSCOPE: u32 = 0x100_0000;
 /// reads them.
 #[derive(Debug, Default)]
 struct RouteAddrs {
-    /// DST is the IPv4 address 0.0.0.0.
-    dst_is_zero_v4: bool,
-    /// A NETMASK is present and zero.
-    mask_is_zero: bool,
+    /// DST, when it is an IPv4 address.
+    dst_v4: Option<Ipv4Addr>,
+    /// NETMASK, when one is present (a host route has none).
+    mask_v4: Option<Ipv4Addr>,
     /// GATEWAY, when it is an IPv4 address.
     gateway_v4: Option<Ipv4Addr>,
 }
@@ -314,7 +314,7 @@ struct RouteAddrs {
 impl RouteAddrs {
     /// 0.0.0.0/0, which the kernel sends with a zero netmask.
     fn is_default_v4(&self) -> bool {
-        self.dst_is_zero_v4 && self.mask_is_zero
+        self.dst_v4 == Some(Ipv4Addr::UNSPECIFIED) && self.mask_v4 == Some(Ipv4Addr::UNSPECIFIED)
     }
 }
 
@@ -341,15 +341,15 @@ fn route_msg_addrs(msg: &[u8]) -> Option<RouteAddrs> {
             None
         };
         match bit {
-            RTA_DST => found.dst_is_zero_v4 = v4 == Some(Ipv4Addr::UNSPECIFIED),
+            RTA_DST => found.dst_v4 = v4,
             RTA_GATEWAY => found.gateway_v4 = v4,
             RTA_NETMASK => {
                 // Bytes past `sa_len` are absent, i.e. zero. A mask that
                 // stops before the address bytes is the zero mask.
                 let present = sa_len.min(8).saturating_sub(4);
-                found.mask_is_zero = sa
-                    .get(4..4 + present)
-                    .is_none_or(|a| a.iter().all(|&b| b == 0));
+                let mut mask = [0u8; 4];
+                mask[..present].copy_from_slice(sa.get(4..4 + present)?);
+                found.mask_v4 = Some(mask.into());
             }
             _ => {}
         }
@@ -408,9 +408,45 @@ pub(super) fn default_route_in_dump(dump: &[u8]) -> Option<(Ipv4Addr, u32)> {
     None
 }
 
+/// Whether a `NET_RT_DUMP` of the IPv4 routing table holds the route
+/// `net`/`mask` into interface `index`, up and unscoped. `None` when a record
+/// is cut or malformed before the route was met, or there is none at all: what
+/// was not read may hold it.
+pub(super) fn dump_holds_route(
+    dump: &[u8],
+    net: Ipv4Addr,
+    mask: Ipv4Addr,
+    index: u32,
+) -> Option<bool> {
+    if dump.is_empty() {
+        return None;
+    }
+    let mut at = 0;
+    while at < dump.len() {
+        let len = usize::from(read_u16(dump, at)?);
+        if len < RT_MSGHDR_LEN {
+            return None;
+        }
+        let msg = dump.get(at..at + len)?;
+        if msg[3] == RTM_GET
+            && read_u32(msg, 8)? & (RTF_UP | RTF_IFSCOPE) == RTF_UP
+            && u32::from(read_u16(msg, 4)?) == index
+        {
+            let addrs = route_msg_addrs(msg)?;
+            // A host route has no netmask.
+            let held = addrs.mask_v4.unwrap_or(Ipv4Addr::BROADCAST);
+            if addrs.dst_v4 == Some(net) && held == mask {
+                return Some(true);
+            }
+        }
+        at += len;
+    }
+    Some(false)
+}
+
 /// The IPv4 routing table as a `NET_RT_DUMP` sysctl returns it, for
-/// [`default_route_in_dump`]: a read of kernel state, with no packet, no
-/// subprocess and no privilege. `None` if the sysctl fails.
+/// [`default_route_in_dump`] and [`dump_holds_route`]: a read of kernel state,
+/// with no packet, no subprocess and no privilege. `None` if the sysctl fails.
 #[cfg(target_os = "macos")]
 pub(super) fn route_table_v4() -> Option<Vec<u8>> {
     let mut mib = [
@@ -1215,6 +1251,53 @@ mod tests {
         let no_mask = dump_record(4, UGS, [0; 4], &lan, &[]);
         assert_eq!(default_route_in_dump(&no_mask), None);
         assert_eq!(default_route_in_dump(&[]), None);
+    }
+
+    /// The tunnel's two /1 routes on utun (index 9), each on its own.
+    #[test]
+    fn the_route_dump_says_whether_a_tunnel_route_is_there() {
+        const UP: u32 = RTF_UP | RTF_STATIC;
+        // A mask as the kernel keeps it, its zero bytes at the end cut off.
+        const CUT_SLASH1: [u8; 8] = [5, 0, 0, 0, 128, 0, 0, 0];
+        const HALF: [u8; 4] = [128, 0, 0, 0];
+        let holds = |table: &[u8]| {
+            [[0; 4], HALF].map(|net| dump_holds_route(table, net.into(), HALF.into(), 9))
+        };
+        let there = Some(true);
+        let gone = Some(false);
+
+        let lan = dump_record(4, UGS, [0; 4], &sin([192, 168, 1, 1]), &SLASH0);
+        let low = dump_record(9, UP, [0; 4], &sdl(9), &SLASH1);
+        let high = dump_record(9, UP, HALF, &sdl(9), &CUT_SLASH1);
+        assert_eq!(holds(&[&lan[..], &low, &high].concat()), [there, there]);
+        assert_eq!(holds(&[&high[..], &lan].concat()), [gone, there]);
+        assert_eq!(holds(&[&low[..], &lan].concat()), [there, gone]);
+        assert_eq!(holds(&lan), [gone, gone]);
+
+        // On another interface, down, or for one interface's own traffic only.
+        let taken = dump_record(7, UP, [0; 4], &sdl(7), &SLASH1);
+        let down = dump_record(9, RTF_STATIC, [0; 4], &sdl(9), &SLASH1);
+        let scoped = dump_record(9, UP | RTF_IFSCOPE, [0; 4], &sdl(9), &SLASH1);
+        // A /0 and a host route to the same address are other routes.
+        let slash0 = dump_record(9, UP, [0; 4], &sdl(9), &SLASH0);
+        let host = dump_record(9, UP | RTF_HOST, [0; 4], &sdl(9), &[]);
+        for other in [&taken, &down, &scoped, &slash0, &host] {
+            assert_eq!(holds(&[&lan[..], other].concat()), [gone, gone]);
+        }
+        let everyone = Ipv4Addr::BROADCAST;
+        assert_eq!(
+            dump_holds_route(&host, Ipv4Addr::UNSPECIFIED, everyone, 9),
+            there
+        );
+
+        // What could not be read says nothing.
+        assert_eq!(holds(&[]), [None, None]);
+        for len in [1, 20, RT_MSGHDR_LEN, lan.len() - 1] {
+            assert_eq!(holds(&lan[..len]), [None, None], "{len}");
+        }
+        let mut short = lan.clone();
+        short[0..2].copy_from_slice(&4u16.to_ne_bytes());
+        assert_eq!(holds(&short), [None, None]);
     }
 
     /// MR-688: a cut or lying table reads as none and never loops.

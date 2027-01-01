@@ -1472,6 +1472,15 @@ impl ReconnectLoop {
             return dead;
         }
 
+        // The routes into the tunnel can go while it is up, and the age of
+        // a handshake says nothing about them. The re-dial builds the device
+        // and its routes anew, whichever of them is gone.
+        #[cfg(not(target_os = "windows"))]
+        if vm.lost_a_route().await {
+            tracing::warn!("A route into the tunnel is gone");
+            return Liveness::Dead(DropCause::RouteLost);
+        }
+
         let Some(age) = vm.handshake_age().await else {
             // The tunnel went away under us; the next tick sees the new state.
             return Liveness::Healthy;
@@ -2098,10 +2107,23 @@ impl ReconnectLoop {
         blocking: bool,
     ) -> Option<Flow> {
         let error = reconnect_policy::teardown_covered(engaged, blocking).err()?;
-        tracing::error!(
-            "The kill switch could not block traffic — keeping the dead tunnel in place, so \
-             nothing leaves outside it, and trying again"
-        );
+        // It is the routes that keep the traffic, so one that is gone
+        // is put back, at each look until a block goes up.
+        #[cfg(not(target_os = "windows"))]
+        let holds = self.vpn_manager.put_routes_back().await;
+        #[cfg(target_os = "windows")]
+        let holds = true;
+        if holds {
+            tracing::error!(
+                "The kill switch could not block traffic — keeping the dead tunnel in place, so \
+                 nothing leaves outside it, and trying again"
+            );
+        } else {
+            tracing::error!(
+                "The kill switch could not block traffic, and a route into the dead tunnel is \
+                 missing: traffic can leave outside it. Trying both again"
+            );
+        }
         let attempt = self.policy.on_teardown_held(error.clone());
         self.vpn_manager
             .set_reconnecting(attempt, Some(error), self.policy.reconnect_max())
@@ -3726,7 +3748,7 @@ mod tests {
         assert_eq!(payload, serde_json::json!({ "secondsRemaining": 540 }));
     }
 
-    fn session_on_record() -> ReconnectInfo {
+    pub(super) fn session_on_record() -> ReconnectInfo {
         ReconnectInfo {
             server_id: "node-1".into(),
             server_name: "Test node".into(),
@@ -5204,6 +5226,188 @@ mod kept_tunnel_tests {
             tokio::time::sleep(reconnect_policy::PATH_VERIFY_WINDOW).await;
             let (liveness, _) = look(&svc).await;
             assert_eq!(liveness, Liveness::Dead(DropCause::PathChanged));
+        }
+    }
+}
+
+/// The routes into the tunnel go while it is up (birdo0 set down or
+/// deleted, or another program's `ip route del`): the next look sees it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod lost_route_tests {
+    use super::*;
+    use crate::vpn::wireguard_new::handshake_tests::{connect, responder, Responder};
+
+    use crate::vpn::tunnel_linux::TUN_DEVICE_NAME as TUN;
+
+    /// A route on the record: its destination, gateway and device. Nothing
+    /// here makes the tunnel's device, so the kernel's own table, which the
+    /// look reads, holds no route into it: what is left once birdo0 is gone.
+    type OnRecord<'a> = (&'a str, Option<&'a str>, &'a str);
+
+    /// The loop over `vm`, with a session on record.
+    async fn loop_over(vm: Arc<VpnManager>) -> (ReconnectLoop, watch::Sender<bool>) {
+        let svc = AutoReconnectService::new(vm, Arc::new(BirdoApi::new()));
+        svc.store_last_config(super::tests::session_on_record())
+            .await;
+        let (stop, shutdown) = watch::channel(false);
+        let lp = svc.new_loop(&AutoReconnectConfig::default(), shutdown, 1);
+        (lp, stop)
+    }
+
+    /// The loop over a live session whose relay answers and whose record holds
+    /// `routes`. Keep the rest too.
+    async fn watched(routes: &[OnRecord<'_>]) -> (ReconnectLoop, (Responder, watch::Sender<bool>)) {
+        let relay = responder(false, 0).await;
+        let vm = Arc::new(VpnManager::new());
+        vm.hold_for_test(connect(&relay).await.expect("handshake"))
+            .await;
+        vm.set_state(ConnectionState::Connected).await.unwrap();
+        for (dst, via, dev) in routes {
+            vm.own_route_for_test(dst, *via, dev).await;
+        }
+        let (lp, stop) = loop_over(vm).await;
+        (lp, (relay, stop))
+    }
+
+    async fn look(lp: &mut ReconnectLoop) -> Liveness {
+        let path = PhysicalRoute {
+            gateway: std::net::Ipv4Addr::new(192, 0, 2, 1),
+            interface: 2,
+        };
+        lp.check_liveness(&Wake::Tick, Some(path), Instant::now())
+            .await
+    }
+
+    /// What a look makes of [`watched`] with `route`, or with none.
+    async fn look_with(route: Option<OnRecord<'_>>) -> Liveness {
+        let (mut lp, _kept) = watched(route.as_slice()).await;
+        look(&mut lp).await
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_lost_a_route_is_dead_although_its_relay_answers() {
+        assert_eq!(look_with(None).await, Liveness::Healthy);
+        for half in ["0.0.0.0/1", "128.0.0.0/1"] {
+            assert_eq!(
+                look_with(Some((half, None, TUN))).await,
+                Liveness::Dead(DropCause::RouteLost),
+                "{half}"
+            );
+        }
+    }
+
+    /// The relay's own route and the local network's are on the physical link
+    /// and leave with it: that is not this rule's to judge. Neither device is
+    /// there, so both routes are gone; the second had no gateway (PPPoE, a
+    /// mobile modem), like the routes into the tunnel.
+    #[tokio::test]
+    async fn a_lost_route_beside_the_tunnel_is_not_judged_here() {
+        for beside in [
+            ("10.0.0.0/8", Some("192.0.2.1"), "eth-none"),
+            ("192.0.2.9/32", None, "ppp-none"),
+        ] {
+            assert_eq!(
+                look_with(Some(beside)).await,
+                Liveness::Healthy,
+                "{beside:?}"
+            );
+        }
+    }
+
+    /// One of two routes deleted by hand is enough. The table is the test's
+    /// own.
+    #[tokio::test]
+    async fn one_deleted_route_of_two_is_enough() {
+        const HEAD: &str = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n";
+        const LOW: &str = "birdo0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\n";
+        const HIGH: &str = "birdo0\t00000080\t00000000\t0001\t0\t0\t0\t00000080\n";
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("route");
+        network_events::ROUTES_FILE.set(table.clone());
+        let (mut lp, _kept) =
+            watched(&[("0.0.0.0/1", None, TUN), ("128.0.0.0/1", None, TUN)]).await;
+        for (low, high, seen) in [
+            (LOW, HIGH, Liveness::Healthy),
+            (LOW, "", Liveness::Dead(DropCause::RouteLost)),
+            ("", HIGH, Liveness::Dead(DropCause::RouteLost)),
+        ] {
+            std::fs::write(&table, [HEAD, low, high].concat()).unwrap();
+            assert_eq!(look(&mut lp).await, seen, "{low:?} {high:?}");
+        }
+    }
+
+    /// A table that cannot be read says nothing about the route, so the tunnel
+    /// stays. The same tunnel, once the table is read again, does not.
+    #[tokio::test]
+    async fn a_table_that_cannot_be_read_takes_no_tunnel_down() {
+        let (mut lp, _kept) = watched(&[("0.0.0.0/1", None, TUN)]).await;
+        let kernels = network_events::ROUTES_FILE.replace("/proc/net/no-such-table".into());
+        assert_eq!(look(&mut lp).await, Liveness::Healthy);
+        network_events::ROUTES_FILE.set(kernels);
+        assert_eq!(look(&mut lp).await, Liveness::Dead(DropCause::RouteLost));
+    }
+
+    /// Another program takes the route away again and again: two re-dials at
+    /// once, the next ones after the backoff, and the last loss ends the
+    /// session in an error.
+    #[tokio::test]
+    async fn the_last_loss_of_the_window_is_an_error() {
+        use crate::vpn::reconnect_policy::{LOST_ROUTES, RECURRING_STALLS};
+        let (mut lp, _kept) = watched(&[("0.0.0.0/1", None, TUN)]).await;
+        let tick = |observed, liveness| Tick {
+            now: Instant::now(),
+            observed,
+            holds_tunnel: false,
+            liveness,
+            connectivity: reconnect_policy::Connectivity::Online,
+            upgrade_blocked: false,
+            has_target: true,
+        };
+        for loss in 1..=LOST_ROUTES {
+            let seen = look(&mut lp).await;
+            let policy = &mut lp.policy;
+            let action = policy.decide(&tick(Observed::Connected, seen));
+            assert!(matches!(action, Action::TearDown { .. }), "loss {loss}");
+            match policy.decide(&tick(Observed::NotConnected, Liveness::Healthy)) {
+                Action::Dial { delay, .. } if loss < LOST_ROUTES => {
+                    let at_once = loss < RECURRING_STALLS;
+                    assert_eq!(delay.is_zero(), at_once, "loss {loss}: {delay:?}");
+                    let up = policy.decide(&tick(Observed::Connected, Liveness::Healthy));
+                    assert_eq!(up, Action::Recovered);
+                }
+                Action::GiveUp(error) if loss == LOST_ROUTES => {
+                    assert_eq!(error.code, IpcErrorCode::Unknown);
+                }
+                other => panic!("loss {loss}: {other:?}"),
+            }
+        }
+    }
+
+    /// The loop over a tunnel that is really up, for the tests that take its
+    /// routes away (tunnel_linux.rs's `netns_teardown_tests`).
+    pub(crate) struct Looks {
+        lp: ReconnectLoop,
+        _stop: watch::Sender<bool>,
+    }
+
+    impl Looks {
+        pub(crate) async fn over(vm: Arc<VpnManager>) -> Self {
+            let (lp, _stop) = loop_over(vm).await;
+            Self { lp, _stop }
+        }
+
+        /// One look, and what it decides carried out. It has just checked in:
+        /// no server knows this session.
+        pub(crate) async fn look(&mut self) {
+            self.lp.session.last_heartbeat = Some(Instant::now());
+            self.lp.step(Wake::Tick).await;
+        }
+
+        /// What a look does with a dead tunnel when no block goes up.
+        pub(crate) async fn hold(&mut self) {
+            let failed = Err("no block".to_string());
+            let held = self.lp.hold_dead_tunnel(&failed, false).await;
+            assert!(matches!(held, Some(Flow::Continue)));
         }
     }
 }

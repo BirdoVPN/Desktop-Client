@@ -260,6 +260,83 @@ fn parse_proc_net_route(
     best.map(|(_, gateway, iface)| (gateway, iface))
 }
 
+/// Is the route to `cidr` into `device`, which this process added,
+/// gone from the kernel's table? Only a table that was read and does not hold
+/// it says so. One that could not be read, or a `cidr` that is no IPv4
+/// prefix, says nothing: a working tunnel is not torn down for either.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn route_is_gone(cidr: &str, device: &str) -> bool {
+    v4_prefix(cidr).and_then(|(net, mask)| table_holds(net, mask, device)) == Some(false)
+}
+
+/// Where Linux lists its IPv4 routes.
+#[cfg(all(target_os = "linux", not(test)))]
+fn routes_file() -> &'static str {
+    "/proc/net/route"
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn routes_file() -> std::path::PathBuf {
+    ROUTES_FILE.with_borrow(std::path::PathBuf::clone)
+}
+
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    /// [`routes_file`], for the one test on this thread: it can put a table of
+    /// its own there, or a file that cannot be read.
+    pub(crate) static ROUTES_FILE: std::cell::RefCell<std::path::PathBuf> =
+        std::cell::RefCell::new("/proc/net/route".into());
+}
+
+/// Whether the kernel's IPv4 table holds `net`/`mask` into `device`. `None`
+/// if it could not be read. A read of kernel state, like [`default_route`].
+#[cfg(target_os = "linux")]
+fn table_holds(net: Ipv4Addr, mask: Ipv4Addr, device: &str) -> Option<bool> {
+    let table = std::fs::read_to_string(routes_file()).ok()?;
+    proc_net_route_holds(&table, net, mask, device)
+}
+
+#[cfg(target_os = "macos")]
+fn table_holds(net: Ipv4Addr, mask: Ipv4Addr, device: &str) -> Option<bool> {
+    let name = std::ffi::CString::new(device).ok()?;
+    // SAFETY: `name` is a valid NUL-terminated C string for the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        // ENXIO: there is no such interface, so no route into it either. Any
+        // other error is a failed read.
+        let error = std::io::Error::last_os_error().raw_os_error();
+        return (error == Some(libc::ENXIO)).then_some(false);
+    }
+    os_events::dump_holds_route(&os_events::route_table_v4()?, net, mask, index)
+}
+
+/// `cidr` (IPv4 `a.b.c.d/n`) as network and netmask, its host bits cut off as
+/// the kernel cuts them.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn v4_prefix(cidr: &str) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let (net, len) = cidr.split_once('/')?;
+    let net = u32::from(net.parse::<Ipv4Addr>().ok()?);
+    let len = len.parse::<u32>().ok().filter(|len| *len <= 32)?;
+    let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+    Some((Ipv4Addr::from(net & mask), Ipv4Addr::from(mask)))
+}
+
+/// Whether a `/proc/net/route` dump holds `net`/`mask` into `device` (the
+/// kernel lists no route that is not up). `None`: it is no such dump.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_net_route_holds(table: &str, net: Ipv4Addr, mask: Ipv4Addr, device: &str) -> Option<bool> {
+    let mut lines = table.lines();
+    lines.next().filter(|head| head.starts_with("Iface"))?;
+    let v4 = |field: &str| {
+        let value = u32::from_str_radix(field, 16).ok()?;
+        Some(Ipv4Addr::from(value.to_le_bytes()))
+    };
+    Some(lines.any(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        f.len() >= 8 && f[0] == device && v4(f[1]) == Some(net) && v4(f[7]) == Some(mask)
+    }))
+}
+
 /// Register the OS notifications. Idempotent; call once at start-up.
 pub fn start() {
     #[cfg(target_os = "windows")]
@@ -510,6 +587,66 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_is_read_as_the_kernel_keeps_it() {
+        let v4 = |net: [u8; 4], mask: [u8; 4]| Some((Ipv4Addr::from(net), Ipv4Addr::from(mask)));
+        for (cidr, want) in [
+            ("0.0.0.0/1", v4([0, 0, 0, 0], [128, 0, 0, 0])),
+            ("128.0.0.0/1", v4([128, 0, 0, 0], [128, 0, 0, 0])),
+            ("10.1.2.3/8", v4([10, 0, 0, 0], [255, 0, 0, 0])),
+            ("192.0.2.7/32", v4([192, 0, 2, 7], [255, 255, 255, 255])),
+            ("0.0.0.0/0", v4([0, 0, 0, 0], [0, 0, 0, 0])),
+            ("::/1", None),
+            ("10.0.0.0", None),
+            ("10.0.0.0/33", None),
+            ("10.0.0/8", None),
+        ] {
+            assert_eq!(v4_prefix(cidr), want, "{cidr}");
+        }
+    }
+
+    /// The tunnel's two /1 routes, each on its own.
+    #[test]
+    fn proc_net_route_says_whether_a_tunnel_route_is_there() {
+        const LOW: &str = "birdo0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n";
+        const HIGH: &str = "birdo0\t00000080\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n";
+        let holds = |table: &str| {
+            ["0.0.0.0/1", "128.0.0.0/1"].map(|cidr| {
+                let (net, mask) = v4_prefix(cidr).unwrap();
+                proc_net_route_holds(table, net, mask, "birdo0")
+            })
+        };
+        let there = Some(true);
+        let gone = Some(false);
+        assert_eq!(holds(&format!("{TABLE}{LOW}{HIGH}")), [there, there]);
+        assert_eq!(holds(&format!("{TABLE}{HIGH}")), [gone, there]);
+        assert_eq!(holds(&format!("{TABLE}{LOW}")), [there, gone]);
+        // Its default into birdo0 is a /0, not one of them.
+        assert_eq!(holds(TABLE), [gone, gone]);
+        // Another VPN took them over.
+        let taken = format!("{TABLE}{LOW}{HIGH}").replace("birdo0", "tun0");
+        assert_eq!(holds(&taken), [gone, gone]);
+        // No table is not an empty one.
+        assert_eq!(holds(""), [None, None]);
+        assert_eq!(holds(LOW), [None, None]);
+    }
+
+    /// Against this machine's own table. No address is printed, pass or fail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_route_is_gone_only_when_the_kernels_table_says_so() {
+        let table = std::fs::read_to_string("/proc/net/route").unwrap();
+        let default = table.lines().skip(1).find_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            (f[1] == "00000000" && f[7] == "00000000").then(|| f[0].to_string())
+        });
+        if let Some(device) = default {
+            assert!(!route_is_gone("0.0.0.0/0", &device), "the default route");
+        }
+        assert!(route_is_gone("0.0.0.0/0", "birdo-none"), "no such device");
+        assert!(!route_is_gone("::/1", "birdo-none"), "no IPv4 prefix");
+    }
+
+    #[test]
     fn connectivity_is_the_presence_of_a_route() {
         let route = PhysicalRoute {
             gateway: Ipv4Addr::new(192, 168, 1, 1),
@@ -681,6 +818,15 @@ mod macos_route_tests {
             default_route() == Some(PhysicalRoute { gateway, interface }),
             "default_route() is not the route `route -n get default` reports on {name}"
         );
+    }
+
+    /// A route every Mac has, read by its interface's name.
+    #[test]
+    fn a_route_is_gone_only_when_the_kernels_table_says_so() {
+        assert!(!route_is_gone("127.0.0.0/8", "lo0"), "the loopback route");
+        assert!(route_is_gone("127.0.0.0/9", "lo0"), "no such route");
+        assert!(route_is_gone("127.0.0.0/8", "utun9999"), "no such device");
+        assert!(!route_is_gone("::/1", "utun9999"), "no IPv4 prefix");
     }
 
     #[test]

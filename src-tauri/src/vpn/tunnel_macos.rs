@@ -678,6 +678,43 @@ impl UtunTunnel {
             .map(|session| session.proof_age())
     }
 
+    /// Is a route this session put into the utun gone from the
+    /// kernel's table? Setting the utun down can take them, and another
+    /// program can delete one. The relay's own host route, on the physical
+    /// link, is not one of them. The Linux twin is tunnel_linux.rs's
+    /// `lost_a_route`.
+    pub fn lost_a_route(&self) -> bool {
+        !self.routes_gone().is_empty()
+    }
+
+    fn routes_gone(&self) -> Vec<OwnedRoute> {
+        let owned = self.owned_routes.lock().unwrap_or_else(|e| e.into_inner());
+        owned
+            .iter()
+            .filter(|route| match &route.via {
+                RouteVia::Interface(utun) => super::network_events::route_is_gone(&route.dst, utun),
+                RouteVia::Gateway(_) => false,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Put those routes back, for a dead tunnel that is held because
+    /// no block goes up. They never left this session's record, so the add is
+    /// all. A utun that is gone takes none. True if none is missing any more.
+    pub fn put_routes_back(&self) -> bool {
+        for route in self.routes_gone() {
+            let added = route.route_args("add").map(|args| run_route_args(&args));
+            if let Some(Ok((false, why)) | Err(why)) = added {
+                tracing::warn!(
+                    "A route into the tunnel could not be put back: {}",
+                    why.trim()
+                );
+            }
+        }
+        !self.lost_a_route()
+    }
+
     /// Start a handshake now unless one is in flight (see
     /// `WireGuardSession::force_handshake`).
     pub async fn force_handshake(&self) {
@@ -2627,8 +2664,11 @@ mod endpoint_route_tests {
     /// route it pinned. Closing the utun withdraws only the routes INTO it,
     /// and that was all the old Drop did.
     ///
-    /// Root-only — it creates a utun, routes TEST-NET-2 into it, pins a
-    /// TEST-NET-1 host and drops the tunnel.
+    /// Until then the tunnel misses none of its routes, misses one that another
+    /// program deletes, a network's or a host's, and puts it back.
+    ///
+    /// Root-only — it creates a utun, routes TEST-NET-2 and one private address
+    /// into it, pins a TEST-NET-1 host and drops the tunnel.
     #[tokio::test]
     #[ignore = "mutates host routing; run as root via --ignored (CI does)"]
     async fn a_dropped_tunnel_removes_the_endpoint_route_it_pinned() {
@@ -2638,6 +2678,7 @@ mod endpoint_route_tests {
         };
         const ENDPOINT: &str = "192.0.2.127"; // RFC 5737 TEST-NET-1
         const NET: &str = "198.51.100.0/24"; // RFC 5737 TEST-NET-2
+        const SERVER: &str = "10.66.0.53/32"; // as the VPN's own name server
 
         let tunnel = UtunTunnel::create(drop_test_config(), false)
             .await
@@ -2652,12 +2693,18 @@ mod endpoint_route_tests {
         let routed = configure_routes(
             &ours,
             ENDPOINT,
-            &[NET.to_string()],
+            &[NET.to_string(), SERVER.to_string()],
             false,
             &tunnel.owned_routes,
         )
         .await;
         let pinned = host_route_via(ENDPOINT, &gw);
+        let none_missed = !tunnel.lost_a_route();
+        let deleted = [NET, SERVER].map(|dst| {
+            let target = route_target(dst).expect("a prefix");
+            let gone = run_route("delete", &target).is_ok_and(|(ok, _)| ok);
+            (gone, tunnel.lost_a_route(), tunnel.put_routes_back())
+        });
         drop(tunnel);
         let left = host_route_via(ENDPOINT, &gw);
 
@@ -2666,6 +2713,8 @@ mod endpoint_route_tests {
             .output();
         routed.expect("the routes went in");
         assert!(pinned, "precondition: the endpoint route is in");
+        assert!(none_missed, "a route that is there was missed");
+        assert_eq!(deleted, [(true, true, true); 2], "(gone, missed, back)");
         assert!(!left, "a dropped tunnel left its endpoint route behind");
     }
 
