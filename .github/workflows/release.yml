@@ -1911,6 +1911,47 @@ jobs:
             echo "::warning::$TAG is older than the already-published $newest - publishing it WITHOUT moving GitHub Latest off $newest"
           fi
 
+      # MR-3280: a re-run of this job must not undo what happened after the first
+      # run. With generate_release_notes on, action-gh-release v3.0.5 writes
+      # GitHub's notes over the ones edited on a draft (src/github.ts:775-777);
+      # with it off it keeps them (:779). A PUBLISHED release is never touched
+      # again: a re-run would replace the files people are downloading and, for a
+      # `release: draft` tag, send make_latest false for it. Drafts are only in
+      # the release list, not at releases/tags/<tag>. If the list cannot be read,
+      # stop: the next step needs the same API.
+      - name: Is there already a release for this tag (a re-run)?
+        id: existing
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          releases="" listed=false
+          for attempt in 1 2 3; do
+            if releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                 --jq '.[] | "\(.tag_name) draft=\(.draft)"'); then
+              listed=true
+              break
+            fi
+            echo "release listing failed (attempt $attempt/3)"
+            sleep 5
+          done
+          if [ "$listed" != true ]; then
+            echo "::error::could not list the releases, so this run cannot tell whether $TAG has edited notes or is published. It changed no release - re-run this job later"
+            exit 1
+          fi
+          if grep -qxF -- "$TAG draft=false" <<<"$releases"; then
+            echo "::error::$TAG is already published - its files are never replaced. Release a new version instead"
+            exit 1
+          fi
+          if grep -qxF -- "$TAG draft=true" <<<"$releases"; then
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG already has a draft release (a re-run) - its notes are kept"
+          else
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # Only actually publish on a real tag push (workflow_dispatch builds are
       # for manual/debug runs and cut no release). A draft only via the opt-in
       # `release: draft` tag message above, never a hand-flipped one. The
@@ -1931,7 +1972,7 @@ jobs:
             release-files/SHA256SUMS.txt.sigstore
             release-files/UNSIGNED-SHA256SUMS.txt
             release-files/BUILDINFO.txt
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.existing.outputs.generate == 'true' }}
           draft: ${{ steps.draft.outputs.draft == 'true' }}
           prerelease: ${{ steps.latest.outputs.prerelease }}
           make_latest: ${{ steps.latest.outputs.make_latest }}

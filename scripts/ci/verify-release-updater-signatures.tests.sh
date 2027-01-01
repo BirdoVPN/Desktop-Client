@@ -27,7 +27,8 @@
 #         and the GitHub Release
 #   and   release.yml itself requires both macOS builds and their DMGs in every
 #         release (MR-2429): release-macos-required.node-test.mjs, run here so
-#         that tests.yml runs it on every PR
+#         that tests.yml runs it on every PR; and a re-run of the release job
+#         leaves edited notes and a published release alone (MR-3280)
 #
 # Usage, from the repo root after `npm ci`:
 #   bash scripts/ci/verify-release-updater-signatures.tests.sh
@@ -225,11 +226,12 @@ else
   fi
 fi
 
-# release.yml: no release without the Mac DMGs (owner decision 2026-12-14, MR-2429).
+# release.yml: no release without the Mac DMGs (owner decision 2026-12-14, MR-2429), and what a
+# re-run of the release job may change (MR-3280).
 if out=$(node --test "$here/release-macos-required.node-test.mjs" 2>&1); then
-  echo "ok   release.yml requires both macOS builds and their DMGs in every release"
+  echo "ok   release.yml requires both macOS builds and their DMGs in every release, and a re-run undoes nothing"
 else
-  bad "release.yml no longer requires macOS in every release: $out"
+  bad "release.yml no longer requires macOS in every release, or a re-run could undo something: $out"
 fi
 
 [ "$failures" -eq 0 ] || die "$failures check(s) failed"
