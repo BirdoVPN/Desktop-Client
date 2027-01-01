@@ -4128,6 +4128,30 @@ mod dial_tests {
         assert!(world.logged("connected (this run: "), "{:?}", world.log);
     }
 
+    /// On a slow computer the limit of the build ends before the handshake
+    /// gives up. A silent server gets the same two retries then; a setup that
+    /// took too long gets none, as before.
+    #[tokio::test]
+    async fn a_silent_server_that_ran_into_the_limit_is_retried_too() {
+        let out_of_time = |relay_silent| {
+            let limit = std::time::Duration::from_secs(14);
+            Err(crate::vpn::manager::build_timed_out(limit, relay_silent))
+        };
+        let target = picked_by(SelectionOrigin::Automatic, "srv-fra");
+        let mut world = World::answering([out_of_time(true), out_of_time(true), Ok(())]);
+        let result = dial(&mut world, &target, ConnectPurpose::User).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            world.dialled(),
+            vec![("srv-fra", None), ("srv-fra", STEALTH), ("srv-nyc", None)]
+        );
+
+        let mut world = World::answering([out_of_time(false), Ok(())]);
+        let result = dial(&mut world, &target, ConnectPurpose::User).await;
+        assert_eq!(result.unwrap_err().code, IpcErrorCode::AdapterFailed);
+        assert_eq!(world.dialled(), vec![("srv-fra", None)]);
+    }
+
     /// One retry, whatever it meets: a retry that fails too ends the
     /// connect with its error, and nothing is dialled after it.
     #[tokio::test]

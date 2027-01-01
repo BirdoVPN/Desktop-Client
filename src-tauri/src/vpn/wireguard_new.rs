@@ -390,6 +390,14 @@ pub(crate) const ERR_HANDSHAKE_NO_RESPONSE: &str = "Handshake timeout - no respo
 /// The receive itself errored (ICMP port unreachable, connection reset) — the
 /// transport was actively refused rather than silently dropped.
 pub(crate) const ERR_HANDSHAKE_RECV: &str = "Failed to receive handshake response";
+
+tokio::task_local! {
+    /// Whether the last whole attempt of the establish-time handshake ended
+    /// without a word from the relay. For a tunnel build that is cut short:
+    /// the error that would have said so ([`ERR_HANDSHAKE_NO_RESPONSE`]) goes
+    /// with it.
+    pub(crate) static RELAY_SILENT: Arc<AtomicBool>;
+}
 /// This computer refused to send the handshake: a firewall or a policy forbids
 /// UDP to the relay. No answer can come.
 pub(crate) const ERR_HANDSHAKE_BLOCKED: &str = "This computer blocked the handshake";
@@ -937,7 +945,11 @@ impl WireGuardSession {
     /// Internal handshake retry logic
     async fn do_handshake_with_retry_internal(&self) -> Result<(), String> {
         for attempt in 1..=Self::MAX_HANDSHAKE_RETRIES {
-            match self.handshake().await {
+            let tried = self.handshake().await;
+            let silent = matches!(&tried, Err(e) if e == ERR_HANDSHAKE_NO_RESPONSE);
+            // `Err`: no build is asking.
+            let _ = RELAY_SILENT.try_with(|mark| mark.store(silent, Ordering::SeqCst));
+            match tried {
                 Ok(_) => {
                     // Record successful handshake time
                     *self.last_handshake.lock() = Some(Instant::now());
@@ -1984,6 +1996,40 @@ pub(crate) mod handshake_tests {
             r.initiations_seen.load(Ordering::SeqCst),
             WireGuardSession::MAX_HANDSHAKE_RETRIES as usize
         );
+    }
+
+    /// A build cut short knows whether the relay was silent: after one whole
+    /// attempt without an answer it does, inside the first it does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_cut_short_knows_that_the_relay_was_silent() {
+        for (limit, silent) in [
+            (HANDSHAKE_RESPONSE_TIMEOUT / 2, false),
+            (
+                HANDSHAKE_RESPONSE_TIMEOUT + Duration::from_millis(100),
+                true,
+            ),
+        ] {
+            let r = responder(false, usize::MAX).await;
+            let mark = Arc::new(AtomicBool::new(false));
+            let build = tokio::time::timeout(limit, connect(&r));
+            let built = RELAY_SILENT.scope(Arc::clone(&mark), build).await;
+            assert!(built.is_err(), "not cut short after {limit:?}");
+            assert_eq!(mark.load(Ordering::SeqCst), silent, "after {limit:?}");
+        }
+    }
+
+    /// A relay that answers a later attempt is not silent: what takes long
+    /// after its handshake is the setup.
+    #[tokio::test]
+    async fn an_answer_takes_the_silence_back() {
+        let r = responder(false, 1).await;
+        let mark = Arc::new(AtomicBool::new(false));
+        RELAY_SILENT
+            .scope(Arc::clone(&mark), connect(&r))
+            .await
+            .expect("second attempt answered");
+        assert_eq!(r.initiations_seen.load(Ordering::SeqCst), 2);
+        assert!(!mark.load(Ordering::SeqCst));
     }
 
     /// A relay run by hand: it answers handshakes and hands back the IP

@@ -59,6 +59,7 @@ use super::tunnel_linux::LinuxTunnel as PlatformTunnel;
 #[cfg(target_os = "macos")]
 use super::tunnel_macos::UtunTunnel as PlatformTunnel;
 
+use super::wireguard_new::RELAY_SILENT;
 use super::WgPrivateKey;
 use crate::api::connections::{NetworkPath, NETWORK_PATH};
 use crate::api::types::VpnConfig;
@@ -73,6 +74,24 @@ const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// CONNECT-FIX: Maximum time allowed for the entire connect operation
 /// If tunnel creation + start exceeds this, we force-fail to prevent hanging.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why a build ran out of its `limit`. The relay, when the last whole attempt
+/// at the handshake had gone unanswered: three of those need 16.5 s, and on a
+/// slow computer the setup leaves a switch less. That is the failure the
+/// Stealth Mode retry and the move to another server are for, as when the
+/// handshake gives up by itself. Otherwise the setup (netsh, AV, the driver).
+pub(crate) fn build_timed_out(limit: Duration, relay_silent: bool) -> IpcError {
+    if relay_silent {
+        return IpcError::from_tunnel_failure(super::ERR_HANDSHAKE_NO_RESPONSE);
+    }
+    IpcError::new(
+        IpcErrorCode::AdapterFailed,
+        format!(
+            "Setting up the VPN adapter timed out after {}s.",
+            limit.as_secs()
+        ),
+    )
+}
 
 /// The connection state. Every variant is set by some path (W1-034 removed the
 /// three that nothing ever wrote: Authenticating, StealthConnecting and
@@ -1281,8 +1300,9 @@ impl VpnManager {
                 .map_err(|e| format!("Failed to start tunnel: {}", e))?;
             Ok::<PlatformTunnel, String>(tunnel)
         });
+        let relay_silent = Arc::new(AtomicBool::new(false));
         let tunnel_result = tokio::select! {
-            result = build => Some(result),
+            result = RELAY_SILENT.scope(Arc::clone(&relay_silent), build) => Some(result),
             _ = self.cancelled(epoch) => None,
         };
 
@@ -1439,15 +1459,8 @@ impl VpnManager {
                 if cancelled {
                     Err(IpcError::cancelled())
                 } else {
-                    // Not transport-shaped: the handshake has its own, shorter
-                    // budget, so a 30 s stall is setup (netsh, AV, the driver).
-                    Err(IpcError::new(
-                        IpcErrorCode::AdapterFailed,
-                        format!(
-                            "Setting up the VPN adapter timed out after {}s.",
-                            limit.as_secs()
-                        ),
-                    ))
+                    let relay_silent = relay_silent.load(AtomicOrdering::SeqCst);
+                    Err(build_timed_out(limit, relay_silent))
                 }
             }
         }
@@ -2727,46 +2740,6 @@ mod tests {
         assert!(!mgr.holds_tunnel().await);
     }
 
-    /// A key on record without a tunnel is not one a request can ride: the
-    /// tunnel is gone, and the server is asked the ordinary way.
-    #[tokio::test(start_paused = true)]
-    async fn the_held_key_is_the_held_tunnels() {
-        let mgr = VpnManager::with_block_probe(not_blocking);
-        mgr.stats.write().await.key_id = Some("old".into());
-        assert_eq!(mgr.held_key_id().await, None);
-        // A tunnel slot that is in use counts as held (`holds_tunnel`).
-        let _in_use = mgr.tunnel.write().await;
-        assert_eq!(mgr.held_key_id().await.as_deref(), Some("old"));
-    }
-
-    /// A switch's new tunnel has what is left until its deadline, never more
-    /// than any other connect; a connect without one has what it always had.
-    #[tokio::test(start_paused = true)]
-    async fn a_deadline_shortens_the_build_and_never_extends_it() {
-        let now = Instant::now();
-        let limit = |up_by| {
-            let dial = DialFor::NewSession {
-                epoch: 1,
-                over_session: true,
-                up_by,
-            };
-            dial.build_limit()
-        };
-        assert_eq!(limit(None), CONNECT_TIMEOUT);
-        let on_record = DialFor::SessionOnRecord { epoch: 1 };
-        assert_eq!(on_record.build_limit(), CONNECT_TIMEOUT);
-        assert_eq!(
-            limit(Some(now + Duration::from_secs(12))),
-            Duration::from_secs(12)
-        );
-        assert_eq!(limit(Some(now + Duration::from_secs(90))), CONNECT_TIMEOUT);
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(limit(Some(now)), Duration::ZERO);
-        let source = include_str!("manager.rs");
-        let code = &source[..source.find("\nmod tests {").expect("the tests")];
-        assert!(code.contains("let build = timeout(limit, async {"));
-    }
-
     /// A user's connect publishes its tunnel before it commits it. Until then
     /// the manager says so, and whether that tunnel replaced a session. The
     /// reconnect loop's is the session at once.
@@ -2924,6 +2897,78 @@ mod tests {
         // And it is given back with the step, for the connect that follows.
         let after = timeout(Duration::from_secs(1), mgr.lock_commit()).await;
         assert!(after.is_ok(), "the step kept the commit lock");
+    }
+
+    /// A key on record without a tunnel is not one a request can ride: the
+    /// tunnel is gone, and the server is asked the ordinary way.
+    #[tokio::test(start_paused = true)]
+    async fn the_held_key_is_the_held_tunnels() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        mgr.stats.write().await.key_id = Some("old".into());
+        assert_eq!(mgr.held_key_id().await, None);
+        // A tunnel slot that is in use counts as held (`holds_tunnel`).
+        let _in_use = mgr.tunnel.write().await;
+        assert_eq!(mgr.held_key_id().await.as_deref(), Some("old"));
+    }
+
+    /// A switch's new tunnel has what is left until its deadline, never more
+    /// than any other connect; a connect without one has what it always had.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_shortens_the_build_and_never_extends_it() {
+        let now = Instant::now();
+        let limit = |up_by| {
+            let dial = DialFor::NewSession {
+                epoch: 1,
+                over_session: true,
+                up_by,
+            };
+            dial.build_limit()
+        };
+        assert_eq!(limit(None), CONNECT_TIMEOUT);
+        let on_record = DialFor::SessionOnRecord { epoch: 1 };
+        assert_eq!(on_record.build_limit(), CONNECT_TIMEOUT);
+        assert_eq!(
+            limit(Some(now + Duration::from_secs(12))),
+            Duration::from_secs(12)
+        );
+        assert_eq!(limit(Some(now + Duration::from_secs(90))), CONNECT_TIMEOUT);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(limit(Some(now)), Duration::ZERO);
+        let source = include_str!("manager.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests")];
+        assert!(code.contains("let build = timeout(limit, async {"));
+    }
+
+    /// A build that ran out of time on a silent relay fails as the handshake
+    /// does when it gives up by itself; any other is the adapter, as before.
+    /// `connect` listens to its own build and asks at the end.
+    #[test]
+    fn a_build_out_of_time_blames_a_silent_relay_and_nothing_else() {
+        let limit = Duration::from_secs(14);
+        let gave_up = IpcError::from_tunnel_failure(&format!(
+            "Failed to start tunnel: Handshake failed after 3 attempts: {}",
+            crate::vpn::ERR_HANDSHAKE_NO_RESPONSE
+        ));
+        assert_eq!(gave_up.code, IpcErrorCode::ServerUnreachable);
+        assert!(gave_up.transport.is_some());
+        assert_eq!(build_timed_out(limit, true), gave_up);
+        let setup = build_timed_out(limit, false);
+        assert_eq!(setup.code, IpcErrorCode::AdapterFailed);
+        assert_eq!(setup.transport, None);
+
+        let source = include_str!("manager.rs").replace('\r', "");
+        let connect = &source[source.find("let build = timeout(limit, async {").unwrap()..];
+        let connect = &connect[..connect.find("\n    }\n").unwrap()];
+        let mut from = 0;
+        for step in [
+            "let relay_silent = Arc::new(AtomicBool::new(false));",
+            "result = RELAY_SILENT.scope(Arc::clone(&relay_silent), build) => Some(result),",
+            "let relay_silent = relay_silent.load(AtomicOrdering::SeqCst);",
+            "Err(build_timed_out(limit, relay_silent))",
+        ] {
+            let at = connect[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early"));
+        }
     }
 
     /// The UI recognises an auto-reconnect give-up as a `reconnecting` →
