@@ -45,10 +45,16 @@ static EXIT_TEARDOWN_DONE: std::sync::atomic::AtomicBool =
 /// session as the update does, for the new version to put back.
 static EXIT_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Hard cap over the whole exit teardown: quitting must never hang. The steps
-/// inside `end_session` carry their own tighter budgets (auto-reconnect 3 s,
-/// the backend notify 3 s, the tunnel 6 s).
+/// Hard cap over the whole exit teardown: quitting must never hang. Most steps
+/// inside `end_session` carry their own tighter budgets (the backend notify
+/// 3 s, the tunnel 6 s), but the stop of the reconnect loop waits up to 35 s
+/// for a re-dial that missed the cancel: see [`exit_teardown`].
 const EXIT_TEARDOWN_CAP: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What a teardown that ran out of that time gets for its one step that must
+/// not be missing ([`exit_teardown`]). It ends before the exit fallback comes.
+const EXIT_LAST_STEP_CAP: std::time::Duration = std::time::Duration::from_secs(4);
+const _: () = assert!(EXIT_LAST_STEP_CAP.as_secs() < EXIT_FALLBACK_MARGIN.as_secs());
 
 /// How long past [`EXIT_TEARDOWN_CAP`] the exit fallback thread waits before
 /// it exits without the teardown (WIN-FIX-3, see `RunEvent::ExitRequested`).
@@ -73,6 +79,69 @@ async fn teardown_for_exit(app: &tauri::AppHandle, restarting: bool) {
         commands::updater::end_session_to_restart(app).await;
     } else {
         commands::session::end_session(app, commands::session::EndReason::AppExit).await;
+    }
+}
+
+/// [`teardown_for_exit`] within [`EXIT_TEARDOWN_CAP`].
+///
+/// A teardown that is cut off there never reached its end, and on macOS and
+/// Linux what a session puts into the system outlives the process: the kill
+/// switch's block, the IPv6 block, the tunnel's name servers. The machine had
+/// no internet after a Quit, and no app that said why. So all of it is taken
+/// out on its own then ([`last_exit_step`]). On Windows the block goes with the
+/// process; there the DNS an older build left parked gets another try.
+async fn exit_teardown(app: &tauri::AppHandle, restarting: bool) {
+    let last_step = async {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = app.state::<VpnManager>().restore_dns_blocking();
+        }
+        #[cfg(not(target_os = "windows"))]
+        last_exit_step().await;
+    };
+    utils::cut_short(
+        EXIT_TEARDOWN_CAP,
+        teardown_for_exit(app, restarting),
+        EXIT_LAST_STEP_CAP,
+        last_step,
+    )
+    .await;
+}
+
+/// What must not be missing from a teardown that was cut off (macOS, Linux).
+///
+/// The app's own lifts first, so that nothing in it puts a block up again
+/// while the rest runs: on macOS the IPv6 block, which also keeps every name
+/// lookup for a tunnel that is about to go, then the kill switch's. They wait
+/// for a lock that the teardown may have stopped with, so they get a part of
+/// the time only. Then all that a session leaves in the system, as after a
+/// crash.
+#[cfg(not(target_os = "windows"))]
+async fn last_exit_step() {
+    // MR-3329: this is a normal end too, so the next start does not put the
+    // block back and ask, even if the lift below never gets its lock.
+    #[cfg(target_os = "macos")]
+    vpn::block_record::set(false);
+    let lifts = async {
+        #[cfg(target_os = "macos")]
+        commands::killswitch::ipv6_block_deactivate().await;
+        commands::killswitch::disarm().await
+    };
+    let _ = tokio::time::timeout(EXIT_LAST_STEP_CAP / 4, lifts).await;
+    let _ = tokio::task::spawn_blocking(clean_up_the_system).await;
+}
+
+/// The same for the exit fallback, which gets nothing from the app's async
+/// runtime (WIN-FIX-3): on a small one of its own, which it does not wait for
+/// afterwards.
+#[cfg(not(target_os = "windows"))]
+fn last_exit_step_without_the_runtime() {
+    let own = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    if let Ok(own) = own {
+        own.block_on(last_exit_step());
+        own.shutdown_background();
     }
 }
 
@@ -1097,17 +1166,7 @@ fn main() {
                         )
                     },
                     move |restarting| {
-                        tauri::async_runtime::block_on(async move {
-                            if tokio::time::timeout(
-                                EXIT_TEARDOWN_CAP,
-                                teardown_for_exit(&app, restarting),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                error!("Exit teardown timed out — exiting anyway");
-                            }
-                        });
+                        tauri::async_runtime::block_on(exit_teardown(&app, restarting));
                     },
                     // MR-2013: a copied account number whose one-minute clear
                     // has not run yet would outlive the process on the
@@ -1186,6 +1245,10 @@ fn main() {
                                 &EXIT_TEARDOWN_DONE,
                                 EXIT_FALLBACK_CLEANUP,
                                 || {
+                                    // Before the log line: the log can be what
+                                    // the teardown is stuck in.
+                                    #[cfg(not(target_os = "windows"))]
+                                    last_exit_step_without_the_runtime();
                                     error!(
                                         "Exit teardown never ran to its end — exiting without it"
                                     );
@@ -1201,19 +1264,7 @@ fn main() {
                         });
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        // Hard cap over the whole teardown: quitting must never
-                        // hang. The inner steps carry their own tighter budgets.
-                        if tokio::time::timeout(EXIT_TEARDOWN_CAP, teardown_for_exit(&app, false))
-                            .await
-                            .is_err()
-                        {
-                            error!("Exit teardown timed out — exiting anyway");
-                            // Retry any DNS an older build left parked.
-                            #[cfg(target_os = "windows")]
-                            {
-                                let _ = app.state::<VpnManager>().restore_dns_blocking();
-                            }
-                        }
+                        exit_teardown(&app, false).await;
                         EXIT_TEARDOWN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
                         app.exit(0);
                     });
@@ -1306,13 +1357,31 @@ fn cleanup_on_crash() {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     {
         // MR-3329: if the kill switch's block was up, the next start puts it
         // back and asks. Here it goes down: with no app running, nothing on
         // the screen could say why the Mac is offline, or end it.
+        #[cfg(target_os = "macos")]
         vpn::block_record::note_crash();
 
+        let dns_restored = clean_up_the_system();
+        error!(
+            "Emergency cleanup completed (firewall rules flushed, DNS restored: {})",
+            dns_restored
+        );
+    }
+}
+
+/// Take out what a session put into the system, where no teardown does it: the
+/// rules of pf or iptables, then the routes and the name servers. After a
+/// crash, and when the teardown at exit was cut off ([`last_exit_step`]).
+/// Synchronous, and it waits for no lock of the app's. Returns whether name
+/// servers were put back.
+#[cfg(not(target_os = "windows"))]
+fn clean_up_the_system() -> bool {
+    #[cfg(target_os = "macos")]
+    {
         // F-032: restore pf's MAIN RULESET, not a named anchor.
         //
         // This used to run `pfctl -a com.birdo.vpn.killswitch -F all`, which flushes
@@ -1360,11 +1429,7 @@ fn cleanup_on_crash() {
         let _ = std::process::Command::new("dscacheutil")
             .args(["-flushcache"])
             .output();
-
-        error!(
-            "Emergency cleanup completed (pf rules flushed, DNS restored: {})",
-            dns_restored
-        );
+        dns_restored
     }
 
     #[cfg(target_os = "linux")]
@@ -1393,12 +1458,7 @@ fn cleanup_on_crash() {
         let _ = std::process::Command::new("resolvectl")
             .args(["revert", "birdo0"])
             .output();
-        let dns_restored = vpn::dns_journal::reconcile();
-
-        error!(
-            "Emergency cleanup completed (iptables rules flushed, DNS restored: {})",
-            dns_restored
-        );
+        vpn::dns_journal::reconcile()
     }
 }
 

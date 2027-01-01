@@ -30,10 +30,11 @@
 //!
 //! WHEN. An entry is written as soon as its route is in, and dropped once a
 //! teardown proved the route gone. `reconcile` runs where no tunnel of this
-//! process can be up (at start-up, from the panic hook and for
+//! process can be up, or where the process ends with it (at start-up, from the
+//! panic hook, at an exit whose teardown was cut off and for
 //! `--reconcile-and-exit`, all through `dns_journal::reconcile`): it deletes
-//! every route a previous process left, each with the exact qualifiers it was
-//! added with, and keeps on record any delete it could not prove.
+//! every route on record, each with the exact qualifiers it was added with,
+//! and keeps on record any delete it could not prove.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -583,8 +584,9 @@ pub(crate) fn address_outside_the_tunnel(
 
 /// Delete the routes a previous process left behind (see the module docs),
 /// and keep on record any delete that did not prove its route gone. Only
-/// where no tunnel of this process can be up: beside a live session these
-/// are that session's routes. Returns how many routes it removed.
+/// where no tunnel of this process can be up, or where the process ends:
+/// beside a session that goes on these are that session's routes. Returns how
+/// many routes it removed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn reconcile() -> usize {
     #[cfg(target_os = "linux")]

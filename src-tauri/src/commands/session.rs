@@ -2439,6 +2439,7 @@ mod lifecycle_tests {
                 "utils::exit_unless_torn_down(",
                 "&EXIT_TEARDOWN_DONE,",
                 "EXIT_FALLBACK_CLEANUP,",
+                "last_exit_step_without_the_runtime()",
                 "error!(",
                 "release_dns_at_exit()",
                 "|| std::process::exit(0),",
@@ -2485,7 +2486,7 @@ mod lifecycle_tests {
                 "cfg!(not(target_os = \"windows\")),",
                 "EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN,",
                 "record_if_exit_kept_the_session(",
-                "teardown_for_exit(&app, restarting)",
+                "exit_teardown(&app, restarting)",
                 "commands::clipboard::clear_on_exit,",
             ],
         );
@@ -2513,7 +2514,66 @@ mod lifecycle_tests {
             ],
         );
         // Every other exit is the user's: the one that is held open says so.
-        assert_eq!(main_rs.matches("teardown_for_exit(&app, false)").count(), 1);
+        assert_eq!(main_rs.matches("exit_teardown(&app, false)").count(), 1);
+        // Both run it within its limit, and past it the last step still comes
+        // (`utils`' test `a_teardown_that_runs_out_of_time_still_takes_its_last_step`).
+        let in_fn = |head: &str, steps: &[&str]| {
+            let (_, body) = main_rs.split_once(head).expect(head);
+            order(&body[..body.find("\n}").expect("its end")], steps);
+        };
+        in_fn(
+            "\nasync fn exit_teardown(",
+            &[
+                "#[cfg(not(target_os = \"windows\"))]",
+                "last_exit_step().await;",
+                "utils::cut_short(",
+                "EXIT_TEARDOWN_CAP,",
+                "teardown_for_exit(app, restarting),",
+                "EXIT_LAST_STEP_CAP,",
+                "last_step,",
+            ],
+        );
+        // On macOS and Linux it is the app's own lifts and then all that a
+        // crash's cleanup takes out: the block-all alone gives no internet
+        // back. The IPv6 block goes first, or the pf watchdog loads it again
+        // behind the cleanup. The exit fallback takes the same step.
+        in_fn(
+            "\nasync fn last_exit_step(",
+            &[
+                "vpn::block_record::set(false);",
+                "commands::killswitch::ipv6_block_deactivate().await;",
+                "commands::killswitch::disarm().await",
+                "timeout(EXIT_LAST_STEP_CAP / 4, lifts).await;",
+                "spawn_blocking(clean_up_the_system).await;",
+            ],
+        );
+        in_fn(
+            "\nfn last_exit_step_without_the_runtime(",
+            &[
+                "own.block_on(last_exit_step());",
+                "own.shutdown_background();",
+            ],
+        );
+        in_fn(
+            "\nfn cleanup_on_crash(",
+            &[
+                "#[cfg(not(target_os = \"windows\"))]",
+                "let dns_restored = clean_up_the_system();",
+            ],
+        );
+        in_fn(
+            "\nfn clean_up_the_system(",
+            &[
+                "#[cfg(target_os = \"macos\")]",
+                ".args([\"-f\", \"/etc/pf.conf\"])",
+                "vpn::dns_journal::reconcile()",
+                "#[cfg(target_os = \"linux\")]",
+                "vpn::firewall_linux::emergency_cleanup();",
+                "vpn::tunnel_linux::remove_ipv6_leak_block();",
+                "vpn::tunnel_linux::remove_dns_hold();",
+                "vpn::dns_journal::reconcile()",
+            ],
+        );
     }
 
     /// MR-2569 (review M1 of #470): the status names who chose the server it

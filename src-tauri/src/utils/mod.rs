@@ -278,6 +278,25 @@ pub fn tear_down_unless_started(
     Some(run_on_helper_for("birdo-exit-teardown", limit, teardown))
 }
 
+/// `work` within `limit`, and if that runs out, `last` within `last_limit`:
+/// the one step of `work` that must not be missing, whatever held `work` up.
+/// Apart from `main.rs` so a test can drive it. Returns whether `work` was done
+/// in time; `last` does not run then.
+pub async fn cut_short(
+    limit: std::time::Duration,
+    work: impl std::future::Future<Output = ()>,
+    last_limit: std::time::Duration,
+    last: impl std::future::Future<Output = ()>,
+) -> bool {
+    if tokio::time::timeout(limit, work).await.is_ok() {
+        return true;
+    }
+    // Before the log line: the log can be what held `work` up.
+    let taken = tokio::time::timeout(last_limit, last).await.is_ok();
+    tracing::error!("Exit teardown timed out — exiting anyway (last step done: {taken})");
+    false
+}
+
 /// The end of the run (`RunEvent::Exit`), in its order, apart from `main.rs`
 /// so a test can drive it with fakes (MA-DESK-013): first `record` whether
 /// the exit teardown had `started` (MR-1861: an exit that kept the session
@@ -685,6 +704,44 @@ mod bounded_process_tests {
             "the exit waited on the teardown"
         );
         drop(held);
+    }
+
+    /// A teardown held up past its limit, by a re-dial that missed the cancel
+    /// say, is given up, and its one step that must not be missing still runs:
+    /// on macOS and Linux the kill switch's block outlives the process. That
+    /// step has a limit too, so quitting never hangs. Driven with fakes on
+    /// paused time through the function `main.rs` calls.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_that_runs_out_of_time_still_takes_its_last_step() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let secs = Duration::from_secs;
+        for (teardown_takes, lift_takes, in_time, steps, over_after) in [
+            (14, 1, true, vec!["teardown"], 14),
+            (35, 1, false, vec!["lift"], 16),
+            (35, 35, false, vec![], 18),
+        ] {
+            let log = Mutex::new(Vec::<&str>::new());
+            let step = |name, takes| {
+                let log = &log;
+                async move {
+                    tokio::time::sleep(secs(takes)).await;
+                    log.lock().unwrap().push(name);
+                }
+            };
+            let begun = tokio::time::Instant::now();
+            let done = super::cut_short(
+                secs(15),
+                step("teardown", teardown_takes),
+                secs(3),
+                step("lift", lift_takes),
+            )
+            .await;
+            assert_eq!(done, in_time);
+            assert_eq!(*log.lock().unwrap(), steps);
+            assert_eq!(begun.elapsed().as_secs(), over_after);
+        }
     }
 
     /// MR-1934 / MR-1861 / MR-2013 (MA-DESK-013): the end of the run records

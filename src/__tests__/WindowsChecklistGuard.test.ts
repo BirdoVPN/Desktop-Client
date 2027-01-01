@@ -171,6 +171,7 @@ describe('W7, W9, W10 and W15 (MR-671, AUD-DOC-14)', () => {
   it('the log lines the steps wait for are ones the app writes', () => {
     const rust = [
       'src-tauri/src/main.rs',
+      'src-tauri/src/utils/mod.rs',
       'src-tauri/src/vpn/auto_reconnect.rs',
       'src-tauri/src/vpn/xray.rs',
       'src-tauri/src/vpn/wfp.rs',
