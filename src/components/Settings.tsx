@@ -51,7 +51,7 @@ import {
   Scale,
 } from 'lucide-react';
 import { useAppStore } from '@/store/app-store';
-import { isMacPlatform, isPrivateDnsAddress, isValidDnsAddress, isWindowsPlatform } from '@/utils/helpers';
+import { isLinuxPlatform, isMacPlatform, isPrivateDnsAddress, isValidDnsAddress, isWindowsPlatform } from '@/utils/helpers';
 import {
   AppIconMark,
   BirdoTopBar,
@@ -753,15 +753,29 @@ function CustomDnsFields() {
         errorText={errors.secondary}
       />
       {/* REVIEW-WIN2-006: a resolver on the user's own network is reached
-          outside the tunnel, and only with Local Network Sharing on. Shown
-          only for an address the user typed, like a validation message. */}
+          outside the tunnel. Shown only for an address the user typed, like a
+          validation message. */}
       {[primary, secondary].some((v) => isPrivateDnsAddress(v.trim())) && (
         <p className="px-1 text-xs" style={{ color: white.w60 }}>
-          {lanSharing
-            ? 'A DNS server on your own network is reached directly, outside the VPN tunnel.'
-            : 'A DNS server on your own network can be reached only with Local Network Sharing on.'}
+          {ownNetworkDnsNote(lanSharing)}
         </p>
       )}
     </div>
   );
+}
+
+/**
+ * How a DNS server on the user's own network is reached. Local Network Sharing
+ * sends that whole network past the tunnel. Without it Windows does not ask the
+ * server at all. macOS does, but one behind the router is not reached, and none
+ * while the kill switch holds the network. On Linux it depends on the system's
+ * own name service, with sharing too. There the note promises neither.
+ */
+function ownNetworkDnsNote(lanSharing: boolean): string {
+  if (lanSharing && !isLinuxPlatform()) {
+    return 'A DNS server on your own network is reached directly, outside the VPN tunnel.';
+  }
+  return isWindowsPlatform()
+    ? 'A DNS server on your own network can be reached only with Local Network Sharing on.'
+    : 'A DNS server on your own network may be reached outside the VPN tunnel, or not at all.';
 }

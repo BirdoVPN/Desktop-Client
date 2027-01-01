@@ -240,8 +240,10 @@ export function isValidDnsAddress(ip: string): { valid: boolean; error?: string 
 /**
  * Whether a valid Custom DNS address is on a private network (10/8,
  * 172.16/12, 192.168/16): the user's own resolver, a Pi-hole for instance.
- * Rust reaches one outside the tunnel, and only with Local Network Sharing on
- * (`wfp_policy::split_resolvers`, REVIEW-WIN2-006).
+ * Rust asks one outside the tunnel: on Windows only with Local Network Sharing
+ * on (`wfp_policy::split_resolvers`, REVIEW-WIN2-006), on macOS also without it
+ * while the kill switch is off. On Linux that depends on the system's own name
+ * service.
  */
 export function isPrivateDnsAddress(ip: string): boolean {
   if (!isValidDnsAddress(ip).valid) return false;

@@ -150,23 +150,36 @@ describe('Custom DNS: draft fields, saved on leave', () => {
     expect(saves()[1].custom_dns).toEqual(['1.1.1.1']);
   });
 
-  it('a resolver on your own network says how it is reached (REVIEW-WIN2-006)', async () => {
-    const lanNote = /on your own network can be reached only with Local Network Sharing on/;
-    const outsideNote = /on your own network is reached directly, outside the VPN tunnel/;
-    useAppStore.setState({ settings: { ...defaultSettings, customDnsEnabled: true, customDns: ['9.9.9.9'] } });
-    const { unmount } = render(<Settings />);
-    expect(screen.queryByText(lanNote)).not.toBeInTheDocument();
+  const DIRECT = 'A DNS server on your own network is reached directly, outside the VPN tunnel.';
+  const EITHER = 'A DNS server on your own network may be reached outside the VPN tunnel, or not at all.';
+  it.each([
+    [
+      'Windows NT 10.0; Win64; x64',
+      'A DNS server on your own network can be reached only with Local Network Sharing on.',
+      DIRECT,
+    ],
+    ['Macintosh; Intel Mac OS X 10_15_7', EITHER, DIRECT],
+    ['X11; Linux x86_64', EITHER, EITHER],
+  ])('a resolver on your own network says how it is reached (REVIEW-WIN2-006): %s', async (system, without, withSharing) => {
+    const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(`Mozilla/5.0 (${system})`);
+    try {
+      useAppStore.setState({ settings: { ...defaultSettings, customDnsEnabled: true, customDns: ['9.9.9.9'] } });
+      const { unmount } = render(<Settings />);
+      expect(screen.queryByText(/on your own network/)).not.toBeInTheDocument();
 
-    const secondary = screen.getByRole('textbox', { name: 'Secondary DNS (optional)' });
-    await userEvent.type(secondary, '192.168.1.2');
-    expect(screen.getByText(lanNote)).toBeInTheDocument();
-    unmount();
+      const secondary = screen.getByRole('textbox', { name: 'Secondary DNS (optional)' });
+      await userEvent.type(secondary, '192.168.1.2');
+      expect(screen.getByText(/on your own network/).textContent).toBe(without);
+      unmount();
 
-    useAppStore.setState({
-      settings: { ...defaultSettings, customDnsEnabled: true, customDns: ['192.168.1.2'], localNetworkSharing: true },
-    });
-    render(<Settings />);
-    expect(screen.getByText(outsideNote)).toBeInTheDocument();
+      useAppStore.setState({
+        settings: { ...defaultSettings, customDnsEnabled: true, customDns: ['192.168.1.2'], localNetworkSharing: true },
+      });
+      render(<Settings />);
+      expect(screen.getByText(/on your own network/).textContent).toBe(withSharing);
+    } finally {
+      agent.mockRestore();
+    }
   });
 
   // Owner, 2026-10-21: no helper lines under the fields, as mobile (label and
