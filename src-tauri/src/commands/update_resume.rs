@@ -1120,13 +1120,14 @@ mod tests {
             };
             let session =
                 json!({ "kind": "singleHop", "serverId": "node-7", "updateFailed": true });
+            let back = json!([true, false, session, null]);
             let told = json!([true, false, null, null]);
             let nothing = json!([false, false, null, null]);
 
             // Connected when the update began: told once, and the session comes back.
             run("update");
             the_installer_fails();
-            assert_eq!(start(), json!([true, false, session, null]));
+            assert_eq!(start(), back);
             assert_eq!(note(), None, "the note is still there");
             assert_eq!(start(), nothing, "the second start");
 
@@ -1135,12 +1136,14 @@ mod tests {
             assert_eq!(start(), told);
             assert_eq!(note(), None, "the note is still there");
 
-            // The app ended some other way, so there is no note: nothing comes
-            // back, and not after a later update that fails either.
+            // Somebody opened the app while the installer still waited, so there is
+            // no note yet: nothing comes back, and the record stays for the start
+            // that has the note. That one uses it up.
             run("update");
-            assert_eq!(start(), nothing, "no note");
+            assert_eq!(start(), nothing, "no note yet");
             the_installer_fails();
-            assert_eq!(start(), told);
+            assert_eq!(start(), back, "the start with the note");
+            assert_eq!(start(), nothing, "the start after it");
 
             fs::remove_file(&key_file).unwrap();
         }
