@@ -35,7 +35,9 @@ import {
 import {
   connectPreferred,
   findLiveServer,
+  QUICK_CONNECT_REFUSED_EVENT,
   resumeAfterUpdate,
+  showQuickConnectRefusal,
   takeFailedUpdate,
   takeUpdateResume,
   UPDATE_NOT_INSTALLED_COPY,
@@ -197,6 +199,23 @@ function usePreferredServerMirror(): void {
     if (saved.preferredServerId === lastServerId && (saved.preferredServerCountry ?? null) === country) return;
     void persistSettings({ preferredServerId: lastServerId, preferredServerCountry: country }, { quiet: true });
   }, [hydrated, lastServerId, origin, servers]);
+}
+
+/**
+ * The tray's Quick Connect was refused, and Rust has brought the window up
+ * (MR-3620). The next click in the tray ends that error, as the next command of
+ * the window does. Nothing else: Rust runs both itself.
+ */
+function useQuickConnectRefusal(): void {
+  useEffect(() => {
+    const clear = () => useAppStore.getState().setCommandError(null);
+    const off = [
+      unlistenLater(listen(QUICK_CONNECT_REFUSED_EVENT, (e) => showQuickConnectRefusal(e.payload))),
+      unlistenLater(listen('tray-quick-connect', clear)),
+      unlistenLater(listen('tray-disconnect', clear)),
+    ];
+    return () => off.forEach((stop) => stop());
+  }, []);
 }
 
 /** Contract §3.3: Rust already tore down and cleared tokens; route to Login. */
@@ -673,6 +692,7 @@ export function VpnSessionController(): null {
   useStatsPoll();
   usePreferredServerMirror();
   useCustomDnsGate();
+  useQuickConnectRefusal();
   useSessionExpiry();
   useSessionData();
   useFailedUpdateNotice();

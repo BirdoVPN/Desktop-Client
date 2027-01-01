@@ -27,6 +27,7 @@ import { isSilentError, vpnErrorCopy } from '@/lib/errors';
 import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
 import { command } from '@/session/command';
+import { expireSession } from '@/session/session';
 import { useAppStore, type PendingAction, type Server } from '@/store/app-store';
 import { selectDisplayState, selectTunnelActive } from '@/store/selectors';
 
@@ -302,6 +303,8 @@ export const AUTO_CONNECT_HELD_COPY =
 
 const NO_SERVERS_COPY = 'No accessible online servers are available for this account.';
 
+const ROUTE_INCOMPLETE_COPY = 'Choose your Multi-Hop entry and exit servers first.';
+
 /**
  * Connect the way the user has set things up. A Multi-Hop route that is armed
  * but incomplete is NOT silently replaced by a single hop: the user paid for,
@@ -313,7 +316,7 @@ export async function connectPreferred({ unattended = false } = {}): Promise<boo
   if (s.settings.multiHopEnabled) {
     const pair = readyMultiHopPair();
     if (!pair) {
-      s.showNotice({ text: 'Choose your Multi-Hop entry and exit servers first.', tone: 'info' });
+      s.showNotice({ text: ROUTE_INCOMPLETE_COPY, tone: 'info' });
       return false;
     }
     return connectMultiHop(pair.entry, pair.exit);
@@ -328,6 +331,32 @@ export async function connectPreferred({ unattended = false } = {}): Promise<boo
   // The list has not loaded (offline start, slow backend): Rust has its own
   // copy and applies the same best-server rule.
   return run('connecting', 'quick_connect');
+}
+
+/** Rust's event for a tray Quick Connect that was refused, with its error (main.rs). */
+export const QUICK_CONNECT_REFUSED_EVENT = 'quick-connect-refused';
+
+/**
+ * The tray's Quick Connect was refused. Rust dialled it, so no command of this
+ * window has the error: it came up and said nothing (MR-3620). Home says it, in
+ * the words a Connect pressed here gets.
+ */
+export function showQuickConnectRefusal(payload: unknown): void {
+  const err = toIpcError(payload);
+  // Want of consent has an event and a notice of its own (`onConsentRequired`).
+  if (isSilentError(err) || err.code === 'consent_required') return;
+  if (err.code === 'session_expired') {
+    expireSession();
+    return;
+  }
+  const s = useAppStore.getState();
+  s.setTab('home');
+  // Rust refuses a route without both servers under no code of its own.
+  if (err.code === 'unknown' && s.settings.multiHopEnabled && !readyMultiHopPair()) {
+    s.showNotice({ text: ROUTE_INCOMPLETE_COPY, tone: 'info' });
+    return;
+  }
+  s.setCommandError(err);
 }
 
 async function connectUnattended(): Promise<boolean> {

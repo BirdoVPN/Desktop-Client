@@ -892,9 +892,10 @@ fn main() {
                                     .await;
                             if let Err(e) = result {
                                 // The tray has no room for why (sign-in needed, no
-                                // servers, …): show the window, which does.
+                                // servers, …): show the window, and give it the error.
                                 if e.code != commands::ipc_error::IpcErrorCode::Cancelled {
                                     restore_and_focus(&app);
+                                    let _ = app.emit("quick-connect-refused", &e);
                                 }
                             }
                         });
