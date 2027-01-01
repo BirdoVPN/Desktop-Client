@@ -416,6 +416,9 @@ pub(crate) struct SessionNames {
     /// the tunnel. They are let through here for the time after a killed run:
     /// the system still asks them then, and pf keeps our rules until the next
     /// start, so with the kill switch off the Mac would find no website.
+    /// One limit is left: a network that the Mac joins after the kill over an
+    /// adapter the session never set asks its own router. The line stops that
+    /// until the next start as root, or until the Mac is restarted.
     pub session: Vec<IpAddr>,
 }
 

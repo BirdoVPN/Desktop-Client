@@ -81,6 +81,10 @@ It does not put the name server settings back. If websites do not open after
 that, open System Settings > Network > your network > Details > DNS, remove the
 servers in the list, and enter your own again if you had any.
 
+With the kill switch off, a Mac stays online after BirdoVPN was ended by force,
+but websites may not open over a network that it joins later, for example by
+cable. Start BirdoVPN once as an administrator, or restart the Mac.
+
 ## Windows
 
 Uninstall from Settings > Apps and tick **Delete this user's app data** in the
