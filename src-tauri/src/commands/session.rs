@@ -3098,7 +3098,9 @@ mod lifecycle_tests {
                 "Err(format!(",
             ],
         );
-        assert!(permit.contains("rebuild_for_recorded_relay().await\n"));
+        assert!(permit
+            .lines()
+            .any(|l| l.ends_with("rebuild_for_recorded_relay().await")));
         let rebuild = body("async fn rebuild_for_recorded_relay(");
         for rebuilt in [
             "the iptables relay permit was not updated: {e}\"))?;",
