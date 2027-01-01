@@ -217,7 +217,14 @@ describe('status sync: Rust events first, resync as the fallback', () => {
 });
 
 describe('give-up (REVIEW-WIN-009)', () => {
-  it('a give-up that reaches the UI as connected → error still says reconnecting stopped', async () => {
+  it.each([
+    ['its block goes', { killSwitchLifted: true }, 'Traffic is no longer being blocked.'],
+    [
+      'the always-on block stays',
+      { killSwitchBlocking: true },
+      'The kill switch is still blocking traffic; click Disconnect to restore your connection.',
+    ],
+  ])('a give-up that reaches the UI as connected → error still says reconnecting stopped (%s)', async (_, block, said) => {
     render(<VpnSessionController />);
     await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
     emit('vpn-status-changed', { state: 'connected', seq: 2, server_id: 'b', error: null });
@@ -225,6 +232,7 @@ describe('give-up (REVIEW-WIN-009)', () => {
     emit('vpn-status-changed', {
       state: 'error',
       seq: 4,
+      ...block,
       gaveUp: { attempts: 0 },
       error: { code: 'adapter_failed', message: '', retryable: true, retry_after_secs: null },
     });
@@ -232,7 +240,7 @@ describe('give-up (REVIEW-WIN-009)', () => {
       expect(sendNotification).toHaveBeenCalledWith(
         expect.objectContaining({
           title: 'Connection error',
-          body: expect.stringContaining('BirdoVPN stopped reconnecting'),
+          body: expect.stringContaining(`BirdoVPN stopped reconnecting. ${said} `),
         }),
       ),
     );
@@ -1627,6 +1635,7 @@ describe('the Free data allowance', () => {
       state: 'error',
       seq: 3,
       kill_switch_blocking: false,
+      kill_switch_lifted: true,
       error: { code: 'quota_exceeded', message: 'x', retryable: false, retry_after_secs: null },
     });
     expect(useAppStore.getState().vpnError?.code).toBe('quota_exceeded');
@@ -1634,7 +1643,9 @@ describe('the Free data allowance', () => {
     await waitFor(() =>
       expect(sendNotification).toHaveBeenCalledWith({
         title: 'Connection error',
-        body: "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
+        body:
+          'The VPN is off, and traffic is no longer being blocked. ' +
+          "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
       }),
     );
   });

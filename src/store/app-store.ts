@@ -274,6 +274,9 @@ export interface AppState {
   reconnectAttempt: number | null;
   reconnectMax: number | null;
   killSwitchBlocking: boolean;
+  /** The session has ended, and its block is being lifted, or is gone (`VpnStatus`). */
+  killSwitchEnding: boolean;
+  killSwitchLifted: boolean;
   /**
    * Whether this session has the always-on mode (`VpnStatus.killSwitchAlwaysOn`).
    * `settings.lockdownMode` is the switch, which may be ahead of it. `null` =
@@ -607,6 +610,8 @@ const idleConnection = {
   reconnectAttempt: null,
   reconnectMax: null,
   killSwitchBlocking: false,
+  killSwitchEnding: false,
+  killSwitchLifted: false,
   killSwitchAlwaysOn: null as boolean | null,
   namesElsewhere: false,
   alwaysOnFallback: null as 'standard' | 'none' | null,
@@ -717,6 +722,8 @@ export const useAppStore = create<AppState>()(
         if (st.reconnectAttempt !== s.reconnectAttempt) patch.reconnectAttempt = st.reconnectAttempt;
         if (st.reconnectMax !== s.reconnectMax) patch.reconnectMax = st.reconnectMax;
         if (st.killSwitchBlocking !== s.killSwitchBlocking) patch.killSwitchBlocking = st.killSwitchBlocking;
+        if (st.killSwitchEnding !== s.killSwitchEnding) patch.killSwitchEnding = st.killSwitchEnding;
+        if (st.killSwitchLifted !== s.killSwitchLifted) patch.killSwitchLifted = st.killSwitchLifted;
         if (st.killSwitchAlwaysOn !== s.killSwitchAlwaysOn) patch.killSwitchAlwaysOn = st.killSwitchAlwaysOn;
         if (st.namesElsewhere !== s.namesElsewhere) patch.namesElsewhere = st.namesElsewhere;
         if (st.state === 'disconnected' && s.alwaysOnFallback) patch.alwaysOnFallback = null;
@@ -754,7 +761,9 @@ export const useAppStore = create<AppState>()(
       setConnectionState: (connectionState) =>
         set({
           connectionState,
-          ...(connectionState !== 'error' ? { vpnError: null, commandError: null, giveUp: null } : {}),
+          ...(connectionState !== 'error'
+            ? { vpnError: null, commandError: null, giveUp: null, killSwitchEnding: false, killSwitchLifted: false }
+            : {}),
           ...(connectionState === 'disconnected' ? { killSwitchBlocking: false } : {}),
         }),
       setPendingAction: (pendingAction) => set({ pendingAction }),

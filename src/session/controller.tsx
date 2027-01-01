@@ -20,7 +20,7 @@ import { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { parseQuotaWarning, parseSessionExpired, parseVpnStats, parseVpnStatus } from '@/lib/ipc';
-import { giveUpCopy, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
+import { giveUpCopy, heldCopy, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
 import { openWebsite, websiteUrl } from '@/lib/links';
 import { useAppStore, type Server } from '@/store/app-store';
 import { selectTunnelActive, selectWithoutStealth } from '@/store/selectors';
@@ -359,14 +359,27 @@ function useConnectionNotifications(): void {
       if (prev.isAuthenticated && !next.isAuthenticated) return;
       if (
         next.connectionState === prev.connectionState &&
-        next.killSwitchBlocking === prev.killSwitchBlocking
+        next.killSwitchBlocking === prev.killSwitchBlocking &&
+        next.killSwitchEnding === prev.killSwitchEnding
       ) {
         return;
       }
       connectionSeen(next.connectionState);
+      const err = next.vpnError ?? next.commandError;
       const event = connectionNotification(
-        { state: prev.connectionState, blocking: prev.killSwitchBlocking },
-        { state: next.connectionState, blocking: next.killSwitchBlocking },
+        {
+          state: prev.connectionState,
+          blocking: prev.killSwitchBlocking,
+          ending: prev.killSwitchEnding,
+          lifted: prev.killSwitchLifted,
+        },
+        {
+          state: next.connectionState,
+          blocking: next.killSwitchBlocking,
+          ending: next.killSwitchEnding,
+          lifted: next.killSwitchLifted,
+          saysWhatHolds: next.giveUp !== null || heldCopy(err) !== null,
+        },
         next.pendingAction !== null,
       );
       if (!event) return;
@@ -414,21 +427,19 @@ function useConnectionNotifications(): void {
         case 'not_connected':
           notifyDisconnected();
           break;
-        case 'error': {
+        case 'error':
           // A give-up says that reconnecting stopped and whether traffic is
           // still blocked, as the Home banner does (REVIEW-WIN-009).
-          const err = next.vpnError ?? next.commandError;
           notifyConnectionError(
             next.giveUp
               ? giveUpCopy(next.giveUp, err, next.killSwitchBlocking).message
               : err
-                ? vpnErrorCopy(err, next.killSwitchBlocking).message
+                ? vpnErrorCopy(err, next.killSwitchBlocking, next.killSwitchLifted).message
                 : 'The VPN connection stopped. Open BirdoVPN to reconnect.',
           );
           break;
-        }
         case 'blocking':
-          notifyKillSwitchActive();
+          notifyKillSwitchActive(next.connectionState === 'error');
           break;
       }
     });

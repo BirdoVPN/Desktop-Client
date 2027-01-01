@@ -236,6 +236,9 @@ pub struct PublishedStatus {
     pub phase: Option<ConnectPhase>,
     pub reconnect_max: Option<u32>,
     pub kill_switch_blocking: bool,
+    /// MR-3622: the session has ended in this `Error` and takes the kill
+    /// switch's block with it. Nobody pressed Disconnect, so the UI says it.
+    pub block_end: Option<BlockEnd>,
     /// The block stays up while the session is connected
     /// ([`BlockProbe::holds_block_while_connected`]): on Windows the always-on
     /// mode as the session has it, which the saved switch may be ahead of.
@@ -313,6 +316,39 @@ pub fn kill_switch_blocking(
     !tunnel_carries_traffic
 }
 
+/// How far a block is that goes with a session that has ended (MR-3622,
+/// [`VpnManager::block_goes_with_the_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockEnd {
+    /// The `Error` is out. The tunnel stops, and the lift is not over yet.
+    Going,
+    /// The lift is over, and the block is still in force.
+    Stayed,
+    /// The probe finds it no longer in force. The platforms clear that only
+    /// after a lift that has landed.
+    Gone,
+}
+
+impl BlockEnd {
+    /// For the status that follows `before`. `goes`: a [`BlockGoes`] is held.
+    /// Only a block that was in force when the session ended is told as gone,
+    /// and only for as long as the `Error` that ended it stands.
+    fn after(before: &PublishedStatus, now: &PublishedStatus, goes: bool) -> Option<Self> {
+        if !matches!(now.state, ConnectionState::Error(_)) {
+            return None;
+        }
+        if goes && now.kill_switch_blocking {
+            return Some(Self::Going);
+        }
+        let known = before.block_end.is_some() && before.state == now.state;
+        known.then_some(if now.kill_switch_blocking {
+            Self::Stayed
+        } else {
+            Self::Gone
+        })
+    }
+}
+
 struct StatusBus {
     published: std::sync::Mutex<PublishedStatus>,
     tx: watch::Sender<u64>,
@@ -320,6 +356,8 @@ struct StatusBus {
     /// Mirrors `VpnManager::tunnel.is_some()` for the synchronous derivation
     /// of `kill_switch_blocking` (the Option itself sits behind an async lock).
     tunnel_present: AtomicBool,
+    /// A [`BlockGoes`] is held.
+    block_goes: AtomicBool,
 }
 
 impl StatusBus {
@@ -332,6 +370,7 @@ impl StatusBus {
                 phase: None,
                 reconnect_max: None,
                 kill_switch_blocking: false,
+                block_end: None,
                 kill_switch_always_on: false,
                 tunnel_kept: false,
                 kill_switch_held_over: false,
@@ -345,6 +384,7 @@ impl StatusBus {
             tx,
             probe,
             tunnel_present: AtomicBool::new(false),
+            block_goes: AtomicBool::new(false),
         }
     }
 
@@ -372,6 +412,8 @@ impl StatusBus {
         }
         p.kill_switch_blocking =
             p.tunnel_kept || kill_switch_blocking(probe, &p.state, tunnel_present);
+        let goes = self.block_goes.load(AtomicOrdering::SeqCst);
+        p.block_end = BlockEnd::after(&before, &p, goes);
         p.kill_switch_always_on = probe.holds_block_while_connected;
         // Not once a tunnel carries traffic: Connected is published a moment
         // before its arm takes the block over.
@@ -381,6 +423,17 @@ impl StatusBus {
             p.seq = before.seq.wrapping_add(1);
             self.tx.send_replace(p.seq);
         }
+    }
+}
+
+/// See [`VpnManager::block_goes_with_the_session`].
+#[must_use]
+pub struct BlockGoes(Arc<StatusBus>);
+
+impl Drop for BlockGoes {
+    fn drop(&mut self) {
+        self.0.block_goes.store(false, AtomicOrdering::SeqCst);
+        self.0.publish(|_| {});
     }
 }
 
@@ -681,6 +734,17 @@ impl VpnManager {
     /// `killswitch::set_blocking_observer` at startup.
     pub fn refresh_status(&self) {
         self.status.publish(|_| {});
+    }
+
+    /// The session is about to end in `Error`, and the kill switch's block is
+    /// lifted once its tunnel is down. While the returned guard is held, that
+    /// `Error` says of a block in force that it is on its way out
+    /// ([`BlockEnd::Going`]). Drop the guard after the lift: a block that is
+    /// still up then, because the lift failed or the caller was stopped before
+    /// it, is told as one that stayed.
+    pub fn block_goes_with_the_session(&self) -> BlockGoes {
+        self.status.block_goes.store(true, AtomicOrdering::SeqCst);
+        BlockGoes(Arc::clone(&self.status))
     }
 
     /// Record the connect phase; ignored unless a tunnel is being built.
@@ -1528,7 +1592,8 @@ impl VpnManager {
     }
 
     /// End a recovery that gave up: tear down whatever tunnel is still held
-    /// and land in `Error` marked [`GaveUp`] — ONE visible change either way.
+    /// and land in `Error` marked [`GaveUp`] — ONE visible change either way:
+    /// the `Error` that is published while a held tunnel stops has the mark too.
     /// `gave_up: None` is an `Error` that ends no recovery (a revocation
     /// noticed on a healthy session).
     pub async fn end_in_error(&self, error: IpcError, gave_up: Option<GaveUp>) {
@@ -1563,7 +1628,7 @@ impl VpnManager {
     async fn disconnect_to_with(
         &self,
         final_state: ConnectionState,
-        extra: impl FnOnce(&mut PublishedStatus),
+        extra: impl Fn(&mut PublishedStatus),
     ) -> Result<(), String> {
         // SM-002: Acquire operation lock first
         let _operation_guard = self
@@ -1593,7 +1658,7 @@ impl VpnManager {
         } else {
             final_state.clone()
         };
-        let _ = self.write_state_with_timeout(interim).await;
+        let _ = self.write_state_with(interim, &extra).await;
 
         tracing::info!("Disconnecting from VPN");
 
@@ -2335,6 +2400,172 @@ mod tests {
         // With no tunnel held, there is nothing kept.
         mgr.keep_tunnel_in_error(kept()).await;
         assert!(!mgr.published().kill_switch_blocking);
+    }
+
+    /// What the window is told now: the state, whether the kill switch blocks,
+    /// whether its block is on its way out or went with the session, and the
+    /// give-up.
+    async fn told(mgr: &VpnManager) -> serde_json::Value {
+        let helper = crate::vpn::xray::XrayManager::new();
+        let status = crate::commands::vpn::build_vpn_status(mgr, &helper).await;
+        let wire = serde_json::to_value(status).unwrap();
+        let fields = [
+            "state",
+            "killSwitchBlocking",
+            "killSwitchEnding",
+            "killSwitchLifted",
+            "gaveUp",
+        ];
+        fields.iter().map(|field| wire[*field].clone()).collect()
+    }
+
+    /// MR-3622: a session that ends for good takes its block with it. The
+    /// `Error` is published before a held tunnel stops and before the lift, and
+    /// the lift changes no state. So until the block is off, the window is told
+    /// that it is up and on its way out, and that it is gone only then, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_that_goes_with_the_session_is_told_as_gone_once_it_is() {
+        static BLOCKING: AtomicBool = AtomicBool::new(true);
+        for (code, gave_up) in [
+            (IpcErrorCode::QuotaExceeded, None),
+            (IpcErrorCode::Evicted, None),
+            (IpcErrorCode::Revoked, None),
+            (IpcErrorCode::AccountRestricted, None),
+            (IpcErrorCode::ServerUnavailable, None),
+            (
+                IpcErrorCode::ServerUnreachable,
+                Some(GaveUp { attempts: 10 }),
+            ),
+        ] {
+            for tunnel_held in [true, false] {
+                let case = format!("{code:?}, tunnel held: {tunnel_held}");
+                BLOCKING.store(true, AtomicOrdering::SeqCst);
+                let mgr = VpnManager::with_block_probe(|| BlockProbe {
+                    blocking: BLOCKING.load(AtomicOrdering::SeqCst),
+                    holds_block_while_connected: true,
+                    ..not_blocking()
+                });
+                // A tunnel slot that is in use counts as held, and the stop
+                // waits for it.
+                let in_use = if tunnel_held {
+                    mgr.set_state(ConnectionState::Connected).await.unwrap();
+                    Some(mgr.tunnel.write().await)
+                } else {
+                    mgr.set_reconnecting(10, None, Some(10)).await;
+                    None
+                };
+
+                let goes = mgr.block_goes_with_the_session();
+                let ending = tokio::spawn({
+                    let (mgr, error) = (mgr.clone(), IpcError::new(code, "x"));
+                    async move { mgr.end_in_error(error, gave_up).await }
+                });
+                tokio::time::sleep(STATE_LOCK_TIMEOUT + Duration::from_secs(1)).await;
+                assert_eq!(ending.is_finished(), !tunnel_held, "{case}");
+                let going = serde_json::json!(["error", true, true, false, gave_up]);
+                assert_eq!(told(&mgr).await, going, "{case}");
+
+                drop(in_use);
+                ending.await.unwrap();
+                assert_eq!(told(&mgr).await, going, "{case}: the tunnel is down");
+                BLOCKING.store(false, AtomicOrdering::SeqCst);
+                mgr.refresh_status();
+                let gone = serde_json::json!(["error", false, false, true, gave_up]);
+                assert_eq!(told(&mgr).await, gone, "{case}: the block is off");
+                let seq = mgr.published().seq;
+                drop(goes);
+                assert_eq!(told(&mgr).await, gone, "{case}");
+                assert_eq!(mgr.published().seq, seq, "{case}: told once");
+            }
+        }
+    }
+
+    /// A lift that failed, or a loop that was stopped before it: the block is
+    /// still in force, and the window is told. Also when a later lift takes it
+    /// off after all (Linux tries again by itself).
+    #[tokio::test]
+    async fn a_block_that_stayed_after_all_is_told_again() {
+        static BLOCKING: AtomicBool = AtomicBool::new(true);
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: BLOCKING.load(AtomicOrdering::SeqCst),
+            ..not_blocking()
+        });
+        mgr.set_reconnecting(1, None, None).await;
+        let goes = mgr.block_goes_with_the_session();
+        mgr.refresh_status();
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["reconnecting", true, false, false, null]),
+            "nothing has ended yet"
+        );
+        let evicted = IpcError::new(IpcErrorCode::Evicted, "x");
+        mgr.end_in_error(evicted, None).await;
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["error", true, true, false, null])
+        );
+
+        drop(goes);
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["error", true, false, false, null])
+        );
+        BLOCKING.store(false, AtomicOrdering::SeqCst);
+        mgr.refresh_status();
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["error", false, false, true, null])
+        );
+    }
+
+    /// Only a block that was in force and went is told as gone, and only for as
+    /// long as the error that ended the session stands.
+    #[tokio::test]
+    async fn a_block_is_not_told_as_gone_for_any_other_error() {
+        static BLOCKING: AtomicBool = AtomicBool::new(false);
+        let block = |up| BLOCKING.store(up, AtomicOrdering::SeqCst);
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: BLOCKING.load(AtomicOrdering::SeqCst),
+            ..not_blocking()
+        });
+        let left = || IpcError::new(IpcErrorCode::ServerUnavailable, "x");
+        let plain = serde_json::json!(["error", false, false, false, null]);
+
+        // The kill switch is off: there was none.
+        let goes = mgr.block_goes_with_the_session();
+        mgr.end_in_error(left(), None).await;
+        drop(goes);
+        assert_eq!(told(&mgr).await, plain);
+
+        // The always-on kill switch keeps its block: told from the first
+        // `Error` on. The user's own OFF then is no news.
+        block(true);
+        mgr.set_reconnecting(1, None, None).await;
+        mgr.end_in_error(left(), None).await;
+        let held = serde_json::json!(["error", true, false, false, null]);
+        assert_eq!(told(&mgr).await, held);
+        block(false);
+        mgr.refresh_status();
+        assert_eq!(told(&mgr).await, plain);
+
+        // One that went, and then the next error: of a connect that fails for
+        // the same reason, or one that comes straight after it.
+        let gone = serde_json::json!(["error", false, false, true, null]);
+        let revoked = IpcError::new(IpcErrorCode::Revoked, "x");
+        for (connects, next) in [(true, left()), (false, revoked)] {
+            block(true);
+            mgr.set_reconnecting(1, None, None).await;
+            let goes = mgr.block_goes_with_the_session();
+            mgr.end_in_error(left(), None).await;
+            block(false);
+            drop(goes);
+            assert_eq!(told(&mgr).await, gone);
+            if connects {
+                mgr.set_state(ConnectionState::Connecting).await.unwrap();
+            }
+            mgr.set_state(ConnectionState::Error(next)).await.unwrap();
+            assert_eq!(told(&mgr).await, plain, "a connect: {connects}");
+        }
     }
 
     /// REVIEW-WIN-013: the module docs promise a Disconnect during a stuck

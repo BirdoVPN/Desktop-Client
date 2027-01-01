@@ -182,6 +182,8 @@ mod tests {
             reconnect_attempt: None,
             reconnect_max: None,
             kill_switch_blocking: false,
+            kill_switch_ending: false,
+            kill_switch_lifted: false,
             kill_switch_always_on: false,
             kill_switch_held_over: false,
             error: None,

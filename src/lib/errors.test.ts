@@ -17,6 +17,7 @@ import {
   giveUpKind,
   HOLD_UNAVAILABLE_COPY,
   giveUpMessage,
+  heldCopy,
   isSilentError,
   KILLSWITCH_HOLDING_COPY,
   MULTI_HOP_EXIT_CHANGE_COPY,
@@ -392,6 +393,34 @@ describe('vpnErrorCopy', () => {
     expect(vpnErrorCopy(err('session_lost'), false)).toEqual(errorCopy(err('session_lost'), 'vpn'));
   });
 
+  // MR-3622: the block goes with a session that the server ended.
+  it('says first that the VPN is off and the block gone, when the session took it along', () => {
+    for (const code of ['quota_exceeded', 'evicted', 'revoked', 'server_unavailable', 'session_lost'] as const) {
+      const plain = errorCopy(err(code), 'vpn');
+      expect(vpnErrorCopy(err(code), false, true), code).toEqual({
+        message: `The VPN is off, and traffic is no longer being blocked. ${plain.message}`,
+        action: plain.action,
+      });
+      expect(vpnErrorCopy(err(code), false), code).toEqual(plain);
+      // The block is being lifted, or it stayed.
+      expect(vpnErrorCopy(err(code), null), code).toEqual(plain);
+      expect(vpnErrorCopy(err(code), true, true).message, code).not.toMatch(/no longer being blocked/);
+    }
+    // The server's own sentence stays behind it.
+    const restricted = err('account_restricted', { message: 'Paused until Monday.' });
+    expect(vpnErrorCopy(restricted, false, true).message).toBe(
+      'The VPN is off, and traffic is no longer being blocked. Paused until Monday.',
+    );
+  });
+
+  it('knows which errors say themselves what holds the traffic', () => {
+    for (const code of ['killswitch_failed', 'server_unavailable', 'session_lost'] as const) {
+      expect(heldCopy(err(code)), code).toEqual(vpnErrorCopy(err(code), true));
+      expect(heldCopy(err(code))?.message, code).toMatch(/traffic is held|internet is blocked on purpose/);
+    }
+    for (const e of [err('quota_exceeded'), err('network_offline'), null]) expect(heldCopy(e)).toBeNull();
+  });
+
   it('is errorCopy for everything else', () => {
     expect(vpnErrorCopy(err('killswitch_failed'), false)).toEqual(errorCopy(err('killswitch_failed'), 'vpn'));
     expect(vpnErrorCopy(err('server_unreachable'), true)).toEqual(errorCopy(err('server_unreachable'), 'vpn'));
@@ -489,6 +518,20 @@ describe('reconnect give-up (P1-parity-020)', () => {
         'Click Connect to try again.',
       action: 'connect',
     });
+  });
+
+  // MR-3622: what becomes of the block is not known yet.
+  it('says nothing of a block that is being lifted, and keeps its button', () => {
+    for (const code of ['evicted', 'server_unreachable', 'unknown', 'killswitch_failed', 'device_limit'] as const) {
+      const say = (stillBlocking: boolean | null) =>
+        giveUpCopy({ kind: giveUpKind(err(code)), attempts: 10 }, err(code), stillBlocking);
+      const gone = say(false);
+      expect(gone.message, code).toContain('. Traffic is no longer being blocked. ');
+      expect(say(null), code).toEqual({
+        message: gone.message.replace(' Traffic is no longer being blocked.', ''),
+        action: gone.action,
+      });
+    }
   });
 
   it('says what stopped, how many tries, and the next step', () => {

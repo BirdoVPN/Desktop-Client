@@ -19,6 +19,9 @@ export function LiveAnnouncer() {
   // A string, so the selector's result compares by value and an unrelated
   // store write never re-announces.
   const text = useAppStore((s) => {
+    // A session has ended, and its block is being lifted: said once, with what
+    // became of the block (MR-3622).
+    if (s.killSwitchEnding) return '';
     const state = selectDisplayState(s);
     const parts = [`VPN status: ${statusPill(state, !!s.liveMultiHop).text}`];
     if (s.killSwitchBlocking) parts.push(KILL_SWITCH_BLOCKING_TEXT);
@@ -26,7 +29,7 @@ export function LiveAnnouncer() {
     if (s.giveUp) {
       parts.push(giveUpCopy(s.giveUp, err, s.killSwitchBlocking).message);
     } else if (err) {
-      parts.push(vpnErrorCopy(err, s.killSwitchBlocking).message);
+      parts.push(vpnErrorCopy(err, s.killSwitchBlocking, s.killSwitchLifted).message);
     }
     const withoutStealth = selectWithoutStealth(s);
     if (withoutStealth === 'plan') parts.push(STEALTH_NOT_IN_PLAN_COPY);

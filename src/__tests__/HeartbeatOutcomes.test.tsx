@@ -10,7 +10,8 @@
  *    the seconds left (`auto_reconnect.rs`, `QuotaWarning`);
  *  - when the server ended the session, an `error` status whose code is
  *    `revoked`, `evicted` (MR-2333), `quota_exceeded` or, when it gave no
- *    reason, `session_lost` (`end_by_server` → `give_up`, no `gaveUp`);
+ *    reason, `session_lost` (`end_by_server` → `give_up`, no `gaveUp`). It
+ *    also says what becomes of the kill switch's block (MR-3622);
  *  - when server housekeeping reaped the key (`reaped`; `Rebuild`, MR-2369),
  *    a quiet re-dial: `reconnecting`, then `connected` again, up to
  *    `QUIET_REBUILDS_PER_EPISODE` (one) time per episode, after which the
@@ -50,10 +51,12 @@ import { useAppStore, defaultSettings } from '@/store/app-store';
 import { resetSessionData } from '@/session/session-data';
 import { CONSENT_VERSION } from '@/lib/consent';
 import {
+  BLOCK_LIFTED_COPY,
   EVICTED_COPY,
   QUOTA_EXCEEDED_COPY,
   REVOKED_COPY,
-  SESSION_LOST_COPY,
+  SERVER_UNAVAILABLE_BLOCKED_COPY,
+  SESSION_LOST_BLOCKED_COPY,
   quotaGraceMessage,
   vpnErrorCopy,
 } from '@/lib/errors';
@@ -119,6 +122,14 @@ function ipcCodeWire(variant: EndCode): string {
   if (body === undefined) throw new Error('ipc_error.rs: a snake_case IpcErrorCode not found');
   expect(body).toMatch(new RegExp(`^\\s*${variant},`, 'm'));
   return snake(variant);
+}
+
+/** `reconnect_policy::server_ended`: the endings that take the always-on block with them too. */
+function endsTheAlwaysOnBlock(variant: EndCode): boolean {
+  const src = rustSource('src/vpn/reconnect_policy.rs');
+  const body = /pub fn server_ended\(code: IpcErrorCode\) -> bool \{([\s\S]*?)\n\}/.exec(src)?.[1];
+  if (body === undefined) throw new Error('reconnect_policy.rs: server_ended not found');
+  return new RegExp(`IpcErrorCode::${variant}\\b`).test(body);
 }
 
 /** `reconnect_policy::QUIET_REBUILDS_PER_EPISODE` (MR-2369). */
@@ -194,16 +205,17 @@ const CASES: ReasonCase[] = [
   { reason: 'not_found', shape: 'no record of why', outcome: sessionLost },
 ];
 
-/** What the UI shows for an ending: the copy by code, never by the server's sentence. */
+/**
+ * What the UI shows for an ending: the copy by code, never by the server's
+ * sentence, and what became of the block of the always-on kill switch, which is
+ * on here. Without a block, and on a Mac or Linux: SessionEndBlock.test.tsx.
+ */
 const END_UI: Record<EndCode, { message: string; action: string }> = {
-  Revoked: { message: REVOKED_COPY, action: 'connect' },
-  Evicted: { message: EVICTED_COPY, action: 'connect' },
-  // Nothing held here either; with the always-on block, HomeBanners.test.tsx.
-  SessionLost: { message: SESSION_LOST_COPY, action: 'connect' },
-  QuotaExceeded: { message: QUOTA_EXCEEDED_COPY, action: 'view_plans' },
-  // Nothing held here (`rustEmits` sends no block): the plain copy. With the
-  // always-on block held it says so (HomeBanners.test.tsx, MR-2390).
-  ServerUnavailable: { message: "This server isn't available right now. Try another location.", action: 'choose_server' },
+  Revoked: { message: `${BLOCK_LIFTED_COPY} ${REVOKED_COPY}`, action: 'connect' },
+  Evicted: { message: `${BLOCK_LIFTED_COPY} ${EVICTED_COPY}`, action: 'connect' },
+  SessionLost: { message: SESSION_LOST_BLOCKED_COPY, action: 'connect' },
+  QuotaExceeded: { message: `${BLOCK_LIFTED_COPY} ${QUOTA_EXCEEDED_COPY}`, action: 'view_plans' },
+  ServerUnavailable: { message: SERVER_UNAVAILABLE_BLOCKED_COPY, action: 'choose_server' },
 };
 
 // ── The harness (as SessionController.test.tsx) ─────────────────────────────
@@ -256,10 +268,12 @@ function rustEmits(outcome: Outcome, seq = 3) {
     const { event, secondsKey } = quotaWarningWire();
     emit(event, { [secondsKey]: outcome.secondsRemaining });
   } else if (outcome.kind === 'end') {
+    const lifted = endsTheAlwaysOnBlock(outcome.code);
     emit('vpn-status-changed', {
       state: 'error',
       seq,
-      kill_switch_blocking: false,
+      kill_switch_blocking: !lifted,
+      kill_switch_lifted: lifted,
       error: { code: ipcCodeWire(outcome.code), message: outcome.message, retryable: false, retry_after_secs: null },
     });
   }
@@ -293,7 +307,7 @@ async function expectEnded(o: Ending) {
   expect(s.connectionState).toBe('error');
   expect(s.vpnError?.code).toBe(ipcCodeWire(o.code));
   expect(s.giveUp).toBeNull();
-  expect(vpnErrorCopy(s.vpnError!, s.killSwitchBlocking)).toEqual(ui);
+  expect(vpnErrorCopy(s.vpnError!, s.killSwitchBlocking, s.killSwitchLifted)).toEqual(ui);
   await waitFor(() =>
     expect(sendNotification).toHaveBeenCalledWith({
       title: 'Connection error',

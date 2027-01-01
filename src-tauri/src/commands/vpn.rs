@@ -21,7 +21,9 @@ use crate::commands::settings::{
 };
 use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::ReconnectInfo;
-use crate::vpn::manager::{ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, VpnManager};
+use crate::vpn::manager::{
+    BlockEnd, ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, VpnManager,
+};
 use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
 use crate::vpn::AutoReconnectService;
@@ -877,6 +879,12 @@ pub struct VpnStatus {
     pub reconnect_attempt: Option<u32>,
     pub reconnect_max: Option<u32>,
     pub kill_switch_blocking: bool,
+    /// MR-3622: the session has ended and takes the block with it
+    /// (`PublishedStatus::block_end`). The lift is not over yet, so the UI says
+    /// nothing of the block.
+    pub kill_switch_ending: bool,
+    /// The same, and the block is gone. The UI says so.
+    pub kill_switch_lifted: bool,
     /// The mode the session has, not the saved switch: the block stays up while
     /// connected (`PublishedStatus::kill_switch_always_on`).
     pub kill_switch_always_on: bool,
@@ -973,6 +981,8 @@ pub(crate) async fn build_vpn_status(
         reconnect_attempt,
         reconnect_max: published.reconnect_max,
         kill_switch_blocking: published.kill_switch_blocking,
+        kill_switch_ending: published.block_end == Some(BlockEnd::Going),
+        kill_switch_lifted: published.block_end == Some(BlockEnd::Gone),
         kill_switch_always_on: published.kill_switch_always_on,
         kill_switch_held_over: published.kill_switch_held_over,
         error,
@@ -2723,6 +2733,8 @@ mod tests {
             reconnect_attempt: Some(2),
             reconnect_max: Some(10),
             kill_switch_blocking: true,
+            kill_switch_ending: false,
+            kill_switch_lifted: false,
             kill_switch_always_on: true,
             kill_switch_held_over: false,
             error: Some(IpcError::new(IpcErrorCode::ServerUnreachable, "x")),
@@ -2766,7 +2778,9 @@ mod tests {
                 "gaveUp",
                 "killSwitchAlwaysOn",
                 "killSwitchBlocking",
+                "killSwitchEnding",
                 "killSwitchHeldOver",
+                "killSwitchLifted",
                 "multiHop",
                 "namesElsewhere",
                 "phase",

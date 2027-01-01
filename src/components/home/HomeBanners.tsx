@@ -85,12 +85,14 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
       isAdmin: s.isAdmin,
       dnsDegraded: s.dnsDegraded,
       giveUp: s.giveUp,
-      blocking: s.killSwitchBlocking,
+      // Not known while the block of an ended session is being lifted (MR-3622).
+      blocking: s.killSwitchEnding ? null : s.killSwitchBlocking,
       withoutStealth: selectWithoutStealth(s),
       namesElsewhere: s.namesElsewhere,
       error: selectShownError(s),
     })),
   );
+  const lifted = useAppStore((s) => s.killSwitchLifted);
 
   let errorText: string | null = null;
   let action: ErrorAction = null;
@@ -103,7 +105,7 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
   } else if (error) {
     // A kill-switch failure while traffic is held (the kept tunnel, MR-2111)
     // says so, with Disconnect: Try again would repeat the failure.
-    const copy = vpnErrorCopy(error, blocking);
+    const copy = vpnErrorCopy(error, blocking, lifted);
     errorText = copy.message;
     action = copy.action;
   }

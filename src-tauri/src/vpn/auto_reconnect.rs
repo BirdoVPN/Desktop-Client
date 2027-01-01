@@ -2247,6 +2247,10 @@ impl ReconnectLoop {
         let blocked = keep_block && killswitch::platform_is_blocking();
         tracing::error!("{}", give_up_line(error.code, blocked));
 
+        // MR-3622: the `Error` below is published before the lift. Until that is
+        // over, the status says that the block is on its way out.
+        let goes = (!keep_block).then(|| vm.block_goes_with_the_session());
+
         // Anything still held is dead: tear it down with the block (if any)
         // still engaged, and land in Error either way.
         vm.end_in_error(error, gave_up).await;
@@ -2263,6 +2267,7 @@ impl ReconnectLoop {
             crate::vpn::wfp::clear_ipv6_block_intent();
             let _ = killswitch::deactivate_killswitch().await;
         }
+        drop(goes);
     }
 }
 
@@ -3266,6 +3271,30 @@ mod tests {
             dial.matches("vm.set_reconnecting(attempt,").count() >= 3,
             "every outcome of a dial that does not connect stays `Reconnecting`"
         );
+    }
+
+    /// MR-3622, the wiring: a give-up that lifts the block says so before it
+    /// publishes the `Error`, and lets go of it after the lift, so that what
+    /// became of the block is told then. The server's endings come through here
+    /// as well. What the window is told is driven in `manager`
+    /// (`a_block_that_goes_with_the_session_is_told_as_gone_once_it_is`).
+    #[test]
+    fn a_give_up_says_with_the_error_that_its_block_goes() {
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let give_up = &source[source.find("async fn give_up(").unwrap()..];
+        let mut rest = &give_up[..give_up.find("\n    }\n").unwrap()];
+        for step in [
+            "reconnect_policy::give_up_keeps_block(",
+            "let goes = (!keep_block).then(|| vm.block_goes_with_the_session());",
+            "vm.end_in_error(error, gave_up).await;",
+            "if !keep_block {",
+            "killswitch::deactivate_killswitch().await;",
+            "drop(goes);",
+        ] {
+            let at = rest.find(step);
+            let at = at.unwrap_or_else(|| panic!("`{step}` is missing or too early"));
+            rest = &rest[at + step.len()..];
+        }
     }
 
     /// REVIEW-WIN2-002 generalised (REVIEW-AND2-001), the wiring of

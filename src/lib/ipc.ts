@@ -235,6 +235,13 @@ export interface VpnStatus {
   reconnectMax: number | null;
   killSwitchBlocking: boolean;
   /**
+   * MR-3622: the session has ended and takes the kill switch's block with it.
+   * `Ending`: the block is still up, its lift is not over. `Lifted`: it was up
+   * and is gone. Neither: there was none, or it stays.
+   */
+  killSwitchEnding: boolean;
+  killSwitchLifted: boolean;
+  /**
    * The block stays up while this session is connected: the always-on mode as
    * the session has it, not as it is saved. `null` = not said.
    */
@@ -345,6 +352,8 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     reconnectAttempt: num(pick(raw, 'reconnectAttempt', 'reconnect_attempt')),
     reconnectMax: num(pick(raw, 'reconnectMax', 'reconnect_max')),
     killSwitchBlocking: bool(blocking, legacy?.blocking ?? false),
+    killSwitchEnding: bool(pick(raw, 'killSwitchEnding', 'kill_switch_ending')),
+    killSwitchLifted: bool(pick(raw, 'killSwitchLifted', 'kill_switch_lifted')),
     killSwitchAlwaysOn: typeof alwaysOn === 'boolean' ? alwaysOn : null,
     killSwitchHeldOver: bool(pick(raw, 'killSwitchHeldOver', 'kill_switch_held_over')),
     error,

@@ -438,25 +438,45 @@ export function blockedUntilAnotherServer(error: IpcError | null | undefined, bl
 }
 
 /**
+ * MR-3622: the session has ended and took the kill switch's block with it.
+ * Nobody pressed Disconnect, so this is said, before the reason.
+ */
+export const BLOCK_LIFTED_COPY = 'The VPN is off, and traffic is no longer being blocked.';
+
+/**
+ * An error's own words for traffic that is held, with what ends that; null if
+ * it has none. A kill-switch failure says so and offers Disconnect instead of
+ * Try again (MR-2111), an unavailable server says the block is on purpose until
+ * another server is chosen (MR-2390), and a connection the server no longer
+ * has says what ends it.
+ */
+export function heldCopy(error: IpcError | null | undefined): ErrorCopy | null {
+  switch (error?.code) {
+    case 'killswitch_failed':
+      return { message: KILLSWITCH_HOLDING_COPY, action: 'disconnect' };
+    case 'server_unavailable':
+      return { message: SERVER_UNAVAILABLE_BLOCKED_COPY, action: 'choose_server' };
+    case 'session_lost':
+      return { message: SESSION_LOST_BLOCKED_COPY, action: 'connect' };
+    default:
+      return null;
+  }
+}
+
+/**
  * The connection error as the Home banner, the screen-reader announcement and
  * the error notification word it: `errorCopy(error, 'vpn')`, except while
- * traffic is held (`blocking`, the `kill_switch_blocking` bit): a kill-switch
- * failure says so and offers Disconnect instead of Try again (MR-2111), and an
- * unavailable server says the block is on purpose until another server is
- * chosen (MR-2390), and a connection the server no longer has says what
- * ends it.
+ * traffic is held (`blocking`, the `kill_switch_blocking` bit), when the
+ * error's own words for that come first (`heldCopy`), and after a session that
+ * took the block with it (`lifted`, the `kill_switch_lifted` bit), which is
+ * said before the reason. While that block is being lifted (`blocking` null,
+ * the `kill_switch_ending` bit) it is the reason alone.
  */
-export function vpnErrorCopy(error: IpcError, blocking: boolean): ErrorCopy {
-  if (blocking && error.code === 'killswitch_failed') {
-    return { message: KILLSWITCH_HOLDING_COPY, action: 'disconnect' };
-  }
-  if (blockedUntilAnotherServer(error, blocking)) {
-    return { message: SERVER_UNAVAILABLE_BLOCKED_COPY, action: 'choose_server' };
-  }
-  if (blocking && error.code === 'session_lost') {
-    return { message: SESSION_LOST_BLOCKED_COPY, action: 'connect' };
-  }
-  return errorCopy(error, 'vpn');
+export function vpnErrorCopy(error: IpcError, blocking: boolean | null, lifted = false): ErrorCopy {
+  const held = blocking ? heldCopy(error) : null;
+  if (held) return held;
+  const copy = errorCopy(error, 'vpn');
+  return lifted && !blocking ? { ...copy, message: `${BLOCK_LIFTED_COPY} ${copy.message}` } : copy;
 }
 
 /** Convenience for call sites that only need the sentence. */
@@ -510,11 +530,16 @@ function stoppedAfter(attempts: number | null): string {
   }`;
 }
 
-/** Whether traffic is still blocked, from the real `kill_switch_blocking` bit. */
-function blockedSentence(stillBlocking: boolean): string {
+/**
+ * Whether traffic is still blocked, from the real `kill_switch_blocking` bit,
+ * with the space behind it. Nothing while the block is being lifted (null,
+ * MR-3622): that it is gone is said once it is.
+ */
+function blockedSentence(stillBlocking: boolean | null): string {
+  if (stillBlocking === null) return '';
   return stillBlocking
-    ? 'The kill switch is still blocking traffic; click Disconnect to restore your connection.'
-    : 'Traffic is no longer being blocked.';
+    ? 'The kill switch is still blocking traffic; click Disconnect to restore your connection. '
+    : 'Traffic is no longer being blocked. ';
 }
 
 /**
@@ -528,7 +553,7 @@ function blockedSentence(stillBlocking: boolean): string {
 export function giveUpMessage(
   kind: Exclude<GiveUpKind, 'named'>,
   attempts: number | null,
-  stillBlocking: boolean,
+  stillBlocking: boolean | null,
 ): string {
   const blocked = blockedSentence(stillBlocking);
   const stopped = stoppedAfter(attempts);
@@ -537,22 +562,22 @@ export function giveUpMessage(
       return (
         'BirdoVPN stopped reconnecting: the server ended this connection ' +
         '(it may have been revoked, or claimed by another device). ' +
-        `${blocked} Click Connect to start a new session.`
+        `${blocked}Click Connect to start a new session.`
       );
     case 'never_established':
       return (
         `${stopped}: the tunnel came up but never reached this ` +
-        `server, so no traffic could pass. ${blocked} Try a different location, or a different network.`
+        `server, so no traffic could pass. ${blocked}Try a different location, or a different network.`
       );
     case 'died_after_handshake':
       return (
         `${stopped}: the connection to this server keeps dropping. ` +
-        `${blocked} Click Connect to retry, or pick another location.`
+        `${blocked}Click Connect to retry, or pick another location.`
       );
     case 'killswitch_failed':
       return (
         `${stopped}: the kill switch couldn't be armed on this ` +
-        `device, so BirdoVPN didn't reconnect without it. ${blocked} Click Connect to try again.`
+        `device, so BirdoVPN didn't reconnect without it. ${blocked}Click Connect to try again.`
       );
   }
 }
@@ -573,7 +598,7 @@ export const STEALTH_FAILED_GIVE_UP_COPY = "Stealth Mode couldn't start. Try aga
 export function giveUpCopy(
   { kind, attempts }: { kind: GiveUpKind; attempts: number | null },
   error: IpcError | null | undefined,
-  stillBlocking: boolean,
+  stillBlocking: boolean | null,
 ): ErrorCopy {
   let copy: ErrorCopy;
   if (kind === 'named') {
@@ -582,7 +607,7 @@ export function giveUpCopy(
       ? errorCopy(error, 'vpn')
       : { message: 'Click Connect to try again.', action: 'connect' };
     const cause = error?.code === 'stealth_failed' ? STEALTH_FAILED_GIVE_UP_COPY : own.message;
-    copy = { message: `${stoppedAfter(attempts)}. ${blockedSentence(stillBlocking)} ${cause}`, action: own.action };
+    copy = { message: `${stoppedAfter(attempts)}. ${blockedSentence(stillBlocking)}${cause}`, action: own.action };
   } else {
     copy = {
       message: giveUpMessage(kind, attempts, stillBlocking),

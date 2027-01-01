@@ -61,6 +61,8 @@ const V2_STATUS_SNAKE = {
   reconnect_attempt: 3,
   reconnect_max: 10,
   kill_switch_blocking: true,
+  kill_switch_ending: true,
+  kill_switch_lifted: true,
   kill_switch_always_on: true,
   kill_switch_held_over: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
@@ -87,6 +89,8 @@ const V2_STATUS_CAMEL = {
   reconnectAttempt: 3,
   reconnectMax: 10,
   killSwitchBlocking: true,
+  killSwitchEnding: true,
+  killSwitchLifted: true,
   killSwitchAlwaysOn: true,
   killSwitchHeldOver: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retryAfterSecs: null },
@@ -117,6 +121,8 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       reconnectAttempt: 3,
       reconnectMax: 10,
       killSwitchBlocking: true,
+      killSwitchEnding: true,
+      killSwitchLifted: true,
       killSwitchAlwaysOn: true,
       killSwitchHeldOver: true,
       error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
@@ -174,6 +180,8 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
     expect(st.error).toBeUndefined();
     expect(st.dnsDegraded).toBeUndefined();
     expect(st.killSwitchBlocking).toBe(false);
+    expect(st.killSwitchEnding).toBe(false);
+    expect(st.killSwitchLifted).toBe(false);
     expect(st.killSwitchAlwaysOn).toBeNull();
     expect(st.killSwitchHeldOver).toBe(false);
     expect(st.namesElsewhere).toBe(false);
