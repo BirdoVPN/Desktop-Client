@@ -138,8 +138,9 @@ FunctionEnd
 
 ; REVIEW-WIN2-008: stop a running BirdoVPN with the template's OWN macro,
 ; called EXACTLY as the template calls it, on this one line only. Both hooks
-; that need a stopped app use this macro (NSIS_HOOK_PREUNINSTALL always;
-; NSIS_HOOK_PREINSTALL only before it uninstalls an MSI-era install).
+; that need a stopped app use this macro (NSIS_HOOK_PREUNINSTALL; and
+; NSIS_HOOK_PREINSTALL before it uninstalls an MSI-era install, and as its last
+; step but one, MR-3664).
 ;
 ; tauri-bundler 2.10.0 (CLI 2.12) changed the macro's first parameter from an
 ; executable NAME to an executable PATH that it hands to Restart Manager
@@ -1005,6 +1006,113 @@ Function BirdoAppStamp
   Exch $0
 FunctionEnd
 
+; MR-3664: end our own xray.exe (the program that carries Stealth) if it outlived
+; the app. BirdoVPN 1.4.45 and older do not take it along when they end; from
+; 1.4.46 on Windows ends it with the app (a job object). It keeps its file open, so
+; the install could not replace it, and the new version would run the old one.
+;
+; Ours is the program whose file is $INSTDIR\resources\xray.exe, by the full path
+; that Windows gives for the running process. The name alone never counts: other
+; VPN programs bring an xray.exe of their own. The path is read and the program
+; ended through handles that are open together, so its process id cannot pass to
+; another program in between.
+;
+; Called only once BirdoVPN itself is closed (BIRDO_STOP_APP_IF_RUNNING stops the
+; install if it is not). It waits for each program that it ends, and then for the
+; file, 5 s at most each time. Whatever comes of it, the install goes on.
+!define BIRDO_XRAY_WAIT_MS 5000
+; Room for 4096 process ids of 4 bytes.
+!define BIRDO_PROCESS_IDS_SIZE 16384
+
+Function BirdoEndOurXray
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  ${If} ${FileExists} "$INSTDIR\resources\xray.exe"
+    ; $1: our file. $2: the process ids. $3: their size in bytes. $4: how far we
+    ; are. $7: how many were ended.
+    Push "$INSTDIR\resources\xray.exe"
+    Call BirdoLongPath
+    Pop $1
+    StrCpy $3 0
+    StrCpy $4 0
+    StrCpy $7 0
+    System::Alloc ${BIRDO_PROCESS_IDS_SIZE}
+    Pop $2
+    ${If} $2 P<> 0
+      System::Call 'kernel32::K32EnumProcesses(p r2, i ${BIRDO_PROCESS_IDS_SIZE}, *i .r3) i .r0'
+      ${If} $0 = 0
+        StrCpy $3 0
+      ${EndIf}
+    ${EndIf}
+    ${DoWhile} $4 < $3
+      IntPtrOp $5 $2 + $4
+      System::Call '*$5(i .r5)'
+      IntOp $4 $4 + 4
+      ; 0x00101000: SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION.
+      System::Call 'kernel32::OpenProcess(i 0x00101000, i 0, i r5) p .r6'
+      ${If} $6 P<> 0
+        System::Call 'kernel32::QueryFullProcessImageNameW(p r6, i 0, w .r0, *i ${NSIS_MAX_STRLEN}) i .r8'
+        ${If} $8 = 0
+          StrCpy $0 ""
+        ${EndIf}
+        Push $0
+        Call BirdoLongPath
+        Pop $0
+        ${If} $0 == $1
+          ; 1: PROCESS_TERMINATE.
+          System::Call 'kernel32::OpenProcess(i 1, i 0, i r5) p .r5'
+          ${If} $5 P<> 0
+            System::Call 'kernel32::TerminateProcess(p r5, i 1) i .r8'
+            System::Call 'kernel32::CloseHandle(p r5)'
+            ${If} $8 <> 0
+              System::Call 'kernel32::WaitForSingleObject(p r6, i ${BIRDO_XRAY_WAIT_MS})'
+              IntOp $7 $7 + 1
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+        System::Call 'kernel32::CloseHandle(p r6)'
+      ${EndIf}
+    ${Loop}
+    ${If} $2 P<> 0
+      System::Free $2
+    ${EndIf}
+    ${If} $7 > 0
+      DetailPrint "Ended the xray.exe that an earlier BirdoVPN left running."
+      ; The file can stay in use for a moment after its program has ended.
+      StrCpy $4 0
+      ${Do}
+        ; 0x40000000: GENERIC_WRITE. Shared with nobody. 3: only if it exists.
+        System::Call 'kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r6'
+        ${If} $6 P<> -1
+          System::Call 'kernel32::CloseHandle(p r6)'
+          ${ExitDo}
+        ${EndIf}
+        ${If} $4 >= ${BIRDO_XRAY_WAIT_MS}
+          ${ExitDo}
+        ${EndIf}
+        IntOp $4 $4 + 250
+        Sleep 250
+      ${Loop}
+    ${EndIf}
+  ${EndIf}
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; MR-3026: the step before $INSTDIR changes, for NSIS_HOOK_PREINSTALL. Waits for
 ; the exe (MR-3027). If it is still held, the template's check would stop the
 ; install now, and its window would keep the user waiting: an in-app update has
@@ -1153,6 +1261,7 @@ FunctionEnd
     ; here, with the MSI still in place.
     !insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI"
     !insertmacro BIRDO_STOP_APP_IF_RUNNING
+    Call BirdoEndOurXray
     ; MR-3026: from here on the old version may be incomplete, even where its exe
     ; is still there: do not start it again.
     StrCpy $BirdoOldApp ""
@@ -1170,8 +1279,13 @@ FunctionEnd
     ${EndIf}
   ${EndIf}
 
-  ; MR-3027 (above): last, because the template's check comes right after this.
+  ; MR-3027 (above): the wait comes right before the check.
   !insertmacro BIRDO_WAIT_FOR_EXE "copying the files"
+  ; MR-3664: the template's check, asked here already. BirdoVPN has to be closed
+  ; before its xray.exe is looked for: 1.4.45 leaves it behind only when it ends.
+  ; The template's own check comes right after this hook and then finds nothing.
+  !insertmacro BIRDO_STOP_APP_IF_RUNNING
+  Call BirdoEndOurXray
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

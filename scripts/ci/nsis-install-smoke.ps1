@@ -31,6 +31,8 @@
 #     account's and the migration markers.
 #   - MR-2606: the uninstall outlasts a moment in which the exe cannot be
 #     deleted, instead of leaving the exe and the install folder behind.
+#   - MR-3664: an install over a running xray.exe of the install folder ends that
+#     program and replaces its file, and leaves another program's xray.exe alone.
 #
 # Safe on a runner, and checked rather than assumed. No VPN is started: a
 # silent install without /R never launches the app. --reconcile-and-exit
@@ -218,6 +220,41 @@ Step 'R1: a fresh install writes no legacy-upgrade marker'
 $marker = Get-LegacyMarker
 if ($null -ne $marker) { Fail "$stateKey $markerValue = $marker after a FRESH install: the app would migrate (trust) state an older build never left" }
 Write-Host "   $stateKey $markerValue absent"
+
+# -- MR-3664: BirdoVPN 1.4.45 and older leave their xray.exe running. Two of them
+#    here: the installed one, and a copy in another program's folder. Each only
+#    listens on this machine's own address.
+Step 'MR-3664: an install ends the xray.exe of the install folder, and no other'
+$ourXray = Join-Path $instDir 'resources\xray.exe'
+$otherDir = Join-Path $env:RUNNER_TEMP 'another-vpn'
+$otherXray = Join-Path $otherDir 'xray.exe'
+New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
+Copy-Item -LiteralPath $ourXray -Destination $otherXray
+# The installer gives a file it writes the time it had in the build. So this time
+# stays only on a file that was not replaced.
+$oldTime = [datetime]::new(2020, 1, 2, 3, 4, 6, [DateTimeKind]::Utc)
+(Get-Item -LiteralPath $ourXray).LastWriteTimeUtc = $oldTime
+function Start-Xray([string]$file, [int]$port) {
+    $config = Join-Path $otherDir "$port.json"
+    Set-Content -LiteralPath $config -Value ('{{"inbounds":[{{"listen":"127.0.0.1","port":{0},"protocol":"socks"}}],"outbounds":[{{"protocol":"freedom"}}]}}' -f $port)
+    $p = Start-Process -FilePath $file -ArgumentList @('run', '-config', "`"$config`"") -PassThru -WindowStyle Hidden
+    $null = $p.Handle
+    if ($p.WaitForExit(3000)) { Fail "$file ended by itself (exit code $($p.ExitCode)): this step would prove nothing" }
+    return $p
+}
+$ours = Start-Xray $ourXray 18081
+$other = Start-Xray $otherXray 18082
+$code = Invoke-Bounded $Installer @('/S') 'the installer (over a running xray.exe)'
+if ($code -ne 0) { Fail "the installer exited $code over a running xray.exe" }
+if (-not $ours.HasExited) { Fail "the install left $ourXray running" }
+if ($other.HasExited) { Fail "the install ended another program's xray.exe ($otherXray)" }
+if ((Get-Item -LiteralPath $ourXray).LastWriteTimeUtc -eq $oldTime) { Fail "the install did not replace $ourXray" }
+Write-Host '   ours ended and replaced, the other one still running'
+$other.Kill()
+$other.WaitForExit()
+$ours.Dispose()
+$other.Dispose()
+Remove-Item -LiteralPath $otherDir -Recurse -Force -ErrorAction SilentlyContinue
 
 # -- D6c HIGH: --with-app-data removes the per-user folders without following
 #    a junction planted at the top of, or inside, any of them.

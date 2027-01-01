@@ -2537,9 +2537,9 @@ pub mod dns_journal {
 
         /// MR-3027: the installer waits for a program that has the exe open
         /// and that it cannot close, before each check that would stop the
-        /// install: before the MSI is removed, and as the hook's last act (the
-        /// template's own check comes right after it). Both waits share one
-        /// limit, because the VPN and the kill switch are off meanwhile.
+        /// install: before the MSI is removed, and before the files are copied.
+        /// Both waits share one limit, because the VPN and the kill switch are
+        /// off meanwhile.
         #[test]
         fn the_installer_waits_for_a_program_that_has_the_exe() {
             assert!(HOOKS.contains(r#"!define BIRDO_MAIN_EXE "birdo-vpn-desktop.exe""#));
@@ -2589,13 +2589,82 @@ pub mod dns_journal {
                 ],
             );
             assert_eq!(pre.matches("BIRDO_WAIT_FOR_EXE").count(), 2);
-            assert!(pre
-                .trim_end()
-                .ends_with(r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#));
             assert!(hook_macro("BIRDO_WAIT_FOR_EXE").contains("Call BirdoWaitForExe"));
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
+        }
+
+        /// The lines of `body` that do something, trimmed: no comments.
+        fn acts(body: &str) -> Vec<&str> {
+            body.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                .collect()
+        }
+
+        /// MR-3664: BirdoVPN 1.4.45 and older leave their xray.exe running, and
+        /// a program that runs keeps its file from being replaced. The install
+        /// ends it, wherever it is about to change files, and only once
+        /// BirdoVPN itself is closed: right after the check that stops the
+        /// install if it is not. The last three steps of the hook are the wait,
+        /// that check and this. (nsis-install-smoke.ps1 runs it.)
+        #[test]
+        fn an_install_ends_our_own_xray_once_the_app_is_closed() {
+            let pre = acts(hook_macro("NSIS_HOOK_PREINSTALL"));
+            assert_eq!(
+                pre[pre.len() - 3..],
+                [
+                    r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    "Call BirdoEndOurXray",
+                ]
+            );
+            let ends: Vec<usize> = (0..pre.len())
+                .filter(|&i| pre[i] == "Call BirdoEndOurXray")
+                .collect();
+            assert_eq!(ends.len(), 2);
+            for at in ends {
+                assert_eq!(pre[at - 1], "!insertmacro BIRDO_STOP_APP_IF_RUNNING");
+            }
+        }
+
+        /// MR-3664: "ours" is the full path of the running program, never its
+        /// name: other VPN programs have an xray.exe too. Nothing in the hooks
+        /// ends a program by its name.
+        #[test]
+        fn only_the_xray_in_the_install_folder_is_ended() {
+            let end = hook_function("BirdoEndOurXray");
+            in_order(
+                end,
+                &[
+                    r#"Push "$INSTDIR\resources\xray.exe""#,
+                    "Call BirdoLongPath",
+                    "Pop $1",
+                    "kernel32::K32EnumProcesses(",
+                    // Held until the end of its turn, so the id stays its own.
+                    "kernel32::OpenProcess(i 0x00101000, i 0, i r5) p .r6",
+                    "kernel32::QueryFullProcessImageNameW(p r6, i 0, w .r0,",
+                    "${If} $8 = 0",
+                    r#"StrCpy $0 """#,
+                    "${EndIf}",
+                    "Call BirdoLongPath",
+                    "${If} $0 == $1",
+                    "kernel32::OpenProcess(i 1, i 0, i r5) p .r5",
+                    "kernel32::TerminateProcess(p r5,",
+                    "kernel32::WaitForSingleObject(p r6, i ${BIRDO_XRAY_WAIT_MS})",
+                    "kernel32::CloseHandle(p r6)",
+                    // The file is free, or the wait is over.
+                    "kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3,",
+                    "${If} $4 >= ${BIRDO_XRAY_WAIT_MS}",
+                    "${ExitDo}",
+                ],
+            );
+            assert_eq!(HOOKS.matches("TerminateProcess(").count(), 1);
+            let code = acts(HOOKS).join("\n").to_lowercase();
+            for by_name in ["taskkill", "killprocess", "findprocess"] {
+                assert!(!code.contains(by_name), "{by_name}");
+            }
         }
 
         /// MR-3027: one answer decides. The template's check starts with the
