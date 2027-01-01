@@ -2563,20 +2563,32 @@ fn ensure_pf_watchdog() {
 async fn pf_watchdog_tick() {
     let pass = on_pf(|pf| {
         let (loaded, wanted, held_over) = (pf.loaded, pf.wanted, pf.held_over);
+        let failed_before = pf.again.failed;
         let outcome = pf.watchdog(
             &Pfctl,
             pf_inputs,
             crate::api::doh_resolver::control_plane_generation(),
         );
         let let_go = held_over && !pf.held_over;
-        outcome.map(|result| (loaded, wanted, let_go, result))
+        let went_up = !loaded && pf.loaded;
+        // Which load of a streak of failed ones this pass made; 0 for none.
+        let failed = if pf.again.failed > failed_before {
+            pf.again.failed
+        } else {
+            0
+        };
+        outcome.map(|result| (loaded, wanted, let_go, went_up, failed, result))
     });
-    let Ok(Some((loaded, wanted, let_go, result))) = pass.await else {
+    let Ok(Some((loaded, wanted, let_go, went_up, failed, result))) = pass.await else {
         return;
     };
     match result {
         Ok(()) if let_go => tracing::warn!(
             "Kill switch watchdog: the block this start put back was removed by hand; it stays off"
+        ),
+        Ok(()) if went_up => tracing::warn!(
+            "Kill switch watchdog: the pf block, wanted but not up since a load of it failed, is \
+             up now"
         ),
         Ok(()) if !loaded => tracing::warn!(
             "Kill switch watchdog: something else had disabled or replaced the IPv6 leak block; restored"
@@ -2587,6 +2599,19 @@ async fn pf_watchdog_tick() {
         Ok(()) => {
             tracing::info!("Kill switch watchdog: retried an owed lift of the pf block; lifted")
         }
+        // One error for a streak of loads that fail; the ones after it are
+        // counted.
+        Err(e) if failed == 1 => tracing::error!(
+            "Kill switch watchdog: the kill switch is ON but its pf block is NOT up: {}. Asked \
+             for again, at most {}s apart.",
+            e,
+            PF_WATCHDOG_INTERVAL.as_secs() * u64::from(pf_policy::Again::MAX_APART)
+        ),
+        Err(e) if failed > 1 => tracing::debug!(
+            "Kill switch watchdog: the pf block still could not be put up (attempt {}): {}",
+            failed,
+            e
+        ),
         Err(e) => tracing::error!("Kill switch watchdog: {}", e),
     }
     blocking_may_have_changed();
@@ -4386,6 +4411,27 @@ mod tests {
                 from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {body}"));
             }
             assert_eq!(body.matches(work).count(), 1, "{command}");
+        }
+    }
+
+    /// A pf that goes on refusing the wanted block is one error, by the load
+    /// that opens the streak; the ones after it are for the debug log. Only
+    /// macOS compiles the pass, so its text is read here.
+    #[test]
+    fn a_pf_that_goes_on_refusing_is_one_error() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let tick = fn_body(non_test(&source), "async fn pf_watchdog_tick() {");
+        let mut from = 0;
+        for step in [
+            "let failed_before = pf.again.failed;",
+            "let outcome = pf.watchdog(",
+            "let failed = if pf.again.failed > failed_before {",
+            "Err(e) if failed == 1 => tracing::error!(",
+            "Err(e) if failed > 1 => tracing::debug!(",
+            "Err(e) => tracing::error!(",
+        ] {
+            let at = tick[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {tick}"));
         }
     }
 

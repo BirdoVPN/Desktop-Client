@@ -672,6 +672,45 @@ pub(crate) struct Inputs {
     pub lan_sharing: bool,
 }
 
+/// The pace at which the watchdog asks pf again for a block-all that is wanted
+/// and did not load.
+///
+/// On the next pass, then 1, 2 and at most [`MAX_APART`](Self::MAX_APART)
+/// passes apart, as `iptables_watchdog::FirstArm` does it on Linux: a pf that
+/// takes no ruleset at all is not asked every 30 s for the whole session, and
+/// one that recovers has the block within two minutes. The loads of one streak
+/// are counted, so only the one that opens it is reported as an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Again {
+    /// Loads of the watchdog's that failed in a row.
+    pub failed: u32,
+    /// Passes still to sit out before the next one.
+    wait: u32,
+}
+
+impl Again {
+    /// The most passes between two loads.
+    pub(crate) const MAX_APART: u32 = 4;
+
+    const fn new() -> Self {
+        Self { failed: 0, wait: 0 }
+    }
+
+    /// One pass: whether the block is asked for on it.
+    fn due(&mut self) -> bool {
+        let due = self.wait == 0;
+        self.wait = self.wait.saturating_sub(1);
+        due
+    }
+
+    /// The load failed: 1, 2, 4, 4, ... passes on to the next one.
+    fn one_more_failed(&mut self) {
+        let apart = (1u32 << self.failed.min(31)).min(Self::MAX_APART);
+        self.failed = self.failed.saturating_add(1);
+        self.wait = apart - 1;
+    }
+}
+
 /// What the macOS kill switch knows about pf, and the only code that changes
 /// it. `killswitch.rs` keeps one of these behind a single async lock and
 /// mirrors `enforcing` / `loaded` into atomics for the lock-free status probe.
@@ -698,6 +737,9 @@ pub(crate) struct PfState {
     /// failed looked wanted, was never retried, and a user's own `pfctl -f`
     /// to get the network back was undone by the watchdog.
     pub wanted: bool,
+    /// When a block that is wanted and not loaded is asked for again
+    /// ([`watchdog`](Self::watchdog)).
+    pub again: Again,
     /// N8: a ruleset of ours left by a previous run that the startup
     /// cleanup could not remove — retried by the watchdog until it goes.
     pub stale: bool,
@@ -727,6 +769,7 @@ impl PfState {
             token: None,
             tunnel: None,
             wanted: false,
+            again: Again::new(),
             stale: false,
             table_gen: 0,
             dns_hold: None,
@@ -756,6 +799,8 @@ impl PfState {
     /// loaded, and — P2-1 — permitting the tunnel's own utun. The anchor
     /// alone cannot prove that: a re-load that never took leaves an older
     /// block-all, anchor and all, that drops every packet of the new tunnel.
+    /// With no tunnel recorded it permits none, for the same reason: the older
+    /// one still names the interface of the tunnel that went away.
     fn check(&self, seen: &Observed) -> Result<(), String> {
         if !seen.enabled {
             return Err(
@@ -767,14 +812,16 @@ impl PfState {
                 "the block-all ruleset is not pf's live ruleset after loading it".to_string(),
             );
         }
-        if let Some(tunnel) = self.tunnel.as_deref().filter(|t| is_utun_name(t)) {
-            if !seen.tunnel_permits.iter().any(|p| p == tunnel) {
-                return Err(format!(
-                    "the live block-all does not permit the tunnel's interface {tunnel}"
-                ));
-            }
+        match self.tunnel.as_deref().filter(|t| is_utun_name(t)) {
+            Some(tunnel) if !seen.tunnel_permits.iter().any(|p| p == tunnel) => Err(format!(
+                "the live block-all does not permit the tunnel's interface {tunnel}"
+            )),
+            None if !seen.tunnel_permits.is_empty() => Err(format!(
+                "the live block-all permits {}, and no tunnel is up",
+                seen.tunnel_permits.join(", ")
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Record pf's answer. An answer pf could not give counts as STILL
@@ -790,6 +837,9 @@ impl PfState {
                 self.loaded = true;
                 self.enforcing = true;
             }
+        }
+        if self.loaded {
+            self.again = Again::new();
         }
     }
 
@@ -1031,6 +1081,7 @@ impl PfState {
     fn no_longer_wanted(&mut self, pf: &impl Pf) {
         self.wanted = false;
         self.held_over = false;
+        self.again = Again::new();
         if pf.is_root() {
             pf.record_block(false);
         }
@@ -1056,20 +1107,25 @@ impl PfState {
     /// give-up's included — so that lift is retried instead, and a block
     /// someone else removed is never re-imposed. `inputs` are gathered only if
     /// the block must be re-loaded. `None`: nothing held, or nothing wrong.
+    ///
+    /// A block WANTED but not loaded is one whose load failed: the first of a
+    /// connection, or the one here that was to put a replaced block back. It is
+    /// asked for again at the pace [`Again`] keeps, and until it is up the
+    /// session's IPv6 leak block is watched on every pass.
     pub(crate) fn watchdog(
         &mut self,
         pf: &impl Pf,
         inputs: impl FnOnce() -> Inputs,
         control_plane_gen: u64,
     ) -> Option<Result<(), String>> {
-        if self.stale && !self.ipv6_baseline {
+        if self.stale && !self.wanted && !self.ipv6_baseline {
             return match self.reconcile(pf) {
                 Some(result) => Some(result),
                 // Gone by other hands: done. Unreadable: try again next time.
                 None => (!self.stale).then_some(Ok(())),
             };
         }
-        if !self.loaded {
+        if !self.loaded && !self.wanted {
             return self.watch_ipv6_baseline(pf);
         }
         if !self.wanted {
@@ -1078,15 +1134,27 @@ impl PfState {
         if self.taken_away(pf) {
             return Some(self.disengage(pf));
         }
-        let seen = Observed::read(pf);
-        // N5: a table older than what DoH has since learned is a re-load
-        // that failed — retried here.
-        if seen.as_ref().is_ok_and(|s| self.check(s).is_ok()) && self.table_gen >= control_plane_gen
-        {
-            self.record(&seen);
-            return None;
+        if self.loaded {
+            let seen = Observed::read(pf);
+            // N5: a table older than what DoH has since learned is a re-load
+            // that failed — retried here.
+            if seen.as_ref().is_ok_and(|s| self.check(s).is_ok())
+                && self.table_gen >= control_plane_gen
+            {
+                self.record(&seen);
+                return None;
+            }
+        } else if !self.again.due() {
+            return self.watch_ipv6_baseline(pf);
         }
-        Some(self.engage(pf, &inputs()))
+        let engaged = self.engage(pf, &inputs());
+        if engaged.is_err() && !self.loaded {
+            self.again.one_more_failed();
+            if let Some(Err(e)) = self.watch_ipv6_baseline(pf) {
+                tracing::warn!("Kill switch watchdog: nor is the IPv6 leak block in force: {e}");
+            }
+        }
+        Some(engaged)
     }
 
     /// N5: a DoH answer brought control-plane addresses of `generation`. A
@@ -2461,6 +2529,234 @@ mod tests {
         assert_eq!(pf.loads.get(), 0);
     }
 
+    // ── A wanted block that did not load is asked for again ────────────
+
+    /// pf refuses the block-all, and nothing else, from here on.
+    fn refusing(pf: FakePf) -> FakePf {
+        FakePf {
+            refuses: Some(BLOCK_ANCHOR),
+            ..pf
+        }
+    }
+
+    /// The same pf once it takes the block-all again.
+    fn willing(pf: FakePf) -> FakePf {
+        FakePf {
+            refuses: None,
+            ..pf
+        }
+    }
+
+    /// A kill switch that is armed and whose first load failed: with the IPv6
+    /// leak block of a session up, or with nothing up.
+    fn never_up(ipv6: bool) -> (FakePf, PfState) {
+        let (pf, mut state) = if ipv6 {
+            ipv6_only()
+        } else {
+            (FakePf::default(), PfState::new())
+        };
+        let pf = refusing(pf);
+        assert!(state.activate(&pf, &inputs(), true).is_err());
+        assert!(state.wanted && !state.loaded, "wanted, and not there");
+        assert!(!block_all_loaded(&pf.rules().unwrap()));
+        (pf, state)
+    }
+
+    /// The first load of a connection failed: the next pass asks again.
+    #[test]
+    fn a_block_whose_first_load_failed_goes_up_on_the_next_pass() {
+        for ipv6 in [false, true] {
+            let (pf, mut state) = never_up(ipv6);
+            let pf = willing(pf);
+            assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())), "{ipv6}");
+            assert!(state.loaded && state.enforcing && pf.running(), "{ipv6}");
+            assert!(block_all_loaded(&pf.rules().unwrap()), "{ipv6}");
+            // Up and healthy: left alone, with one reference of ours.
+            let loads = pf.loads.get();
+            assert_eq!(state.watchdog(&pf, inputs, 1), None, "{ipv6}");
+            assert_eq!(pf.loads.get(), loads, "{ipv6}");
+            assert_eq!(pf.refs.borrow().len(), 1, "{ipv6}");
+        }
+    }
+
+    /// Another tool replaced the block, and the load that repairs it failed.
+    #[test]
+    fn a_block_whose_repair_failed_is_asked_for_again() {
+        let (pf, mut state) = engaged();
+        let pf = refusing(pf);
+        pf.load_default().unwrap();
+        assert!(matches!(state.watchdog(&pf, inputs, 1), Some(Err(_))));
+        assert!(state.wanted && !state.loaded);
+        let pf = willing(pf);
+        for _ in 0..4 {
+            let _ = state.watchdog(&pf, inputs, 1);
+        }
+        assert!(state.enforcing, "back within four passes");
+        assert_eq!(tunnel_permits(&pf.rules().unwrap()), ["utun4"]);
+    }
+
+    /// A pf that goes on refusing is asked again and again, at most four
+    /// passes apart, and not on every pass.
+    #[test]
+    fn a_pf_that_goes_on_refusing_is_asked_at_a_steady_pace() {
+        let (pf, mut state) = never_up(false);
+        let (mut asked, mut quiet) = (0, 0);
+        for pass in 1..=40 {
+            let loads = pf.loads.get();
+            let _ = state.watchdog(&pf, inputs, 1);
+            assert!(!state.enforcing, "pass {pass}: nothing is up");
+            match pf.loads.get() - loads {
+                0 => quiet += 1,
+                n => {
+                    assert_eq!(n, 1, "pass {pass}: one load is enough");
+                    (asked, quiet) = (asked + 1, 0);
+                }
+            }
+            assert!(quiet < 4, "pass {pass}: forgotten");
+        }
+        assert!(asked <= 14, "asked {asked} times in 40 passes");
+        // However long it took, it goes up once pf takes it.
+        let pf = willing(pf);
+        for _ in 0..4 {
+            let _ = state.watchdog(&pf, inputs, 1);
+        }
+        assert!(state.enforcing && block_all_loaded(&pf.rules().unwrap()));
+    }
+
+    /// The pace, exactly: the next pass, then 1, 2 and 4 passes apart. The
+    /// loads of a streak are counted, so the log has one error for it.
+    #[test]
+    fn a_refused_block_is_counted_and_asked_for_further_apart() {
+        let (pf, mut state) = never_up(true);
+        let mut asked = Vec::new();
+        for pass in 1..=16 {
+            let before = state.again.failed;
+            let result = state.watchdog(&pf, inputs, 1);
+            if state.again.failed == before {
+                assert_eq!(result, None, "pass {pass}: the IPv6 block is in force");
+            } else {
+                assert!(matches!(result, Some(Err(_))), "pass {pass}");
+                asked.push((pass, state.again.failed));
+            }
+        }
+        assert_eq!(asked, [(1, 1), (2, 2), (4, 3), (8, 4), (12, 5), (16, 6)]);
+    }
+
+    /// The load that was to put a replaced block back opens a streak, and a
+    /// block that is given up, or up, ends it: the next one starts at once and
+    /// is an error again.
+    #[test]
+    fn a_streak_ends_with_the_block_given_up_or_up() {
+        let (pf, mut state) = engaged();
+        let pf = refusing(pf);
+        pf.load_default().unwrap();
+        let _ = state.watchdog(&pf, inputs, 1);
+        assert_eq!(state.again.failed, 1, "the repair is the first");
+        for _ in 0..3 {
+            let _ = state.watchdog(&pf, inputs, 1);
+        }
+        assert_eq!(state.again.failed, 3);
+        assert_eq!(state.lift_if_loaded(&pf), Ok(false));
+        assert_eq!(state.again, Again::new(), "given up");
+
+        assert!(state.activate(&pf, &inputs(), true).is_err());
+        let _ = state.watchdog(&pf, inputs, 1);
+        assert_eq!(state.again.failed, 1, "at once");
+        let pf = willing(pf);
+        assert_eq!(state.activate(&pf, &inputs(), true), Ok(true));
+        assert_eq!(state.again, Again::new(), "up");
+    }
+
+    /// A ruleset of an earlier run that could not be removed at the start is
+    /// cleaned away later, but not while a block is wanted: that block takes
+    /// its place.
+    #[test]
+    fn a_wanted_block_is_not_cleaned_away_with_an_old_one() {
+        let stuck = stuck_block_all();
+        let mut state = PfState::new();
+        assert!(matches!(state.reconcile(&stuck), Some(Err(_))));
+        let pf = refusing(unstuck(stuck));
+        assert!(state.activate(&pf, &inputs(), true).is_err());
+        assert!(state.stale && state.wanted);
+        let _ = state.watchdog(&pf, inputs, 1);
+        assert!(state.wanted && block_all_loaded(&pf.rules().unwrap()));
+        assert_eq!(state.again, Again::new(), "a block of ours is up");
+        let pf = willing(pf);
+        assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+        assert!(state.enforcing && !state.stale);
+    }
+
+    /// Nothing comes back once it is not wanted, whichever way it was given up.
+    #[test]
+    fn a_block_given_up_while_it_waits_stays_away() {
+        type GiveUp = fn(&mut PfState, &FakePf);
+        let ways: [(&str, GiveUp); 2] = [
+            ("the switch", |s, pf| {
+                assert_eq!(s.lift_if_loaded(pf), Ok(false));
+            }),
+            ("the button", |s, pf| {
+                assert_eq!(s.disengage(pf), Ok(()));
+            }),
+        ];
+        for (what, give_up) in ways {
+            for ipv6 in [false, true] {
+                // Given up before the first pass, or after a few of them.
+                for passes in [0, 1, 2, 5] {
+                    let (pf, mut state) = never_up(ipv6);
+                    for _ in 0..passes {
+                        let _ = state.watchdog(&pf, inputs, 1);
+                    }
+                    let pf = willing(pf);
+                    give_up(&mut state, &pf);
+                    let loads = pf.loads.get();
+                    for _ in 0..12 {
+                        assert_eq!(state.watchdog(&pf, inputs, 1), None, "{what}");
+                    }
+                    assert_eq!(pf.loads.get(), loads, "{what}, {ipv6}, {passes}");
+                    assert!(!block_all_loaded(&pf.rules().unwrap()), "{what}");
+                    assert!(!state.wanted && !state.loaded, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The same for the block a start put back (MR-3329). Another VPN loaded
+    /// its rules in the moment between our look at pf and our load, so the
+    /// block is recorded as wanted and not loaded: theirs stay.
+    #[test]
+    fn a_held_block_that_someone_replaced_is_not_asked_for_again() {
+        let theirs = "block drop all\npass out on utun9 all flags S/SA keep state";
+        let (pf, mut state) = held_over();
+        *pf.live.borrow_mut() = theirs.to_string();
+        (state.loaded, state.enforcing) = (false, false);
+        assert!(state.wanted && state.held_over);
+        for pass in 1..=12 {
+            let _ = state.watchdog(&pf, inputs_at_start, 1);
+            assert_eq!(*pf.live.borrow(), theirs, "pass {pass}");
+        }
+        assert!(!state.enforcing);
+    }
+
+    /// While the block waits, the IPv6 leak block is all the session has, so
+    /// it is looked after on every pass, those that ask for the block too.
+    #[test]
+    fn the_ipv6_block_is_still_watched_while_the_block_waits() {
+        let (pf, mut state) = never_up(true);
+        for pass in 1..=12 {
+            // Another tool's `pfctl -f` or `pfctl -d`.
+            if pass % 2 == 0 {
+                pf.load_default().unwrap();
+            } else {
+                pf.third_party_disables();
+            }
+            let _ = state.watchdog(&pf, inputs, 1);
+            let rules = pf.rules().unwrap();
+            assert!(marker_loaded(&rules), "pass {pass}: {rules}");
+            assert!(pf.running(), "pass {pass}");
+            assert!(!state.loaded && state.wanted, "pass {pass}");
+        }
+    }
+
     // ── P2-2: a read that fails is not an answer ───────────────────────
 
     #[test]
@@ -3444,6 +3740,58 @@ mod tests {
             tunnel_permits(&pf.rules().unwrap()),
             vec!["utun4".to_string()]
         );
+    }
+
+    /// The tunnel went away and the re-load without its permit failed. A block
+    /// that still names that interface is not the wanted one: the next pass
+    /// loads it again.
+    #[test]
+    fn a_permit_that_outlived_its_tunnel_is_taken_away_by_the_next_pass() {
+        let (pf, mut state) = engaged();
+        let pf = FakePf {
+            load_fails: true,
+            ..pf
+        };
+        assert!(state.tunnel_down(&pf, &inputs(), "utun4").is_err());
+        assert_eq!(tunnel_permits(&pf.rules().unwrap()), ["utun4"]);
+        let pf = FakePf {
+            load_fails: false,
+            ..pf
+        };
+        assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+        assert!(tunnel_permits(&pf.rules().unwrap()).is_empty());
+        assert!(state.enforcing, "still blocking, without the dead utun");
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+    }
+
+    /// A block that a start puts back (MR-3329) has no tunnel and names no utun.
+    /// The dead run's own block, still live after a load that did not take,
+    /// names one: it is not vouched for.
+    #[test]
+    fn a_start_does_not_vouch_for_a_block_that_names_a_dead_tunnel() {
+        let (pf, _) = killed();
+        let pf = FakePf {
+            load_lost: true,
+            ..pf
+        };
+        let mut state = PfState::new();
+        assert!(state.hold_over(&pf, &inputs_at_start()).is_err());
+        assert!(tunnel_permits(&pf.rules().unwrap()).is_empty());
+    }
+
+    /// The held block itself is the wanted one and is left alone. Once
+    /// a block with a utun is live in its place, the next pass loads it again.
+    #[test]
+    fn a_held_block_without_a_permit_is_accepted_and_one_with_a_permit_is_not() {
+        let (pf, mut state) = held_over();
+        let loads = pf.loads.get();
+        assert_eq!(state.watchdog(&pf, inputs_at_start, 1), None);
+        assert_eq!(pf.loads.get(), loads, "nothing re-loaded");
+        pf.load(&ruleset(Some("utun4"), &[DOH])).unwrap();
+        assert_eq!(state.watchdog(&pf, inputs_at_start, 1), Some(Ok(())));
+        assert!(tunnel_permits(&pf.rules().unwrap()).is_empty());
+        assert!(state.enforcing && state.held_over, "held as before");
+        assert_eq!(state.watchdog(&pf, inputs_at_start, 1), None);
     }
 
     // ── N8: the startup cleanup ────────────────────────────────────────
