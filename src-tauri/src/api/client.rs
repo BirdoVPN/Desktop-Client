@@ -478,7 +478,7 @@ pub struct BirdoApi {
 /// the Android client and surviving leaf rotations. TLS 1.2 minimum + versions
 /// are set by the rustls config itself.
 fn hardened_client_builder() -> reqwest::ClientBuilder {
-    Client::builder()
+    let builder = Client::builder()
         .timeout(Duration::from_secs(30))
         // Bound the TCP handshake separately from the overall request budget.
         // Without this, ONE unreachable address (e.g. an IPv6 candidate that
@@ -496,8 +496,8 @@ fn hardened_client_builder() -> reqwest::ClientBuilder {
         // login — matching the Android client. See super::doh_resolver.
         .dns_resolver(std::sync::Arc::new(
             super::doh_resolver::DohApiResolver::new(),
-        ))
-        .use_preconfigured_tls(super::cert_pin::rustls_config())
+        ));
+    super::key_exchange::with_tls(builder, super::cert_pin::rustls_config())
 }
 
 /// A one-off hardened client whose connections are bound to `local`, the

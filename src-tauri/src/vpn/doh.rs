@@ -69,6 +69,7 @@ use serde::Deserialize;
 
 use crate::api::cert_pin::{tls_provider, PinRejection, VerifiedPathPins};
 use crate::api::connections::{PathClient, NETWORK_PATH};
+use crate::api::key_exchange::with_tls;
 
 /// DoH response format (Cloudflare JSON API)
 #[derive(Deserialize)]
@@ -472,7 +473,7 @@ impl ServerCertVerifier for DohSpkiPinningVerifier {
 
 /// Build the rustls `ClientConfig` for the DoH client: full standard WebPKI
 /// validation PLUS per-provider CA-chain SPKI pinning. Fed to reqwest via
-/// `ClientBuilder::use_preconfigured_tls`, mirroring `api/cert_pin.rs` —
+/// `api::key_exchange::with_tls`, mirroring `api/cert_pin.rs` —
 /// including the explicit ring provider selection (see that file for why).
 fn doh_rustls_config() -> ClientConfig {
     let mut roots = RootCertStore::empty();
@@ -639,16 +640,19 @@ fn build_doh_client() -> reqwest::Result<reqwest::Client> {
 /// resolving its own hostname never falls back to the system resolver (see
 /// `DoHProvider::bootstrap`).
 fn doh_client_builder() -> reqwest::ClientBuilder {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(DOH_LIMIT)
         .connect_timeout(DOH_LIMIT)
-        .https_only(true) // Enforce HTTPS only
+        .https_only(true); // Enforce HTTPS only
+    let mut builder = with_tls(
+        builder,
         // WebPKI validation + CA-chain SPKI pinning, INSIDE the handshake.
         // Replaces the old tls_info(true) + leaf-hash-after-the-fact check
         // (reqwest's TlsInfo exposes only the leaf, so those pins expired on
         // every provider cert rotation and the hardening self-disabled).
         // The rustls config also enforces TLS >= 1.2 and rejects invalid certs.
-        .use_preconfigured_tls(doh_rustls_config());
+        doh_rustls_config(),
+    );
 
     for provider in DOH_PROVIDERS {
         let addrs: Vec<SocketAddr> = provider
@@ -820,7 +824,8 @@ mod tests {
     }
 
     /// As for the API client (`cert_pin`): the first message to a DoH provider
-    /// does not change with a rustls update.
+    /// does not change with a rustls update. X25519MLKEM768 in front of it is
+    /// tested in `api::key_exchange`.
     #[test]
     fn the_first_tls_message_puts_x25519_first() {
         use rustls::{HandshakeKind, NamedGroup};

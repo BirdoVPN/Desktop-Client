@@ -139,14 +139,15 @@ fn pinned_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Stri
         .timeout(Duration::from_secs(30))
         .configure_client(move |builder| {
             let app = dns_app.clone();
-            builder
+            let builder = builder
                 .dns_resolver(UpdaterDns(move || blocked_without_tunnel(app.clone())))
                 // Plaintext HTTP would bypass the pin entirely; refuse it even
                 // if a future config ever names an http:// endpoint.
-                .https_only(true)
-                .use_preconfigured_tls(
-                    crate::api::cert_pin::rustls_config_pinning_birdo_hosts_only(),
-                )
+                .https_only(true);
+            crate::api::key_exchange::updater_with_tls(
+                builder,
+                crate::api::cert_pin::rustls_config_pinning_birdo_hosts_only(),
+            )
         })
         .build()
         .map_err(|e| format!("Updater unavailable: {e}"))

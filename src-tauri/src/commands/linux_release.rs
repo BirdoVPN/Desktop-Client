@@ -69,12 +69,15 @@ fn newer_version(body: &str, current: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 async fn fetch_latest() -> Option<String> {
     use std::time::Duration;
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .https_only(true)
-        .timeout(Duration::from_secs(15))
-        .use_preconfigured_tls(crate::api::cert_pin::rustls_config_pinning_birdo_hosts_only())
-        .build()
-        .ok()?;
+        .timeout(Duration::from_secs(15));
+    let client = crate::api::key_exchange::with_tls(
+        builder,
+        crate::api::cert_pin::rustls_config_pinning_birdo_hosts_only(),
+    )
+    .build()
+    .ok()?;
     let response = client.get(LATEST_LINUX_URL).send().await.ok()?;
     // 200 only: 204 (no Linux release) and 404 (endpoint not live yet) are None.
     if response.status() != reqwest::StatusCode::OK {
