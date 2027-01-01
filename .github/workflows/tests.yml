@@ -870,9 +870,7 @@ jobs:
       # was routed there), and a Stealth switch, whose WireGuard endpoint is a
       # local proxy, reaches its upstream relay through the hold (the
       # upstream sits behind a veth pair in a namespace of its own, so the
-      # hold judges it as a real relay). A session, with Stealth and without,
-      # carries data there and back to a relay that only the default route
-      # leads to, as every real relay. With the kill switch's block-all up, a
+      # hold judges it as a real relay). With the kill switch's block-all up, a
       # guest of the machine (a container, a virtual machine, a hotspot's
       # client: a namespace behind a veth pair) gets out through birdo0, and
       # past it only to the local network, without its DNS and with sharing on.
@@ -880,7 +878,9 @@ jobs:
       # hold reach the guest's packets as they do the machine's own, and the
       # guest is back on every way out once they are lifted. With it on, the
       # relay the block was last given answers and the one before it does not.
-      # The tests refuse to run outside that namespace.
+      # A session, with Stealth and without, carries data there and back to a
+      # relay that only the default route leads to, as every real relay. The
+      # tests refuse to run outside that namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri

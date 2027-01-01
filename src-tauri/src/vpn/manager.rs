@@ -922,7 +922,7 @@ impl VpnManager {
     /// Xray dials. A server switch's hold lets this relay out (MR-2255): Xray
     /// dials it lazily, at the new start()'s handshake, inside the hold. And
     /// it is recorded with the tunnel ([`held_relay`](Self::held_relay)). The
-    /// tunnel keeps it outside its own routes.
+    /// Unix tunnels keep it outside their own routes.
     ///
     /// `dial`: the session this is for. A user's connect publishes its tunnel
     /// here and commits it afterwards, so the tunnel stays
@@ -1269,7 +1269,7 @@ impl VpnManager {
             // With Stealth `config.endpoint` is Xray's local port; the host
             // route has to be the one of the relay that Xray dials.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let tunnel = tunnel.with_relay(relay_endpoint);
+            let tunnel = tunnel.with_relay(relay.endpoint);
             tunnel
                 .start(private_key)
                 .await
@@ -2497,7 +2497,7 @@ mod tests {
         // on a Mac a root test runs its routes
         // (`a_stealth_session_keeps_its_relay_outside_the_tunnel`). Nothing runs
         // this hand-over or the Mac's start(), so their lines are read here.
-        assert_eq!(body.matches(".with_relay(relay_endpoint)").count(), 1);
+        assert_eq!(body.matches(".with_relay(relay.endpoint)").count(), 1);
         let mac = include_str!("tunnel_macos.rs");
         let routed = "self.route_session(&utun_name, endpoint_ip)";
         assert_eq!(mac.matches(routed).count(), 1);
@@ -3084,9 +3084,16 @@ mod tests {
             refused,
             WgPrivateKey::generate(),
             label(),
-            "203.0.113.1:51820",
+            RelayTarget {
+                endpoint: "203.0.113.1:51820",
+                stealth: false,
+            },
             false,
-            mgr.begin_attempt(),
+            DialFor::NewSession {
+                epoch: mgr.begin_attempt(),
+                over_session: false,
+                up_by: None,
+            },
         )
         .await
         .unwrap_err();

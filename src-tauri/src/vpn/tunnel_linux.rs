@@ -7497,9 +7497,9 @@ mod netns_teardown_tests {
                 config(&relay),
                 key,
                 label("netns-far"),
-                &relay.endpoint,
+                direct(&relay.endpoint),
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         let route = ip(&["route", "get", FAR_RELAY]).1;
@@ -7548,9 +7548,12 @@ mod netns_teardown_tests {
                 through_xray,
                 key,
                 label("netns-far-stealth"),
-                &format!("{FAR_RELAY}:{FAR_STEALTH_PORT}"),
+                crate::vpn::manager::RelayTarget {
+                    endpoint: &format!("{FAR_RELAY}:{FAR_STEALTH_PORT}"),
+                    stealth: true,
+                },
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         let route = ip(&["route", "get", FAR_RELAY]).1;

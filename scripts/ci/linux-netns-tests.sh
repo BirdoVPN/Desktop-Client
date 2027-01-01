@@ -24,7 +24,10 @@
 # server switch's hold reach the guest's packets as they do the machine's own,
 # and no longer than they are up: those tests switch forwarding on, in this
 # namespace; and with it on, the machine reaches the relay the block was last
-# given, the one of the tunnel held after a switch that failed, and no other).
+# given, the one of the tunnel held after a switch that failed, and no other;
+# a session, with Stealth and without, carries data there and back to a relay
+# that only the default route leads to - those tests give the namespace a
+# default route of their own and put uplink0's back).
 #
 # Those tests create birdo0, add and delete routes and rewrite
 # /etc/resolv.conf, so they run only in the private namespace built here, and
