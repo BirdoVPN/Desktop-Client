@@ -4919,6 +4919,7 @@ mod dns_hold_tests {
     /// unprivileged process (uid 1000) on an ephemeral port.
     fn out(proto: &'static str, dst: &str, dport: u16) -> Packet<'static> {
         Packet {
+            from: None,
             proto,
             dst: dst.parse().expect("an address"),
             sport: 40000,
@@ -7117,5 +7118,318 @@ mod netns_teardown_tests {
         );
         drop(probe);
         drop(counters);
+    }
+
+    // ── Packets this machine forwards: containers, virtual machines, hotspot guests ──
+
+    /// Another machine: a network namespace of its own at the far end of a
+    /// veth pair. One thread moves into it and stays there ([`Upstream`] says
+    /// why that moves nothing else), and [`on`](Self::on) runs work on it, so
+    /// a socket opened there is that machine's. Dropping it deletes the pair.
+    struct Machine {
+        near: &'static str,
+        jobs: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        serving: Arc<AtomicBool>,
+        servers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Machine {
+        /// `near` is this namespace's end, with the addresses `here`; `far` is
+        /// the other one's, with `there` and its default routes `via`.
+        fn start(
+            near: &'static str,
+            here: &[&str],
+            far: &'static str,
+            there: &'static [&'static str],
+            via: &'static [&'static str],
+        ) -> Self {
+            let (jobs, todo) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let thread = std::thread::spawn(move || {
+                // SAFETY: unshare has no memory-safety preconditions; with
+                // CLONE_NEWNET it moves this thread alone.
+                let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+                assert_eq!(
+                    unshared,
+                    0,
+                    "unshare(CLONE_NEWNET): {}",
+                    std::io::Error::last_os_error()
+                );
+                for job in todo {
+                    job();
+                }
+            });
+            let machine = Self {
+                near,
+                jobs: Some(jobs),
+                thread: Some(thread),
+                serving: Arc::new(AtomicBool::new(true)),
+                servers: Vec::new(),
+            };
+            // SAFETY: gettid has no preconditions and cannot fail.
+            let tid = machine
+                .on(|| unsafe { libc::syscall(libc::SYS_gettid) })
+                .to_string();
+            ip_ok(&["link", "add", near, "type", "veth", "peer", "name", far]);
+            ip_ok(&["link", "set", far, "netns", &tid]);
+            Self::address(near, here);
+            machine.on(move || {
+                Self::address(far, there);
+                for gateway in via {
+                    ip_ok(&["route", "add", "default", "via", gateway]);
+                }
+            });
+            machine
+        }
+
+        fn address(dev: &str, addresses: &[&str]) {
+            for address in addresses {
+                let mut args = vec!["addr", "add", address, "dev", dev];
+                if address.contains(':') {
+                    args.push("nodad");
+                }
+                ip_ok(&args);
+            }
+            ip_ok(&["link", "set", dev, "up"]);
+        }
+
+        fn on<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> T {
+            let (done, result) = std::sync::mpsc::channel();
+            let job = Box::new(move || {
+                let _ = done.send(job());
+            });
+            let jobs = self.jobs.as_ref().expect("taken by the drop only");
+            jobs.send(job).expect("the machine's thread runs");
+            result.recv().expect("the machine's thread did the job")
+        }
+
+        /// A UDP socket on this machine, talking to `to`.
+        fn socket(&self, to: &'static str) -> std::net::UdpSocket {
+            self.on(move || {
+                let any = if to.starts_with('[') {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                let socket = std::net::UdpSocket::bind(any).expect("a socket on the machine");
+                socket.connect(to).expect("a route from the machine");
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .expect("a read timeout");
+                socket
+            })
+        }
+
+        /// Answer every datagram to `at` with the same datagram.
+        fn serve(&mut self, at: &'static str) {
+            let socket = self.on(move || {
+                std::net::UdpSocket::bind(at).unwrap_or_else(|e| panic!("bind {at}: {e}"))
+            });
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("a read timeout");
+            let serving = Arc::clone(&self.serving);
+            self.servers.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                while serving.load(Ordering::SeqCst) {
+                    if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                        let _ = socket.send_to(&buf[..n], from);
+                    }
+                }
+            }));
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            self.serving.store(false, Ordering::SeqCst);
+            drop(self.jobs.take());
+            for thread in self.servers.drain(..).chain(self.thread.take()) {
+                let _ = thread.join();
+            }
+            let _ = ip(&["link", "del", self.near]);
+        }
+    }
+
+    fn ip_ok(args: &[&str]) {
+        let (ok, out) = ip(args);
+        assert!(ok, "ip {args:?}: {out}");
+    }
+
+    /// This machine forwards, and masquerades what comes from `guest0` as
+    /// Docker and a hotspot do. Undone on drop: every test here shares the
+    /// namespace.
+    struct Forwarding;
+
+    impl Forwarding {
+        const SWITCHES: [&'static str; 2] = [
+            "/proc/sys/net/ipv4/ip_forward",
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+        ];
+
+        fn start() -> Self {
+            let forwarding = Self;
+            for switch in Self::SWITCHES {
+                std::fs::write(switch, "1").unwrap_or_else(|e| panic!("{switch}: {e}"));
+            }
+            assert!(Self::masquerade("-A"), "masquerade the guest");
+            forwarding
+        }
+
+        fn masquerade(verb: &str) -> bool {
+            cmd("iptables")
+                .args(["-w", "-t", "nat", verb, "POSTROUTING"])
+                .args(["-s", "172.17.0.0/24", "!", "-o", "guest0"])
+                .args(["-j", "MASQUERADE"])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        /// The host's own FORWARD policy, in both families. Docker sets DROP.
+        fn policy(verdict: &str) {
+            for tool in ["iptables", "ip6tables"] {
+                let set = cmd(tool)
+                    .args(["-w", "-P", "FORWARD", verdict])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(set, "{tool}: the FORWARD policy {verdict}");
+            }
+        }
+    }
+
+    impl Drop for Forwarding {
+        fn drop(&mut self) {
+            Self::masquerade("-D");
+            for switch in Self::SWITCHES {
+                let _ = std::fs::write(switch, "0");
+            }
+        }
+    }
+
+    /// Where the guest sends: a public host over IPv4 and IPv6, the home
+    /// router and its DNS, then behind the tunnel a public host, the DNS and a
+    /// public host over IPv6.
+    const GUEST_SENDS_TO: [&str; 7] = [
+        "203.0.113.9:9",
+        "[2001:db8:5::1]:9",
+        "192.168.1.1:9",
+        "192.168.1.1:53",
+        "198.51.100.77:9",
+        "10.66.0.53:53",
+        "[2001:db8:77::77]:9",
+    ];
+
+    /// Which of [`GUEST_SENDS_TO`] answer on `sockets`, one for each, in that
+    /// order. Every datagram is its own, so a late answer counts for nothing.
+    fn answering(sockets: &[std::net::UdpSocket]) -> Vec<&'static str> {
+        static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let answers = |socket: &std::net::UdpSocket| {
+            let mut buf = [0u8; 64];
+            (0..3).any(|_| {
+                let datagram = SENT.fetch_add(1, Ordering::SeqCst).to_be_bytes();
+                let _ = socket.send(&datagram);
+                while let Ok(n) = socket.recv(&mut buf) {
+                    if buf[..n] == datagram {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        GUEST_SENDS_TO
+            .into_iter()
+            .zip(sockets)
+            .filter(|(_, socket)| answers(socket))
+            .map(|(to, _)| to)
+            .collect()
+    }
+
+    /// While the block is up, a guest of this machine gets out through the
+    /// tunnel; past it only to a private address, with local network sharing
+    /// on, and never to a DNS server there. That holds for a socket that was
+    /// in use before the block as for a new one, and the block lets nothing
+    /// through that the host's own FORWARD policy drops. `birdo0` is a veth
+    /// pair here: the rules know the tunnel by its name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_guest_gets_out_through_the_tunnel_while_the_block_is_up() {
+        use crate::commands::killswitch::{disarm, netns_kill_switch, set_lan_sharing};
+        assert_isolated();
+        let forwarding = Forwarding::start();
+        let guest = Machine::start(
+            "guest0",
+            &["172.17.0.1/24", "fd00:17::1/64"],
+            "guest1",
+            &["172.17.0.2/24", "fd00:17::2/64"],
+            &["172.17.0.1", "fd00:17::1"],
+        );
+        let mut home = Machine::start(
+            "home0",
+            &["192.168.1.2/24", "2001:db8:98::2/64"],
+            "home1",
+            &[
+                "192.168.1.1/24",
+                "203.0.113.9/32",
+                "2001:db8:98::1/64",
+                "2001:db8:5::1/128",
+            ],
+            &["192.168.1.2", "2001:db8:98::2"],
+        );
+        let mut tunnel = Machine::start(
+            TUN_DEVICE_NAME,
+            &["10.66.0.2/24", "fd00:66::2/64"],
+            "birdo1",
+            &[
+                "10.66.0.53/24",
+                "198.51.100.77/32",
+                "fd00:66::53/64",
+                "2001:db8:77::77/128",
+            ],
+            &["10.66.0.2", "fd00:66::2"],
+        );
+        ip_ok(&["route", "add", "203.0.113.9", "via", "192.168.1.1"]);
+        ip_ok(&["route", "add", "2001:db8:5::1", "via", "2001:db8:98::1"]);
+        ip_ok(&["route", "add", "198.51.100.77", "dev", TUN_DEVICE_NAME]);
+        ip_ok(&["route", "add", "2001:db8:77::77", "dev", TUN_DEVICE_NAME]);
+        for at in GUEST_SENDS_TO.into_iter().take(4) {
+            home.serve(at);
+        }
+        for at in GUEST_SENDS_TO.into_iter().skip(4) {
+            tunnel.serve(at);
+        }
+        let sockets = || GUEST_SENDS_TO.map(|to| guest.socket(to));
+
+        let mut seen = Vec::new();
+        for (sharing, policy) in [(false, "ACCEPT"), (true, "ACCEPT"), (true, "DROP")] {
+            let before = sockets();
+            let open = wait_until(Duration::from_secs(10), || {
+                answering(&before) == GUEST_SENDS_TO
+            })
+            .await;
+            assert!(open, "CONTROL: no answer with nothing blocked");
+            set_lan_sharing(sharing);
+            let armed = netns_kill_switch::arm().await;
+            Forwarding::policy(policy);
+            seen.push((answering(&before), answering(&sockets())));
+            Forwarding::policy("ACCEPT");
+            let lifted = disarm().await;
+            drop(armed);
+            set_lan_sharing(false);
+            lifted.expect("lift the block-all, as a Disconnect does");
+        }
+        drop((tunnel, home, guest, forwarding));
+
+        let tunnelled = GUEST_SENDS_TO[4..].to_vec();
+        let shared = [&GUEST_SENDS_TO[2..3], &GUEST_SENDS_TO[4..]].concat();
+        for ((old, new), (want, when)) in seen.into_iter().zip([
+            (tunnelled, "local network sharing off"),
+            (shared, "local network sharing on"),
+            (Vec::new(), "the host's own FORWARD policy is DROP"),
+        ]) {
+            assert_eq!(new, want, "new sockets, {when}");
+            assert_eq!(old, want, "sockets in use before the block, {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
     }
 }

@@ -19,7 +19,11 @@
 # relay that never answers - a socket on 10.99.0.7 that reads nothing - leaves
 # no IPv6 block behind; a session, with Stealth and without, carries data there
 # and back to a relay that only the default route leads to - those tests give
-# the namespace a default route of their own and put uplink0's back).
+# the namespace a default route of their own and put uplink0's back; and with
+# the block-all up, what the machine forwards for a guest - a container, a
+# virtual machine, a hotspot's client - leaves through birdo0, or past it to
+# the local network alone, without its DNS and with sharing on: that test
+# switches forwarding on, in this namespace).
 #
 # Those tests create birdo0, add and delete routes and rewrite
 # /etc/resolv.conf, so they run only in the private namespace built here, and

@@ -22,6 +22,13 @@
 //! Everything else meets `-j DROP`. IPv6 permits nothing but loopback, the
 //! tunnel, DHCPv6 to its servers' group and link-local ICMPv6: the control
 //! plane is reached over IPv4 only.
+//!
+//! # What it lets the machine forward
+//!
+//! Containers, virtual machines and the guests of a hotspot send their packets
+//! through FORWARD, not OUTPUT. [`forward`] has a chain of its own for them:
+//! into and out of the tunnel, and with Local Network Sharing between private
+//! addresses, plain and encrypted DNS excepted. Everything else meets the DROP.
 
 use std::net::Ipv4Addr;
 
@@ -61,21 +68,58 @@ pub(crate) struct BlockAll<'a> {
 /// One rule: the arguments that follow `-A <chain>`.
 pub(crate) type Rule = Vec<String>;
 
-/// The four chains of one generation, rule by rule, in order.
+/// The six chains of one generation, rule by rule, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chains {
     /// IPv4, hooked into OUTPUT.
     pub out_v4: Vec<Rule>,
-    /// IPv4, hooked into INPUT and FORWARD.
+    /// IPv4, hooked into INPUT.
     pub in_v4: Vec<Rule>,
+    /// IPv4, hooked into FORWARD.
+    pub fwd_v4: Vec<Rule>,
     /// IPv6, hooked into OUTPUT.
     pub out_v6: Vec<Rule>,
-    /// IPv6, hooked into INPUT and FORWARD.
+    /// IPv6, hooked into INPUT.
     pub in_v6: Vec<Rule>,
+    /// IPv6, hooked into FORWARD.
+    pub fwd_v6: Vec<Rule>,
 }
 
 fn rule(args: &[&str]) -> Rule {
     args.iter().map(|a| (*a).to_string()).collect()
+}
+
+/// What the block-all lets this machine forward for others: containers, virtual
+/// machines, the guests of a hotspot. With `lan`, between these private ranges.
+///
+/// A chain of its own, not the IN chain's rules: those permit a packet by its
+/// source, and a forwarded one has to be judged by where it goes.
+///
+/// - A permit is RETURN, not ACCEPT: the packet goes on to the host's own
+///   FORWARD rules (Docker's isolation, the user's firewall), which an ACCEPT
+///   at the top of FORWARD would skip. A kill switch only takes away.
+/// - No permit for established connections: both directions of every forwarded
+///   connection match it, and one through the tunnel needs none.
+/// - Private to private looks at both ends. DNS is dropped ahead of it: the
+///   resolver at a private address is as a rule the router, which passes the
+///   question on to the provider.
+fn forward(lan: &[&str]) -> Vec<Rule> {
+    let mut rules = vec![
+        rule(&["-o", TUNNEL_INTERFACE, "-j", "RETURN"]),
+        rule(&["-i", TUNNEL_INTERFACE, "-j", "RETURN"]),
+    ];
+    if !lan.is_empty() {
+        for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853")] {
+            rules.push(rule(&["-p", proto, "--dport", port, "-j", "DROP"]));
+        }
+    }
+    for src in lan {
+        for dst in lan {
+            rules.push(rule(&["-s", src, "-d", dst, "-j", "RETURN"]));
+        }
+    }
+    rules.push(rule(&["-j", "DROP"]));
+    rules
 }
 
 /// The kill switch's block-all for `b`.
@@ -155,7 +199,7 @@ pub(crate) fn block_all(b: &BlockAll<'_>) -> Chains {
     }
     out_v4.push(rule(&["-j", "DROP"]));
 
-    // ----------------------------------------------------------- IPv4 IN/FWD
+    // ---------------------------------------------------------------- IPv4 IN
     let mut in_v4 = vec![
         rule(&["-i", "lo", "-j", "ACCEPT"]),
         // DHCP server -> client: from the server's port to the client's.
@@ -251,8 +295,11 @@ pub(crate) fn block_all(b: &BlockAll<'_>) -> Chains {
     Chains {
         out_v4,
         in_v4,
+        fwd_v4: forward(if b.lan_sharing { &LAN_RANGES } else { &[] }),
         out_v6,
         in_v6,
+        // Local Network Sharing is IPv4 only, as in the OUT chain.
+        fwd_v6: forward(&[]),
     }
 }
 
@@ -306,18 +353,20 @@ pub(crate) fn covered_generation(control_plane_gen: u64, self_permits_loaded: bo
     }
 }
 
-/// Reads a chain the way the kernel would for one OUTBOUND packet: the target
-/// of the first matching rule. Interprets exactly the options [`block_all`]
-/// writes — and the `-m tcp` / `-m udp` the kernel's `iptables -S` listing
-/// adds — and panics on any other, so a new kind of permit must be taught
-/// here before a test can pass with it.
+/// Reads a chain the way the kernel would for one OUTBOUND or FORWARDED
+/// packet: the target of the first matching rule. Interprets exactly the
+/// options [`block_all`] writes — and the `-m tcp` / `-m udp` the kernel's
+/// `iptables -S` listing adds — and panics on any other, so a new kind of
+/// permit must be taught here before a test can pass with it.
 #[cfg(test)]
 pub(crate) mod check {
     use std::net::IpAddr;
 
-    /// One outbound packet.
+    /// One outbound packet, or with a `from` one that is being forwarded.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct Packet<'a> {
+        /// Where a forwarded packet came in, and its source address.
+        pub from: Option<(&'a str, IpAddr)>,
         pub proto: &'a str,
         pub dst: IpAddr,
         pub sport: u16,
@@ -343,6 +392,11 @@ pub(crate) mod check {
             let hit = match opt {
                 "-o" => value() == p.oif,
                 "-d" => cidr_contains(value(), p.dst),
+                "-i" => Some(value()) == p.from.map(|(iif, _)| iif),
+                "-s" => {
+                    let cidr = value();
+                    p.from.is_some_and(|(_, src)| cidr_contains(cidr, src))
+                }
                 "-p" => value() == p.proto,
                 "--sport" => value().parse::<u16>().ok() == Some(p.sport),
                 "--dport" => value().parse::<u16>().ok() == Some(p.dport),
@@ -480,6 +534,7 @@ mod tests {
 
     fn tcp443(dst: IpAddr, uid: u32) -> Packet<'static> {
         Packet {
+            from: None,
             proto: "tcp",
             dst,
             sport: 40000,
@@ -492,6 +547,7 @@ mod tests {
     /// udp from `sport` to `dst`:`dport`, out a real interface, as any uid.
     fn udp(sport: u16, dst: IpAddr, dport: u16) -> Packet<'static> {
         Packet {
+            from: None,
             proto: "udp",
             dst,
             sport,
@@ -514,7 +570,9 @@ mod tests {
         for control in CONTROL_SETS {
             for shape in every_shape(control) {
                 let c = block_all(&shape);
-                for chain in [&c.out_v4, &c.in_v4, &c.out_v6, &c.in_v6] {
+                for chain in [
+                    &c.out_v4, &c.in_v4, &c.fwd_v4, &c.out_v6, &c.in_v6, &c.fwd_v6,
+                ] {
                     assert!(
                         port_443_is_scoped(chain, control, shape.euid),
                         "an unscoped tcp/443 or uid permit in {chain:?}"
@@ -839,6 +897,7 @@ mod tests {
                 for dst in destinations {
                     for (proto, sport, dport) in flows {
                         let p = Packet {
+                            from: None,
                             proto,
                             dst: v6(dst),
                             sport,
@@ -962,6 +1021,114 @@ mod tests {
         }
     }
 
+    // ── what the machine forwards: containers, VMs, a hotspot's guests ─
+
+    /// A packet from `src` behind `iif`, forwarded out of `oif`.
+    fn forwarded<'a>(iif: &'a str, src: &str, oif: &'a str, p: Packet<'a>) -> Packet<'a> {
+        let src = src.parse::<IpAddr>().expect("an address");
+        Packet {
+            from: Some((iif, src)),
+            oif,
+            ..p
+        }
+    }
+
+    /// Nothing forwarded reaches a public address from the real one, with
+    /// Local Network Sharing on or off, IPv4 or IPv6: no rule looks at the
+    /// connection's state, so one from before the block meets the DROP too.
+    /// Through the tunnel it goes both ways.
+    #[test]
+    fn nothing_is_forwarded_to_a_public_address_around_the_tunnel() {
+        let v4 = |a: &str| IpAddr::V4(a.parse().expect("an IPv4 address"));
+        for shape in every_shape(&[DOH]) {
+            let c = block_all(&shape);
+            for (chain, src, to) in [
+                (&c.fwd_v4, "172.17.0.2", v4("198.51.100.1")),
+                (&c.fwd_v4, "192.168.1.5", v4("198.51.100.1")),
+                // Not even the relay: what talks to it is this machine.
+                (&c.fwd_v4, "172.17.0.2", IpAddr::V4(RELAY)),
+                (&c.fwd_v6, "fd00:17::2", v6("2001:db8::1")),
+                (&c.fwd_v6, "2001:db8:17::2", v6("2001:db8::1")),
+            ] {
+                for p in [tcp443(to, 0), udp(40000, to, 443), udp(67, to, 68)] {
+                    let around = forwarded("docker0", src, "eth0", p);
+                    assert_eq!(verdict(chain, &around), Some("DROP"), "{around:?}");
+                    let through = forwarded("docker0", src, "birdo0", p);
+                    assert_eq!(verdict(chain, &through), Some("RETURN"), "{through:?}");
+                }
+                // The way back: in from the tunnel, and not from outside.
+                let src = to.to_string();
+                let back = forwarded("birdo0", &src, "docker0", tcp443(to, 0));
+                assert_eq!(verdict(chain, &back), Some("RETURN"), "{back:?}");
+                let outside = forwarded("eth0", &src, "docker0", tcp443(to, 0));
+                assert_eq!(verdict(chain, &outside), Some("DROP"), "{outside:?}");
+            }
+            assert!(!format!("{:?}{:?}", c.fwd_v4, c.fwd_v6).contains("ctstate"));
+        }
+    }
+
+    /// Local Network Sharing forwards between private addresses, both ends
+    /// looked at, and never DNS: the resolver there is as a rule the router,
+    /// which asks the provider. Into the tunnel DNS goes like anything else.
+    /// IPv6 has no such permit, as in the OUT chain.
+    #[test]
+    fn sharing_forwards_between_private_addresses_but_never_dns() {
+        let printer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        for shape in every_shape(&[DOH]) {
+            let c = block_all(&shape);
+            let want = if shape.lan_sharing { "RETURN" } else { "DROP" };
+            for src in ["172.17.0.2", "10.0.3.4", "192.168.122.9"] {
+                let hop = |p| forwarded("docker0", src, "eth0", p);
+                assert_eq!(verdict(&c.fwd_v4, &hop(tcp443(printer, 0))), Some(want));
+                let dot = Packet {
+                    dport: 853,
+                    ..tcp443(printer, 0)
+                };
+                let tcp_dns = Packet { dport: 53, ..dot };
+                for dns in [udp(40000, printer, 53), tcp_dns, dot] {
+                    assert_eq!(verdict(&c.fwd_v4, &hop(dns)), Some("DROP"), "{dns:?}");
+                    let tunnelled = forwarded("docker0", src, "birdo0", dns);
+                    assert_eq!(verdict(&c.fwd_v4, &tunnelled), Some("RETURN"), "{dns:?}");
+                }
+            }
+            let ula = forwarded("docker0", "fd00:17::2", "eth0", tcp443(v6("fd00:1::9"), 0));
+            assert_eq!(verdict(&c.fwd_v6, &ula), Some("DROP"));
+        }
+    }
+
+    /// The FORWARD chains, rule for rule. No ACCEPT in them: it would skip
+    /// the host's own FORWARD rules, which a RETURN leaves in charge.
+    #[test]
+    fn every_forward_rule_is_whitelisted_and_none_accepts() {
+        let tunnel = [
+            rule(&["-o", "birdo0", "-j", "RETURN"]),
+            rule(&["-i", "birdo0", "-j", "RETURN"]),
+        ];
+        for shape in every_shape(&[DOH]) {
+            let c = block_all(&shape);
+            let mut want = tunnel.to_vec();
+            if shape.lan_sharing {
+                want.push(rule(&["-p", "udp", "--dport", "53", "-j", "DROP"]));
+                want.push(rule(&["-p", "tcp", "--dport", "53", "-j", "DROP"]));
+                want.push(rule(&["-p", "tcp", "--dport", "853", "-j", "DROP"]));
+                for src in LAN_RANGES {
+                    for dst in LAN_RANGES {
+                        want.push(rule(&["-s", src, "-d", dst, "-j", "RETURN"]));
+                    }
+                }
+            }
+            want.push(rule(&["-j", "DROP"]));
+            assert_eq!(c.fwd_v4, want);
+
+            let mut want = tunnel.to_vec();
+            want.push(rule(&["-j", "DROP"]));
+            assert_eq!(c.fwd_v6, want);
+
+            let targets = c.fwd_v4.iter().chain(&c.fwd_v6).flatten();
+            assert!(!targets.into_iter().any(|a| a == "ACCEPT"));
+        }
+    }
+
     /// A generation records the control-plane generation it permits only if
     /// every self-permit loaded.
     #[test]
@@ -976,7 +1143,13 @@ mod tests {
     fn firewall_linux_writes_no_permit_of_its_own() {
         let src = include_str!("firewall_linux.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-        for literal in ["\"--uid-owner\"", "\"443\"", "\"ACCEPT\"", "\"owner\""] {
+        for literal in [
+            "\"--uid-owner\"",
+            "\"443\"",
+            "\"ACCEPT\"",
+            "\"owner\"",
+            "\"RETURN\"",
+        ] {
             assert!(
                 !code.contains(literal),
                 "firewall_linux.rs builds a rule itself ({literal}); build it in iptables_policy"

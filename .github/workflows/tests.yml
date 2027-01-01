@@ -869,8 +869,11 @@ jobs:
       # upstream sits behind a veth pair in a namespace of its own, so the
       # hold judges it as a real relay). A session, with Stealth and without,
       # carries data there and back to a relay that only the default route
-      # leads to, as every real relay. The tests refuse to run outside that
-      # namespace.
+      # leads to, as every real relay. With the kill switch's block-all up, a
+      # guest of the machine (a container, a virtual machine, a hotspot's
+      # client: a namespace behind a veth pair) gets out through birdo0, and
+      # past it only to the local network, without its DNS and with sharing on.
+      # The tests refuse to run outside that namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri
@@ -883,10 +886,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Nineteen tests, all required: an --ignored filter that matches
+          # Twenty tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 19 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all nineteen tests"
+          if ! grep -qE 'test result: ok\. 20 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all twenty tests"
             exit 1
           fi
 

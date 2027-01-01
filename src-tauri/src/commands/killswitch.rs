@@ -1339,14 +1339,16 @@ pub(crate) mod iptables_watchdog {
     pub(crate) struct Live {
         /// The chain hooked into OUTPUT.
         pub out: String,
-        /// The chain hooked into INPUT and FORWARD.
+        /// The chain hooked into INPUT.
         pub inn: String,
-        /// The rules of `out` and `inn`, IPv4, as iptables listed them
+        /// The chain hooked into FORWARD.
+        pub fwd: String,
+        /// The rules of `out`, `inn` and `fwd`, IPv4, as iptables listed them
         /// ([`rules_of`]) once they were loaded (MR-2001).
-        pub v4: (Vec<String>, Vec<String>),
+        pub v4: [Vec<String>; 3],
         /// ...and IPv6. `None` on a host without ip6tables, where there is
         /// nothing to read back.
-        pub v6: Option<(Vec<String>, Vec<String>)>,
+        pub v6: Option<[Vec<String>; 3]>,
     }
 
     /// The rules that may sit above our jump in a built-in chain: the IPv6
@@ -1477,13 +1479,10 @@ pub(crate) mod iptables_watchdog {
         if let Some(v6) = &live.v6 {
             families.push((true, v6));
         }
-        for (v6, (out_rules, in_rules)) in families {
+        let chains = [live.out.as_str(), live.inn.as_str(), live.fwd.as_str()];
+        for (v6, loaded) in families {
             let family = if v6 { "ip6tables" } else { "iptables" };
-            for (hook, chain) in [
-                ("OUTPUT", live.out.as_str()),
-                ("INPUT", live.inn.as_str()),
-                ("FORWARD", live.inn.as_str()),
-            ] {
+            for (hook, chain) in ["OUTPUT", "INPUT", "FORWARD"].into_iter().zip(chains) {
                 let jump = format!("-j {chain}");
                 // `None`: no jump (or no listing); `Some(on_top)`: whether
                 // nothing but what may_precede sits above it.
@@ -1500,10 +1499,7 @@ pub(crate) mod iptables_watchdog {
                     Some(true) => {}
                 }
             }
-            for (chain, loaded) in [
-                (live.out.as_str(), out_rules),
-                (live.inn.as_str(), in_rules),
-            ] {
+            for (chain, loaded) in chains.into_iter().zip(loaded) {
                 let Ok(listing) = x.run(v6, &["-S", chain]) else {
                     return Some(format!("{family}: the chain {chain}"));
                 };
@@ -3485,40 +3481,42 @@ mod tests {
                 euid: 0,
                 lan_sharing: false,
             });
-            let (out, inn) = (format!("BIRDO_KS_OUT{gen}"), format!("BIRDO_KS_IN{gen}"));
-            let mut families = vec![(false, &chains.out_v4, &chains.in_v4)];
-            if !self.no_ip6tables {
-                families.push((true, &chains.out_v6, &chains.in_v6));
-            }
+            let names = ["OUT", "IN", "FWD"].map(|kind| format!("BIRDO_KS_{kind}{gen}"));
             let text = |rules: &Vec<Vec<String>>| -> Vec<String> {
                 rules.iter().map(|r| r.join(" ")).collect()
             };
-            for (v6, out_rules, in_rules) in families {
+            // What iptables lists once they are loaded: the fake lists the
+            // text it was given.
+            let v4 = [&chains.out_v4, &chains.in_v4, &chains.fwd_v4].map(text);
+            let v6 = (!self.no_ip6tables)
+                .then(|| [&chains.out_v6, &chains.in_v6, &chains.fwd_v6].map(text));
+            for (v6, rules) in [(false, Some(&v4)), (true, v6.as_ref())] {
+                let Some(rules) = rules else { continue };
                 let mut table = self.table(v6);
-                table.insert(out.clone(), text(out_rules));
-                table.insert(inn.clone(), text(in_rules));
-                for (hook, chain) in [("OUTPUT", &out), ("INPUT", &inn), ("FORWARD", &inn)] {
+                table.extend(names.iter().cloned().zip(rules.iter().cloned()));
+                for (hook, chain) in BUILT_IN.into_iter().zip(&names) {
                     table
                         .get_mut(hook)
                         .unwrap()
                         .insert(0, format!("-j {chain}"));
                 }
                 if let Some(old) = retire {
-                    let jumps = [format!("-j {}", old.out), format!("-j {}", old.inn)];
-                    for hook in BUILT_IN {
-                        table.get_mut(hook).unwrap().retain(|r| !jumps.contains(r));
+                    for chain in [&old.out, &old.inn, &old.fwd] {
+                        let jump = format!("-j {chain}");
+                        for hook in BUILT_IN {
+                            table.get_mut(hook).unwrap().retain(|r| *r != jump);
+                        }
+                        table.remove(chain);
                     }
-                    table.remove(&old.out);
-                    table.remove(&old.inn);
                 }
             }
-            // What iptables lists once they are loaded: the fake lists the
-            // text it was given.
+            let [out, inn, fwd] = names;
             Live {
                 out,
                 inn,
-                v4: (text(&chains.out_v4), text(&chains.in_v4)),
-                v6: (!self.no_ip6tables).then(|| (text(&chains.out_v6), text(&chains.in_v6))),
+                fwd,
+                v4,
+                v6,
             }
         }
 
@@ -3631,6 +3629,7 @@ mod tests {
         let now = Live {
             out: "BIRDO_KS_OUT1".into(),
             inn: "BIRDO_KS_IN1".into(),
+            fwd: "BIRDO_KS_FWD1".into(),
             ..live.clone()
         };
         assert_eq!(missing(&x, &now), None, "the new generation is whole");
@@ -3661,7 +3660,7 @@ mod tests {
             missing(&x, &live),
             Some(format!(
                 "iptables: BIRDO_KS_OUT0 holds 0 rules where {} were loaded",
-                live.v4.0.len()
+                live.v4[0].len()
             ))
         );
         let watched = watch(&x, true, true, Some(&live), rearm(&x, &live), no_lift);
@@ -3695,10 +3694,20 @@ mod tests {
     #[test]
     fn a_missing_jump_a_changed_rule_count_or_a_lost_final_drop_is_noticed() {
         let (x, live) = armed();
-        x.unhook(false, "FORWARD", &live.inn);
+        x.unhook(false, "FORWARD", &live.fwd);
         assert_eq!(
             missing(&x, &live).as_deref(),
-            Some("iptables: the FORWARD jump to BIRDO_KS_IN0")
+            Some("iptables: the FORWARD jump to BIRDO_KS_FWD0")
+        );
+
+        let (x, live) = armed();
+        x.flush(false, &live.fwd);
+        assert_eq!(
+            missing(&x, &live),
+            Some(format!(
+                "iptables: BIRDO_KS_FWD0 holds 0 rules where {} were loaded",
+                live.v4[2].len()
+            ))
         );
 
         let (x, live) = armed();
@@ -3707,8 +3716,8 @@ mod tests {
             missing(&x, &live),
             Some(format!(
                 "iptables: BIRDO_KS_OUT0 holds {} rules where {} were loaded",
-                live.v4.0.len() + 1,
-                live.v4.0.len()
+                live.v4[0].len() + 1,
+                live.v4[0].len()
             ))
         );
 
@@ -4139,7 +4148,7 @@ mod tests {
             for (hook, chain) in [
                 ("OUTPUT", "BIRDO_KS_OUT0"),
                 ("INPUT", "BIRDO_KS_IN0"),
-                ("FORWARD", "BIRDO_KS_IN0"),
+                ("FORWARD", "BIRDO_KS_FWD0"),
             ] {
                 let (x, live) = armed();
                 x.rules(v6, hook).insert(0, "-j ACCEPT".into());
@@ -4152,12 +4161,8 @@ mod tests {
                     matches!(watched, Some(Watched::Restored { .. })),
                     "{family} {hook}: {watched:?}"
                 );
-                let jump = if hook == "OUTPUT" {
-                    "-j BIRDO_KS_OUT1"
-                } else {
-                    "-j BIRDO_KS_IN1"
-                };
-                assert_eq!(*x.rules(v6, hook), vec![jump, "-j ACCEPT"]);
+                let jump = format!("-j {}", chain.replace('0', "1"));
+                assert_eq!(*x.rules(v6, hook), [jump.as_str(), "-j ACCEPT"]);
             }
         }
     }
@@ -4210,7 +4215,7 @@ mod tests {
                 (false, "iptables", "OUTPUT", "BIRDO_KS_OUT0"),
                 (false, "iptables", "INPUT", "BIRDO_KS_IN0"),
                 (true, "ip6tables", "INPUT", "BIRDO_KS_IN0"),
-                (true, "ip6tables", "FORWARD", "BIRDO_KS_IN0"),
+                (true, "ip6tables", "FORWARD", "BIRDO_KS_FWD0"),
             ] {
                 let (x, live) = armed();
                 x.rules(v6, hook).insert(0, leak_block.into());
