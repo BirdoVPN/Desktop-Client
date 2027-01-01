@@ -248,6 +248,49 @@ fn follows_a_path_separator(before: &str) -> bool {
     }
 }
 
+/// Takes every number of 24 digits out of `text`, in one piece or in groups
+/// with one space or one hyphen between them. A piece of 23 or 25 digits stays.
+/// Of several groups in a row, each one that can be a part of such a number
+/// goes. The rules for addresses, names and tokens run before this one: if one
+/// of them has taken the first or the last group, the other groups stay.
+fn without_long_numbers(text: &str) -> String {
+    use once_cell::sync::Lazy;
+    use regex::Regex;
+
+    static GROUPS_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"[0-9]+(?:[ -][0-9]+)*").expect("digit groups regex"));
+
+    GROUPS_RE
+        .replace_all(text, |caps: &regex::Captures| {
+            // Each group with the space or hyphen behind it.
+            let groups: Vec<&str> = caps[0].split_inclusive([' ', '-']).collect();
+            let mut taken = vec![false; groups.len()];
+            for first in 0..groups.len() {
+                let mut digits = 0;
+                for (last, group) in groups.iter().enumerate().skip(first) {
+                    digits += group.trim_end_matches([' ', '-']).len();
+                    if digits == 24 {
+                        taken[first..=last].fill(true);
+                    }
+                    if digits >= 24 {
+                        break;
+                    }
+                }
+            }
+            let mut out = String::new();
+            for (i, group) in groups.iter().enumerate() {
+                if !taken[i] {
+                    out.push_str(group);
+                } else if taken.get(i + 1) != Some(&true) {
+                    out.push_str("[redacted-number]");
+                    out.push_str(group.trim_start_matches(|c: char| c.is_ascii_digit()));
+                }
+            }
+            out
+        })
+        .to_string()
+}
+
 /// The redaction itself, with NO `debug_assertions` escape hatch.
 ///
 /// [`sanitize_error`] is deliberately a pass-through in debug builds so a
@@ -281,11 +324,12 @@ pub fn sanitize_always(msg: &str) -> String {
             .expect("IPv4 regex")
         });
         // `(?-u:\b)` here and below is an ASCII word boundary. The rules for
-        // IPv4 addresses and tokens run before this one and the two for hosts:
-        // their marks may stand in a name, and a token's mark may end it.
+        // addresses and tokens run before this one and those for hosts: the
+        // marks of IPv4 addresses and tokens may stand in a name. The mark of a
+        // token or of an IPv6 address may end it (`example.de::1`).
         static EMAIL_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?-u:\b)[A-Za-z0-9._%+-]+(?:\[redacted-(?:ipv4|token)\][A-Za-z0-9._%+-]*)*@(?:[A-Za-z0-9.-]|\[redacted-(?:ipv4|token)\])+\.(?:[A-Za-z]{2,}|(\[redacted-token\]))",
+                r"(?-u:\b)[A-Za-z0-9._%+-]+(?:\[redacted-(?:ipv4|token)\][A-Za-z0-9._%+-]*)*@(?:[A-Za-z0-9.-]|\[redacted-(?:ipv4|token)\])+\.(?:[A-Za-z]{2,}|(\[redacted-(?:token|ipv6)\]))",
             )
             .expect("email regex")
         });
@@ -295,14 +339,16 @@ pub fn sanitize_always(msg: &str) -> String {
         // captured for `looks_like_a_host`.
         static HOST_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?-u:\b)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,}\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-token\]))",
+                r"(?-u:\b)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,}\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-(?:token|ipv6)\]))",
             )
             .expect("hostname regex")
         });
-        // A name with the mark of an IPv4 address in it.
+        // A name with the mark of an IPv4 address in it. If the name ends like a
+        // file or starts like a code name, only its host goes: the letters
+        // before the address stay (`srv` of `srv1.2.3.4.example.com-.txt`).
         static HOST_WITH_ADDRESS_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?-u:\b)[a-zA-Z0-9][a-zA-Z0-9.-]*(?:\[redacted-ipv4\][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)*)+\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-token\]))",
+                r"(?-u:\b)[a-zA-Z0-9][a-zA-Z0-9.-]*(?:\[redacted-ipv4\][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)*)+\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-(?:token|ipv6)\]))",
             )
             .expect("hostname with an address regex")
         });
@@ -310,16 +356,28 @@ pub fn sanitize_always(msg: &str) -> String {
         // (`settings.kill_switch`), so only these endings count here.
         static HOST_BESIDE_UNDERSCORE_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?:(_)|(?-u:\b))[a-zA-Z0-9](?:[a-zA-Z0-9.-]|\[redacted-ipv4\])*\.(?:(?i:app|ch|com|de|dk|eu|fr|net|nl|org|pl|uk)(?:(_)|(?-u:\b))|(\[redacted-token\]))",
+                r"(?:(_)|(?-u:\b))[a-zA-Z0-9](?:[a-zA-Z0-9.-]|\[redacted-ipv4\])*\.(?:(?i:app|ch|com|de|dk|eu|fr|net|nl|org|pl|uk)(?:(_)|(?-u:\b))|(\[redacted-(?:token|ipv6)\]))",
             )
             .expect("hostname beside an underscore regex")
         });
         // P1-dk-redaction-incomplete: IPv6 literals. Two shapes — an expanded
         // run of >= 5 hex groups (>= 5 avoids matching hh:mm:ss timestamps),
         // and anything containing "::" flanked by hex groups.
+        // Straight behind a letter, a digit or `_`, the first group starts with
+        // a digit, or is four long and starts like `fd00` or `fe80`: the `de:`
+        // of `node:` is no group. Eight groups go whatever stands behind them, and
+        // the end of a label such as `wg0:` can count as one more.
+        // What can stay, only where nothing parts it from its neighbours:
+        // - the last group of a full address behind a colon and a number or a
+        //   short word of the letters a to f (`de:`), which counts as a group;
+        // - the last group of a full address that has the end of a token before
+        //   it and a letter, a digit or `_` behind it;
+        // - of that group all digits or the first ones, if another address is
+        //   behind it;
+        // - one hex letter between two addresses.
         static IPV6_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?i)(?-u:\b)(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}(?-u:\b)|(?i)(?-u:\b)(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*",
+                r"(?i)(?-u:\b)[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7}|(?:[0-9][0-9a-f]{0,3}|f[c-f][0-9a-f]{2})(?::[0-9a-f]{1,4}){7,8}|(?:(?-u:\b)[0-9a-f]{1,4}|[0-9][0-9a-f]{0,3}|f[c-f][0-9a-f]{2})(?:(?::[0-9a-f]{1,4}){4,6}(?-u:\b)|(?::[0-9a-f]{1,4})+::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)|(?-u:\b)[0-9a-f]{1,4}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|(?:[0-9][0-9a-f]{0,3}|f[c-f][0-9a-f]{2})?::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*",
             )
             .expect("IPv6 regex")
         });
@@ -328,7 +386,7 @@ pub fn sanitize_always(msg: &str) -> String {
         // tokens and API keys are similar). Over-redaction of a long opaque id
         // is an acceptable trade in a privacy sink.
         static JWT_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,}){1,2}(?-u:\b)")
+            Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})+(?-u:\b)")
                 .expect("JWT regex")
         });
         static TOKEN_RE: Lazy<Regex> =
@@ -417,7 +475,7 @@ pub fn sanitize_always(msg: &str) -> String {
         }
 
         // P2-20: Truncate to 200 chars (aligned with Android InputValidator.sanitizeErrorMessage)
-        truncate_for_display(result)
+        truncate_for_display(without_long_numbers(&result))
     }
 }
 
@@ -599,6 +657,128 @@ mod tests {
         );
         // Not addresses: left readable.
         for readable in ["build 1.4.300.2", "Windows 10.0.26100.4652"] {
+            assert_eq!(sanitize_always(readable), readable);
+        }
+    }
+
+    /// IPv6 addresses beside a letter, a digit or an underscore.
+    #[test]
+    fn an_ipv6_address_goes_whole_whatever_stands_beside_it() {
+        for (raw, want) in [
+            ("peer x2001:db8::1 is gone", "peer x[redacted-ipv6] is gone"),
+            ("peer 12001:db8::1 is gone", "peer 1[redacted-ipv6] is gone"),
+            (
+                "route_2001:db8:85a3::8a2e:370:7334x failed",
+                "route_[redacted-ipv6]x failed",
+            ),
+            (
+                "x2001:db8:85a3:0:0:8a2e:370:7334x failed",
+                "x[redacted-ipv6]x failed",
+            ),
+            (
+                "xfe80::1, xfd00:b1d0::7",
+                "x[redacted-ipv6], x[redacted-ipv6]",
+            ),
+            (
+                "example.com2001:db8::1 is gone",
+                "[redacted-host][redacted-ipv6] is gone",
+            ),
+            ("node:2001:db8::1 is gone", "node:[redacted-ipv6] is gone"),
+            (
+                "wg0:2001:db8:85a3:0:0:8a2e:370:7334 is gone",
+                "wg[redacted-ipv6] is gone",
+            ),
+            (
+                "2001:db8:85a3:0:0:8a2e:370:7334:8443 refused",
+                "[redacted-ipv6]:8443 refused",
+            ),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
+        // Not addresses: left readable.
+        for readable in [
+            "core::result::unwrap_failed",
+            "h2::proto stopped at 10:20:30.123",
+            "line 1:2:3:4:error",
+        ] {
+            assert_eq!(sanitize_always(readable), readable);
+        }
+    }
+
+    /// The ending of a host can look like the first group of an address.
+    #[test]
+    fn a_name_straight_before_an_ipv6_address_goes_too() {
+        for (raw, want) in [
+            (
+                "connect example.de::1 failed",
+                "connect [redacted-host][redacted-ipv6] failed",
+            ),
+            (
+                "connect b.example.de:443::1 failed",
+                "connect [redacted-host][redacted-ipv6] failed",
+            ),
+            (
+                "connect srv1.2.3.4.example.de::1 failed",
+                "connect [redacted-host][redacted-ipv6] failed",
+            ),
+            (
+                "cache_example.de::1 is old",
+                "cache_[redacted-host][redacted-ipv6] is old",
+            ),
+            (
+                "jane@example.de::1 is taken",
+                "[redacted-email][redacted-ipv6] is taken",
+            ),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
+    }
+
+    /// A token may have more than three parts.
+    #[test]
+    fn a_token_goes_whole_however_many_parts_it_has() {
+        for parts in 2..=5 {
+            let token = ["eyJhbGciOiJI", "eyJzdWIi", "c2ln", "c2ln", "c2ln"][..parts].join(".");
+            assert_eq!(
+                sanitize_always(&format!("token {token} rejected")),
+                "token [redacted-token] rejected",
+                "{parts} parts"
+            );
+        }
+    }
+
+    /// A number of 24 digits goes in one piece and in groups, whatever stands
+    /// beside it.
+    #[test]
+    fn a_number_of_24_digits_goes() {
+        for number in [
+            "123456789012345678901234",
+            "1234 5678 9012 3456 7890 1234",
+            "1234-5678-9012-3456-7890-1234",
+        ] {
+            for (before, after) in [
+                ("", " is unknown"),
+                ("unknown: ", ""),
+                ("line 1\n", "\nline 3"),
+                ("id ", ", try again"),
+                ("(", ")"),
+                ("[", "]"),
+                ("x", "y"),
+                ("error 5 ", " after 30 s"),
+            ] {
+                assert_eq!(
+                    sanitize_always(&format!("{before}{number}{after}")),
+                    format!("{before}[redacted-number]{after}"),
+                );
+            }
+        }
+        // One digit less or more: left readable.
+        for readable in [
+            "id 12345678901234567890123",
+            "id 1234567890123456789012345",
+            "id 1234 5678 9012 3456 7890 123",
+            "id 1234-5678-9012-3456-7890-12345",
+        ] {
             assert_eq!(sanitize_always(readable), readable);
         }
     }
