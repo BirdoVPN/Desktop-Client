@@ -58,6 +58,15 @@ Download from the [latest release](https://github.com/BirdoVPN/Desktop-Client/re
   once: sign in and choose your settings again. Ubuntu 26.04 ignores `-E`, so
   there this happens after the upgrade.
 
+  The old folders in your home still belong to root. If you open BirdoVPN without
+  `sudo`, it cannot save anything there. To give them back to yourself, quit
+  BirdoVPN and run:
+  ```bash
+  sudo chown -R "$USER": ~/.config/BirdoVPN ~/.config/uk.birdo.vpn.desktop ~/.local/share/BirdoVPN ~/.local/share/uk.birdo.vpn.desktop
+  ```
+  If one of the folders does not exist, the command says so and does the others.
+  A start with `sudo -E` makes them root's again.
+
 **No AppImage any more.** Owner decision 2026-10-28: the AppImage carried its own
 copies of about 100 Ubuntu libraries, with the licence duties that brings, so Linux
 ships as a `.deb` only. 1.4.50 was the last AppImage, and the in-app updater does not

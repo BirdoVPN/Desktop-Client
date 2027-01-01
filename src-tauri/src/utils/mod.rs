@@ -1,5 +1,7 @@
 //! Utility modules
 
+#[cfg(target_os = "linux")]
+pub mod accessibility_bus;
 // MR-654: macOS/Linux "delete the application data" (--with-app-data).
 #[cfg(unix)]
 pub mod app_data_removal;

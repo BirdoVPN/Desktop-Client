@@ -330,13 +330,15 @@ mod tests {
             .skip(1)
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with("//"))
-            .take(3)
+            .take(5)
             .collect();
         assert_eq!(
             first,
             [
                 "#[cfg(windows)]",
                 "crate::utils::environment::keep_only_known();",
+                "#[cfg(target_os = \"linux\")]",
+                "crate::utils::accessibility_bus::use_the_users_bus();",
                 "setup_panic_hook();"
             ]
         );

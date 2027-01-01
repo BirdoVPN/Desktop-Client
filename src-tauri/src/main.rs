@@ -453,6 +453,8 @@ fn main() {
     // environment (`utils::environment`).
     #[cfg(windows)]
     crate::utils::environment::keep_only_known();
+    #[cfg(target_os = "linux")]
+    crate::utils::accessibility_bus::use_the_users_bus();
 
     // Set custom panic hook for crash recovery
     setup_panic_hook();
