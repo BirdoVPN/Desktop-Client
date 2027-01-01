@@ -76,9 +76,9 @@ pub enum IpcErrorCode {
     /// secure connections. Retryable: it can pass on another network.
     TlsIntercepted,
     /// MR-3169: a 403 the API did not write (`ApiError::Forbidden`): the
-    /// network in front of it refused the request. It used to read as
-    /// `subscription_required`, "Upgrade to unlock". Retryable: it passes by
-    /// itself or on another network, so auto-reconnect goes on.
+    /// network in front of it refused the request. It says nothing about the
+    /// plan. Retryable: it passes by itself or on another network, so
+    /// auto-reconnect goes on.
     RequestBlocked,
     /// MR-3169: the API blocks this network's address for a while after a
     /// flood (403 `details.code: "address_blocked"`). Everybody behind a

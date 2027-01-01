@@ -3024,8 +3024,8 @@ mod error_classification_tests {
 
     /// MR-3169: only a 403 in the API's own shape is the API's answer, and only
     /// that one can be about the plan. Every other 403 is the network in front
-    /// of it: `request_blocked`, worth another try. They all used to read as
-    /// "Your plan doesn't include this ... Upgrade to unlock".
+    /// of it: `request_blocked`, worth another try, and no word about an
+    /// upgrade.
     #[test]
     fn a_403_the_api_did_not_write_is_not_a_plan_refusal() {
         use crate::commands::ipc_error::{IpcError, IpcErrorCode};

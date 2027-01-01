@@ -906,8 +906,8 @@ function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [in
     Write-Host "   $waitValue = $value"
 }
 # What a short hold has to leave: the line that says that the installer waited.
-# It was missing once, and nobody knows why (MR-3224). Then what the watcher saw
-# is printed first; the answer stays the same.
+# Without it, what the watcher saw is printed first (MR-3224); the answer stays
+# the same.
 function Assert-ShortHold([string]$value, [string]$step, [string[]]$seen) {
     if (-not $value) {
         Write-Host "   no $waitValue. What the watcher saw (MR-3224), UTC:"

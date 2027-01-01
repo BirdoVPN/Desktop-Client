@@ -229,8 +229,7 @@ describe('errorCopy', () => {
     expect(copy.message).not.toBe(errorCopy(err('cert_pin_failed')).message);
   });
 
-  // MR-3169: a 403 the API did not write used to arrive as
-  // `subscription_required` and read "Upgrade to unlock".
+  // MR-3169: a 403 the API did not write says nothing about the plan.
   it('a request refused on the way is not a plan refusal and offers Try again (MR-3169)', () => {
     const wire = { code: 'request_blocked', message: 'raw', retryable: true, retry_after_secs: null };
     expect(toIpcError(wire).code).toBe('request_blocked');

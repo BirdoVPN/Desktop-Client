@@ -3209,10 +3209,9 @@ impl BirdoApi {
         // MR-3169: the API writes `statusCode: 403` and a sentence on each of
         // its own 403s ([`api_error_message`]). One without them (a block or
         // challenge page of the network in front of the API, an empty body,
-        // another responder's JSON) is not the API's answer. With a `message`
-        // it used to be `Rejected`, and like the bare one it read as "your
-        // plan does not include this", which ended auto-reconnect at once.
-        // The typed codes above are the API's whatever else the body has.
+        // another responder's JSON) is not the API's answer, with a `message`
+        // or without one, and says nothing about the plan: auto-reconnect goes
+        // on. The typed codes above are the API's whatever else the body has.
         if status == StatusCode::FORBIDDEN && api_error_message(error_text, 403).is_none() {
             return ApiError::Forbidden;
         }

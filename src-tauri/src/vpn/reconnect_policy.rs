@@ -1395,8 +1395,8 @@ mod tests {
 
     /// MR-3169: a 403 the API did not write (the network in front of it) is
     /// tried again like any other connection problem, and the spent budget is
-    /// a failed recovery. It used to end auto-reconnect on the first one, as
-    /// a plan refusal; the API's own 403 still does.
+    /// a failed recovery. The API's own 403 ends auto-reconnect on the first
+    /// one, as a plan refusal.
     #[test]
     fn a_403_that_is_not_the_apis_is_redialled_and_the_apis_own_is_not() {
         use crate::api::BirdoApi;
