@@ -40,6 +40,7 @@ struct Book {
     asked: Mutex<Vec<Value>>,
     /// Refuse every rebuild with this reason.
     refuse: Mutex<Option<&'static str>>,
+    given_back: Mutex<Vec<String>>,
 }
 
 impl Book {
@@ -54,6 +55,24 @@ impl Book {
 
     fn asked(&self) -> Vec<Value> {
         self.asked.lock().unwrap().clone()
+    }
+
+    /// The keys that the app gave back, one entry for each request. Sorted:
+    /// two of them go out side by side.
+    fn given_back(&self) -> Vec<String> {
+        let mut ids = self.given_back.lock().unwrap().clone();
+        ids.sort();
+        ids
+    }
+
+    /// `DELETE /vpn/connections/<id>`: that key goes, and no other. One that is
+    /// not there is no error.
+    fn take_back(&self, id: &str) -> Value {
+        self.given_back.lock().unwrap().push(id.to_string());
+        let mut keys = self.keys.lock().unwrap();
+        let before = keys.len();
+        keys.retain(|key| key.id != id);
+        json!({ "success": keys.len() < before })
     }
 
     /// One connect request. Without `rebuild` every key of the device goes
@@ -151,8 +170,11 @@ impl StandIn {
 
 /// One connection, which came in through the tunnel of the key `through`.
 async fn serve(mut socket: TcpStream, book: Arc<Book>, through: Option<String>) {
-    while let Some(body) = read_body(&mut socket).await {
-        let answer = book.connect(body).to_string();
+    while let Some((line, body)) = read_request(&mut socket).await {
+        let answer = match line.strip_prefix("DELETE /vpn/connections/") {
+            Some(id) => book.take_back(id).to_string(),
+            None => book.connect(body).to_string(),
+        };
         if through.as_deref().is_some_and(|key| !book.has(key)) {
             // The way back is gone with the key. The app waits.
             std::future::pending::<()>().await;
@@ -171,8 +193,9 @@ async fn serve(mut socket: TcpStream, book: Arc<Book>, through: Option<String>) 
     }
 }
 
-/// The JSON body of the next request, or `None` when the app has closed.
-async fn read_body(socket: &mut TcpStream) -> Option<Value> {
+/// `METHOD /path` of the next request and its JSON body, `null` without one.
+/// `None` when the app has closed.
+async fn read_request(socket: &mut TcpStream) -> Option<(String, Value)> {
     let mut got = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -185,14 +208,19 @@ async fn read_body(socket: &mut TcpStream) -> Option<Value> {
         let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
             continue;
         };
-        let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+        let head = String::from_utf8_lossy(&got[..end]).into_owned();
         let length: usize = head
+            .to_ascii_lowercase()
             .lines()
             .find_map(|line| line.strip_prefix("content-length:"))
-            .and_then(|length| length.trim().parse().ok())
-            .expect("a content-length");
+            .map_or(0, |length| length.trim().parse().expect("a length"));
         if let Some(body) = got.get(end + 4..end + 4 + length) {
-            return Some(serde_json::from_slice(body).expect("JSON"));
+            let line = head.lines().next()?.trim_end_matches(" HTTP/1.1");
+            let body = match body {
+                [] => Value::Null,
+                body => serde_json::from_slice(body).expect("JSON"),
+            };
+            return Some((line.to_string(), body));
         }
     }
 }
@@ -607,4 +635,377 @@ async fn a_slow_start_ends_the_switch_before_the_old_tunnel_is_touched() {
     assert_eq!(stays(), FailureOutcome::KeepOldSession);
 
     assert_eq!(in_time(None, start(60)).await, Some(()));
+}
+
+/// The app, signed in, on connections of its own: those from before a change
+/// of tunnels are not used again (`api::connections`).
+async fn app_at(stand_in: &StandIn) -> BirdoApi {
+    let api = api_at(stand_in.url.clone());
+    api.set_tokens("access".into(), "refresh".into()).await;
+    api
+}
+
+/// How an attempt ends once the server has granted it.
+enum End {
+    /// The old tunnel is still up.
+    BeforeTheChange,
+    /// The old tunnel is down, and the new one does not come up.
+    Late(IpcError),
+    /// The user disconnects while the new one is built.
+    Disconnected,
+}
+
+/// The new server does not answer the handshake.
+fn silent() -> IpcError {
+    IpcError::from_tunnel_failure(&format!(
+        "Failed to start tunnel: Handshake failed after 3 attempts: {}",
+        crate::vpn::ERR_HANDSHAKE_NO_RESPONSE
+    ))
+}
+
+/// A failure that no other attempt follows.
+fn broken() -> IpcError {
+    IpcError::unknown("The tunnel did not start.")
+}
+
+/// A connect that fails, with the app's own [`dial`] and requests, and with
+/// what `attempt` and `fail_connect` do about the keys. Only the tunnels are
+/// not there: how each attempt ends comes from a list.
+struct Failing<'a> {
+    stand_in: &'a StandIn,
+    vm: VpnManager,
+    ctx: AttemptContext,
+    /// The key of the tunnel that is held.
+    held: Option<String>,
+    /// `None`: the request of that attempt does not get through.
+    ends: VecDeque<Option<End>>,
+    /// How many keys had been given back when each attempt began.
+    given_back_before: Vec<usize>,
+}
+
+impl<'a> Failing<'a> {
+    /// A connect over the live session of the key `held`, if there is one.
+    fn over(
+        stand_in: &'a StandIn,
+        held: Option<&str>,
+        ends: impl IntoIterator<Item = Option<End>>,
+    ) -> Self {
+        let vm = VpnManager::new();
+        let ctx = AttemptContext {
+            epoch: vm.begin_attempt(),
+            was_live: held.is_some(),
+            live_at_start: held.is_some(),
+            block_engaged: false,
+            old_stealth_mark: None,
+            intent_seen: 0,
+            stealth_mode: false,
+            direct_for_the_plan: false,
+            on_record: KeysOnRecord::default(),
+        };
+        Self {
+            stand_in,
+            vm,
+            ctx,
+            held: held.map(str::to_string),
+            ends: ends.into_iter().collect(),
+            given_back_before: Vec::new(),
+        }
+    }
+
+    fn tunnel_is_gone(&mut self) {
+        self.held = None;
+        *self.stand_in.book.tunnel.lock().unwrap() = None;
+    }
+
+    /// All its attempts.
+    async fn dials(&mut self, (server, exit): (&str, Option<&str>)) -> IpcError {
+        let target = match exit {
+            None => ConnectTarget::SingleHop {
+                server_id: server.into(),
+                origin: SelectionOrigin::User,
+            },
+            Some(exit) => ConnectTarget::MultiHop {
+                entry_id: server.into(),
+                exit_id: exit.into(),
+            },
+        };
+        let result = dial(self, &target, ConnectPurpose::User).await;
+        result.expect_err("it fails")
+    }
+
+    /// Its end, once the attempts are over with `error`.
+    async fn ends_with(&mut self, error: IpcError) {
+        let outcome = failure_outcome(
+            error.code == IpcErrorCode::Cancelled || !self.vm.is_current(self.ctx.epoch),
+            self.ctx.was_live,
+            self.ctx.old_session_gone(&XrayManager::new()),
+            self.held.is_some(),
+        );
+        if !matches!(outcome, FailureOutcome::Error { .. }) {
+            return;
+        }
+        self.tunnel_is_gone();
+        if keys_go_back(ConnectPurpose::User, false, self.held.is_some()) {
+            let api = app_at(self.stand_in).await;
+            return_keys(&api, self.ctx.on_record.clone()).await;
+        }
+    }
+}
+
+impl DialSteps for Failing<'_> {
+    async fn attempt_once(
+        &mut self,
+        target: &ConnectTarget,
+        transport: Option<&'static str>,
+    ) -> Result<(), IpcError> {
+        let given_back = self.stand_in.book.given_back().len();
+        self.given_back_before.push(given_back);
+        let Some(end) = self.ends.pop_front().expect("one attempt too many") else {
+            return Err(ApiError::Network("no network".into()).into());
+        };
+        let api = app_at(self.stand_in).await;
+        let mut asking = AppAsk {
+            api: &api,
+            vm: &self.vm,
+            epoch: self.ctx.epoch,
+            target,
+            device_name: "test",
+            stealth_mode: false,
+            fallback_reason: transport,
+            quantum_protection: false,
+            pq_public_key: None,
+            dns_filtering: false,
+        };
+        let sign_ins = api.sign_ins();
+        let Answer { response, rode, .. } = ask_server(&mut asking, self.held.clone()).await?;
+        if !response.success {
+            return Err(refused(target, &response));
+        }
+        self.ctx.on_record = KeysOnRecord::after(rode.as_ref(), &response, sign_ins);
+        match end {
+            End::BeforeTheChange => Err(stealth_too_slow()),
+            End::Late(error) => {
+                self.tunnel_is_gone();
+                Err(error)
+            }
+            End::Disconnected => {
+                self.tunnel_is_gone();
+                self.vm.cancel_in_flight();
+                Err(IpcError::cancelled())
+            }
+        }
+    }
+
+    fn attempted_stealth(&self) -> bool {
+        self.ctx.stealth_mode
+    }
+
+    fn direct_for_the_plan(&self) -> bool {
+        self.ctx.direct_for_the_plan
+    }
+
+    async fn cover_the_gap(&mut self) {}
+
+    fn announce_stealth(&self, _reason: &'static str) {}
+
+    fn still_current(&self) -> bool {
+        self.vm.is_current(self.ctx.epoch)
+    }
+
+    async fn fresh_servers(&mut self) -> Option<Vec<VpnServer>> {
+        None
+    }
+
+    fn announce_relay_retry(&self, _origin: SelectionOrigin, _reach: relay_retry::Reach) {}
+
+    fn log(&self, _line: &str) {}
+}
+
+/// The new tunnel does not come up, and the old one is gone. The server has
+/// both keys on record by then, and nothing uses either. Each goes back once,
+/// when the connect is over.
+#[tokio::test]
+async fn a_change_that_fails_late_gives_both_keys_back() {
+    for to in SWITCHES {
+        let stand_in = StandIn::with_a_live_tunnel().await;
+        let mut change = Failing::over(&stand_in, Some(OLD), [Some(End::Late(broken()))]);
+        let error = change.dials(to).await;
+        assert_eq!(stand_in.book.ids(), [OLD, "key-1"], "{to:?}");
+        assert!(stand_in.book.given_back().is_empty(), "{to:?}");
+
+        change.ends_with(error).await;
+        assert_eq!(stand_in.book.given_back(), ["key-1", OLD], "{to:?}");
+        assert!(stand_in.book.ids().is_empty(), "{to:?}");
+    }
+}
+
+/// A connect that had no tunnel to replace has only its own key to give back.
+/// A Multi-Hop has one key for its two servers.
+#[tokio::test]
+async fn a_first_connect_that_fails_gives_its_own_key_back() {
+    for exit in [None, Some("srv-nyc")] {
+        let stand_in = StandIn::empty().await;
+        let mut connect = Failing::over(&stand_in, None, [Some(End::Late(broken()))]);
+        let error = connect.dials(("srv-ams", exit)).await;
+        connect.ends_with(error).await;
+        assert_eq!(stand_in.book.given_back(), ["key-1"], "{exit:?}");
+        assert!(stand_in.book.ids().is_empty(), "{exit:?}");
+    }
+}
+
+/// The old tunnel goes on, so its key stays; the server sees that it is in use
+/// and takes the new one back. A Disconnect gives the old key back itself
+/// (`release_key`). The new one, which no tunnel came up with, then waits for
+/// the server's sweep.
+#[tokio::test]
+async fn a_session_that_is_kept_or_ended_by_the_user_gives_nothing_back_here() {
+    for end in [End::BeforeTheChange, End::Disconnected] {
+        let stand_in = StandIn::with_a_live_tunnel().await;
+        let mut change = Failing::over(&stand_in, Some(OLD), [Some(end)]);
+        let error = change.dials(("srv-ams", None)).await;
+        change.ends_with(error).await;
+        assert!(stand_in.book.given_back().is_empty());
+        assert_eq!(stand_in.book.ids(), [OLD, "key-1"]);
+    }
+}
+
+/// The request does not get through, or the server says no. It has given no
+/// key, so none goes back, even where the old tunnel was dead already and goes
+/// with the connect.
+#[tokio::test]
+async fn a_connect_that_got_no_key_gives_none_back() {
+    for (end, refuse) in [
+        (None, None),
+        (Some(End::BeforeTheChange), Some("lookup-failed")),
+    ] {
+        let stand_in = StandIn::with_a_live_tunnel().await;
+        *stand_in.book.refuse.lock().unwrap() = refuse;
+        let mut connect = Failing::over(&stand_in, Some(OLD), [end]);
+        connect.ctx.was_live = false;
+        connect.ctx.live_at_start = false;
+        let error = connect.dials(("srv-ams", None)).await;
+        connect.ends_with(error).await;
+        assert_eq!(connect.held, None, "{refuse:?}");
+        assert!(stand_in.book.given_back().is_empty(), "{refuse:?}");
+        assert_eq!(stand_in.book.ids(), [OLD], "{refuse:?}");
+    }
+}
+
+/// Between the first attempt and the one over the stealth transport nothing
+/// goes back: the connect goes on. The server frees the first two keys before
+/// it grants the second request, so the key of that one is all that is left at
+/// the end. If the second request does not get through, the first two are.
+#[tokio::test]
+async fn nothing_goes_back_before_the_try_over_stealth() {
+    for (second, asked, left) in [
+        (Some(End::Late(silent())), 2, vec!["key-2"]),
+        (None, 1, vec!["key-1", OLD]),
+    ] {
+        let stand_in = StandIn::with_a_live_tunnel().await;
+        let ends = [Some(End::Late(silent())), second];
+        let mut change = Failing::over(&stand_in, Some(OLD), ends);
+        let error = change.dials(("srv-ams", None)).await;
+        assert_eq!(change.given_back_before, [0, 0]);
+        assert!(stand_in.book.given_back().is_empty());
+        let requests = stand_in.book.asked();
+        assert_eq!(requests.len(), asked);
+        if let Some(again) = requests.get(1) {
+            assert_eq!(again["fallbackReason"], json!(FALLBACK_HANDSHAKE_TIMEOUT));
+        }
+
+        change.ends_with(error).await;
+        assert_eq!(stand_in.book.given_back(), left);
+        assert!(stand_in.book.ids().is_empty());
+    }
+}
+
+/// While something dials again by itself, or a tunnel is held, no key goes
+/// back.
+#[test]
+fn keys_go_back_only_where_nothing_goes_on() {
+    let fallback_reason = None;
+    let reapply = ConnectPurpose::SettingsReapply { fallback_reason };
+    let owed = ConnectPurpose::OwedSettings { fallback_reason };
+    for (purpose, follow_up, go_back) in [
+        (ConnectPurpose::User, false, true),
+        (owed, false, true),
+        // The dial with the settings from before is still to come.
+        (reapply, false, false),
+        // This was it.
+        (reapply, true, true),
+    ] {
+        let case = format!("{purpose:?}, follow-up: {follow_up}");
+        assert_eq!(keys_go_back(purpose, follow_up, false), go_back, "{case}");
+        assert!(!keys_go_back(purpose, follow_up, true), "{case}");
+    }
+}
+
+/// The user connects again at once, to the same server. The requests for the
+/// two keys of the connect that failed arrive only once the server has granted
+/// that, and both twice. Each names its key, so the new connection stays.
+#[tokio::test]
+async fn a_late_request_leaves_a_newer_connection_alone() {
+    let stand_in = StandIn::with_a_live_tunnel().await;
+    let mut change = Failing::over(&stand_in, Some(OLD), [Some(End::Late(broken()))]);
+    change.dials(("srv-ams", None)).await;
+
+    let mut again = Device::going_to(&stand_in, "srv-ams", None);
+    ask_server(&mut again, None).await.unwrap();
+    assert_eq!(stand_in.book.ids(), ["key-2"]);
+
+    let api = app_at(&stand_in).await;
+    for _ in 0..2 {
+        return_keys(&api, change.ctx.on_record.clone()).await;
+    }
+    assert_eq!(stand_in.book.given_back(), ["key-1", "key-1", OLD, OLD]);
+    assert_eq!(stand_in.book.ids(), ["key-2"]);
+}
+
+/// Somebody else has signed in since the server gave the key: it is not
+/// theirs to give back.
+#[tokio::test]
+async fn the_next_sign_in_does_not_give_the_last_ones_keys_back() {
+    for next_signs_in in [false, true] {
+        let server = Server::start(&[(200, "{}"), (200, "{}")]).await;
+        server.is_signed_in_to("first").await;
+        let keys = KeysOnRecord {
+            old: Some(OLD.into()),
+            new: Some("key-1".into()),
+            sign_ins: server.api.sign_ins(),
+        };
+        if next_signs_in {
+            server.is_signed_in_to("next").await;
+        }
+        return_keys(&server.api, keys).await;
+        let sent = if next_signs_in { 0 } else { 2 };
+        assert_eq!(server.sent().len(), sent, "{:?}", server.sent());
+    }
+}
+
+/// An answer that never comes. The request here goes out through the tunnel of
+/// the very key it gives back, so the way back is gone. It is given up after
+/// ten seconds, and not tried again.
+#[tokio::test]
+async fn giving_a_key_back_ends_by_itself() {
+    let stand_in = StandIn::with_a_live_tunnel().await;
+    let api = app_at(&stand_in).await;
+    let keys = KeysOnRecord {
+        old: Some(OLD.into()),
+        new: None,
+        sign_ins: api.sign_ins(),
+    };
+    // A paused clock jumps ahead as soon as the test only waits, also for a
+    // request that is still on its way. So it stops once this one is there.
+    let arrived = async {
+        while stand_in.book.given_back().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::pause();
+        Instant::now()
+    };
+    let both = async { tokio::join!(return_keys(&api, keys), arrived) };
+    let ended = timeout(Duration::from_secs(60), both).await;
+    let ((), arrived) = ended.expect("still waiting for the server");
+    assert!(arrived.elapsed() < Duration::from_secs(11));
+    assert_eq!(stand_in.book.given_back(), [OLD], "asked again");
 }

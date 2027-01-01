@@ -177,6 +177,32 @@ struct AttemptContext {
     /// The latest attempt asked for Stealth Mode and went out direct, because
     /// the plan does not include it.
     direct_for_the_plan: bool,
+    /// What the server has on record for this device since the last request it
+    /// granted. An attempt that got no key leaves this as it was.
+    on_record: KeysOnRecord,
+}
+
+/// This device's keys on the server's record once it has granted a connect:
+/// two at most. Every other one went before the new key was made, those of an
+/// earlier attempt too. No `Debug`: the ids are not for the log.
+#[derive(Clone, Default)]
+struct KeysOnRecord {
+    /// The key of the tunnel the request went out through ([`Answer::rode`]).
+    old: Option<String>,
+    /// The key of the tunnel that the answer is for.
+    new: Option<String>,
+    /// `BirdoApi::sign_ins` as the request went out: whose keys they are.
+    sign_ins: u64,
+}
+
+impl KeysOnRecord {
+    fn after(rode: Option<&String>, granted: &ConnectResponse, sign_ins: u64) -> Self {
+        Self {
+            old: rode.cloned(),
+            new: granted.key_id.clone(),
+            sign_ins,
+        }
+    }
 }
 
 impl AttemptContext {
@@ -335,12 +361,13 @@ pub(crate) async fn connect_session_for(
         // `attempt` records what it asks for before anything can fail.
         stealth_mode: false,
         direct_for_the_plan: false,
+        on_record: KeysOnRecord::default(),
     };
     let result = dial(&mut AppDial { app, ctx: &mut ctx }, &target, purpose).await;
 
     let result = match result {
         Ok(()) => Ok(()),
-        Err(error) => Err(fail_connect(app, error, &ctx, purpose).await),
+        Err(error) => Err(fail_connect(app, error, &ctx, purpose, follows.is_some()).await),
     };
     ConnectOutcome {
         epoch: Some(epoch),
@@ -919,20 +946,78 @@ fn refused(target: &ConnectTarget, response: &ConnectResponse) -> IpcError {
 
 /// Gives the old tunnel's key back once the new tunnel carries the traffic,
 /// beside the session it no longer belongs to. The server also takes it back
-/// by itself within a minute, so a failure is only logged.
+/// by itself within a minute, so a failure is only logged. That holds only
+/// after a change that worked. After one that failed, it keeps the old key
+/// until this device has been silent for five minutes ([`give_back_unused`]).
 fn give_back(app: &AppHandle, old_key: String) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let api = app.state::<BirdoApi>();
-        match timeout(Duration::from_secs(10), api.disconnect_vpn(&old_key)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::info!(
-                "The old tunnel's key was not given back: {}",
-                heartbeat_failure(&e)
-            ),
-            Err(_) => tracing::info!("The old tunnel's key was not given back in time"),
-        }
+        return_key(&app.state::<BirdoApi>(), Some(old_key)).await;
     });
+}
+
+/// Whether the keys of a connect that ended in an error go back to the server
+/// ([`fail_connect`]).
+///
+/// Not while a tunnel is still held: a Disconnect ends it, and gives its key
+/// back. Nor after a settings change that failed, because the session is
+/// dialled again at once with the settings it had
+/// (`vpn::revert_failed_reapply`): the server frees this device's other keys
+/// for that request itself, so nothing is left to give back, and nothing of
+/// ours is sent beside it.
+///
+/// `follow_up`: this connect was that second dial, and no other comes after it.
+fn keys_go_back(purpose: ConnectPurpose, follow_up: bool, tunnel_held: bool) -> bool {
+    let dialled_again = matches!(purpose, ConnectPurpose::SettingsReapply { .. }) && !follow_up;
+    !tunnel_held && !dialled_again
+}
+
+/// Gives back the keys of a connect that has failed with its tunnels gone: the
+/// old tunnel's, and the new one that was never used. Until the server frees
+/// them, this device counts as connected and takes a place of the device
+/// limit. It needs both: with the old key gone, the server has nothing left to
+/// compare the new one with, and keeps it.
+///
+/// Beside whatever the app does next: the end of the connect does not wait for
+/// it, and without a network it is only logged.
+fn give_back_unused(app: &AppHandle, keys: &KeysOnRecord) {
+    let (app, keys) = (app.clone(), keys.clone());
+    tauri::async_runtime::spawn(async move {
+        return_keys(&app.state::<BirdoApi>(), keys).await;
+    });
+}
+
+/// Each of `keys` once. None of them when somebody else has signed in since:
+/// they are not theirs, as in [`release_key`].
+async fn return_keys(api: &BirdoApi, keys: KeysOnRecord) {
+    if api.sign_ins() != keys.sign_ins {
+        return;
+    }
+    tokio::join!(return_key(api, keys.old), return_key(api, keys.new));
+}
+
+/// One key back to the server, in ten seconds or not at all: the server's own
+/// sweep frees it some minutes later. The request names the key, so one that
+/// arrives after a newer connect leaves that connection alone, and one for a
+/// key that is gone already does nothing at all.
+///
+/// Where the app dials again by itself after a settings change that failed,
+/// nothing is sent ([`keys_go_back`]): the server frees this device's other
+/// keys for that request. A release that fails or gets no answer in time is
+/// not sent again. The log then names the kind of the failure, never the key:
+/// the URL of the call holds its id.
+async fn return_key(api: &BirdoApi, key: Option<String>) {
+    let Some(key) = key else {
+        return;
+    };
+    match timeout(Duration::from_secs(10), api.disconnect_vpn(&key)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::info!(
+            "A tunnel's key was not given back: {}",
+            heartbeat_failure(&e)
+        ),
+        Err(_) => tracing::info!("A tunnel's key was not given back in time"),
+    }
 }
 
 /// One full connect attempt: API → stealth/PQ → tunnel → commit.
@@ -987,6 +1072,7 @@ async fn attempt(
         pq_public_key: pq_pk,
         dns_filtering,
     };
+    let sign_ins = api.sign_ins();
     let Answer {
         response,
         multi_hop,
@@ -1006,6 +1092,7 @@ async fn attempt(
         );
         return Err(refused(target, &response));
     }
+    ctx.on_record = KeysOnRecord::after(rode.as_ref(), &response, sign_ins);
     // `deviceNotice` rides a SUCCESSFUL connect; it is shown once the tunnel
     // is up, and never changes what the connect does.
     let device_notice = response.device_notice.clone();
@@ -1246,11 +1333,13 @@ fn got_no_answer(error: &IpcError) -> bool {
 
 /// Land a failed user connect in a state the contract can explain (W1-010):
 /// never an unexplained block, never a silent revert to another server.
+/// `follow_up`: it was the revert of a settings change ([`keys_go_back`]).
 async fn fail_connect(
     app: &AppHandle,
     error: IpcError,
     ctx: &AttemptContext,
     purpose: ConnectPurpose,
+    follow_up: bool,
 ) -> IpcError {
     let vm = app.state::<VpnManager>();
     // Under the commit lock, like a successful commit: a disconnect landing
@@ -1393,6 +1482,16 @@ async fn fail_connect(
     }
     // Nothing is left for a stealth transport to carry.
     app.state::<XrayManager>().stop().await;
+    // Nor for the keys. Here and not after an attempt: another one of this
+    // connect may have followed. A session that is kept, or that the
+    // auto-reconnect dials again, has returned above, and so has a connect
+    // that was cancelled. A Disconnect gives the old key back itself
+    // (`release_key`), and a new one that no tunnel came up with waits for the
+    // server's sweep. A newer connect makes the server free what it does not
+    // use, and can be going out through the new key.
+    if keys_go_back(purpose, follow_up, vm.holds_tunnel().await) {
+        give_back_unused(app, &ctx.on_record);
+    }
     error
 }
 
@@ -2899,6 +2998,7 @@ mod lifecycle_tests {
             intent_seen: 0,
             stealth_mode: AppSettings::default().stealth_mode,
             direct_for_the_plan: false,
+            on_record: Default::default(),
         };
         assert!(!ctx.stealth_mode, "the attempt went out direct");
 
@@ -3073,8 +3173,8 @@ mod lifecycle_tests {
     fn a_key_that_was_not_given_back_is_logged_without_its_id() {
         for (function, line) in [
             (
-                "fn give_back(",
-                "The old tunnel's key was not given back: {}",
+                "async fn return_key(",
+                "A tunnel's key was not given back: {}",
             ),
             (
                 "async fn release_key(",
@@ -3131,6 +3231,7 @@ mod lifecycle_tests {
             asking,
             body("async fn ask_server<"),
             body("fn give_back("),
+            body("async fn return_key("),
             body("async fn in_time<"),
         ] {
             assert!(!untouched.contains("killswitch"), "{untouched}");
@@ -3157,6 +3258,56 @@ mod lifecycle_tests {
         ] {
             order(&client, &[call, ".riding(riding);", post]);
         }
+    }
+
+    /// A connect that fails late leaves two keys on the server's record. They go
+    /// back at one place, where the whole connect has ended in an error and its
+    /// tunnels are gone: not from an attempt, which another one can follow, not
+    /// over a session that is kept, and not for one that the auto-reconnect
+    /// dials again. What the server is sent is driven in `switch_tests`.
+    #[test]
+    fn the_keys_of_a_failed_connect_go_back_once_it_is_over() {
+        let attempt = body("async fn attempt(");
+        order(
+            attempt,
+            &[
+                "let sign_ins = api.sign_ins();",
+                "ask_server(&mut asking, vm.held_key_id().await)",
+                "if !response.success {",
+                "return Err(refused(target, &response));",
+                "ctx.on_record = KeysOnRecord::after(rode.as_ref(), &response, sign_ins);",
+                "prepare_tunnel(",
+            ],
+        );
+        let failed = body("async fn fail_connect(");
+        order(
+            failed,
+            &[
+                "FailureOutcome::Cancelled => return IpcError::cancelled(),",
+                "FailureOutcome::KeepOldSession => {",
+                "return error;",
+                "if back_to_auto_reconnect {",
+                "return error;",
+                ".disconnect_to(ConnectionState::Error(error.clone()))",
+                "app.state::<XrayManager>().stop().await;",
+                "if keys_go_back(purpose, follow_up, vm.holds_tunnel().await) {",
+                "give_back_unused(app, &ctx.on_record);",
+            ],
+        );
+        assert_eq!(failed.matches("give_back").count(), 1);
+        for on_the_way in [
+            "async fn attempt(",
+            "async fn dial<",
+            "async fn ask_server<",
+        ] {
+            assert!(!body(on_the_way).contains("give_back_unused("));
+        }
+        // The end of the connect, under its commit lock, does not wait for the
+        // server.
+        let sent = body("fn give_back_unused(");
+        order(sent, &["tauri::async_runtime::spawn(", "return_keys("]);
+        let connect = body("pub(crate) async fn connect_session_for(");
+        assert!(connect.contains("fail_connect(app, error, &ctx, purpose, follows.is_some())"));
     }
 
     /// A switch that fails after the new server's Stealth helper has started
@@ -3645,6 +3796,7 @@ mod lifecycle_tests {
             intent_seen: 0,
             stealth_mode: false,
             direct_for_the_plan: false,
+            on_record: Default::default(),
         };
 
         let live = guarded(true);
@@ -4094,6 +4246,7 @@ mod lifecycle_tests {
             intent_seen: 0,
             stealth_mode: true,
             direct_for_the_plan: false,
+            on_record: Default::default(),
         };
 
         // Refused before XrayManager::start: the old transport is untouched.
