@@ -39,7 +39,10 @@
 //!      `BirdoApi` client still enforces CA-chain SPKI certificate pinning
 //!      (see `super::cert_pin`) during the TLS handshake, so a forged
 //!      `api.birdo.app` certificate is rejected regardless of which resolver
-//!      produced the address.
+//!      produced the address. The updater asks here for GitHub's hosts too
+//!      ([`resolve_host`]). Those are not pinned
+//!      (`cert_pin::rustls_config_pinning_birdo_hosts_only`): they get the
+//!      ordinary certificate check, and an update carries its own signature.
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::collections::HashMap;
@@ -56,8 +59,8 @@ const HTTPS_PORT: u16 = 443;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Fallback (system-resolver) answers are cached only briefly: they may come
-/// from a hostile/captive-portal resolver, so we re-attempt DoH soon (cert
-/// pinning still prevents any MITM in the meantime). DoH-success answers use the
+/// from a hostile/captive-portal resolver, so we re-attempt DoH soon (the TLS
+/// checks still prevent any MITM in the meantime). DoH-success answers use the
 /// full CACHE_TTL.
 const FALLBACK_TTL: Duration = Duration::from_secs(30);
 
@@ -330,8 +333,8 @@ async fn resolve_in(cache: &Mutex<CacheMap>, host: &str) -> Result<Vec<SocketAdd
         Err(e) => {
             // 3) DoH unreachable — fall back to the system resolver so we
             //    never regress a working-but-restrictive network. A
-            //    poisoned answer here is still defeated by TLS cert
-            //    pinning on the API client (see module docs).
+            //    poisoned answer here is still defeated by the TLS
+            //    checks, for our own hosts with pinning (see module docs).
             //
             //    Say which of the two it was. "DoH failed" reads as a
             //    network problem; a pin failure is a different incident
@@ -341,10 +344,10 @@ async fn resolve_in(cache: &Mutex<CacheMap>, host: &str) -> Result<Vec<SocketAdd
                 tracing::error!(
                     "DoH resolution for {host} failed CERTIFICATE PINNING, \
                      not because the network was unreachable. Falling back to the system resolver anyway: \
-                     api.birdo.app is itself CA-chain SPKI pinned \
-                     (api::cert_pin), so a poisoned address cannot mount a \
-                     MITM — but encrypted resolution is GONE for this client \
-                     and the pin sets need checking \
+                     the TLS checks still apply, and our own hosts are \
+                     CA-chain SPKI pinned (api::cert_pin), so a poisoned \
+                     address cannot mount a MITM — but encrypted resolution \
+                     is GONE for this client and the pin sets need checking \
                      (scripts/check-cert-pins.sh)."
                 );
             } else {
@@ -359,7 +362,7 @@ async fn resolve_in(cache: &Mutex<CacheMap>, host: &str) -> Result<Vec<SocketAdd
             // local resolver working) the DoH attempt costs ~15s; without
             // caching, EVERY new connection re-paid it. The short TTL means a
             // possibly-hostile system answer is re-checked against DoH soon
-            // (cert pinning prevents any MITM in the meantime).
+            // (the TLS checks prevent any MITM in the meantime).
             cache_put(cache, host, addrs.clone(), FALLBACK_TTL);
             // P3-1: never admitted to the kill switch's table — this
             // answer had no anti-rebinding check and came from the
