@@ -22,7 +22,7 @@
     "https://dashboard.birdo.app@evil.example/billing",
     "https://api.birdo.app/",
     "http://birdo.app/terms",
-    "mailto:support@birdo.app",
+    "mailto:admin@birdo.app",
     "tel:+440000000000",
     "file:///C:/Windows/System32/calc.exe",
     "javascript:alert(1)"

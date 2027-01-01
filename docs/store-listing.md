@@ -17,7 +17,7 @@ WireGuard® VPN with no activity logs, stealth mode and post-quantum key exchang
 
 **Category:** Security
 **Content Rating:** Everyone (content rating; separately, the Terms of Service require users to be 18 or over)
-**Contact Email:** support@birdo.app
+**Contact Email:** admin@birdo.app
 **Website:** https://birdo.app
 **Privacy Policy URL:** https://birdo.app/privacy
 **Terms of Service URL:** https://birdo.app/terms
