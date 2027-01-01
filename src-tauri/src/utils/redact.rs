@@ -280,20 +280,33 @@ pub fn sanitize_always(msg: &str) -> String {
             )
             .expect("IPv4 regex")
         });
-        // `(?-u:\b)` here and below is an ASCII word boundary. The IPv4 rule
-        // runs before this one, so its mark may stand in the name.
+        // `(?-u:\b)` here and below is an ASCII word boundary. The rules for
+        // IPv4 addresses and tokens run before this one and the two for hosts:
+        // their marks may stand in a name, and a token's mark may end it.
         static EMAIL_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?-u:\b)[A-Za-z0-9._%+-]+(?:\[redacted-ipv4\][A-Za-z0-9._%+-]*)*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+                r"(?-u:\b)[A-Za-z0-9._%+-]+(?:\[redacted-(?:ipv4|token)\][A-Za-z0-9._%+-]*)*@(?:[A-Za-z0-9.-]|\[redacted-(?:ipv4|token)\])+\.(?:[A-Za-z]{2,}|(\[redacted-token\]))",
             )
             .expect("email regex")
         });
         // Matches common hostname patterns. P1-dk-redaction-incomplete: two
         // labels are enough ("birdo.app" is as identifying as "api.birdo.app"),
         // so the repeated-label group is now optional. The last label is
-        // captured for `looks_like_a_host`.
+        // captured for `looks_like_a_host`. The first form is a name with the
+        // mark of an IPv4 address in it.
         static HOST_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(?-u:\b)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,}\.([a-zA-Z]{2,})(?-u:\b)").expect("hostname regex")
+            Regex::new(
+                r"(?-u:\b)(?:[a-zA-Z0-9][a-zA-Z0-9.-]*(?:\[redacted-ipv4\][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)*)+|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,})\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-token\]))",
+            )
+            .expect("hostname regex")
+        });
+        // A host with `_` beside it. Code names have the same shape
+        // (`settings.kill_switch`), so only these endings count here.
+        static HOST_BESIDE_UNDERSCORE_RE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"(?:(_)|(?-u:\b))[a-zA-Z0-9](?:[a-zA-Z0-9.-]|\[redacted-ipv4\])*\.(?:(?i:app|ch|com|de|dk|eu|fr|net|nl|org|pl|uk)(?:(_)|(?-u:\b))|(\[redacted-token\]))",
+            )
+            .expect("hostname beside an underscore regex")
         });
         // P1-dk-redaction-incomplete: IPv6 literals. Two shapes — an expanded
         // run of >= 5 hex groups (>= 5 avoids matching hh:mm:ss timestamps),
@@ -318,13 +331,16 @@ pub fn sanitize_always(msg: &str) -> String {
         static HTML_TAG_RE: Lazy<Regex> =
             Lazy::new(|| Regex::new(r"<[^>]{1,200}>").expect("HTML tag regex"));
         // Round 3 of the review of #222: the account name in a home folder
-        // (`C:\Users\Jane.Doe\…`, `/Users/jane/…`, `/home/jane/…`).
+        // (`C:\Users\Jane.Doe\…`, `/Users/jane/…`, `/home/jane/…`). A name on
+        // Windows may have spaces in it. After `Users\`, all up to the next
+        // separator is the name. After `C:/Users/`, the same inside quotes;
+        // elsewhere up to three more words, if a separator follows them.
         static USER_DIR_RE: Lazy<Regex> = Lazy::new(|| {
             // Any run of backslashes: `{path:?}` prints `C:\\Users\\Jane\\…`
             // (round 4 of the review), and a message quoted twice doubles
             // them again (round 5).
             Regex::new(
-                r#"(?i)((?-u:\b)[a-z]:\\+users\\+)[^\\/:*?"<>|\r\n]+|(/(?:Users|home)/)[^/\s:]+"#,
+                r#"(?i)([\\/]users\\+)[^\\/:*?"<>|\r\n]+|(["'][a-z]:[\\/]+users/+)(?:[^\\/:*?"'<>|\r\n]|'\w)+|([a-z]:[\\/]+users/+)[^\\/:*?"<>|\s]+(?:(?: [^\\/:*?"<>|\s]+){1,3}([\\/]))?|(/(?:Users|home)/)[^/\s:]+"#,
             )
             .expect("user folder regex")
         });
@@ -343,14 +359,9 @@ pub fn sanitize_always(msg: &str) -> String {
         // Strip stack trace lines
         let result = STACK_TRACE_RE.replace_all(&result, "").to_string();
 
+        // A group that is not in the match is empty here and below.
         let result = USER_DIR_RE
-            .replace_all(&result, |caps: &regex::Captures| {
-                let folder = caps
-                    .get(1)
-                    .or_else(|| caps.get(2))
-                    .map_or("", |m| m.as_str());
-                format!("{folder}[redacted-user]")
-            })
+            .replace_all(&result, "${1}${2}${3}${5}[redacted-user]${4}")
             .to_string();
 
         // IPv4 first (P6-CLI-D-06: every octet goes, see `mask_ip`), then keys,
@@ -363,16 +374,32 @@ pub fn sanitize_always(msg: &str) -> String {
 
         let result = IPV6_RE.replace_all(&result, "[redacted-ipv6]").to_string();
 
-        let result = EMAIL_RE
-            .replace_all(&result, "[redacted-email]")
+        let mut result = EMAIL_RE
+            .replace_all(&result, "[redacted-email]${1}")
             .to_string();
+
+        // Twice: two names may have one `_` between them.
+        for _ in 0..2 {
+            result = HOST_BESIDE_UNDERSCORE_RE
+                .replace_all(&result, |caps: &regex::Captures| {
+                    let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
+                    if part(1).is_empty() && part(2).is_empty() {
+                        // No `_`: the rule below decides.
+                        caps[0].to_string()
+                    } else {
+                        format!("{}[redacted-host]{}{}", part(1), part(2), part(3))
+                    }
+                })
+                .to_string();
+        }
 
         let result = HOST_RE
             .replace_all(&result, |caps: &regex::Captures| {
+                let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
                 let start = caps.get(0).map_or(0, |m| m.start());
                 let after_separator = follows_a_path_separator(&result[..start]);
-                if looks_like_a_host(&caps[0], &caps[1], after_separator) {
-                    "[redacted-host]".to_string()
+                if looks_like_a_host(&caps[0], part(1), after_separator) {
+                    format!("[redacted-host]{}", part(2))
                 } else {
                     caps[0].to_string()
                 }
@@ -584,6 +611,73 @@ mod tests {
         }
     }
 
+    /// Hosts beside an underscore, with an IPv4 address in the name, and with
+    /// a long path or a key behind them; the same for e-mail addresses.
+    #[test]
+    fn hosts_and_e_mail_addresses_beside_other_values() {
+        let key = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+        let path = "api/v1/client/config/servers/list";
+        for (raw, want) in [
+            ("route_example.com is old", "route_[redacted-host] is old"),
+            (
+                "open example.com_backup failed",
+                "open [redacted-host]_backup failed",
+            ),
+            (
+                "cache_api.birdo.app_2026.log, a.example.net_b.example.org",
+                "cache_[redacted-host]_2026.log, [redacted-host]_[redacted-host]",
+            ),
+            ("my_relay.example.de is old", "my_[redacted-host] is old"),
+            ("srv1.2.3.4.example.com is gone", "[redacted-host] is gone"),
+            (
+                "https://dsl-198.51.100.7.dyn.example.net:443 refused",
+                "https://[redacted-host]:443 refused",
+            ),
+            (
+                "jane@srv1.2.3.4.example.com is taken",
+                "[redacted-email] is taken",
+            ),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
+        for (raw, want) in [
+            (
+                format!("GET https://example.com/{path} failed"),
+                "GET https://[redacted-host][redacted-token] failed",
+            ),
+            (
+                format!("cache_example.com/{path} is old"),
+                "cache_[redacted-host][redacted-token] is old",
+            ),
+            (
+                format!("jane@example.com/{path} is old"),
+                "[redacted-email][redacted-token] is old",
+            ),
+            (
+                format!("jane.roe@example.com_{key} is old"),
+                "[redacted-email][redacted-token] is old",
+            ),
+            (
+                format!("jane.{key}@example.com is old"),
+                "[redacted-email] is old",
+            ),
+        ] {
+            assert_eq!(sanitize_always(&raw), want, "{raw}");
+        }
+        // Not hosts: left readable.
+        for readable in [
+            "settings.kill_switch is not a bool",
+            "dns_journal.reconcile failed",
+            "open relay_list.json failed",
+        ] {
+            assert_eq!(sanitize_always(readable), readable);
+        }
+        assert_eq!(
+            sanitize_always("open relay-198.51.100.7.log failed"),
+            "open relay-[redacted-ipv4].log failed"
+        );
+    }
+
     /// Addresses and a token in Japanese, Chinese, Korean and Russian text.
     #[test]
     fn addresses_in_other_scripts() {
@@ -691,6 +785,64 @@ mod tests {
             sanitize_always("open /home/jane.doe/.config/x.json failed"),
             "open /home/[redacted-user]/.config/x.json failed"
         );
+    }
+
+    /// The account name in other spellings of a Windows path. The words after
+    /// the path stay readable.
+    #[test]
+    fn a_home_folder_in_other_spellings_names_no_one() {
+        for (raw, want) in [
+            (
+                "open C:/Users/Jane Doe/AppData/x.json failed",
+                "open C:/Users/[redacted-user]/AppData/x.json failed",
+            ),
+            (
+                "open C:/Users/Jane van der Doe/x.json failed",
+                "open C:/Users/[redacted-user]/x.json failed",
+            ),
+            (
+                r"open C:/Users/Jane Doe\x.json failed",
+                r"open C:/Users/[redacted-user]\x.json failed",
+            ),
+            (
+                r"open C:/Users\Jane Doe\x.json failed",
+                r"open C:/Users\[redacted-user]\x.json failed",
+            ),
+            (
+                r#"open "C:/Users/Jane Doe" failed"#,
+                r#"open "C:/Users/[redacted-user]" failed"#,
+            ),
+            (
+                "open 'C:/Users/Jane O'Doe' failed",
+                "open 'C:/Users/[redacted-user]' failed",
+            ),
+            (
+                "open file:///C:/Users/Jane%20Doe/x.json failed",
+                "open file:///C:/Users/[redacted-user]/x.json failed",
+            ),
+            (
+                r"fileC:\Users\Jane\x.json failed",
+                r"fileC:\Users\[redacted-user]\x.json failed",
+            ),
+            (
+                "file<b>C:/Users/Jane Doe/x.json</b> failed",
+                "fileC:/Users/[redacted-user]/x.json failed",
+            ),
+            (
+                r"no rule for \device\harddiskvolume3\users\jane\x.exe",
+                r"no rule for \device\harddiskvolume3\users\[redacted-user]\x.exe",
+            ),
+            (
+                "open C:/Users/jane failed: access denied",
+                "open C:/Users/[redacted-user] failed: access denied",
+            ),
+            (
+                "open C:/Users/jane/x.json failed and /tmp/y is gone",
+                "open C:/Users/[redacted-user]/x.json failed and /tmp/y is gone",
+            ),
+        ] {
+            assert_eq!(sanitize_always(raw), want, "{raw}");
+        }
     }
 
     /// Round 4 of the review (P3-2): a host in a URL is a host, though the
