@@ -1115,6 +1115,12 @@ impl WintunTunnel {
         *self.data_plane.lock().await = Some(data_plane);
         self.running.store(true, Ordering::SeqCst);
 
+        // I10: what this tunnel took over from the session before and does not
+        // use itself goes now that nothing can fail any more.
+        tokio::task::block_in_place(|| {
+            crate::vpn::win_machine_state::drop_adopted_routes(self.state_gen)
+        });
+
         tracing::info!("Tunnel started successfully");
         Ok(())
     }
@@ -1413,6 +1419,17 @@ impl WintunTunnel {
         // completion — `block_in_place` rather than a cancellable subprocess —
         // but off the worker the rest of the runtime needs (W1-017).
         let phys_idx = default_route_native().map(|(_, idx)| idx);
+        if let (Ok(ep), Ok(gw)) = (
+            endpoint_ip.parse::<Ipv4Addr>(),
+            default_gateway.parse::<Ipv4Addr>(),
+        ) {
+            crate::vpn::win_machine_state::keep_adopted_route(
+                self.state_gen,
+                (ep, 32),
+                gw,
+                phys_idx,
+            );
+        }
         tokio::task::block_in_place(|| {
             add_endpoint_host_route(endpoint_ip, &default_gateway, phys_idx)
         })?;
@@ -1636,6 +1653,22 @@ impl WintunTunnel {
             }
         };
 
+        // The same route of the session before stays, whatever its add says.
+        let keep_lan_route = |network: &str, mask: &str| {
+            if let (Ok(net), Ok(m), Ok(gw)) = (
+                network.parse::<Ipv4Addr>(),
+                mask.parse::<Ipv4Addr>(),
+                default_gateway.parse::<Ipv4Addr>(),
+            ) {
+                crate::vpn::win_machine_state::keep_adopted_route(
+                    state_gen,
+                    (net, u32::from(m).count_ones() as u8),
+                    gw,
+                    gateway_if_index,
+                );
+            }
+        };
+
         // RFC1918 private address ranges
         let local_routes: [(&str, &str); 3] = [
             ("10.0.0.0", "255.0.0.0"),      // 10.0.0.0/8
@@ -1645,6 +1678,7 @@ impl WintunTunnel {
 
         let mut added = 0u32;
         for (network, mask) in &local_routes {
+            keep_lan_route(network, mask);
             // block_in_place: an added route must be recorded (I10, W1-017).
             match tokio::task::block_in_place(|| {
                 cmd("route")
@@ -1696,6 +1730,7 @@ impl WintunTunnel {
         // status check and the attribution. Same treatment as its three
         // neighbours now, so only a route that actually went in is recorded and
         // only a recorded route is deleted.
+        keep_lan_route("169.254.0.0", "255.255.0.0");
         match tokio::task::block_in_place(|| {
             cmd("route")
                 .args([
@@ -2817,6 +2852,64 @@ mod interface_identity_tests {
                 ".start(private_key)",
             ],
         );
+    }
+}
+
+/// I10: a tunnel gives up the gateway routes it took over and does not use
+/// once it is up, and not before: a start that fails deletes nothing. And it
+/// says which ones it uses before it adds them, so one that is there already
+/// stays, whatever the add says.
+#[cfg(test)]
+mod adopted_route_tests {
+    fn body<'a>(source: &'a str, head: &str) -> &'a str {
+        let rest = &source[source.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+        &rest[..rest.find("\n    }\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn a_tunnel_gives_routes_up_when_nothing_can_fail_any_more() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        let start = body(
+            &source,
+            "async fn start_inner(&self, private_key: WgPrivateKey)",
+        );
+        let up = start
+            .find("self.running.store(true, Ordering::SeqCst);")
+            .expect("the tunnel is up");
+        let (before, after) = start.split_at(up);
+        assert!(!before.contains("drop_adopted_routes("), "{before}");
+        assert_eq!(after.matches("drop_adopted_routes(").count(), 1);
+        assert!(!after.contains('?'), "a step that can fail: {after}");
+
+        // The app says that it is connected only once this function is over.
+        let manager = include_str!("manager.rs").replace('\r', "");
+        let connect = body(&manager, "pub async fn connect(");
+        let at = |step: &str| connect.find(step).unwrap_or_else(|| panic!("`{step}`"));
+        assert!(at(".start(private_key)") < at("ConnectionState::Connected,"));
+    }
+
+    #[test]
+    fn every_gateway_route_is_asked_for_before_it_is_added() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        let relay = body(
+            &source,
+            "async fn configure_routes(&self, endpoint_ip: &str)",
+        );
+        let lan = body(&source, "async fn configure_local_network_routes(&self)");
+        for (steps, asked, added) in [
+            (relay, "(ep, 32),", "add_endpoint_host_route("),
+            (lan, "keep_lan_route(network, mask);", "cmd(\"route\")"),
+            (
+                lan,
+                "keep_lan_route(\"169.254.0.0\", \"255.255.0.0\");",
+                "                    \"169.254.0.0\",",
+            ),
+        ] {
+            let asked = steps.find(asked).unwrap_or_else(|| panic!("`{asked}`"));
+            let added = steps.find(added).unwrap_or_else(|| panic!("`{added}`"));
+            assert!(asked < added);
+        }
+        assert_eq!(lan.matches("cmd(\"route\")").count(), 2, "a third add");
     }
 }
 

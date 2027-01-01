@@ -39,6 +39,8 @@
 //! * **I10 ROUTE OWNERSHIP** — a route is deleted only by the owner that
 //!   installed it, matched on (destination prefix, interface index, next hop).
 //!   An unattributable route (interface index 0) is never deleted (#100).
+//!   Gateway routes are held across a transition; the session that takes over
+//!   keeps those it installs itself and deletes the others once it is up.
 //!
 //! # Deliberately synchronous
 //!
@@ -134,9 +136,13 @@ struct MachineState {
     park: BTreeMap<String, AdapterDnsSnapshot>,
     /// Routes this process installed, for owner-qualified deletion (I10).
     routes: Vec<OwnedRoute>,
+    /// The gateway routes among `routes` that the owner took over and has not
+    /// installed itself: [`drop_adopted_routes`] deletes them once it is up.
+    adopted: Vec<OwnedRoute>,
     /// MR-3370: gateway routes a dead session of this boot left, which start-up
-    /// could not delete. On record with ours, but no part of a session: they
-    /// are only ever deleted, never moved or put back.
+    /// could not delete, and those [`drop_adopted_routes`] could not. On record
+    /// with ours, but no part of a session: they are only ever deleted, never
+    /// moved or put back.
     left_over: Vec<OwnedRoute>,
     /// What the user should know about DNS right now, keyed so an entry CLEARS
     /// when its cause does. Surfaced through `VpnStatus::dns_degraded`.
@@ -177,6 +183,7 @@ static STATE: Mutex<MachineState> = Mutex::new(MachineState {
     dns_guard: false,
     park: BTreeMap::new(),
     routes: Vec::new(),
+    adopted: Vec::new(),
     left_over: Vec::new(),
     degraded: BTreeMap::new(),
 });
@@ -755,6 +762,12 @@ fn take_ownership_locked(st: &mut MachineState, gen: Gen) {
     if st.park.is_empty() && st.routes.is_empty() && !st.dns_guard {
         st.degraded.clear();
     }
+    st.adopted = st
+        .routes
+        .iter()
+        .copied()
+        .filter(OwnedRoute::outlives_the_tunnel)
+        .collect();
     st.owner = Some(gen);
 }
 
@@ -965,9 +978,75 @@ fn record_route_locked(st: &mut MachineState, io: &dyn MachineIo, gen: Gen, rout
         );
         return;
     }
+    st.adopted.retain(|adopted| *adopted != route);
     if !already && route.outlives_the_tunnel() {
         flush_record(st, io);
     }
+}
+
+/// The tunnel of `gen` is about to add the route to `dest` (an address and a
+/// prefix length) through `gateway`. The same one of the session before stays,
+/// also when this add fails because it is there, or cannot be recorded because
+/// the interface is not known (`if_index` is `None`: the gateway decides then).
+pub(super) fn keep_adopted_route(
+    gen: Gen,
+    dest: (Ipv4Addr, u8),
+    gateway: Ipv4Addr,
+    if_index: Option<u32>,
+) {
+    let mut st = state();
+    keep_adopted_route_locked(&mut st, gen, dest, gateway, if_index);
+}
+
+fn keep_adopted_route_locked(
+    st: &mut MachineState,
+    gen: Gen,
+    (dest, prefix_len): (Ipv4Addr, u8),
+    gateway: Ipv4Addr,
+    if_index: Option<u32>,
+) {
+    if st.owner != Some(gen) {
+        return;
+    }
+    st.adopted.retain(|route| {
+        route.dest != IpAddr::V4(dest)
+            || route.prefix_len != prefix_len
+            || route.next_hop != IpAddr::V4(gateway)
+            || if_index.is_some_and(|known| known != route.if_index)
+    });
+}
+
+/// The tunnel of `gen` is up: delete the gateway routes it took over from the
+/// session before and does not use itself. Owner only (I1).
+///
+/// Only now, because a start that fails must leave everything in force: the
+/// next one, or [`release_all`], takes care of it. A route that cannot be
+/// deleted stays on record among the left-overs, which are tried again later
+/// and are no part of this session.
+pub(super) fn drop_adopted_routes(gen: Gen) {
+    let io = SystemIo;
+    let mut st = state();
+    drop_adopted_routes_locked(&mut st, &io, gen);
+}
+
+fn drop_adopted_routes_locked(st: &mut MachineState, io: &dyn MachineIo, gen: Gen) {
+    if st.owner != Some(gen) {
+        return;
+    }
+    let adopted = std::mem::take(&mut st.adopted);
+    let (unused, used): (Vec<_>, Vec<_>) = std::mem::take(&mut st.routes)
+        .into_iter()
+        .partition(|route| adopted.contains(route));
+    st.routes = used;
+    if unused.is_empty() {
+        return;
+    }
+    tracing::debug!(
+        "{} route(s) of the session before are not in use any more",
+        unused.len()
+    );
+    st.left_over.extend(unused);
+    retry_left_over_locked(st, io);
 }
 
 /// Append `route` unless it is unattributable or already recorded. Returns
@@ -1269,6 +1348,7 @@ fn reconcile_record_with(
         dns_guard: false,
         park: park.clone(),
         routes: Vec::new(),
+        adopted: Vec::new(),
         left_over: undeleted,
         degraded: BTreeMap::new(),
     };
@@ -1520,10 +1600,12 @@ fn delete_owned_route(route: &OwnedRoute) -> bool {
         );
         return false;
     };
-    cmd("route")
-        .args(&argv)
-        .output()
-        .is_ok_and(|out| out.status.success())
+    let Ok(out) = cmd("route").args(&argv).output() else {
+        return false;
+    };
+    // route.exe can exit 0 when it fails; what it writes to stderr tells (see
+    // `add_endpoint_host_route` in tunnel.rs).
+    out.status.success() && out.stderr.trim_ascii().is_empty()
 }
 
 #[cfg(test)]
@@ -1719,6 +1801,7 @@ mod tests {
             dns_guard: false,
             park: BTreeMap::new(),
             routes: Vec::new(),
+            adopted: Vec::new(),
             left_over: Vec::new(),
             degraded: BTreeMap::new(),
         }
@@ -1995,6 +2078,219 @@ mod tests {
         retry_left_over_locked(&mut st, &io);
         assert!(st.left_over.is_empty());
         assert!(io.with(|m| m.deleted_routes.is_empty()), "it is in use");
+    }
+
+    // ── I10: what a session takes over from the one before ──────────────
+
+    /// The relay and the LAN range of the session before, on one path.
+    fn held_from_before() -> (OwnedRoute, OwnedRoute) {
+        (
+            route("203.0.113.7", 32, "192.168.1.1", 12),
+            route("10.0.0.0", 8, "192.168.1.1", 12),
+        )
+    }
+
+    /// Session 9, right after it took over the routes of session 7, which the
+    /// manager held in between: the two gateway routes above and one half of
+    /// the tunnel's own pair.
+    fn taken_over(io: &FakeIo) -> MachineState {
+        let (relay, lan) = held_from_before();
+        let mut st = state_owned_by(7);
+        for r in [relay, lan, route("0.0.0.0", 1, "0.0.0.0", 27)] {
+            record_route_locked(&mut st, io, 7, r);
+        }
+        begin_transition_locked(&mut st, 8);
+        take_ownership_locked(&mut st, 9);
+        st
+    }
+
+    #[test]
+    fn a_session_that_is_up_has_the_gateway_routes_it_installed_and_no_others() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        let next = route("198.51.100.9", 32, "192.168.1.1", 12);
+        record_route_locked(&mut st, &io, 9, next);
+        record_route_locked(&mut st, &io, 9, route("0.0.0.0", 1, "0.0.0.0", 31));
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "not up yet");
+        assert_eq!(io.journaled_routes(), vec![relay, lan, next]);
+
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![relay, lan]);
+        assert_eq!(io.journaled_routes(), vec![next]);
+        assert_eq!(
+            st.routes,
+            vec![
+                route("0.0.0.0", 1, "0.0.0.0", 27),
+                next,
+                route("0.0.0.0", 1, "0.0.0.0", 31),
+            ],
+            "the tunnel's own routes are left to the release"
+        );
+
+        // Once is enough: later calls find nothing to do.
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(io.with(|m| m.deleted_routes.len()), 2);
+    }
+
+    /// Local Network Sharing was on for the first session and is off for the
+    /// next one: after a switch to another server and after a reconnect to the
+    /// same one, none of the four ranges is left once the new tunnel is up.
+    #[test]
+    fn the_local_network_routes_go_with_the_setting() {
+        let on_the_path = |dest, len| route(dest, len, "192.168.1.1", 12);
+        let first = on_the_path("203.0.113.7", 32);
+        let ranges = [
+            on_the_path("10.0.0.0", 8),
+            on_the_path("172.16.0.0", 12),
+            on_the_path("192.168.0.0", 16),
+            on_the_path("169.254.0.0", 16),
+        ];
+        for next in [on_the_path("198.51.100.9", 32), first] {
+            let io = FakeIo::new(Machine::default());
+            let mut st = state_owned_by(7);
+            record_route_locked(&mut st, &io, 7, first);
+            for range in ranges {
+                record_route_locked(&mut st, &io, 7, range);
+            }
+            begin_transition_locked(&mut st, 8);
+            release_routes_locked(&mut st, &io, 7); // the old tunnel's stop()
+            take_ownership_locked(&mut st, 9);
+            record_route_locked(&mut st, &io, 9, next);
+            assert!(io.with(|m| m.deleted_routes.is_empty()), "not up yet");
+
+            drop_adopted_routes_locked(&mut st, &io, 9);
+            for range in ranges {
+                assert!(io.with(|m| m.deleted_routes.contains(&range)), "{range:?}");
+            }
+            assert_eq!(st.routes, vec![next]);
+            assert_eq!(io.journaled_routes(), vec![next]);
+        }
+    }
+
+    /// The whole row counts: the same relay over the same path is one route,
+    /// recorded again; over another path it is another one.
+    #[test]
+    fn the_same_route_installed_again_stays_and_one_over_another_path_does_not() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, relay);
+        record_route_locked(&mut st, &io, 9, lan);
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "both are in use");
+        assert_eq!(io.journaled_routes(), vec![relay, lan]);
+
+        for (gateway, if_index) in [("192.168.2.1", 12), ("192.168.1.1", 15)] {
+            let io = FakeIo::new(Machine::default());
+            let mut st = taken_over(&io);
+            let moved = route("203.0.113.7", 32, gateway, if_index);
+            record_route_locked(&mut st, &io, 9, moved);
+            drop_adopted_routes_locked(&mut st, &io, 9);
+            assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![relay, lan]);
+            assert_eq!(io.journaled_routes(), vec![moved]);
+        }
+    }
+
+    /// A route the session asks for stays even when its own add did not record
+    /// it. With no interface index the gateway decides.
+    #[test]
+    fn a_route_the_session_asks_for_stays_without_a_record_of_its_own() {
+        let (relay, lan) = held_from_before();
+        let ten = (Ipv4Addr::new(10, 0, 0, 0), 8);
+        let gateway = Ipv4Addr::new(192, 168, 1, 1);
+        for (dest, via, if_index, stays) in [
+            (ten, gateway, Some(12), true),
+            (ten, gateway, None, true),
+            (ten, gateway, Some(15), false),
+            (ten, Ipv4Addr::new(192, 168, 2, 1), None, false),
+            ((ten.0, 16), gateway, None, false),
+            ((Ipv4Addr::new(172, 16, 0, 0), 8), gateway, None, false),
+        ] {
+            let io = FakeIo::new(Machine::default());
+            let mut st = taken_over(&io);
+            keep_adopted_route_locked(&mut st, 9, dest, via, if_index);
+            drop_adopted_routes_locked(&mut st, &io, 9);
+            let mut gone = vec![relay];
+            if !stays {
+                gone.push(lan);
+            }
+            assert_eq!(io.with(|m| m.deleted_routes.clone()), gone, "{dest:?}");
+            assert_eq!(st.routes.contains(&lan), stays, "{dest:?}");
+        }
+    }
+
+    /// A start that fails has deleted nothing. What it took over is still on
+    /// record: the release deletes it, or the next session that comes up.
+    #[test]
+    fn a_start_that_fails_leaves_what_it_took_over_in_force() {
+        let (relay, lan) = held_from_before();
+        let next = route("198.51.100.9", 32, "192.168.1.1", 12);
+
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, next);
+        assert!(io.with(|m| m.deleted_routes.is_empty()));
+        release_routes_locked(&mut st, &io, 9);
+        assert!(st.routes.is_empty());
+        for r in [relay, lan, next] {
+            assert!(io.with(|m| m.deleted_routes.contains(&r)), "{r:?}");
+        }
+        assert!(io.with(|m| m.persisted.is_none()));
+
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, next);
+        begin_transition_locked(&mut st, 10);
+        take_ownership_locked(&mut st, 11);
+        record_route_locked(&mut st, &io, 11, relay);
+        drop_adopted_routes_locked(&mut st, &io, 11);
+        assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![lan, next]);
+        assert_eq!(io.journaled_routes(), vec![relay]);
+    }
+
+    /// One that cannot be deleted stays on record, but is no part of the
+    /// session: a roam leaves it where it is, and the release tries it again.
+    #[test]
+    fn a_route_taken_over_that_cannot_be_deleted_becomes_a_left_over() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine {
+            delete_fails: vec![lan],
+            ..Machine::default()
+        });
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, relay);
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(st.left_over, vec![lan]);
+        assert!(!st.routes.contains(&lan));
+        assert_eq!(io.journaled_routes(), vec![relay, lan]);
+
+        let from = (Ipv4Addr::new(192, 168, 1, 1), 12);
+        let to = (Ipv4Addr::new(192, 168, 2, 1), 15);
+        move_gateway_routes_locked(&mut st, &io, 9, from, to).unwrap();
+        let moved = route("203.0.113.7", 32, "192.168.2.1", 15);
+        assert_eq!(io.with(|m| m.added_routes.clone()), vec![moved]);
+
+        io.with(|m| m.delete_fails.clear());
+        release_routes_locked(&mut st, &io, 9);
+        assert!(st.left_over.is_empty());
+        assert!(io.with(|m| m.deleted_routes.contains(&lan)));
+        assert!(io.with(|m| m.persisted.is_none()));
+    }
+
+    /// I1: only the owner decides about the routes it took over.
+    #[test]
+    fn a_non_owner_neither_keeps_nor_gives_up_a_route_taken_over() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        let gateway = Ipv4Addr::new(192, 168, 1, 1);
+        drop_adopted_routes_locked(&mut st, &io, 7);
+        assert!(io.with(|m| m.deleted_routes.is_empty()));
+        assert_eq!(st.routes.len(), 3);
+        keep_adopted_route_locked(&mut st, 7, (Ipv4Addr::new(10, 0, 0, 0), 8), gateway, None);
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![relay, lan]);
     }
 
     #[test]
