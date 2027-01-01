@@ -183,6 +183,35 @@ describe('status sync: Rust events first, resync as the fallback', () => {
       ),
     );
   });
+
+  /** The notifications of one connection that comes up out of `before`. */
+  const told = async (before: string, stealthMode: boolean, stealth_not_in_plan: boolean) => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().settingsHydrated).toBe(true));
+    act(() => useAppStore.setState((s) => ({ settings: { ...s.settings, stealthMode } })));
+    emit('vpn-status-changed', { state: before, seq: 2, server_id: 'b', error: null });
+    emit('vpn-status-changed', { state: 'connected', seq: 3, server_id: 'b', stealth_not_in_plan, error: null });
+    return sendNotification.mock.calls.map(([notification]) => notification);
+  };
+
+  it.each([
+    ['a reconnect', 'reconnecting'],
+    ['a connect nobody is looking at', 'connecting'],
+  ])('%s without the Stealth Mode that is switched on is not called "Protected" (MR-3542)', async (_what, before) => {
+    expect(await told(before, true, true)).toEqual([
+      {
+        title: 'Connected without Stealth Mode',
+        body: "Stealth Mode isn't included in your plan, so this connection isn't disguised.",
+      },
+    ]);
+  });
+
+  it.each([
+    ['the connection has it', true, false],
+    ['the switch is off', false, true],
+  ])('a reconnect is "Protected" as before when %s', async (_when, stealthMode, notInPlan) => {
+    expect((await told('reconnecting', stealthMode, notInPlan)).map((n) => n.title)).toEqual(['Protected']);
+  });
 });
 
 describe('give-up (REVIEW-WIN-009)', () => {

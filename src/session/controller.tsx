@@ -23,7 +23,8 @@ import { parseQuotaWarning, parseSessionExpired, parseVpnStats, parseVpnStatus }
 import { giveUpCopy, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
 import { openWebsite, websiteUrl } from '@/lib/links';
 import { useAppStore, type Server } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
+import { selectTunnelActive, selectWithoutStealth } from '@/store/selectors';
+import { STEALTH_AFTER_RECONNECT_COPY, STEALTH_NOT_IN_PLAN_COPY } from '@/components/home/HomeBanners';
 import { endSession } from '@/session/session';
 import {
   loadAdminStatus,
@@ -61,6 +62,7 @@ import {
   notifyKillSwitchActive,
   notifyQuotaGrace,
   notifyReconnected,
+  notifyWithoutStealth,
 } from '@/utils/notifications';
 
 export const RESYNC_INTERVAL_MS = 10_000;
@@ -359,6 +361,13 @@ function useConnectionNotifications(): void {
             next.liveServerId === prev.liveServerId &&
             next.connectedAt === prev.connectedAt
           ) {
+            break;
+          }
+          const withoutStealth = selectWithoutStealth(next);
+          if (withoutStealth !== null) {
+            notifyWithoutStealth(
+              withoutStealth === 'plan' ? STEALTH_NOT_IN_PLAN_COPY : STEALTH_AFTER_RECONNECT_COPY,
+            );
             break;
           }
           // The EXIT is where traffic leaves, so it is the server and IP the

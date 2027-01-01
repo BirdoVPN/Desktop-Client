@@ -18,6 +18,7 @@ import {
   notifyKillSwitchActive,
   notifyQuotaGrace,
   notifyReconnected,
+  notifyWithoutStealth,
 } from './notifications';
 import { useAppStore } from '@/store/app-store';
 
@@ -63,6 +64,7 @@ describe('notifications — detail toggles + gating', () => {
     notifyConnectionError('Something went wrong');
     notifyQuotaGrace('You have used your free data allowance.');
     notifyKillSwitchActive();
+    notifyWithoutStealth('This connection is not disguised.');
     const titles = sendNotification.mock.calls.map((call) => call[0].title as string);
     expect(titles).toEqual([
       'Protected',
@@ -72,6 +74,7 @@ describe('notifications — detail toggles + gating', () => {
       'Connection error',
       'Free data allowance used',
       'Kill Switch — all traffic blocked',
+      'Connected without Stealth Mode',
     ]);
     for (const title of titles) expect(title.startsWith('BirdoVPN')).toBe(false);
   });

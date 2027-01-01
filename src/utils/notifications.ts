@@ -28,6 +28,7 @@ import { useAppStore, type ConnectionState } from '@/store/app-store';
  */
 export const NOTIFICATION_TITLES = {
   protected: 'Protected',
+  withoutStealth: 'Connected without Stealth Mode',
   notConnected: 'Not connected',
   reconnecting: 'Reconnecting…',
   connectionError: 'Connection error',
@@ -92,6 +93,15 @@ export function notifyConnected(serverName: string, details?: ConnectionDetails)
 
 export function notifyReconnected(serverName: string, details?: ConnectionDetails): void {
   notify(NOTIFICATION_TITLES.protected, connectionBody('Reconnected via', serverName, details));
+}
+
+/**
+ * In place of "Protected", for a connection without the Stealth Mode that is
+ * switched on: the plan does not include it (MR-3542). Home says so too, but a
+ * reconnect, Auto-Connect or the tray's connect often has nobody looking.
+ */
+export function notifyWithoutStealth(message: string): void {
+  notify(NOTIFICATION_TITLES.withoutStealth, message);
 }
 
 /** "Not connected" has been said, and no connection has begun since. */
