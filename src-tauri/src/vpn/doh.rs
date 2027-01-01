@@ -623,12 +623,25 @@ fn doh_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to create HTTP client: {}", e))
 }
 
-/// Build the DoH client with hardcoded bootstrap addresses for the provider,
-/// so resolving its own hostname never falls back to the system resolver (see
-/// `DoHProvider::bootstrap`).
+/// One lookup, from the first address to the last byte of the answer.
+///
+/// It limits opening the connection too, and that limit is the one the HTTP
+/// client divides among a name's addresses, which it tries one after the
+/// other: four addresses, 1.25 s each. Without it an address that drops
+/// packets silently takes the whole time, and the next one is never tried.
+const DOH_LIMIT: Duration = Duration::from_secs(5);
+
 fn build_doh_client() -> reqwest::Result<reqwest::Client> {
+    doh_client_builder().build()
+}
+
+/// The DoH client with hardcoded bootstrap addresses for the provider, so
+/// resolving its own hostname never falls back to the system resolver (see
+/// `DoHProvider::bootstrap`).
+fn doh_client_builder() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(DOH_LIMIT)
+        .connect_timeout(DOH_LIMIT)
         .https_only(true) // Enforce HTTPS only
         // WebPKI validation + CA-chain SPKI pinning, INSIDE the handshake.
         // Replaces the old tls_info(true) + leaf-hash-after-the-fact check
@@ -646,7 +659,7 @@ fn build_doh_client() -> reqwest::Result<reqwest::Client> {
         builder = builder.resolve_to_addrs(provider.host, &addrs);
     }
 
-    builder.build()
+    builder
 }
 
 /// Internal error type to distinguish pinning failures from network errors
@@ -770,6 +783,40 @@ mod tests {
         NETWORK_PATH.changed();
         assert!(!DOH_CLIENT.is_built(), "it kept its connections");
         assert!(doh_client().is_ok(), "the next lookup builds it");
+    }
+
+    /// A network can drop the packets for one of the addresses. That address
+    /// costs its share of the time, not the whole lookup, and the next one is
+    /// tried.
+    ///
+    /// Linux only: there a listener whose queue is full drops what comes next,
+    /// as such a network does. Windows refuses it, and a refusal never kept the
+    /// next address from being tried.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_address_that_does_not_answer_leaves_time_for_the_next() {
+        use socket2::{Domain, Socket, Type};
+
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let full = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        full.bind(&any.into()).unwrap();
+        full.listen(0).unwrap();
+        let silent = full.local_addr().unwrap().as_socket().unwrap();
+        let _in_the_queue = std::net::TcpStream::connect(silent).unwrap();
+
+        let next = tokio::net::TcpListener::bind(any).await.unwrap();
+        let answers = next.local_addr().unwrap();
+        let client = doh_client_builder()
+            .resolve_to_addrs(DOH_PROVIDERS[0].host, &[silent, answers, answers, answers])
+            .build()
+            .unwrap();
+
+        tokio::select! {
+            came = next.accept() => assert!(came.is_ok()),
+            _ = client.get(DOH_PROVIDERS[0].url).send() => {
+                panic!("the lookup ended at the address that does not answer")
+            }
+        }
     }
 
     /// As for the API client (`cert_pin`): the first message to a DoH provider
