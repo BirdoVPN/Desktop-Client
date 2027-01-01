@@ -2238,17 +2238,14 @@ impl ReconnectLoop {
         let keep_block =
             reconnect_policy::give_up_keeps_block(error.code, killswitch::holds_after_give_up());
         if keep_block {
-            tracing::error!(
-                "Auto-reconnect gave up ({:?}) with the always-on kill switch armed — traffic \
-                 stays blocked until you disconnect or turn the kill switch off",
-                error.code
-            );
             if let Err(e) = killswitch::activate_killswitch().await {
                 tracing::warn!("Kill switch activation at give-up failed: {}", e);
             }
-        } else {
-            tracing::error!("Auto-reconnect gave up ({:?})", error.code);
         }
+        // Asked now: that may have put up no block, because it failed or
+        // because the kill switch is off.
+        let blocked = keep_block && killswitch::platform_is_blocking();
+        tracing::error!("{}", give_up_line(error.code, blocked));
 
         // Anything still held is dead: tear it down with the block (if any)
         // still engaged, and land in Error either way.
@@ -2267,6 +2264,17 @@ impl ReconnectLoop {
             let _ = killswitch::deactivate_killswitch().await;
         }
     }
+}
+
+/// The log line of a give-up. `blocked`: the block that is to stay is up.
+fn give_up_line(code: IpcErrorCode, blocked: bool) -> String {
+    let stays = if blocked {
+        " with the always-on kill switch armed — traffic stays blocked until you disconnect or \
+         turn the kill switch off"
+    } else {
+        ""
+    };
+    format!("Auto-reconnect gave up ({code:?}){stays}")
 }
 
 /// The unattended re-dial's `/vpn/connect` (or multi-hop) call. The body is
@@ -3198,6 +3206,35 @@ mod tests {
         let helper = &helper[..helper.find("Flow::Stop").unwrap()];
         assert!(helper.contains("self.give_up(error, None)"), "{helper}");
         assert!(helper.contains("last_reconnect_info.write().await = None"));
+    }
+
+    /// The log says "traffic stays blocked" only where a block is up.
+    /// Keeping the block puts up none while the kill switch is off (always-on
+    /// may still be in force then), or when Windows did not open its firewall
+    /// engine, so the line is written after the activation, from its result.
+    #[test]
+    fn a_give_up_promises_a_block_only_where_one_is_up() {
+        let open = give_up_line(IpcErrorCode::ServerUnreachable, false);
+        assert_eq!(open, "Auto-reconnect gave up (ServerUnreachable)");
+        let held = give_up_line(IpcErrorCode::ServerUnreachable, true);
+        assert!(held.starts_with(&open), "{held}");
+        assert!(held.contains("traffic stays blocked until you disconnect"));
+
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let give_up = &source[source.find("async fn give_up(").unwrap()..];
+        let give_up = &give_up[..give_up.find("\n    }\n").unwrap()];
+        let mut last = 0;
+        for needle in [
+            "killswitch::activate_killswitch().await",
+            "let blocked = keep_block && killswitch::platform_is_blocking();",
+            "give_up_line(error.code, blocked)",
+            "vm.end_in_error(error, gave_up).await;",
+        ] {
+            let at = give_up[last..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
+            last += at + needle.len();
+        }
     }
 
     /// Proposed row 1 (MR-734): v1.4.45 parked the gap between re-dials in
