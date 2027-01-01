@@ -1651,14 +1651,11 @@ impl BirdoApi {
         access_token: &str,
         body: &DeleteAccountBody<'_>,
     ) -> Result<reqwest::RequestBuilder, ApiError> {
-        Ok(Self::gdpr_delete_request_on(
-            &self.http_client()?,
-            access_token,
-            body,
-        ))
+        Ok(self.gdpr_delete_request_on(&self.http_client()?, access_token, body))
     }
 
     fn gdpr_delete_request_on(
+        &self,
         client: &Client,
         access_token: &str,
         body: &DeleteAccountBody<'_>,
@@ -1666,7 +1663,7 @@ impl BirdoApi {
         client
             .request(
                 reqwest::Method::DELETE,
-                format!("{}{}", API_BASE_URL, endpoints::auth::GDPR_DELETE),
+                self.api_url(endpoints::auth::GDPR_DELETE),
             )
             .header("X-Desktop-Client", DESKTOP_CLIENT_HEADER)
             .bearer_auth(access_token)
@@ -1696,7 +1693,8 @@ impl BirdoApi {
         });
         let sent = match around {
             Some(around) => {
-                match Self::gdpr_delete_request_on(&around, token.as_str(), body)
+                match self
+                    .gdpr_delete_request_on(&around, token.as_str(), body)
                     .send()
                     .await
                 {
@@ -3665,14 +3663,15 @@ mod around_the_tunnel_tests {
 
     /// A deletion that cannot leave around the tunnel goes through it, and the
     /// refusal of one that waits keeps the server's sentence. Read from the
-    /// source: this request always goes to the real server.
+    /// source: the client around the tunnel speaks https only, and a test's own
+    /// server does not.
     #[test]
     fn a_deletion_that_never_left_goes_through_the_tunnel() {
         let source = include_str!("client.rs").replace('\r', "");
         let mut rest = &source[source.find("async fn send_gdpr_delete(").unwrap()..];
         rest = &rest[..rest.find("\n    }\n").unwrap()];
         for step in [
-            "Self::gdpr_delete_request_on(&around, token.as_str(), body)",
+            ".gdpr_delete_request_on(&around, token.as_str(), body)",
             "Err(e) if never_left(&e) => {",
             "self.gdpr_delete_request(token.as_str(), body)?.send().await",
             "other => other,",
@@ -7692,6 +7691,40 @@ pub(crate) mod scripted {
         for (line, bearer) in &sent {
             assert_eq!(bearer.as_deref(), Some("access"), "{line}");
         }
+    }
+
+    /// A deletion with a wrong password: the server's refusal is the answer.
+    /// It is sent once, nothing is renewed, and the user stays signed in, so
+    /// the right password can follow. The command ends the VPN session only
+    /// after an `Ok` from here
+    /// (`deletion_disconnects_only_after_the_server_confirmed`).
+    #[tokio::test]
+    async fn a_wrong_password_deletes_nothing_and_ends_nothing() {
+        const REFUSED: (u16, &str) = (
+            401,
+            r#"{"statusCode":401,"message":"Incorrect password","error":"Unauthorized","details":{"stepUp":["password"]}}"#,
+        );
+        let server = Server::start(&[REFUSED, (200, r#"{"success":true}"#)]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let refused = api.delete_account("wrong", None, None, None, None).await;
+        assert!(
+            matches!(&refused, Err(ApiError::Rejected { status: 401, message })
+                if message == "Incorrect password"),
+            "{refused:?}"
+        );
+        let deletion = sent("DELETE /api/v1/gdpr/delete", Some("access"));
+        assert_eq!(server.sent(), std::slice::from_ref(&deletion));
+        assert!(api.is_authenticated().await);
+        assert!(api.refresh_token.read().await.is_some());
+
+        let deleted = api.delete_account("right", None, None, None, None).await;
+        assert!(
+            matches!(&deleted, Ok(AccountDeletion::Deleted(_))),
+            "{deleted:?}"
+        );
+        assert_eq!(server.sent(), [deletion.clone(), deletion]);
+        assert!(!api.is_authenticated().await);
     }
 
     /// A sign-in has no token yet: it is sent without one, once.
