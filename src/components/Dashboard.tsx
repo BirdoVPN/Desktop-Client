@@ -33,7 +33,7 @@ import { appealUrl, blockedUntilAnotherServer, vpnErrorCopy, type ErrorAction } 
 import { openWebsite } from '@/lib/links';
 import { pairFault } from '@/lib/server-choice';
 import { useAppStore, type Server } from '@/store/app-store';
-import { selectDisplayState, selectRouteLocked, selectTunnelActive } from '@/store/selectors';
+import { selectDisplayState, selectRouteLocked } from '@/store/selectors';
 import {
   connectPreferred,
   connectToServer,
@@ -56,7 +56,6 @@ export function Dashboard() {
 
   const {
     display,
-    tunnelActive,
     routeLocked,
     blocking,
     servers,
@@ -81,7 +80,6 @@ export function Dashboard() {
   } = useAppStore(
     useShallow((s) => ({
       display: selectDisplayState(s),
-      tunnelActive: selectTunnelActive(s),
       routeLocked: selectRouteLocked(s),
       blocking: s.killSwitchBlocking,
       servers: s.servers,
