@@ -29,6 +29,9 @@
 //! `refusalReason` has a decided error on both dial paths, and a reason this
 //! build does not know is handled as a refusal without one.
 //!
+//! And the connect answer itself (`$defs/ConnectResponse`): every property is
+//! either read or listed as deliberately unread, on both dial paths.
+//!
 //! Fixtures come from the REAL producers wherever one exists
 //! (`utils::get_device_id`, `birdo_pq::PqSession`,
 //! `commands::vpn::generate_wireguard_keypair`, `attestation::platform` /
@@ -1448,6 +1451,138 @@ fn an_unknown_or_absent_connect_refusal_is_handled_as_before() {
         assert_valid(CONNECT_RESPONSE, &body);
         assert_eq!(connect_refusal_codes(&body), [code, code], "{body}");
     }
+}
+
+// ── what desktop does not read of a connect answer ──────────────────────────
+
+/// Properties of the connect answer that desktop does NOT read on either dial
+/// path, each with its reason. `a.b` is `b` inside the object `a`. When the
+/// backend adds a property, or a model stops reading one, the test below fails
+/// with its name and someone DECIDES (read it, or add it here with a reason).
+///
+/// "Read" means that the model decodes it, and clippy refuses a decoded field
+/// that nothing uses. Two are decoded and left unused on purpose, with the
+/// reason in place: `xrayFlow` (`commands::vpn`) and all of `serverNode` but
+/// its `name` (`types::ServerNodeInfo`).
+const CONNECT_ANSWER_UNREAD: &[(&str, &str)] = &[
+    (
+        "config",
+        "the same tunnel once more, as text: desktop builds its config from the single fields",
+    ),
+    (
+        "privateKey",
+        "desktop makes its key pair itself and never takes one from the server (C-24)",
+    ),
+    (
+        "deferredKeyId",
+        "the key a rebuild kept: desktop named it itself, in currentKeyId, and gives it back",
+    ),
+    (
+        "deviceNotice.code",
+        "it has one value: desktop goes by the notice being there and shows its message",
+    ),
+];
+
+/// As above, on Multi-Hop only.
+const MULTI_HOP_ANSWER_UNREAD: &[(&str, &str)] = &[(
+    "serverNode",
+    "the entry server alone: the multiHop block names both, and that is the one checked and shown",
+)];
+
+/// Values the contract accepts for a property: every enum value, both
+/// booleans, or one of its type; an object comes with all its properties.
+fn answer_samples(schema: &Value) -> Vec<Value> {
+    let schema = resolved(schema);
+    if let Some(values) = schema["enum"].as_array() {
+        return values.clone();
+    }
+    match schema["type"].as_str() {
+        Some("boolean") => vec![json!(true), json!(false)],
+        Some("number" | "integer") => vec![json!(1234)],
+        Some("string") => vec![json!("a value")],
+        Some("array") => vec![json!(["a value"])],
+        Some("object") => {
+            let properties = schema["properties"]
+                .as_object()
+                .expect("an object lists its properties");
+            let all: Map<String, Value> = properties
+                .iter()
+                .map(|(key, inner)| (key.clone(), answer_samples(inner).remove(0)))
+                .collect();
+            vec![Value::Object(all)]
+        }
+        other => panic!("no sample for a connect answer property of type {other:?}: add one"),
+    }
+}
+
+/// The properties of the connect answer that change nothing in what `decode`
+/// makes of a body, whatever value they have.
+fn answer_properties_unread(decode: impl Fn(&Value) -> String) -> BTreeSet<String> {
+    let base = json!({ "success": true });
+    let with = |key: &str, value: Value| {
+        let mut b = base.clone();
+        b[key] = value;
+        b
+    };
+    let mut unread = BTreeSet::new();
+    for key in def_properties(CONNECT_RESPONSE) {
+        let bodies: Vec<Value> = answer_samples(&def(CONNECT_RESPONSE)["properties"][&key])
+            .into_iter()
+            .map(|sample| with(&key, sample))
+            .collect();
+        for b in &bodies {
+            assert_valid(CONNECT_RESPONSE, b);
+        }
+        if bodies.iter().all(|b| decode(b) == decode(&base)) {
+            unread.insert(key);
+            continue;
+        }
+        for inner in bodies[0][&key].as_object().into_iter().flat_map(Map::keys) {
+            let mut other = bodies[0].clone();
+            other[&key][inner] = json!("another value");
+            if decode(&other) == decode(&bodies[0]) {
+                unread.insert(format!("{key}.{inner}"));
+            }
+        }
+    }
+    unread
+}
+
+/// What desktop leaves unread of a connect answer is EXACTLY the documented
+/// lists, on both dial paths: a new backend property, a model that stops
+/// reading one, and a listed one that is read by now all fail here by name.
+#[test]
+fn every_connect_answer_property_is_read_or_known_unread() {
+    use super::types::{ConnectResponse, MultiHopConnectResponse};
+    let names = |lists: &[&[(&str, &str)]]| -> BTreeSet<String> {
+        lists
+            .iter()
+            .flat_map(|list| list.iter())
+            .map(|(name, _)| name.to_string())
+            .collect()
+    };
+    let single = answer_properties_unread(|b| {
+        let read: ConnectResponse = serde_json::from_value(b.clone())
+            .unwrap_or_else(|e| panic!("single-hop refused {b}: {e}"));
+        format!("{read:?}")
+    });
+    assert_eq!(
+        single,
+        names(&[CONNECT_ANSWER_UNREAD]),
+        "what desktop does not read of a connect answer changed: decide, then update \
+         CONNECT_ANSWER_UNREAD"
+    );
+    let multi = answer_properties_unread(|b| {
+        let read: MultiHopConnectResponse = serde_json::from_value(b.clone())
+            .unwrap_or_else(|e| panic!("multi-hop refused {b}: {e}"));
+        format!("{:?}", ConnectResponse::from(read))
+    });
+    assert_eq!(
+        multi,
+        names(&[CONNECT_ANSWER_UNREAD, MULTI_HOP_ANSWER_UNREAD]),
+        "what desktop does not read of a Multi-Hop answer changed: decide, then update \
+         MULTI_HOP_ANSWER_UNREAD"
+    );
 }
 
 // ── heartbeat replies (MR-1638) ─────────────────────────────────────────────
