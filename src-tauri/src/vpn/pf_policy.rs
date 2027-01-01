@@ -2227,6 +2227,23 @@ mod tests {
         }
     }
 
+    /// Whoever writes to this Mac's own IPv6 address during a session gets no
+    /// answer: it would leave beside the tunnel, from that very address. What
+    /// this Mac sends is refused at once, so that it goes on over IPv4.
+    #[test]
+    fn the_leak_block_answers_nobody_outside() {
+        for file in [IPV6_RULESET_FULL, IPV6_RULESET_MINIMAL] {
+            let blocks: Vec<&str> = file.lines().filter(|l| l.starts_with("block ")).collect();
+            assert_eq!(
+                blocks,
+                [
+                    "block drop in quick inet6 all",
+                    "block return out quick inet6 all"
+                ]
+            );
+        }
+    }
+
     // ── The read-back detector ─────────────────────────────────────────
 
     /// What `pfctl -s rules` prints for a loaded ruleset, near enough for the
@@ -3461,7 +3478,7 @@ mod tests {
 
     /// The hold only blocks: an exempt query is not passed, it falls through
     /// to the leak block's own rules as before (an exempt IPv6 address that
-    /// is not link-local still meets `block return quick inet6 all`).
+    /// is not link-local still meets `block return out quick inet6 all`).
     #[test]
     fn the_hold_passes_nothing_and_names_no_family() {
         for (endpoint, sharing) in [
@@ -3847,7 +3864,7 @@ mod tests {
         );
         for other in [
             "",
-            "block return quick inet6 all",
+            "block return out quick inet6 all",
             "block return out quick on utun3 proto udp from any to any port = 53",
             "block return out quick on ! en0 proto udp from any to any port = 53",
             "pass out quick on ! utun3 proto udp from any to any port = 53",
