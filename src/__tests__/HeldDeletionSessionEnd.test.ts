@@ -142,3 +142,48 @@ describe("Rust's session-expired says the account was deleted (MR-2517)", () => 
     expect(useAppStore.getState().sessionEndedReason).toBe('deleted');
   });
 });
+
+/**
+ * Rust's `logout` takes the tunnel down first, for up to 40 s, and renews
+ * nothing meanwhile: a request with a stale token is answered
+ * `session_expired`.
+ */
+describe('while a Sign Out is under way', () => {
+  let loggedOut: () => void;
+  beforeEach(() => {
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === 'logout'
+        ? new Promise((resolve) => {
+            loggedOut = () => resolve(true);
+          })
+        : Promise.resolve(undefined),
+    );
+  });
+
+  it('a refused request does not go to Login before it: the Sign Out ends the session', async () => {
+    signedInWithAHold();
+    const done = signOut();
+    expireSession();
+    expect(useAppStore.getState().isAuthenticated).toBe(true);
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith('end_expired_session');
+    loggedOut();
+    await done;
+    expect(useAppStore.getState().isAuthenticated).toBe(false);
+    expect(useAppStore.getState().sessionEndedReason).toBeNull();
+    // Only during it.
+    signedInWithAHold();
+    expireSession();
+    expect(useAppStore.getState().sessionEndedReason).toBe('expired');
+  });
+
+  it('Rust ends the session first and somebody else signs in: they stay signed in', async () => {
+    signedInWithAHold();
+    const done = signOut();
+    endSession('expired');
+    signedInWithAHold();
+    loggedOut();
+    await done;
+    expect(useAppStore.getState().isAuthenticated).toBe(true);
+    expect(getHeldDeletion()).toEqual({ ...HOLD, filedHere: true });
+  });
+});

@@ -2,8 +2,12 @@
  * Ending a session, the two ways it happens.
  */
 import { invoke } from '@tauri-apps/api/core';
+import { askingSession } from '@/lib/asking-session';
 import { clearHeldDeletion } from '@/lib/held-deletion';
 import { useAppStore } from '@/store/app-store';
+
+/** A Sign Out is under way: Rust is still ending the VPN session. */
+let signingOut = false;
 
 /**
  * Rust ended the session (contract §3.3: it has already torn the tunnel down
@@ -35,9 +39,13 @@ export function endSession(reason: 'expired' | 'revoked' | 'deleted'): void {
  * there, Login sat over a live tunnel and a running reconnect loop that
  * nothing watched any more. So Rust is told to end it too (the same teardown
  * as §3.3, idempotent), and the UI drops to Login at once.
+ *
+ * Not during a Sign Out: Rust answers `session_expired` then because it
+ * renews nothing any more, and the Sign Out ends the session itself. Login
+ * would let the next account sign in under it.
  */
 export function expireSession(): void {
-  if (!useAppStore.getState().isAuthenticated) return;
+  if (signingOut || !useAppStore.getState().isAuthenticated) return;
   invoke('end_expired_session').catch(() => {
     /* best effort: the UI is signed out either way */
   });
@@ -79,11 +87,17 @@ export function endDeletedSession(): void {
  * (`BirdoApi::release_peer_for_sign_out`).
  */
 export async function signOut(): Promise<void> {
+  const stillSignedIn = askingSession();
+  signingOut = true;
   try {
     await invoke('logout');
   } catch {
     /* best effort — local state is cleared regardless */
+  } finally {
+    signingOut = false;
   }
+  // Rust has ended it meanwhile, and somebody else may have signed in.
+  if (!stillSignedIn()) return;
   // MR-2335: the next account must not inherit this one's held deletion.
   // Signing out voids on the server only a hold THIS session filed (when its
   // session ends there); one filed on the website or another device stays

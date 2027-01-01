@@ -20,6 +20,7 @@ import { selectTunnelActive } from '@/store/selectors';
 import { BirdoCard, BirdoSectionHeader, BirdoNavRow } from '@/components/birdo';
 import { SignOutDialog } from '@/components/home/SignOutDialog';
 import { brand, status as statusTokens } from '@/lib/birdo-theme';
+import { askingSession } from '@/lib/asking-session';
 import { planRank } from '@/lib/plan';
 import { BILLING_URL } from '@/lib/links';
 import { displayableEmail, resolveAnonymousAccount } from '@/utils/helpers';
@@ -105,8 +106,10 @@ export function Profile() {
   const handleExportData = useCallback(async () => {
     if (exportState === 'working') return;
     setExportState('working');
+    const stillSignedIn = askingSession();
     try {
       const data = await invoke<unknown>('export_user_data');
+      if (!stillSignedIn()) return;
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

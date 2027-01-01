@@ -53,6 +53,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { ShieldAlert } from 'lucide-react';
 import { BirdoButton, BirdoDialog, BirdoTextField } from '@/components/birdo';
 import { status as statusTokens, white } from '@/lib/birdo-theme';
+import { askingSession } from '@/lib/asking-session';
 import { errorCopy } from '@/lib/errors';
 import { toIpcError } from '@/lib/ipc';
 import {
@@ -421,6 +422,7 @@ export function DeleteAccountDialog({
     setCodeError(null);
     setNumberError(null);
     setEmailCodeError(null);
+    const stillSignedIn = askingSession();
     try {
       // Password-less accounts send the typed confirmation token: the server
       // skips the password check for them, and the command's request type is
@@ -433,9 +435,17 @@ export function DeleteAccountDialog({
           ...(askingEmailCode && digitsOnly(emailCode) ? { email_code: digitsOnly(emailCode) } : {}),
         },
       });
+      const ns = useAppStore.getState();
+      if (!stillSignedIn()) {
+        // Signed out while this was under way, and Rust has cleared what a
+        // deletion clears. Of an account found already deleted Login still
+        // says so (below), but not to somebody who has signed in since: they
+        // keep their session.
+        if (result?.alreadyDeleted === true && !ns.isAuthenticated) endDeletedSession();
+        return;
+      }
       // Confirmed: Rust has already taken the tunnel down. Mirror that now
       // rather than waiting for the next status.
-      const ns = useAppStore.getState();
       ns.setConnectionState('disconnected');
       ns.setCurrentServer(null);
       if (result?.alreadyDeleted === true) {

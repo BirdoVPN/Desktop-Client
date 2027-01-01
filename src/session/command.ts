@@ -7,17 +7,34 @@
  * every authenticated fetch swallowed its error, so a revoked or expired
  * session left the user in a signed-in shell with an empty server list and
  * "Free plan".
+ *
+ * An answer for a session that has ended by now, good or bad, rejects with
+ * `cancelled`: it belongs to the account that asked, not to the one that may
+ * have signed in since.
  */
 import { invoke } from '@tauri-apps/api/core';
-import { toIpcError } from '@/lib/ipc';
+import { askingSession } from '@/lib/asking-session';
+import { toIpcError, type IpcError } from '@/lib/ipc';
 import { expireSession } from '@/session/session';
 
+const SESSION_OVER: IpcError = {
+  code: 'cancelled',
+  message: 'The session that asked has ended.',
+  retryable: false,
+  retry_after_secs: null,
+};
+
 export async function command<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const stillSignedIn = askingSession();
+  let answer: T;
   try {
-    return await (args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args));
+    answer = await (args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args));
   } catch (e) {
+    if (!stillSignedIn()) throw SESSION_OVER;
     const err = toIpcError(e);
     if (err.code === 'session_expired') expireSession();
     throw err;
   }
+  if (!stillSignedIn()) throw SESSION_OVER;
+  return answer;
 }

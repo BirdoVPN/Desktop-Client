@@ -22,6 +22,7 @@ import {
   type IpcError,
   type UpdateResume,
 } from '@/lib/ipc';
+import { askingSession } from '@/lib/asking-session';
 import { isSilentError, vpnErrorCopy } from '@/lib/errors';
 import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
@@ -170,6 +171,7 @@ export async function connectToServer(server: Server, origin: SelectionOrigin = 
  * is really on instead of blanking it.
  */
 export async function switchToServer(server: Server): Promise<boolean> {
+  const stillSignedIn = askingSession();
   const before = useAppStore.getState().currentServer;
   useAppStore.getState().setCurrentServer(server);
   // A server picked on a live session is the user's.
@@ -179,7 +181,7 @@ export async function switchToServer(server: Server): Promise<boolean> {
     // Rust may retry a switch within the user's country (MR-2514): record
     // where it landed, as every connect path does (review L1b of #470).
     recordConnected(server.id, 'user');
-  } else {
+  } else if (stillSignedIn()) {
     s.setCurrentServer(findLiveServer(s.servers, s.liveServerId, s.liveServerName) ?? before);
   }
   return ok;

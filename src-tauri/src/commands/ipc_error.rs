@@ -383,6 +383,9 @@ impl IpcError {
                 "Couldn't reach BirdoVPN. Check your internet connection.",
             ),
             ApiError::NotAuthenticated | ApiError::Unauthorized => Self::session_expired(),
+            // Said to nobody, and it ends no session: the one that asked is
+            // over, and the one signed in now did not ask.
+            ApiError::SessionReplaced => Self::new(IpcErrorCode::Cancelled, error.to_string()),
             // MR-3169: not the API's answer, so nothing about the plan.
             ApiError::Forbidden => Self::new(
                 IpcErrorCode::RequestBlocked,
@@ -890,6 +893,7 @@ mod tests {
             (ApiError::Network("x".into()), IpcErrorCode::NetworkOffline),
             (ApiError::Unauthorized, IpcErrorCode::SessionExpired),
             (ApiError::NotAuthenticated, IpcErrorCode::SessionExpired),
+            (ApiError::SessionReplaced, IpcErrorCode::Cancelled),
             (ApiError::Forbidden, IpcErrorCode::RequestBlocked),
             (ApiError::AddressBlocked, IpcErrorCode::AddressBlocked),
             (

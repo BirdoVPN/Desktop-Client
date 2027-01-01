@@ -304,6 +304,7 @@ pub async fn logout(
     // otherwise renew the session this Sign Out ends. Nothing below calls the
     // Sign Out off, so the latch never outlives a session that goes on.
     api.begin_sign_out();
+    let sign_ins = api.sign_ins();
 
     // W1-009 / contract §3.2: end the VPN session in Rust BEFORE the
     // credentials go. The UI only disconnected first in some states, so a
@@ -315,6 +316,13 @@ pub async fn logout(
     // The next account on this machine must not inherit this one's server
     // (REVIEW-WIN-007): tray Quick Connect reads it.
     crate::commands::settings::clear_account_choices(&app).await;
+
+    // Somebody has signed in while the tunnel came down: this session was over
+    // by then, and the tokens on file are theirs (as in `delete_account`).
+    if api.sign_ins() != sign_ins {
+        tracing::info!("A new sign-in arrived during the Sign Out — keeping it");
+        return Ok(true);
+    }
 
     // Try to logout on server (best effort). MR-2532: it never refreshes.
     let ended = api.logout().await;
@@ -533,16 +541,21 @@ pub async fn delete_account(
     // disarms the kill switch, so nothing is left blocking. It skips the
     // backend disconnect call: the account is gone, and a 401 from it would
     // read as an expired session.
+    let sign_ins = api.sign_ins();
     end_session(&app, EndReason::AccountDeleted).await;
     crate::commands::settings::clear_account_choices(&app).await;
 
     // Clear all local credentials after successful server-side deletion,
     // including any key file an older build left (same hygiene as logout —
-    // doubly so for a GDPR deletion) and the device identifier (C-8).
-    let _ = credentials.clear_tokens().await;
+    // doubly so for a GDPR deletion) and the device identifier (C-8). Not the
+    // tokens of somebody who signed in while the tunnel came down, nor the
+    // identifier that sign-in was made with: those are the ones on file then.
+    if api.sign_ins() == sign_ins {
+        let _ = credentials.clear_tokens().await;
+        crate::utils::device_id::rotate();
+    }
     crate::vpn::birdo_pq::purge_legacy_keypair_files();
     crate::vpn::birdo_pq::record_disabled();
-    crate::utils::device_id::rotate();
 
     let result = deletion_result(&deletion);
     if result.already_deleted {
@@ -1532,18 +1545,8 @@ pub async fn rotate_anonymous_number_confirm(
         platform: crate::utils::device_platform().to_string(),
     };
     match api.rotate_number_confirm(&body).await {
+        // `rotate_number_confirm` has adopted and persisted the fresh tokens.
         Ok(response) if response.ok => {
-            if let Some(ref tokens) = response.tokens {
-                if let Err(e) = credentials
-                    .store_tokens(&tokens.access_token, &tokens.refresh_token)
-                    .await
-                {
-                    tracing::warn!(
-                        "Failed to persist the credentials after a replacement: {}",
-                        e
-                    );
-                }
-            }
             tracing::info!("Account number replaced; this session continues");
             Ok(RotationStep {
                 refusal: None,
@@ -1765,6 +1768,23 @@ mod sign_out_flow_tests {
         );
     }
 
+    /// Whoever signs in while the tunnel comes down keeps that session: the
+    /// Sign Out was for the one before, and reads no tokens after it.
+    #[test]
+    fn a_sign_out_leaves_the_next_sign_in_alone() {
+        in_order(
+            between(AUTH, "pub async fn logout(", "\n}"),
+            &[
+                "let sign_ins = api.sign_ins();",
+                "end_session(&app, EndReason::SignOut).await;",
+                "if api.sign_ins() != sign_ins {",
+                "return Ok(true); }",
+                "api.logout().await;",
+                "credentials.clear_tokens()",
+            ],
+        );
+    }
+
     #[test]
     fn the_whole_sign_out_never_refreshes() {
         // 1. The UI's Sign Out goes straight to Rust's logout.
@@ -1960,6 +1980,20 @@ mod account_boundary_tests {
             disconnect < cleared,
             "local state is cleared before the disconnect"
         );
+        // Not the tokens of a sign-in that came while the tunnel came down,
+        // nor the device identifier it was made with.
+        let noted = del
+            .find("let sign_ins = api.sign_ins();")
+            .expect("the sign-ins, once the server has confirmed");
+        let asked = del
+            .find("if api.sign_ins() == sign_ins {")
+            .expect("nobody has signed in since");
+        assert!(confirmed < noted && noted < disconnect);
+        assert!(disconnect < asked && asked < cleared);
+        let rotated = del
+            .find("crate::utils::device_id::rotate();")
+            .expect("the device identifier");
+        assert!(cleared < rotated && !del[asked..rotated].contains('}'));
     }
 
     /// W1-009 / contract §3.2: logout ends the VPN session in Rust BEFORE the

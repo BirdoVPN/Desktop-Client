@@ -49,6 +49,11 @@ pub enum ApiError {
     Network(String),
     /// Not authenticated (no token)
     NotAuthenticated,
+    /// The session the request was made in is over and another one is signed
+    /// in. The request is not sent for that one, and an answer to it changes
+    /// nothing there. Not `NotAuthenticated`: that reads as an expired
+    /// session, and the one signed in now has not expired.
+    SessionReplaced,
     /// Authentication failed (401)
     Unauthorized,
     /// A 403 the API did not write (MR-3169): something in front of it refused
@@ -298,6 +303,7 @@ impl fmt::Display for ApiError {
         match self {
             ApiError::Network(msg) => write!(f, "Network error: {}", msg),
             ApiError::NotAuthenticated => write!(f, "Not authenticated"),
+            ApiError::SessionReplaced => write!(f, "The session that asked has ended."),
             ApiError::Unauthorized => write!(f, "Authentication failed"),
             ApiError::Forbidden => write!(f, "Access denied"),
             ApiError::AddressBlocked => {

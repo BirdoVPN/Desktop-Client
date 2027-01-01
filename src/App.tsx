@@ -19,6 +19,7 @@ import { VpnSessionController } from '@/session/controller';
 import { endSession } from '@/session/session';
 import { checkForUpdates } from '@/session/updater';
 import { watchVpnEndedWithSignIn } from '@/session/vpn-ended';
+import { askingSession } from '@/lib/asking-session';
 import { applyWindowPlacement } from '@/lib/window-placement';
 import { installBrowserShortcutGuard } from '@/lib/keyboard';
 import { motion as motionTokens } from '@/lib/birdo-theme';
@@ -269,8 +270,10 @@ function App() {
     if (!isAuthenticated || accountEmail || identityAttempt >= 3) return;
     const delayMs = 4000 * 2 ** identityAttempt;
     const timer = setTimeout(async () => {
+      const stillSignedIn = askingSession();
       try {
         const st = await invoke<AuthStateIdentity>('get_auth_state');
+        if (!stillSignedIn()) return;
         if (st && st.is_authenticated === false) {
           endSession('expired');
           return;

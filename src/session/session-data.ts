@@ -12,6 +12,7 @@
  * subscription with a short cache).
  */
 import { invoke } from '@tauri-apps/api/core';
+import { askingSession } from '@/lib/asking-session';
 import { parseServers, toIpcError } from '@/lib/ipc';
 import { command } from '@/session/command';
 import { useAppStore, type AppSettings, type UsageStats } from '@/store/app-store';
@@ -108,7 +109,8 @@ export function loadSubscription(force = false): Promise<void> {
     return Promise.resolve();
   }
   if (s.account.plan === null) s.setPlanStatus('loading');
-  subscriptionInFlight = (async () => {
+  const stillSignedIn = askingSession();
+  const request: Promise<void> = (async () => {
     try {
       const sub = await command<RustSubscription>('get_subscription_status');
       const status = sub?.status;
@@ -134,12 +136,14 @@ export function loadSubscription(force = false): Promise<void> {
       subscriptionAt = Date.now();
       useAppStore.getState().setPlanStatus('ready');
     } catch {
-      useAppStore.getState().setPlanStatus('error');
+      if (stillSignedIn()) useAppStore.getState().setPlanStatus('error');
     } finally {
-      subscriptionInFlight = null;
+      // The next session may have asked for its own by now.
+      if (subscriptionInFlight === request) subscriptionInFlight = null;
     }
   })();
-  return subscriptionInFlight;
+  subscriptionInFlight = request;
+  return request;
 }
 
 /**
@@ -183,7 +187,8 @@ export function loadServers(force = false): Promise<void> {
   }
   // Keep a list that is already on screen while it refreshes.
   if (s.servers.length === 0) s.setServersStatus('loading');
-  serversInFlight = (async () => {
+  const stillSignedIn = askingSession();
+  const request: Promise<void> = (async () => {
     try {
       const servers = parseServers(await command('get_servers'));
       const st = useAppStore.getState();
@@ -198,12 +203,13 @@ export function loadServers(force = false): Promise<void> {
       }
       if (force || Date.now() - pingsAt > PINGS_TTL_MS) void sweepPings();
     } catch {
-      useAppStore.getState().setServersStatus('error');
+      if (stillSignedIn()) useAppStore.getState().setServersStatus('error');
     } finally {
-      serversInFlight = null;
+      if (serversInFlight === request) serversInFlight = null;
     }
   })();
-  return serversInFlight;
+  serversInFlight = request;
+  return request;
 }
 
 type RawUsage = Partial<Record<keyof UsageStats, unknown>>;
@@ -215,7 +221,8 @@ export function loadUsage(): Promise<void> {
   // refresh pill says "Updating…" (mobile, A2-018). It used to stay 'ready',
   // so the pill's spinner could never show.
   s.setUsage(s.usage, 'loading');
-  usageInFlight = (async () => {
+  const stillSignedIn = askingSession();
+  const request: Promise<void> = (async () => {
     try {
       const raw = (await command<RawUsage | null>('get_usage_stats')) ?? {};
       const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -233,10 +240,11 @@ export function loadUsage(): Promise<void> {
       );
     } catch {
       const cur = useAppStore.getState();
-      cur.setUsage(cur.usage, 'error');
+      if (stillSignedIn()) cur.setUsage(cur.usage, 'error');
     } finally {
-      usageInFlight = null;
+      if (usageInFlight === request) usageInFlight = null;
     }
   })();
-  return usageInFlight;
+  usageInFlight = request;
+  return request;
 }

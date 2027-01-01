@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { sessionEnded } from '@/lib/asking-session';
 import type { EndedWithSignIn, IpcError, LiveMultiHop, VpnPhase, VpnState, VpnStats, VpnStatus } from '@/lib/ipc';
 import { giveUpKind, type GiveUpKind } from '@/lib/errors';
 import type { PlanGates, PlanId, PlanPrice } from '@/lib/plan';
@@ -791,7 +792,8 @@ export const useAppStore = create<AppState>()(
       pushRoute: (route) => set((state) => ({ navStack: [...state.navStack, route] })),
       popRoute: () => set((state) => ({ navStack: state.navStack.slice(0, -1) })),
 
-      logout: () =>
+      logout: () => {
+        sessionEnded();
         set((state) => ({
           isAuthenticated: false,
           userEmail: null,
@@ -830,7 +832,8 @@ export const useAppStore = create<AppState>()(
           // deep screen (settings/server list) on next login.
           tab: 'home' as TabId,
           navStack: [],
-        })),
+        }));
+      },
     }),
     {
       name: 'birdo-vpn-storage',
