@@ -2333,10 +2333,11 @@ fn expand_default_v4(allowed_ips: &[String]) -> Vec<String> {
 /// already owns 0.0.0.0/1 and 128.0.0.0/1: the unwind then deleted both of
 /// ITS routes, and that VPN's traffic fell back to the physical default. Now a
 /// route is recorded only once its add succeeded, and deleted with the same
-/// `via`/`dev` it was added with, so a delete can only ever match a route of
-/// ours. A route that already existed ("File exists") was not added by us and
-/// is not recorded — unless it is the endpoint route exactly as this session
-/// adds it, an earlier session's leftover (MR-2051, `adopt_identical_route`).
+/// `via`/`dev`/`proto` it was added with, so a delete can only ever match a
+/// route of ours. A route that already existed ("File exists") was not added
+/// by us and is not recorded — unless it is the endpoint route exactly as this
+/// session adds it, an earlier session's leftover (MR-2051,
+/// `adopt_identical_route`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnedRoute {
     dst: String,
@@ -2345,14 +2346,18 @@ struct OwnedRoute {
 }
 
 impl OwnedRoute {
-    /// `ip` argv for `route <verb> <dst> [via <gw>] dev <dev>`: the add and the
-    /// delete come from the same place, so they cannot be qualified differently.
+    /// `ip` argv for `route <verb> <dst> [via <gw>] dev <dev> proto boot`: the
+    /// add and the delete come from the same place, so they cannot be
+    /// qualified differently. `boot` is what `ip` gives a route whose add names
+    /// no protocol, so the add is the one it always was. A delete that names
+    /// none takes any route with the same destination, gateway and interface:
+    /// once ours had gone with its link, the one NetworkManager had put there.
     fn ip_args<'a>(&'a self, verb: &'a str) -> Vec<&'a str> {
         let mut args = vec!["route", verb, self.dst.as_str()];
         if let Some(via) = &self.via {
             args.extend(["via", via.as_str()]);
         }
-        args.extend(["dev", self.dev.as_str()]);
+        args.extend(["dev", self.dev.as_str(), "proto", "boot"]);
         args
     }
 
@@ -2437,12 +2442,11 @@ fn record_owned_route(route: OwnedRoute, owned: &OwnedRoutes) {
 /// MR-2051: does `listing` (`ip route show exact <dst>`) hold `route` exactly
 /// as its add would have put it in — the same destination, `via` and `dev`, at
 /// the metric the add collided with (none printed, or 0), and with the
-/// protocol our `ip route add` gives it: none named, so `boot`, which `ip`
-/// does not print? A route an admin, NetworkManager or a routing daemon put
-/// there says so (`proto static`, `proto dhcp`, ...) and is not ours, however
-/// alike. `ip` prints a host route without its `/32`, and leads a non-unicast
-/// route with its type (`blackhole`, `unreachable`), which is then never a
-/// match.
+/// protocol of our routes, `boot`, which `ip` does not print? A route an
+/// admin, NetworkManager or a routing daemon put there says so (`proto static`,
+/// `proto dhcp`, ...) and is not ours, however alike. `ip` prints a host route
+/// without its `/32`, and leads a non-unicast route with its type
+/// (`blackhole`, `unreachable`), which is then never a match.
 fn listing_shows_route(listing: &str, route: &OwnedRoute) -> bool {
     let dst = route.dst.strip_suffix("/32").unwrap_or(&route.dst);
     listing.lines().any(|line| {
@@ -4656,12 +4660,12 @@ mod owned_route_tests {
             dev: "birdo0".into(),
         };
         assert_eq!(
-            half.ip_args("add"),
-            ["route", "add", "0.0.0.0/1", "dev", "birdo0"]
+            half.ip_args("add").join(" "),
+            "route add 0.0.0.0/1 dev birdo0 proto boot"
         );
         assert_eq!(
-            half.ip_args("del"),
-            ["route", "del", "0.0.0.0/1", "dev", "birdo0"]
+            half.ip_args("del").join(" "),
+            "route del 0.0.0.0/1 dev birdo0 proto boot"
         );
 
         let endpoint = OwnedRoute {
@@ -4678,7 +4682,9 @@ mod owned_route_tests {
                 "via",
                 "192.168.1.1",
                 "dev",
-                "eth0"
+                "eth0",
+                "proto",
+                "boot"
             ]
         );
     }
@@ -4764,7 +4770,7 @@ mod owned_route_tests {
             "203.0.113.7 via 192.168.1.1 dev eth0 metric 100 \n",
             "blackhole 203.0.113.7 \n",
             // The same via and dev, put there by an admin, NetworkManager
-            // or a routing daemon (our add names no protocol).
+            // or a routing daemon (ours is `proto boot`).
             "203.0.113.7 via 192.168.1.1 dev eth0 proto static \n",
             "203.0.113.7 via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.20 metric 0 \n",
             // A longer address that merely starts with ours.
@@ -6757,6 +6763,47 @@ mod netns_teardown_tests {
             "the endpoint route an earlier session left survived the disconnect: {after:?}"
         );
         assert_eq!(resolv_conf(), before);
+    }
+
+    /// The link goes and comes back while we are connected. The routes this
+    /// session put on it went with it, and NetworkManager put its own back:
+    /// here 10.0.0.0/8, the network of a company, by the gateway that ours
+    /// used. A delete by destination, gateway and interface alone took that
+    /// one at the disconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_disconnect_leaves_a_route_that_took_the_place_of_ours() {
+        assert_isolated();
+        plain_resolv_conf();
+        const PLACE: [&str; 5] = ["10.0.0.0/8", "via", "10.99.0.1", "dev", "uplink0"];
+        const THEIRS: [&str; 4] = ["proto", "dhcp", "metric", "100"];
+
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let tunnel = LinuxTunnel::create(config(&relay), true)
+            .await
+            .expect("create the tunnel");
+        tunnel
+            .start(key)
+            .await
+            .expect("start() against the namespace's dummy uplink");
+        let ours_went = ip(&[&["route", "del"][..], &PLACE[..]].concat());
+        let theirs_came = ip(&[&["route", "add"][..], &PLACE[..], &THEIRS[..]].concat());
+
+        let stopped = tunnel.stop().await;
+        let left = ip(&["route", "show", PLACE[0]]).1;
+        let _ = ip(&[&["route", "del"][..], &PLACE[..], &THEIRS[..]].concat());
+        assert!(
+            ours_went.0,
+            "precondition: sharing put it in: {ours_went:?}"
+        );
+        assert!(theirs_came.0, "precondition: {theirs_came:?}");
+        stopped.expect("stop()");
+        assert!(
+            left.contains("proto dhcp"),
+            "the disconnect took a route that is not ours: {left:?}"
+        );
+        assert!(net().nothing_of_ours());
     }
 
     /// read(2)-family syscalls this process has made (`syscr`), what `perf

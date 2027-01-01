@@ -10,8 +10,9 @@
 # endpoint route a killed session left via the uplink, whose record it keeps
 # in /run/birdovpn - the namespace's private /run below; MR-2051: an endpoint
 # route an earlier session left exactly as a start adds it is taken as ours
-# and removed at the disconnect; MR-2040: an idle tunnel neither polls birdo0
-# nor wakes in a loop, and a packet from the relay is decrypted onto birdo0;
+# and removed at the disconnect, while a route NetworkManager put in the place
+# of ours stays there; MR-2040: an idle tunnel neither polls birdo0 nor wakes in
+# a loop, and a packet from the relay is decrypted onto birdo0;
 # MR-2115: a failed `resolvectl domain birdo0 ~.` fails the connect, and the
 # unwind leaves nothing behind; MR-782: a server switch through the manager
 # lets no routable IPv6 out of the uplink between the two tunnels, from an
