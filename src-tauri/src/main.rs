@@ -931,10 +931,12 @@ fn main() {
             // channel coalesces bursts, and one consumer keeps them in order;
             // the `seq` in each status lets the UI drop anything stale. Needs
             // no window: emitting with none open is a no-op, and the tray
-            // update is Rust's own.
+            // update is Rust's own. What the name watch sees goes the same way.
             {
                 let handle = app.handle().clone();
                 let mut changes = app.state::<VpnManager>().subscribe_status();
+                let mut names = vpn::name_watch::subscribe();
+                tauri::async_runtime::spawn(vpn::name_watch::run(handle.clone()));
                 tauri::async_runtime::spawn(async move {
                     loop {
                         let status = commands::vpn::build_vpn_status(
@@ -944,7 +946,11 @@ fn main() {
                         .await;
                         let _ = handle.emit("vpn-status-changed", &status);
                         commands::tray::apply_tray_status(&handle, &status);
-                        if changes.changed().await.is_err() {
+                        let open = tokio::select! {
+                            changed = changes.changed() => changed.is_ok(),
+                            changed = names.changed() => changed.is_ok(),
+                        };
+                        if !open {
                             break;
                         }
                     }

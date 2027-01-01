@@ -2206,6 +2206,11 @@ impl WintunTunnel {
         }
     }
 
+    /// The name servers this tunnel was built with.
+    pub fn name_servers(&self) -> &[String] {
+        &self.config.dns
+    }
+
     /// Time since the last completed WireGuard handshake (W1-002). `None` once
     /// the WireGuard session is gone (the tunnel is being stopped).
     pub async fn handshake_age(&self) -> Option<Duration> {

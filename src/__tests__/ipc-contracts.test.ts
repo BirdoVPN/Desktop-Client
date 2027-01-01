@@ -77,6 +77,7 @@ const V2_STATUS_SNAKE = {
   quantum_active: true,
   pq_mode: 'bilateral',
   dns_degraded: ['Ethernet: 192.0.2.53 still set'],
+  names_elsewhere: true,
 };
 
 /** The same, as it arrives if Rust keeps `rename_all = "camelCase"`. */
@@ -102,6 +103,7 @@ const V2_STATUS_CAMEL = {
   quantumActive: true,
   pqMode: 'bilateral',
   dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
+  namesElsewhere: true,
 };
 
 describe('VpnStatus (contract §1) → parseVpnStatus', () => {
@@ -130,6 +132,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       stealthNotInPlan: true,
       quantumActive: true,
       dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
+      namesElsewhere: true,
       gaveUp: null,
     });
   });
@@ -173,6 +176,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
     expect(st.killSwitchBlocking).toBe(false);
     expect(st.killSwitchAlwaysOn).toBeNull();
     expect(st.killSwitchHeldOver).toBe(false);
+    expect(st.namesElsewhere).toBe(false);
   });
 
   it('rejects what is not a status instead of throwing or guessing', () => {

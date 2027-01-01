@@ -1755,6 +1755,17 @@ impl VpnManager {
         *self.uncommitted.lock() = None;
     }
 
+    /// The name servers of the live tunnel; none without a tunnel, or while it
+    /// is busy.
+    pub async fn name_servers(&self) -> Vec<String> {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => guard
+                .as_ref()
+                .map_or_else(Vec::new, |tunnel| tunnel.name_servers().to_vec()),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Time since the live tunnel's last completed WireGuard handshake
     /// (W1-002). `None` when there is no tunnel with a WireGuard session.
     pub async fn handshake_age(&self) -> Option<Duration> {

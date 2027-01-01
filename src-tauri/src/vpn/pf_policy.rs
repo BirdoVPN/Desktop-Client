@@ -18,13 +18,16 @@
 //! | `lo0`                                    | local IPC, the stealth helper     |
 //! | the tunnel's own utun, BY NAME           | traffic already inside the VPN    |
 //! | DHCP, both directions                    | the LAN lease outlives the block  |
-//! | the LAN ranges, with Local Network Sharing | printers, NAS, AirPlay          |
+//! | the LAN ranges, with Local Network Sharing | printers, NAS, AirPlay; no name server but the user's own |
 //! | root's tcp/443 to `<birdo_control>`      | the control plane: API and DoH    |
 //! | the relay, both directions               | the re-dial                       |
 //!
 //! Everything else, IPv6 included, meets `block drop all`.
 
-use crate::vpn::dns_hold::{DnsHoldExempt, Ipv4Hold};
+use crate::api::types::VpnConfig;
+use crate::vpn::dns_hold::{
+    dns_hold_exempt, is_lan_address, DnsHoldExempt, Ipv4Hold, DNS_HOLD_PORTS,
+};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Marker anchor in EVERY ruleset we load (this block-all and the IPv6 leak
@@ -57,6 +60,14 @@ pub(crate) const DNS_HOLD_TABLE: &str = "birdo_dns_hold_exempt";
 /// tell the full hold from the DNS-only one it falls back to.
 pub(crate) const IPV4_HOLD_ANCHOR: &str = "com.birdo.vpn.ipv4hold";
 
+/// The pf table of the name servers a session may ask beside its tunnel
+/// ([`names_rules`]).
+pub(crate) const NAMES_TABLE: &str = "birdo_names";
+
+/// The IPv4 ranges of a home or office network, as Local Network Sharing means
+/// them.
+const LAN_RANGES: &str = "{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }";
+
 /// The pf table the control-plane permit is scoped to.
 pub(crate) const CONTROL_PLANE_TABLE: &str = "birdo_control";
 
@@ -80,6 +91,9 @@ pub(crate) struct BlockAll<'a> {
     pub euid: u32,
     /// Local Network Sharing.
     pub lan_sharing: bool,
+    /// The user's own name servers in the home network. Read only with
+    /// `lan_sharing`.
+    pub lan_name_servers: &'a [Ipv4Addr],
 }
 
 /// `utun` followed by a unit number, as `create_utun_device` names it
@@ -169,10 +183,25 @@ pub(crate) fn block_all_ruleset(b: &BlockAll<'_>) -> String {
     // dropped tunnel does not also take out the printer and the NAS. Includes
     // 169.254/16 for mDNS/Bonjour, which is what actually makes AirPlay and
     // printer discovery work.
+    //
+    // Not for website names: those go through the tunnel, so the router is not
+    // asked, only a name server the user has entered. mDNS, LLMNR and
+    // NetBIOS have ports of their own and are let through. `return`, so that
+    // whoever asks the router knows at once. The addresses are the LAN's only:
+    // a relay on port 53 keeps its permit below.
     if b.lan_sharing {
-        r.push_str(
-            "pass quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } no state\n",
-        );
+        let ports = DNS_HOLD_PORTS.join(" ");
+        if !b.lan_name_servers.is_empty() {
+            let own: Vec<String> = b.lan_name_servers.iter().map(Ipv4Addr::to_string).collect();
+            r.push_str(&format!(
+                "pass out quick inet proto {{ udp tcp }} to {{ {} }} port {{ {ports} }} no state\n",
+                own.join(", ")
+            ));
+        }
+        r.push_str(&format!(
+            "block return out quick inet proto {{ udp tcp }} to {LAN_RANGES} port {{ {ports} }}\n\
+             pass quick to {LAN_RANGES} no state\n"
+        ));
     }
 
     // SELF-PERMIT: let OUR OWN process reach the control plane.
@@ -355,8 +384,112 @@ pub(crate) fn ipv4_hold_loaded(live_rules: &str) -> bool {
         .any(|l| l.trim_start().starts_with(&line))
 }
 
+/// Which name servers a session may ask beside its tunnel. Everyone else is
+/// asked through the tunnel or not at all, whichever program is asking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionNames {
+    /// The relay: it may listen on a name port, and the tunnel's own packets to
+    /// it go outside. `None` for a hostname endpoint, as in the DNS hold.
+    pub relay: Option<IpAddr>,
+    /// The name servers in the home network that the user has entered; the
+    /// router's, which nobody has entered, is not among them. Kill switch off,
+    /// they answer with or without Local Network Sharing: only the block-all
+    /// asks for it, as for the rest of the home network.
+    pub lan: Vec<Ipv4Addr>,
+    /// The session's name servers on the internet. The routes take them into
+    /// the tunnel. They are let through here for the time after a killed run:
+    /// the system still asks them then, and pf keeps our rules until the next
+    /// start, so with the kill switch off the Mac would find no website.
+    pub session: Vec<IpAddr>,
+}
+
+impl SessionNames {
+    /// For a session of `config`. A name server of the VPN's own on a private
+    /// address is in neither list: it is inside the tunnel only.
+    pub(crate) fn of(config: &VpnConfig) -> Self {
+        let own: &[String] = if config.custom_dns { &config.dns } else { &[] };
+        let beside = dns_hold_exempt(&config.endpoint, own, true);
+        Self {
+            relay: beside.relay,
+            lan: beside
+                .lan_resolvers
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(*v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect(),
+            session: config
+                .dns
+                .iter()
+                .filter_map(|d| d.parse::<IpAddr>().ok())
+                .filter(|ip| !is_lan_address(ip))
+                .collect(),
+        }
+    }
+
+    /// Every address above, each once.
+    fn addresses(&self) -> Vec<IpAddr> {
+        let lan = self.lan.iter().map(|ip| IpAddr::V4(*ip));
+        let mut all: Vec<IpAddr> = Vec::new();
+        for ip in self
+            .relay
+            .into_iter()
+            .chain(lan)
+            .chain(self.session.iter().copied())
+        {
+            if !all.contains(&ip) {
+                all.push(ip);
+            }
+        }
+        all
+    }
+}
+
+/// Website names only through the tunnel on `tunnel`, with the kill switch off:
+/// one line that goes into the leak block ahead of every filter anchor
+/// ([`with_dns_hold`]). The routes alone do not do it: the home network is
+/// reached beside the tunnel, and with it the router, which answers names too.
+///
+/// It names our own interface and stops the ports on every other one, so it
+/// holds for a second VPN's adapter and for a network that is joined later.
+/// `return`, as the leak block itself: whoever asked knows at once and can ask
+/// the next name server. The LAN name ports of the DNS hold (137, 5353, 5355)
+/// are not in it: they find printers and speakers, not websites.
+pub(crate) fn names_rules(tunnel: &str, names: &SessionNames) -> String {
+    let addresses: Vec<String> = names.addresses().iter().map(IpAddr::to_string).collect();
+    let (table, to) = if addresses.is_empty() {
+        (String::new(), "any".to_string())
+    } else {
+        (
+            format!(
+                "table <{NAMES_TABLE}> const {{ {} }}\n",
+                addresses.join(", ")
+            ),
+            format!("! <{NAMES_TABLE}>"),
+        )
+    };
+    format!(
+        "{table}{NAMES_RULE}{tunnel} proto {{ udp tcp }} to {to} port {{ {} }}\n",
+        DNS_HOLD_PORTS.join(" ")
+    )
+}
+
+/// How the line of [`names_rules`] starts, in our text and in pf's printout.
+const NAMES_RULE: &str = "block return out quick on ! ";
+
+/// The interface `text` leaves the names to ([`names_rules`]): our ruleset text
+/// and pf's printout of it alike.
+pub(crate) fn names_tunnel(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(NAMES_RULE))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .find(|name| is_utun_name(name))
+        .map(str::to_string)
+}
+
 /// `baseline` (one of the IPv6 leak block rulesets) with `hold`
-/// ([`dns_hold_rules`]) put in ahead of its first filter anchor.
+/// ([`dns_hold_rules`], [`names_rules`]) put in ahead of its first filter anchor.
 ///
 /// AHEAD of every anchor, so nothing evaluated in one can pass a held query
 /// first: `com.apple/*` in the full ruleset, whose sub-anchors other parts of
@@ -621,6 +754,8 @@ pub(crate) struct Observed {
     pub dns_hold_loaded: bool,
     /// MR-2255: and its IPv4 half.
     pub ipv4_hold_loaded: bool,
+    /// The interface the live leak block leaves the names to.
+    pub names_tunnel: Option<String>,
 }
 
 impl Observed {
@@ -636,6 +771,7 @@ impl Observed {
             tunnel_permits: tunnel_permits(&rules),
             dns_hold_loaded: dns_hold_loaded(&rules),
             ipv4_hold_loaded: ipv4_hold_loaded(&rules),
+            names_tunnel: names_tunnel(&rules),
         })
     }
 
@@ -679,7 +815,8 @@ pub(crate) struct Inputs {
 /// passes apart, as `iptables_watchdog::FirstArm` does it on Linux: a pf that
 /// takes no ruleset at all is not asked every 30 s for the whole session, and
 /// one that recovers has the block within two minutes. The loads of one streak
-/// are counted, so only the one that opens it is reported as an error.
+/// are counted, so only the one that opens it is reported as an error. The line
+/// of [`names_rules`], if pf refuses it, is asked for again at the same pace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Again {
     /// Loads of the watchdog's that failed in a row.
@@ -731,6 +868,12 @@ pub(crate) struct PfState {
     /// MR-1125: the utun the live tunnel runs on — the ONLY interface the
     /// block-all permits. Recorded the moment the device is created.
     pub tunnel: Option<String>,
+    /// Which name servers the session on that tunnel may ask beside it. Set
+    /// together with `tunnel`; the leak block says so while a tunnel is up.
+    pub names: Option<SessionNames>,
+    /// The loads of the leak block that left this tunnel's names out, and when
+    /// the watchdog asks for them again.
+    names_again: Again,
     /// N1: the block is WANTED — set by an activation, cleared by every lift
     /// request. `KILLSWITCH_ENABLED` cannot stand in for it: the give-up
     /// lifts the block but leaves the intent set (F3), so a give-up lift that
@@ -768,6 +911,8 @@ impl PfState {
             ipv6_baseline: false,
             token: None,
             tunnel: None,
+            names: None,
+            names_again: Again::new(),
             wanted: false,
             again: Again::new(),
             stale: false,
@@ -792,7 +937,21 @@ impl PfState {
             control_plane: &inputs.control_plane,
             euid: inputs.euid,
             lan_sharing: inputs.lan_sharing,
+            lan_name_servers: self.names.as_ref().map_or(&[][..], |n| n.lan.as_slice()),
         })
+    }
+
+    /// The interface the names belong to: the live tunnel's, once its session's
+    /// name servers are known.
+    fn names_owner(&self) -> Option<(&str, &SessionNames)> {
+        let tunnel = self.tunnel.as_deref().filter(|t| is_utun_name(t))?;
+        Some((tunnel, self.names.as_ref()?))
+    }
+
+    /// Whether `seen` leaves the names to the live tunnel's interface, and to
+    /// no other.
+    fn names_in(&self, seen: &Observed) -> bool {
+        seen.names_tunnel.as_deref() == self.names_owner().map(|(tunnel, _)| tunnel)
     }
 
     /// Whether pf's answer is the block we want: running, the block-all
@@ -1243,15 +1402,22 @@ impl PfState {
         // MR-2135: and with the DNS hold in it exactly while one is wanted —
         // a lift that did not take is retried here, as is a hold another
         // tool's ruleset replaced.
-        if seen.as_ref().is_ok_and(|s| {
+        let in_force = seen.as_ref().is_ok_and(|s| {
             s.enabled
                 && s.marker_loaded
                 && s.has_inet6
                 && s.dns_hold_loaded == self.dns_hold.is_some()
-        }) {
+        });
+        // The names likewise. A pf that refuses their line is asked for it at
+        // the pace of [`Again`], and has put nothing back while it still does.
+        if in_force && (seen.as_ref().is_ok_and(|s| self.names_in(s)) || !self.names_again.due()) {
             return None;
         }
-        Some(self.load_ipv6_baseline(pf))
+        let loaded = self.load_ipv6_baseline(pf);
+        if in_force && loaded.is_ok() && self.names_again.failed > 0 {
+            return None;
+        }
+        Some(loaded)
     }
 
     /// Engage the block-all if the kill switch is armed — `intent` read under
@@ -1376,6 +1542,7 @@ impl PfState {
         name: &str,
     ) -> Result<(), String> {
         self.tunnel = Some(name.to_string());
+        self.names_again = Again::new();
         self.reload_if_loaded(pf, inputs)
     }
 
@@ -1568,15 +1735,60 @@ impl PfState {
     /// MR-2255: a hold with its IPv4 half that pf refuses falls back to the
     /// DNS-only hold first, so the IPv4 half can never cost the switch the
     /// DNS hold it had before.
+    ///
+    /// While a tunnel is up it also leaves the names to that tunnel
+    /// ([`names_rules`]). If pf refuses that line, everything else goes in
+    /// without it, and the watchdog asks for it again.
     fn load_ipv6_baseline(&mut self, pf: &impl Pf) -> Result<(), String> {
-        let load_held = |exempt: &DnsHoldExempt| {
-            let hold = dns_hold_rules(exempt);
+        let names = self
+            .names_owner()
+            .map(|(tunnel, names)| names_rules(tunnel, names));
+        let loaded = match &names {
+            Some(names) => self.load_leak_block(pf, names).or_else(|e| {
+                // Once for a tunnel, however often it is asked for.
+                if self.names_again.failed == 0 {
+                    tracing::warn!(
+                        "The leak block with the names left to the tunnel failed to load ({e}); \
+                         loading it without that line"
+                    );
+                }
+                self.load_leak_block(pf, "")
+            }),
+            None => self.load_leak_block(pf, ""),
+        };
+        loaded?;
+        self.stale = false;
+        self.hold_reference(pf);
+        let seen = Observed::read(pf)
+            .map_err(|e| format!("IPv6 leak block could not be read back: {e}"))?;
+        if self.names_in(&seen) {
+            self.names_again = Again::new();
+        } else {
+            self.names_again.one_more_failed();
+        }
+        if !seen.enabled {
+            return Err("IPv6 leak block is not enforced: pf is not enabled".to_string());
+        }
+        if !seen.has_inet6 {
+            return Err(
+                "IPv6 leak block did not take effect (pf reports no inet6 rules)".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The leak block with `names` ([`names_rules`], or nothing) and the hold a
+    /// server switch has set, as far as pf takes the hold.
+    fn load_leak_block(&self, pf: &impl Pf, names: &str) -> Result<(), String> {
+        let load_with = |rules: &str| {
             load_full_or_minimal(
                 pf,
-                &with_dns_hold(IPV6_RULESET_FULL, &hold),
-                &with_dns_hold(IPV6_RULESET_MINIMAL, &hold),
+                &with_dns_hold(IPV6_RULESET_FULL, rules),
+                &with_dns_hold(IPV6_RULESET_MINIMAL, rules),
             )
         };
+        let load_held =
+            |exempt: &DnsHoldExempt| load_with(&format!("{}{names}", dns_hold_rules(exempt)));
         match self.dns_hold.as_ref() {
             Some(exempt) => {
                 let held = match load_held(exempt) {
@@ -1594,24 +1806,12 @@ impl PfState {
                         "MR-2135: the IPv6 leak block with the DNS hold failed to load ({e}); \
                          loading it without the hold"
                     );
-                    load_full_or_minimal(pf, IPV6_RULESET_FULL, IPV6_RULESET_MINIMAL)?;
+                    load_with(names)?;
                 }
+                Ok(())
             }
-            None => load_full_or_minimal(pf, IPV6_RULESET_FULL, IPV6_RULESET_MINIMAL)?,
+            None => load_with(names),
         }
-        self.stale = false;
-        self.hold_reference(pf);
-        let seen = Observed::read(pf)
-            .map_err(|e| format!("IPv6 leak block could not be read back: {e}"))?;
-        if !seen.enabled {
-            return Err("IPv6 leak block is not enforced: pf is not enabled".to_string());
-        }
-        if !seen.has_inet6 {
-            return Err(
-                "IPv6 leak block did not take effect (pf reports no inet6 rules)".to_string(),
-            );
-        }
-        Ok(())
     }
 }
 
@@ -1670,6 +1870,10 @@ pub(crate) fn tunnel_permits(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A name server of the user's own in the home network.
+#[cfg(test)]
+const HOME_SERVER: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 2);
+
 /// The ruleset shapes a session can load: every input on and off.
 #[cfg(test)]
 fn every_shape<'a>(control_plane: &'a [Ipv4Addr]) -> Vec<BlockAll<'a>> {
@@ -1677,13 +1881,16 @@ fn every_shape<'a>(control_plane: &'a [Ipv4Addr]) -> Vec<BlockAll<'a>> {
     for relay in [None, Some(Ipv4Addr::new(203, 0, 113, 7))] {
         for tunnel_interface in [None, Some("utun3"), Some("utun17"), Some("utun255")] {
             for lan_sharing in [false, true] {
-                shapes.push(BlockAll {
-                    relay,
-                    tunnel_interface,
-                    control_plane,
-                    euid: 0,
-                    lan_sharing,
-                });
+                for lan_name_servers in [&[][..], &[HOME_SERVER][..]] {
+                    shapes.push(BlockAll {
+                        relay,
+                        tunnel_interface,
+                        control_plane,
+                        euid: 0,
+                        lan_sharing,
+                        lan_name_servers,
+                    });
+                }
             }
         }
     }
@@ -1705,6 +1912,7 @@ mod tests {
             control_plane,
             euid: 0,
             lan_sharing: false,
+            lan_name_servers: &[],
         })
     }
 
@@ -1752,6 +1960,16 @@ mod tests {
                     allowed.push(format!("pass quick on {t} all"));
                 }
                 if shape.lan_sharing {
+                    if !shape.lan_name_servers.is_empty() {
+                        allowed.push(
+                            "pass out quick inet proto { udp tcp } to { 192.168.1.2 } port { 53 853 } no state"
+                                .to_string(),
+                        );
+                    }
+                    allowed.push(
+                        "block return out quick inet proto { udp tcp } to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } port { 53 853 }"
+                            .to_string(),
+                    );
                     allowed.push(
                         "pass quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } no state"
                             .to_string(),
@@ -1919,6 +2137,7 @@ mod tests {
             control_plane: &[DOH],
             euid: 0,
             lan_sharing: true,
+            lan_name_servers: &[],
         });
         for rule in [
             "pass out quick inet proto { udp tcp } to 203.0.113.7 keep state\n",
@@ -1935,6 +2154,7 @@ mod tests {
             control_plane: &[DOH],
             euid: 0,
             lan_sharing: false,
+            lan_name_servers: &[],
         });
         assert!(!without.contains("203.0.113.7"), "{without}");
         assert!(!without.contains("10.0.0.0/8"), "{without}");
@@ -2049,6 +2269,8 @@ mod tests {
         /// What the reference journal holds (N3).
         journal: RefCell<Option<PfRef>>,
         live: RefCell<String>,
+        /// The text of the last ruleset it took, tables included.
+        given: RefCell<String>,
         /// What `pfctl -s nat` prints, and whether it fails.
         nat: &'static str,
         nat_fails: bool,
@@ -2154,6 +2376,7 @@ mod tests {
             }
             if !self.load_lost {
                 *self.live.borrow_mut() = pf_prints(rules);
+                *self.given.borrow_mut() = rules.to_string();
             }
             Ok(())
         }
@@ -3459,6 +3682,353 @@ mod tests {
         );
     }
 
+    // ── Website names only through the tunnel ──────────────────────────
+
+    const OURS: Ipv4Addr = Ipv4Addr::new(1, 0, 0, 1);
+
+    fn config(endpoint: &str, dns: &[&str], custom_dns: bool) -> VpnConfig {
+        VpnConfig {
+            server_id: "test".into(),
+            key_id: "k".into(),
+            public_key: String::new(),
+            server_public_key: String::new(),
+            preshared_key: None,
+            endpoint: endpoint.into(),
+            allowed_ips: vec!["0.0.0.0/0".into()],
+            dns: dns.iter().map(ToString::to_string).collect(),
+            custom_dns,
+            client_ip: "10.8.0.2".into(),
+            client_ipv6: None,
+            allowed_ips_v6: Vec::new(),
+            mtu: 1420,
+            persistent_keepalive: 25,
+        }
+    }
+
+    /// What the routes of a session say about names: ours, and nothing in the
+    /// home network.
+    fn names() -> SessionNames {
+        let ours = ["1.1.1.1", "1.0.0.1"];
+        SessionNames::of(&config("203.0.113.7:51820", &ours, false))
+    }
+
+    /// A session with the kill switch off, its tunnel on utun4.
+    fn session() -> (FakePf, PfState) {
+        let pf = FakePf::default();
+        let mut state = PfState::new();
+        state.names = Some(names());
+        assert_eq!(state.tunnel_up(&pf, &inputs(), "utun4"), Ok(()));
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        (pf, state)
+    }
+
+    fn left_to(pf: &FakePf) -> Option<String> {
+        names_tunnel(&pf.rules().unwrap())
+    }
+
+    #[test]
+    fn a_session_asks_beside_the_tunnel_only_whom_it_has_to() {
+        // The VPN's own private name server is inside the tunnel only.
+        let ours = config("203.0.113.7:53", &["10.13.13.1", "1.1.1.1"], false);
+        let of = SessionNames::of(&ours);
+        assert_eq!(of.relay, Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(of.lan, Vec::<Ipv4Addr>::new());
+        assert_eq!(of.session, vec![IpAddr::V4(DOH)]);
+
+        // The user's own, in the home network and on the internet.
+        let own = config("203.0.113.7:51820", &["192.168.1.2", "9.9.9.9"], true);
+        let of = SessionNames::of(&own);
+        assert_eq!(of.lan, vec![HOME_SERVER]);
+        assert_eq!(of.session, vec!["9.9.9.9".parse::<IpAddr>().unwrap()]);
+        // Not known yet, as for the DNS hold.
+        let host = config("relay.example.net:51820", &["1.1.1.1"], false);
+        assert_eq!(SessionNames::of(&host).relay, None);
+    }
+
+    /// Kill switch off and Local Network Sharing off: a name server in the home
+    /// network answers when the user has entered it. The router's, which nobody
+    /// has entered, does not.
+    #[test]
+    fn a_home_name_server_answers_only_when_the_user_has_entered_it() {
+        let answers = |entered: bool, server: &str| {
+            let (pf, mut state) = (FakePf::default(), PfState::new());
+            let session = config("203.0.113.7:51820", &["192.168.1.2"], entered);
+            state.names = Some(SessionNames::of(&session));
+            assert!(!inputs().lan_sharing);
+            assert_eq!(state.tunnel_up(&pf, &inputs(), "utun4"), Ok(()));
+            assert_eq!(state.ipv6_on(&pf), Ok(()));
+            let given = pf.given.borrow();
+            assert!(given.contains(" on ! utun4 proto { udp tcp } to ! <birdo_names> port { 53 "));
+            let table = given
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("table <birdo_names> const { ")?
+                        .strip_suffix(" }")
+                })
+                .expect("whom the line lets through");
+            table.split(", ").any(|ip| ip == server)
+        };
+        assert!(answers(true, "192.168.1.2"));
+        assert!(!answers(true, "192.168.1.1"), "the router's");
+        assert!(!answers(false, "192.168.1.2"), "one that nobody entered");
+    }
+
+    #[test]
+    fn the_line_names_the_tunnel_the_ports_and_the_exceptions() {
+        let names = SessionNames {
+            relay: Some(IpAddr::V4(DOH)),
+            lan: vec![HOME_SERVER],
+            session: vec![IpAddr::V4(DOH), IpAddr::V4(OURS)],
+        };
+        assert_eq!(
+            names_rules("utun17", &names),
+            "table <birdo_names> const { 1.1.1.1, 192.168.1.2, 1.0.0.1 }\n\
+             block return out quick on ! utun17 proto { udp tcp } to ! <birdo_names> port { 53 853 }\n"
+        );
+        assert_eq!(
+            names_rules("utun17", &SessionNames::default()),
+            "block return out quick on ! utun17 proto { udp tcp } to any port { 53 853 }\n"
+        );
+    }
+
+    #[test]
+    fn the_line_is_told_from_every_other_rule() {
+        let ours = names_rules("utun17", &names());
+        assert_eq!(names_tunnel(&ours).as_deref(), Some("utun17"));
+        assert_eq!(
+            names_tunnel(
+                "anchor \"com.birdo.vpn\" all\n\
+                 block return out quick on ! utun3 proto udp from any to ! <birdo_names> port = 53"
+            )
+            .as_deref(),
+            Some("utun3")
+        );
+        for other in [
+            "",
+            "block return quick inet6 all",
+            "block return out quick on utun3 proto udp from any to any port = 53",
+            "block return out quick on ! en0 proto udp from any to any port = 53",
+            "pass out quick on ! utun3 proto udp from any to any port = 53",
+        ] {
+            assert_eq!(names_tunnel(other), None, "{other}");
+        }
+        for baseline in [IPV6_RULESET_FULL, IPV6_RULESET_MINIMAL] {
+            assert_eq!(names_tunnel(&pf_prints(baseline)), None);
+        }
+        for shape in every_shape(&[DOH]) {
+            assert_eq!(names_tunnel(&pf_prints(&block_all_ruleset(&shape))), None);
+        }
+    }
+
+    /// Kill switch off: the leak block carries the line while the tunnel is up,
+    /// ahead of whatever could let a name out first, and goes with the session.
+    #[test]
+    fn while_a_tunnel_is_up_the_leak_block_leaves_the_names_to_it() {
+        let (pf, mut state) = session();
+        assert_eq!(left_to(&pf).as_deref(), Some("utun4"));
+        assert!(ipv6_contained(&pf) && !holds_dns(&pf));
+        let rules = pf.rules().unwrap();
+        let at = rules.lines().position(|l| l.starts_with(NAMES_RULE));
+        for (i, line) in rules.lines().enumerate() {
+            if line.starts_with("anchor \"") || line.starts_with("pass ") {
+                assert!(at < Some(i), "{line} is ahead of the names:\n{rules}");
+            }
+        }
+        state.ipv6_off(&pf, false);
+        assert_eq!(left_to(&pf), None, "the session is over");
+    }
+
+    /// Without a tunnel there is nobody to leave the names to.
+    #[test]
+    fn without_a_tunnel_the_leak_block_is_as_shipped() {
+        let shipped = pf_prints(IPV6_RULESET_FULL);
+        for (tunnel, with_names) in [
+            (None, true),
+            (Some("utun4"), false),
+            (Some("en0 all"), true),
+            (None, false),
+        ] {
+            let pf = FakePf::default();
+            let mut state = PfState::new();
+            state.tunnel = tunnel.map(str::to_string);
+            state.names = with_names.then(names);
+            assert_eq!(state.ipv6_on(&pf), Ok(()), "{tunnel:?}");
+            assert_eq!(pf.rules().unwrap(), shipped, "{tunnel:?}");
+            assert_eq!(state.watchdog(&pf, inputs, 1), None, "{tunnel:?}");
+        }
+    }
+
+    /// A server switch as the manager runs it: the hold goes in with the line,
+    /// and the line follows the new tunnel to its interface.
+    #[test]
+    fn the_names_go_to_the_next_tunnel_of_a_server_switch() {
+        let (pf, mut state) = session();
+        assert_eq!(state.ipv6_hold(&pf), Ok(()));
+        let held = exempt("203.0.113.9:51820", false);
+        assert_eq!(state.dns_hold_on(&pf, held, 1), Ok(()));
+        assert!(holds_dns(&pf));
+        assert_eq!(left_to(&pf).as_deref(), Some("utun4"));
+
+        state.ipv6_off(&pf, true);
+        assert_eq!(state.tunnel_down(&pf, &inputs(), "utun4"), Ok(()));
+        assert!(holds_dns(&pf) && ipv6_contained(&pf));
+
+        state.names = Some(names());
+        assert_eq!(state.tunnel_up(&pf, &inputs(), "utun6"), Ok(()));
+        assert_eq!(state.ipv6_on(&pf), Ok(()), "the new tunnel's start");
+        assert!(holds_dns(&pf));
+        assert_eq!(left_to(&pf).as_deref(), Some("utun6"));
+        assert_eq!(state.dns_hold_off(&pf, 1), Ok(()));
+        assert!(!holds_dns(&pf) && ipv6_contained(&pf));
+        assert_eq!(left_to(&pf).as_deref(), Some("utun6"));
+    }
+
+    /// The kill switch turned off in a session: its lift lands on the line too.
+    #[test]
+    fn a_lift_of_the_block_all_leaves_the_names_to_the_tunnel() {
+        let (pf, mut state) = engaged();
+        state.names = Some(names());
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        assert_eq!(left_to(&pf), None, "the block-all says it its own way");
+        assert_eq!(state.lift_if_loaded(&pf), Ok(true));
+        assert_eq!(left_to(&pf).as_deref(), Some("utun4"));
+    }
+
+    /// Another tool's ruleset, or a line that names an interface the tunnel is
+    /// no longer on: the next pass puts it right, and then leaves pf alone.
+    #[test]
+    fn the_watchdog_puts_the_names_right() {
+        let (pf, mut state) = session();
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        let without = pf_prints(IPV6_RULESET_FULL);
+        let elsewhere = pf.rules().unwrap().replace("utun4", "utun9");
+        for wrong in [without, elsewhere] {
+            *pf.live.borrow_mut() = wrong;
+            assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+            assert_eq!(left_to(&pf).as_deref(), Some("utun4"));
+            assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        }
+    }
+
+    /// A pf that refuses the line costs the session neither its IPv6 block nor
+    /// the hold of a server switch, and a refused hold does not cost the line.
+    #[test]
+    fn a_refused_line_costs_nothing_else() {
+        let (pf, mut state) = session();
+        let pf = FakePf {
+            refuses: Some(NAMES_TABLE),
+            ..pf
+        };
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        assert!(ipv6_contained(&pf) && state.ipv6_baseline);
+        assert_eq!(left_to(&pf), None);
+        let held = exempt("203.0.113.9:51820", false);
+        assert_eq!(state.dns_hold_on(&pf, held, 1), Ok(()));
+        assert!(holds_dns(&pf));
+        assert_eq!(state.dns_hold_off(&pf, 1), Ok(()));
+
+        // It is asked for again, and is there once pf takes it.
+        let pf = willing(pf);
+        let back = (0..Again::MAX_APART).find_map(|_| state.watchdog(&pf, inputs, 1));
+        assert_eq!(back, Some(Ok(())));
+        assert_eq!(left_to(&pf).as_deref(), Some("utun4"));
+
+        let pf = FakePf {
+            refuses: Some(DNS_HOLD_ANCHOR),
+            ..pf
+        };
+        let held = exempt("203.0.113.9:51820", false);
+        assert!(state.dns_hold_on(&pf, held, 2).is_err());
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        assert_eq!(left_to(&pf).as_deref(), Some("utun4"));
+    }
+
+    /// A pf that goes on refusing the line is asked for it at the pace of the
+    /// block-all, and a pass that put nothing back does not say that it did. The
+    /// next tunnel starts anew.
+    #[test]
+    fn a_line_pf_goes_on_refusing_is_asked_for_further_apart() {
+        let (pf, mut state) = session();
+        let pf = FakePf {
+            refuses: Some(NAMES_TABLE),
+            ..pf
+        };
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        let mut asked = Vec::new();
+        for pass in 1..=16 {
+            let loads = pf.loads.get();
+            assert_eq!(state.watchdog(&pf, inputs, 1), None, "pass {pass}");
+            assert!(ipv6_contained(&pf), "pass {pass}");
+            if pf.loads.get() != loads {
+                asked.push(pass);
+            }
+        }
+        assert_eq!(asked, [1, 3, 7, 11, 15]);
+
+        assert_eq!(state.tunnel_up(&pf, &inputs(), "utun6"), Ok(()));
+        assert_eq!(state.names_again, Again::new());
+        // Another tool's ruleset is no refusal: it is replaced at once.
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        pf.load_default().unwrap();
+        assert_eq!(state.watchdog(&pf, inputs, 1), Some(Ok(())));
+        assert!(ipv6_contained(&pf));
+    }
+
+    /// Kill switch on with Local Network Sharing: the printer is let through,
+    /// the router's name server is not, and the user's own one is.
+    #[test]
+    fn the_block_all_lets_no_names_out_to_the_home_network() {
+        let sharing = || Inputs {
+            lan_sharing: true,
+            ..inputs()
+        };
+        let own = config("203.0.113.7:53", &["192.168.1.2"], true);
+        let mut state = PfState::new();
+        for (names, home) in [
+            (None, false),
+            (Some(names()), false),
+            (Some(SessionNames::of(&own)), true),
+        ] {
+            state.names = names;
+            let rules = state.block_all(&sharing());
+            let lines: Vec<&str> = rules.lines().collect();
+            let at = |start: &str| lines.iter().position(|l| l.starts_with(start));
+            let block = at("block return out quick inet proto { udp tcp } to { 10.0.0.0/8, ");
+            let lan = at("pass quick to { 10.0.0.0/8, ");
+            assert!(block.is_some() && block < lan, "{rules}");
+            assert!(
+                lines[block.unwrap()].ends_with(" port { 53 853 }"),
+                "{rules}"
+            );
+            let server = at("pass out quick inet proto { udp tcp } to { 192.168.1.2 } port ");
+            assert_eq!(server.is_some(), home, "{rules}");
+            assert!(server < block, "{rules}");
+            // A relay on port 53 is not in the home network: let through.
+            assert!(at("pass out quick inet proto { udp tcp } to 203.0.113.7 ").is_some());
+        }
+        // Without sharing nothing of the home network is let through at all.
+        assert!(!state.block_all(&inputs()).contains("192.168."));
+    }
+
+    /// Before the Mac's start asks pf for anything it says whom the session may
+    /// ask beside the tunnel, and the state has it before the first load.
+    #[test]
+    fn the_mac_start_says_whom_the_session_may_ask() {
+        let mac = include_str!("tunnel_macos.rs").replace('\r', "");
+        let start = &mac[mac.find("    pub async fn start(").expect("start")..];
+        let at = |text: &str| start.find(text).unwrap_or_else(|| panic!("{text}"));
+        let names = at("SessionNames::of(&self.config)");
+        let up = at("tunnel_interface_up(&utun_name, names).await");
+        let block = at("ipv6_block_activate().await");
+        let dns = at("configure_dns(&self.config.dns).await");
+        assert!(names < up && up < block && block < dns);
+
+        let switch = include_str!("../commands/killswitch.rs").replace('\r', "");
+        let up = &switch[switch.find("async fn tunnel_interface_up(").expect("up")..];
+        let set = up.find("pf.names = Some(names);").expect("set");
+        assert!(set < up.find("pf.tunnel_up(").expect("tunnel_up"));
+    }
+
     // ── MR-2255: the rest of IPv4 held across the switch ──────────────
 
     /// A switch onto `endpoint` that holds IPv4 too, as the manager asks.
@@ -3515,6 +4085,7 @@ mod tests {
                         control_plane,
                         euid: 0,
                         lan_sharing,
+                        lan_name_servers: &[],
                     });
                     let block: Vec<&str> = block.lines().collect();
                     for line in held.lines() {
@@ -4985,10 +5556,58 @@ mod pfctl_parse_tests {
             control_plane: &[],
             euid: 0,
             lan_sharing: false,
+            lan_name_servers: &[],
         });
         let printed = pfctl_parse(&rules);
         assert!(block_all_loaded(&printed), "{printed}");
         assert!(!printed.contains(" user "), "{printed}");
+    }
+
+    /// pf parses the leak block with the names left to the tunnel, with and
+    /// without a switch's hold, and prints the line as the read-back wants it,
+    /// ahead of every filter anchor and every pass of the leak block.
+    #[test]
+    #[ignore = "needs root and macOS pfctl; run by tests.yml's pf parse-check step"]
+    fn every_shape_of_the_names_line_parses_and_reads_back() {
+        let shapes = [
+            SessionNames::default(),
+            SessionNames {
+                relay: Some(IpAddr::from([203, 0, 113, 9])),
+                lan: vec![HOME_SERVER],
+                session: vec![IpAddr::from([1, 1, 1, 1]), IpAddr::from([1, 0, 0, 1])],
+            },
+            SessionNames {
+                relay: Some("2001:db8::7".parse().unwrap()),
+                ..SessionNames::default()
+            },
+        ];
+        let hold = dns_hold_rules(&dns_hold_exempt("203.0.113.9:51820", &[], false));
+        for names in &shapes {
+            let line = names_rules("utun17", names);
+            for baseline in [IPV6_RULESET_FULL, IPV6_RULESET_MINIMAL] {
+                for held in [false, true] {
+                    let before = if held { hold.as_str() } else { "" };
+                    let printed = pfctl_parse(&with_dns_hold(baseline, &format!("{before}{line}")));
+                    println!("--- pfctl -nv printout ---\n{printed}");
+                    assert_eq!(names_tunnel(&printed).as_deref(), Some("utun17"));
+                    assert_eq!(dns_hold_loaded(&printed), held, "{printed}");
+                    assert!(marker_loaded(&printed), "{printed}");
+                    let rules: Vec<&str> = printed.lines().map(str::trim).collect();
+                    let ours: Vec<usize> = (0..rules.len())
+                        .filter(|i| rules[*i].starts_with(NAMES_RULE))
+                        .collect();
+                    // One each for udp and tcp, on each of the two ports.
+                    assert_eq!(ours.len(), 4, "{printed}");
+                    for (i, rule) in rules.iter().enumerate() {
+                        let anchor =
+                            rule.starts_with("anchor \"") && !rule.contains(DNS_HOLD_ANCHOR);
+                        if anchor || rule.starts_with("pass") {
+                            assert!(i > ours[3], "{rule} is ahead:\n{printed}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// MR-2135: pf parses the leak block with every shape of the DNS hold in

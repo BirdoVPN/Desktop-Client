@@ -9,9 +9,10 @@
  * Run: npx vitest run src/__tests__/HomeBanners.test.tsx
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { DNS_DEGRADED_COPY, HomeBanners } from '@/components/home/HomeBanners';
+import { LiveAnnouncer } from '@/components/LiveAnnouncer';
+import { DNS_DEGRADED_COPY, HomeBanners, NAMES_ELSEWHERE_COPY } from '@/components/home/HomeBanners';
 import {
   ADDRESS_BLOCKED_COPY,
   DEVICE_LIMIT_COPY,
@@ -21,7 +22,7 @@ import {
   SESSION_LOST_BLOCKED_COPY,
   SESSION_LOST_COPY,
 } from '@/lib/errors';
-import type { IpcError } from '@/lib/ipc';
+import { parseVpnStatus, type IpcError } from '@/lib/ipc';
 import { useAppStore } from '@/store/app-store';
 
 const RAW = 'Wi-Fi: Ethernet DNS 192.0.2.53 still set; SMHNR may race the tunnel';
@@ -70,6 +71,42 @@ describe('the DNS banner', () => {
     render(<HomeBanners onAction={() => {}} />);
     expect(screen.queryByText(DNS_DEGRADED_COPY)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Details' })).not.toBeInTheDocument();
+  });
+});
+
+/** A second VPN answers website names: what Rust's name watch puts into the status. */
+describe('website names answered by something else', () => {
+  const report = (status: Record<string, unknown>) =>
+    act(() => {
+      useAppStore.getState().applyVpnStatus(parseVpnStatus({ state: 'connected', ...status })!);
+    });
+
+  it('is said while it is so, on the screen and to a screen reader, with what to do', () => {
+    render(
+      <>
+        <HomeBanners onAction={() => {}} />
+        <LiveAnnouncer />
+      </>,
+    );
+    const announced = () => screen.getByTestId('vpn-announcer').textContent;
+    report({ namesElsewhere: false });
+    expect(screen.queryByText(NAMES_ELSEWHERE_COPY)).not.toBeInTheDocument();
+    expect(announced()).not.toContain(NAMES_ELSEWHERE_COPY);
+
+    report({ namesElsewhere: true });
+    expect(screen.getByText(NAMES_ELSEWHERE_COPY)).toBeInTheDocument();
+    expect(announced()).toContain(NAMES_ELSEWHERE_COPY);
+    expect(NAMES_ELSEWHERE_COPY).toContain('Turn the other program off.');
+
+    report({ state: 'disconnected', namesElsewhere: false });
+    expect(screen.queryByText(NAMES_ELSEWHERE_COPY)).not.toBeInTheDocument();
+    expect(announced()).not.toContain(NAMES_ELSEWHERE_COPY);
+  });
+
+  it('says nothing when Rust does not say, and never that names are safe', () => {
+    render(<HomeBanners onAction={() => {}} />);
+    report({});
+    expect(document.body.textContent).toBe('');
   });
 });
 

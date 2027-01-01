@@ -934,6 +934,11 @@ pub struct VpnStatus {
     /// be restored on re-attach, but there is no fault to report and nothing the
     /// user could do about one.
     pub dns_degraded: Vec<String>,
+
+    /// Connected, and something other than BirdoVPN was seen answering website
+    /// names, usually a second VPN (`vpn::name_watch`). `false` means not
+    /// seen, never that the lookups are protected.
+    pub names_elsewhere: bool,
 }
 
 /// The one status builder: `get_vpn_status` and the event emitter both call
@@ -960,7 +965,9 @@ pub(crate) async fn build_vpn_status(
         _ => (None, None),
     };
 
+    let connected = published.state == ConnectionState::Connected;
     VpnStatus {
+        names_elsewhere: connected && crate::vpn::name_watch::answered_elsewhere(),
         state: published.state.wire_name(),
         phase: published.phase,
         reconnect_attempt,
@@ -2738,6 +2745,7 @@ mod tests {
             quantum_active: false,
             pq_mode: crate::vpn::birdo_pq::PqMode::Disabled,
             dns_degraded: vec![],
+            names_elsewhere: true,
         };
         let json = serde_json::to_value(&status).unwrap();
         let mut keys: Vec<&str> = json
@@ -2760,6 +2768,7 @@ mod tests {
                 "killSwitchBlocking",
                 "killSwitchHeldOver",
                 "multiHop",
+                "namesElsewhere",
                 "phase",
                 "pqMode",
                 "quantumActive",
@@ -2776,6 +2785,7 @@ mod tests {
         );
         assert_eq!(json["phase"], "handshaking");
         assert_eq!(json["serverOrigin"], "user", "MR-2569");
+        assert_eq!(json["namesElsewhere"], true);
         assert_eq!(json["stealthNotInPlan"], true);
         assert_eq!(json["gaveUp"], serde_json::json!({ "attempts": 10 }));
         assert_eq!(json["error"]["code"], "server_unreachable");

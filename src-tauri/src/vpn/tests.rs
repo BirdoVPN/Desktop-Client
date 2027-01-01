@@ -905,3 +905,472 @@ mod reconnect_request_mapping_tests {
         assert_eq!(mh.pq_client_public_key.as_deref(), Some("pq"));
     }
 }
+
+/// The watch for something else that answers website names while connected.
+#[cfg(test)]
+mod name_watch_tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::super::name_watch::addresses;
+    use super::super::name_watch::{
+        another_answers, follow, mac_asks_another, resolv_conf_asks_another, resolved_asks_another,
+        windows_asks_another, NameRule,
+    };
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    fn ours() -> Vec<IpAddr> {
+        ["198.51.100.53", "2001:db8::53"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect()
+    }
+
+    /// The entry macOS makes of the name servers we write into every service.
+    const MAC_OURS: &str = "\
+resolver #2
+  search domain[0] : home.example
+  nameserver[0] : 198.51.100.53
+  nameserver[1] : 2001:db8::53
+  if_index : 11 (en0)
+  flags    : Request A records
+  reach    : 0x00000002 (Reachable)
+  order    : 200000
+
+";
+    /// A second VPN that takes every name.
+    const MAC_SECOND: &str = "\
+resolver #1
+  search domain[0] : net.example
+  nameserver[0] : 192.0.2.100
+  if_index : 24 (utun5)
+  flags    : Supplemental, Request A records
+  order    : 101200
+
+";
+    /// What always follows, and the home network's entry for one adapter.
+    const MAC_REST: &str = "\
+resolver #3
+  domain   : local
+  options  : mdns
+  timeout  : 5
+  flags    : Request A records
+  order    : 300000
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  nameserver[0] : 192.0.2.1
+  if_index : 11 (en0)
+  flags    : Scoped, Request A records
+";
+
+    fn mac(entries: &[&str]) -> bool {
+        let entries = entries.concat();
+        let list = format!("DNS configuration\n\n{entries}{MAC_REST}");
+        mac_asks_another(&list, &ours())
+    }
+
+    #[test]
+    fn mac_a_second_name_service_for_every_name_is_seen() {
+        assert!(mac(&[MAC_SECOND, MAC_OURS]));
+        // An address may carry its adapter.
+        let with_adapter = MAC_SECOND.replace("192.0.2.100", "fe80::1%utun5");
+        assert!(mac(&[&with_adapter, MAC_OURS]));
+        // Ours in front: macOS asks ours, whatever stands behind it.
+        assert!(!mac(&[MAC_OURS, MAC_SECOND]));
+        // One of ours beside one that is not: either may be asked.
+        assert!(mac(&[&MAC_OURS.replace("2001:db8::53", "192.0.2.100")]));
+    }
+
+    #[test]
+    fn mac_our_own_name_servers_are_no_other_program() {
+        assert!(!mac(&[MAC_OURS]));
+        assert!(!mac(&[&MAC_OURS.replace("db8::53", "db8::53%en0")]));
+    }
+
+    #[test]
+    fn mac_a_name_service_for_its_own_domain_is_not_for_every_name() {
+        let own = MAC_SECOND.replace("search domain[0]", "domain  ");
+        assert!(!mac(&[&own, MAC_OURS]));
+    }
+
+    #[test]
+    fn mac_a_list_that_says_nothing_shows_nothing() {
+        // Only "local" and the entry for one adapter are left.
+        assert!(!mac(&[]));
+        for text in ["", "No DNS configuration available\n", "resolver #1\n"] {
+            assert!(!mac_asks_another(text, &ours()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn linux_the_first_name_server_in_the_file_counts() {
+        let asks = |text: &str| resolv_conf_asks_another(text, &ours());
+        assert!(asks(
+            "# another\nnameserver 192.0.2.100\nsearch a.example\n"
+        ));
+        assert!(asks("nameserver 192.0.2.100\nnameserver 198.51.100.53\n"));
+        assert!(!asks("nameserver 198.51.100.53\nnameserver 192.0.2.100\n"));
+        assert!(!asks("nameserver 2001:db8::53\n"));
+        // Any other program on this computer is another one.
+        assert!(asks("nameserver 127.0.0.1\n"));
+        // systemd-resolved's own address: its links say who is asked.
+        assert!(!asks("nameserver 127.0.0.53\noptions edns0 trust-ad\n"));
+        assert!(!asks("nameserver 127.0.0.54\n"));
+        for text in ["", "search a.example\n", "nameserver\n", "nameserver x\n"] {
+            assert!(!asks(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn linux_only_another_tunnel_that_claims_every_name_counts() {
+        const SERVERS: &str = "\
+Global:
+Link 2 (enp3s0): 192.0.2.1
+Link 7 (birdo0): 198.51.100.53 2001:db8::53
+Link 8 (tun1): 192.0.2.100
+Link 9 (tun2):
+";
+        let tunnel = |link: &str| link != "enp3s0";
+        let asks = |claims: &str| resolved_asks_another(claims, SERVERS, "birdo0", tunnel);
+        assert!(asks(
+            "Global:\nLink 7 (birdo0): ~.\nLink 8 (tun1): ~. a.example\n"
+        ));
+        assert!(asks("Link 8 (tun1): a.example ~.\n"));
+        // Ours, and a home adapter: NetworkManager claims every name for it.
+        assert!(!asks("Link 2 (enp3s0): ~.\nLink 7 (birdo0): ~.\n"));
+        // Only its own names, or no name server to ask.
+        assert!(!asks(
+            "Link 7 (birdo0): ~.\nLink 8 (tun1): a.example ~b.example\n"
+        ));
+        assert!(!asks("Link 7 (birdo0): ~.\nLink 9 (tun2): ~.\n"));
+        assert!(!asks(""));
+    }
+
+    fn rule(name: &str, servers: &str) -> Vec<NameRule> {
+        vec![NameRule {
+            names: vec![name.into()],
+            servers: servers.into(),
+        }]
+    }
+
+    #[test]
+    fn windows_a_rule_for_every_name_counts() {
+        let none = Vec::new();
+        let second = rule(".", "192.0.2.100");
+        let one_domain = rule(".a.example", "192.0.2.100");
+        assert!(windows_asks_another(&none, &second, &ours()));
+        assert!(!windows_asks_another(&none, &one_domain, &ours()));
+        assert!(!windows_asks_another(&none, &none, &ours()));
+        for (servers, another) in [
+            ("198.51.100.53;2001:db8::53", false),
+            ("198.51.100.53; 192.0.2.100", true),
+            ("", false),
+        ] {
+            let rules = rule(".", servers);
+            assert_eq!(windows_asks_another(&none, &rules, &ours()), another);
+        }
+        // Rules from group policy replace the local ones.
+        assert!(windows_asks_another(&second, &none, &ours()));
+        assert!(!windows_asks_another(&one_domain, &second, &ours()));
+    }
+
+    /// Started once with the app, and a change goes to the window at once.
+    #[test]
+    fn the_app_starts_the_watch_and_sends_what_it_sees() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        for line in [
+            "vpn::name_watch::run(handle.clone())",
+            "changed = names.changed() => changed.is_ok(),",
+        ] {
+            assert_eq!(main.matches(line).count(), 1, "{line}");
+        }
+        let status = include_str!("../commands/vpn.rs");
+        let field = "connected && crate::vpn::name_watch::answered_elsewhere(),";
+        assert_eq!(status.matches(field).count(), 1);
+    }
+
+    /// The watch on a clock of its own: a session, and what the system says.
+    struct Bench {
+        connected: AtomicBool,
+        another: AtomicBool,
+        looks: AtomicUsize,
+        status: watch::Sender<u64>,
+        shown: watch::Sender<bool>,
+    }
+
+    impl Bench {
+        fn start() -> &'static Self {
+            let bench: &'static Self = Box::leak(Box::new(Self {
+                connected: AtomicBool::new(false),
+                another: AtomicBool::new(false),
+                looks: AtomicUsize::new(0),
+                status: watch::Sender::new(0),
+                shown: watch::Sender::new(false),
+            }));
+            let connected = move || bench.connected.load(Ordering::SeqCst);
+            let look = move || async move {
+                bench.looks.fetch_add(1, Ordering::SeqCst);
+                bench.another.load(Ordering::SeqCst)
+            };
+            let status = bench.status.subscribe();
+            tokio::spawn(follow(status, connected, look, &bench.shown));
+            bench
+        }
+
+        fn session(&self, connected: bool) {
+            self.connected.store(connected, Ordering::SeqCst);
+            self.status.send_modify(|seq| *seq += 1);
+        }
+
+        fn another(&self, answers: bool) {
+            self.another.store(answers, Ordering::SeqCst);
+        }
+
+        fn looks(&self) -> usize {
+            self.looks.load(Ordering::SeqCst)
+        }
+
+        /// Is it shown after so many seconds more?
+        async fn after(&self, seconds: u64) -> bool {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            *self.shown.borrow()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_program_is_shown_within_ten_seconds() {
+        let bench = Bench::start();
+        bench.another(true);
+        assert!(!bench.after(60).await, "not connected");
+        assert_eq!(bench.looks(), 0);
+        bench.session(true);
+        assert!(bench.after(10).await);
+
+        // It sets its name servers a moment after us: still within ten.
+        bench.session(false);
+        bench.another(false);
+        bench.after(1).await;
+        bench.session(true);
+        bench.after(3).await;
+        bench.another(true);
+        assert!(bench.after(7).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_look_that_disagrees_changes_nothing() {
+        let bench = Bench::start();
+        bench.session(true);
+        bench.after(2).await;
+        bench.another(true);
+        bench.after(2).await; // the look at 3 s
+        bench.another(false);
+        assert_eq!(bench.looks(), 1);
+        assert!(!bench.after(60).await);
+
+        bench.another(true);
+        assert!(bench.after(40).await);
+        let looks = bench.looks();
+        bench.another(false);
+        while bench.looks() == looks {
+            assert!(bench.after(1).await);
+        }
+        bench.another(true);
+        assert!(bench.after(60).await, "one odd look took it away");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_goes_with_the_other_program_and_with_the_session() {
+        let bench = Bench::start();
+        bench.another(true);
+        bench.session(true);
+        assert!(bench.after(10).await);
+        bench.another(false);
+        assert!(!bench.after(40).await);
+
+        bench.another(true);
+        assert!(bench.after(40).await);
+        bench.session(false);
+        assert!(!bench.after(1).await);
+        // The next session starts with nothing seen.
+        bench.session(true);
+        assert!(!bench.after(1).await);
+        assert!(bench.after(9).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_changes_put_no_look_off_and_later_looks_are_few() {
+        let bench = Bench::start();
+        bench.another(true);
+        for _ in 0..10 {
+            bench.session(true);
+            bench.after(1).await;
+        }
+        assert!(bench.after(0).await);
+        let looks = bench.looks();
+        bench.after(300).await;
+        let later = bench.looks() - looks;
+        assert!((9..=12).contains(&later), "{later} looks in five minutes");
+    }
+
+    /// Whether the watch says `expected` of this computer within ten seconds,
+    /// with `ours` for the tunnel's name servers.
+    async fn says(expected: bool, ours: &[IpAddr]) -> bool {
+        for _ in 0..20 {
+            if another_answers(ours).await == expected {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        false
+    }
+
+    /// On a real Mac: a second name service for every name, added as another VPN
+    /// adds one, is seen, and is gone with it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "adds a name service to the system; run as root via --ignored (CI does)"]
+    async fn this_mac_with_a_second_name_service() {
+        const SERVICE: &str = "State:/Network/Service/app.birdo.test/DNS";
+        /// What `scutil` prints when `commands` are typed into it.
+        fn scutil(args: &[&str], commands: &str) -> String {
+            use std::{io::Write, process::Stdio};
+            let mut scutil = std::process::Command::new("scutil")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("scutil");
+            let mut input = scutil.stdin.take().expect("its input");
+            input.write_all(commands.as_bytes()).expect("its commands");
+            drop(input);
+            let out = scutil.wait_with_output().expect("its end");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+        let list = scutil(&["--dns"], "");
+        let ours = addresses(list.lines().filter_map(|line| {
+            let (key, server) = line.split_once(" : ")?;
+            key.trim().starts_with("nameserver[").then_some(server)
+        }));
+
+        let before = says(false, &ours).await;
+        scutil(
+            &[],
+            &format!(
+                "d.init\n\
+                 d.add ServerAddresses * 192.0.2.53\n\
+                 d.add SupplementalMatchDomains * \"\"\n\
+                 set {SERVICE}\n"
+            ),
+        );
+        let seen = says(true, &ours).await;
+        scutil(&[], &format!("remove {SERVICE}\n"));
+        let gone = says(false, &ours).await;
+
+        assert!(!ours.is_empty() && before, "nothing was added yet: {list}");
+        assert!(seen, "the second name service was not seen");
+        assert!(gone, "it is still said to be there");
+    }
+
+    /// On a real Linux with systemd-resolved: a second tunnel that claims every
+    /// name is seen while it is up, and only then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "makes a second tunnel; run as root via --ignored (CI does)"]
+    async fn this_computer_with_a_second_tunnel() {
+        const LINK: &str = "birdotest0";
+        /// A tunnel adapter. It goes when the file is closed.
+        fn tunnel(name: &str) -> std::fs::File {
+            use std::os::fd::AsRawFd;
+            const TUNSETIFF: libc::c_ulong = 0x4004_54CA;
+            #[repr(C)]
+            struct Request {
+                name: [u8; libc::IFNAMSIZ],
+                flags: libc::c_short,
+                rest: [u8; 22],
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/net/tun")
+                .expect("/dev/net/tun");
+            let mut request = Request {
+                name: [0; libc::IFNAMSIZ],
+                flags: (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short,
+                rest: [0; 22],
+            };
+            request.name[..name.len()].copy_from_slice(name.as_bytes());
+            // SAFETY: an open file, and a request of the size the kernel reads.
+            let made = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut request) };
+            assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+            file
+        }
+        let run = |program: &str, args: &[&str]| {
+            let done = std::process::Command::new(program).args(args).status();
+            done.is_ok_and(|status| status.success())
+        };
+        let file = std::fs::read_to_string("/etc/resolv.conf").expect("resolv.conf");
+        let ours = addresses(file.split_whitespace());
+
+        let before = says(false, &ours).await;
+        let second = tunnel(LINK);
+        // resolved hears of a new adapter a moment later.
+        let mut told = false;
+        for _ in 0..20 {
+            told = run("resolvectl", &["dns", LINK, "192.0.2.53"])
+                && run("resolvectl", &["domain", LINK, "~."]);
+            if told {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let down = another_answers(&ours).await;
+        let up = run("ip", &["link", "set", LINK, "up"]);
+        let seen = says(true, &ours).await;
+        drop(second);
+        let gone = says(false, &ours).await;
+
+        assert!(before, "there was no second tunnel yet");
+        assert!(told && up, "the second tunnel was not set up");
+        assert!(!down, "it was seen before it was up");
+        assert!(seen, "it was not seen");
+        assert!(gone, "it is still said to be there");
+    }
+
+    /// On a real Windows: another program's rule for every name is seen, and is
+    /// gone with it. Only on a computer GitHub lends for one job: every program
+    /// asks that rule's server while it is there, and a run that is killed in
+    /// between leaves it behind.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn this_pc_with_another_programs_rule() {
+        if std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
+            return;
+        }
+        let powershell = |script: &str| {
+            let mut cmd = crate::utils::hidden_cmd("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            crate::utils::output_within(&mut cmd, Duration::from_secs(60))
+                .is_ok_and(|done| done.status.success())
+        };
+        let ours = ours();
+
+        let before = says(false, &ours).await;
+        let added = powershell(
+            "Add-DnsClientNrptRule -Namespace '.' -NameServers '192.0.2.53' -Comment 'BirdoVPN test'",
+        );
+        let seen = says(true, &ours).await;
+        let removed = powershell(
+            "Get-DnsClientNrptRule | Where-Object Comment -eq 'BirdoVPN test' | \
+             Remove-DnsClientNrptRule -Force",
+        );
+        let gone = says(false, &ours).await;
+
+        assert!(before, "there was no rule yet");
+        assert!(added && removed, "PowerShell refused");
+        assert!(seen, "the rule was not seen");
+        assert!(gone, "it is still said to be there");
+    }
+}

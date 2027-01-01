@@ -585,6 +585,8 @@ jobs:
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
           # MR-3329: and block_record and running_copy, compiled on Linux and
           # macOS only: the kill switch's record and the running copy's lock.
+          # And name_watch_tests: the watch for another program that answers
+          # website names, which reads another list on each system.
           # And on Linux manager::tests: the test that counts the
           # connections before and after a connect is compiled there only.
           # Space-separated: libtest
@@ -693,7 +695,8 @@ jobs:
           # fifth parses the IPv6 leak block with every shape of the server
           # switch's DNS hold in it (the full ruleset loading this runner's
           # real com.apple anchor file) and checks pf's printout puts the
-          # hold ahead of every filter anchor and every pass. Five tests,
+          # hold ahead of every filter anchor and every pass; a sixth does so
+          # for the line that leaves website names to the tunnel. Six tests,
           # all required: an --ignored filter that matches nothing still exits 0.
           echo "── pfctl -nv: the generated kill-switch block-all"
           out=$(sudo -E "$(command -v cargo)" test --lib pfctl_parse_tests -- --ignored --nocapture --test-threads=1) || {
@@ -704,8 +707,8 @@ jobs:
           echo "$out"
           # A here-string, not `echo | grep -q`: under pipefail grep -q's early
           # exit can SIGPIPE the writer and turn a pass into a failure.
-          if ! grep -qE 'test result: ok\. 5 passed' <<<"$out"; then
-            echo "::error::pfctl_parse_tests did not run all five tests"
+          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
+            echo "::error::pfctl_parse_tests did not run all six tests"
             exit 1
           fi
 
@@ -808,6 +811,48 @@ jobs:
           echo "$out"
           if ! grep -qE 'test result: ok\. 7 passed' <<<"$out"; then
             echo "::error::the macOS endpoint-route root tests did not all run"
+            exit 1
+          fi
+
+      # pf itself with a session's rules in it, for a few seconds: the name
+      # server of this runner's own network no longer answers, because nobody
+      # has entered it. It answers once the user has, and after the session.
+      # One test, required.
+      - name: Website names only through the tunnel (macOS, root)
+        if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib pf_names_tests -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::pf_names_tests failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
+            echo "::error::pf_names_tests did not run"
+            exit 1
+          fi
+
+      # The watch for another program that answers website names, on the
+      # runner's own name service: a second one is added the way another VPN
+      # does it (macOS: a name service for every name; Linux: a tunnel that
+      # claims every name in systemd-resolved) and taken away again, and the
+      # watch says so both times. The Windows job does the same with a name
+      # resolution policy rule, in its `cargo test`. One test, required.
+      - name: Another program that answers website names is seen (Linux + macOS, root)
+        if: (success() || failure()) && steps.clippy.outcome == 'success'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib name_watch_tests -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::name_watch_tests failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
+            echo "::error::the root test of name_watch_tests did not run"
             exit 1
           fi
 

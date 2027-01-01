@@ -8,6 +8,7 @@
 import { giveUpCopy, vpnErrorCopy } from '@/lib/errors';
 import { KILL_SWITCH_BLOCKING_TEXT, statusPill } from '@/lib/vpn-display';
 import {
+  NAMES_ELSEWHERE_COPY,
   STEALTH_AFTER_RECONNECT_COPY,
   STEALTH_NOT_IN_PLAN_COPY,
 } from '@/components/home/HomeBanners';
@@ -30,6 +31,7 @@ export function LiveAnnouncer() {
     const withoutStealth = selectWithoutStealth(s);
     if (withoutStealth === 'plan') parts.push(STEALTH_NOT_IN_PLAN_COPY);
     if (withoutStealth === 'reconnect') parts.push(STEALTH_AFTER_RECONNECT_COPY);
+    if (s.namesElsewhere) parts.push(NAMES_ELSEWHERE_COPY);
     // Some parts end with a full stop of their own.
     return parts.reduce((said, part) => `${said}${/[.!?…]$/.test(said) ? '' : '.'} ${part}`);
   });

@@ -9,6 +9,7 @@ pub mod birdo_pq; // AUDIT-C1: BirdoPQ v1 ML-KEM-1024 PSK derivation (twin of An
 pub mod buffer_pool; // FIX-2-4: Reduced to packet size constants only
 pub mod doh; // DNS-over-HTTPS resolver for SEC-002
 pub mod manager;
+pub mod name_watch; // Does something else answer website names while connected?
 pub mod network_events; // OS route/resume signals for reconnect — zero packets (W1-011)
 pub mod reconnect_policy; // Pure auto-reconnect decisions + circuit breaker (W1-029)
 pub mod relay_retry; // Where a session moves when its server leaves the pool (MR-2390)

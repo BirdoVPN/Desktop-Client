@@ -2626,11 +2626,18 @@ async fn pf_watchdog_tick() {
 /// it. `Err` — the tunnel's traffic would meet `block drop all` — must fail
 /// the start: this used to be only logged, and an automatic reconnect could
 /// reach Connected behind a block that dropped everything in the tunnel.
+///
+/// `names`: which name servers this session may ask beside the tunnel, for that
+/// block and for the leak block the start loads next.
 #[cfg(target_os = "macos")]
-pub async fn tunnel_interface_up(name: &str) -> Result<(), String> {
+pub(crate) async fn tunnel_interface_up(
+    name: &str,
+    names: pf_policy::SessionNames,
+) -> Result<(), String> {
     let name = name.to_string();
     let (held, result) = on_pf(move |pf| {
         let held = pf.loaded;
+        pf.names = Some(names);
         (held, pf.tunnel_up(&Pfctl, &pf_inputs(), &name))
     })
     .await?;
@@ -5035,6 +5042,82 @@ mod tests {
         let tick = fn_body(&source, "async fn iptables_watchdog_tick(");
         let counted = tick.find("failing.record(").expect("failures counted");
         assert!(counted < tick.find("match watched").unwrap());
+    }
+}
+
+/// The macOS runner's half of `pf_policy::names_rules`: a session's rules in the
+/// runner's own pf for a few seconds, as a session with the kill switch off
+/// loads them. Root-only, so `#[ignore]`d here and run by tests.yml's "Website
+/// names only through the tunnel (macOS, root)" step.
+#[cfg(all(test, target_os = "macos"))]
+mod pf_names_tests {
+    use super::*;
+    use crate::vpn::pf_policy::SessionNames;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    /// The name server of the network this Mac is in.
+    fn networks_own() -> Ipv4Addr {
+        let out = std::process::Command::new("scutil")
+            .arg("--dns")
+            .output()
+            .expect("scutil");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.trim_start().starts_with("nameserver["))
+            .find_map(|line| line.split_once(" : ")?.1.trim().parse().ok())
+            .expect("an IPv4 name server")
+    }
+
+    /// Does `server` answer a lookup from this Mac, past any tunnel?
+    fn answers(server: Ipv4Addr) -> bool {
+        // example.com, type A.
+        const LOOKUP: &[u8] = b"\x42\x42\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+        let socket = UdpSocket::bind("0.0.0.0:0").expect("a socket");
+        let limit = Some(Duration::from_secs(2));
+        socket.set_read_timeout(limit).expect("a limit");
+        socket.connect((server, 53)).expect("a peer");
+        let mut answer = [0u8; 512];
+        // A datagram can get lost: three tries.
+        (0..3).any(|_| {
+            socket.send(LOOKUP).is_ok()
+                && socket.recv(&mut answer).is_ok_and(|n| n > 12)
+                && answer[..2] == LOOKUP[..2]
+        })
+    }
+
+    /// The network's own name server answers before a session, not during one,
+    /// because nobody has entered it, and again after it. During a session it
+    /// answers once the user has entered it.
+    #[test]
+    #[ignore = "loads pf rules; run as root via --ignored (CI does)"]
+    fn a_name_leaves_beside_the_tunnel_only_to_a_server_the_user_has_entered() {
+        const TUNNEL: &str = "utun250"; // no adapter of this Mac's
+        let server = networks_own();
+        let during_a_session = |names: SessionNames| {
+            let mut pf = PfState::new();
+            pf.names = Some(names);
+            let up = pf.tunnel_up(&Pfctl, &pf_inputs(), TUNNEL);
+            let on = pf.ipv6_on(&Pfctl);
+            let left_to = Pfctl.rules().map(|rules| pf_policy::names_tunnel(&rules));
+            let answered = answers(server);
+            // Away again before anything is judged.
+            pf.ipv6_off(&Pfctl, false);
+            up.and(on).expect("the rules of a session");
+            assert_eq!(left_to, Ok(Some(TUNNEL.to_string())));
+            answered
+        };
+        let before = answers(server);
+        let entered_by_nobody = during_a_session(SessionNames::default());
+        let entered_by_the_user = during_a_session(SessionNames {
+            lan: vec![server],
+            ..SessionNames::default()
+        });
+        let after = answers(server);
+        assert!(before, "this network's name server answers nothing at all");
+        assert!(!entered_by_nobody, "a name left beside the tunnel");
+        assert!(entered_by_the_user, "the user's own name server is silent");
+        assert!(after, "the rules of the session are still there");
     }
 }
 

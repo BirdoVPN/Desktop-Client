@@ -98,7 +98,7 @@ impl TeardownHooks {
 }
 
 /// TUN device name prefix
-const TUN_DEVICE_NAME: &str = "birdo0";
+pub(super) const TUN_DEVICE_NAME: &str = "birdo0";
 
 /// First line configure_dns writes when it pins /etc/resolv.conf. Also used to
 /// RECOGNISE our own pin on unwind paths where the `Ok(pinned)` flag never
@@ -1134,6 +1134,11 @@ impl LinuxTunnel {
         } else {
             None
         }
+    }
+
+    /// The name servers this tunnel was built with.
+    pub fn name_servers(&self) -> &[String] {
+        &self.config.dns
     }
 
     /// Time since the last completed WireGuard handshake (W1-002). `None` once

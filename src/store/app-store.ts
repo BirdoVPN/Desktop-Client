@@ -272,6 +272,8 @@ export interface AppState {
    * not said.
    */
   killSwitchAlwaysOn: boolean | null;
+  /** Something other than BirdoVPN answers website names (`VpnStatus`). Home says so. */
+  namesElsewhere: boolean;
   /**
    * What protects a session that could not hold the always-on block, as Rust's
    * `always-on-unavailable` said: the standard kill switch, or nothing at all.
@@ -598,6 +600,7 @@ const idleConnection = {
   reconnectMax: null,
   killSwitchBlocking: false,
   killSwitchAlwaysOn: null as boolean | null,
+  namesElsewhere: false,
   alwaysOnFallback: null as 'standard' | 'none' | null,
   vpnError: null,
   commandError: null,
@@ -707,6 +710,7 @@ export const useAppStore = create<AppState>()(
         if (st.reconnectMax !== s.reconnectMax) patch.reconnectMax = st.reconnectMax;
         if (st.killSwitchBlocking !== s.killSwitchBlocking) patch.killSwitchBlocking = st.killSwitchBlocking;
         if (st.killSwitchAlwaysOn !== s.killSwitchAlwaysOn) patch.killSwitchAlwaysOn = st.killSwitchAlwaysOn;
+        if (st.namesElsewhere !== s.namesElsewhere) patch.namesElsewhere = st.namesElsewhere;
         if (st.state === 'disconnected' && s.alwaysOnFallback) patch.alwaysOnFallback = null;
         if (st.serverId !== s.liveServerId) patch.liveServerId = st.serverId;
         if (st.serverOrigin !== s.liveServerOrigin) patch.liveServerOrigin = st.serverOrigin;

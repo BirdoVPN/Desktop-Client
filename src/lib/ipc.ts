@@ -280,6 +280,11 @@ export interface VpnStatus {
   quantumActive: boolean;
   /** `undefined` = unknown (older backend), never "fine" — see Dashboard's banner. */
   dnsDegraded: string[] | undefined;
+  /**
+   * Connected, and something other than BirdoVPN answers website names. `false`
+   * = not seen, which is not "protected".
+   */
+  namesElsewhere: boolean;
 }
 
 /**
@@ -358,6 +363,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     dnsDegraded: Array.isArray(degraded)
       ? degraded.filter((d): d is string => typeof d === 'string')
       : undefined,
+    namesElsewhere: bool(pick(raw, 'namesElsewhere', 'names_elsewhere')),
   };
 }
 

@@ -199,6 +199,7 @@ mod tests {
             quantum_active: false,
             pq_mode: crate::vpn::birdo_pq::PqMode::Disabled,
             dns_degraded: vec![],
+            names_elsewhere: false,
         }
     }
 

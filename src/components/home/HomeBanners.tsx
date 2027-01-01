@@ -8,10 +8,9 @@
  * nothing said why (W2-008). It now reads the error Rust attaches to the
  * status, or the one the user's own command returned, mapped by code.
  *
- * And a saved change that is not in force, which VPN Settings shows
- * too (`NotInForceBanner`).
- * And a connection without the Stealth Mode that is switched on, because the
- * plan does not include it (`STEALTH_NOT_IN_PLAN_COPY`).
+ * And a saved change that is not in force, which VPN Settings shows too
+ * (`NotInForceBanner`), and a connection without the Stealth Mode that is
+ * switched on, because the plan does not include it
  * (`STEALTH_NOT_IN_PLAN_COPY`) or did not when it was made
  * (`STEALTH_AFTER_RECONNECT_COPY`).
  */
@@ -70,14 +69,25 @@ export const RECONNECT_LABEL = 'Reconnect';
  */
 const turnOffStealth = () => void persistSettings({ stealthMode: false });
 
+/**
+ * A second VPN stands in front of the tunnel's name servers, whichever was
+ * started first. Where those lookups go is not known, so this says "may", and
+ * the way out is the user's: nothing is taken back by force.
+ */
+export const NAMES_ELSEWHERE_COPY =
+  'Something other than BirdoVPN answers website names on this computer, usually a second VPN program. Pages may ' +
+  'not open, and name lookups may go around BirdoVPN. Turn the other program off. If pages still do not open, ' +
+  'disconnect and connect again.';
+
 export function HomeBanners({ onAction }: HomeBannersProps) {
-  const { isAdmin, dnsDegraded, giveUp, blocking, withoutStealth, error } = useAppStore(
+  const { isAdmin, dnsDegraded, giveUp, blocking, withoutStealth, namesElsewhere, error } = useAppStore(
     useShallow((s) => ({
       isAdmin: s.isAdmin,
       dnsDegraded: s.dnsDegraded,
       giveUp: s.giveUp,
       blocking: s.killSwitchBlocking,
       withoutStealth: selectWithoutStealth(s),
+      namesElsewhere: s.namesElsewhere,
       error: selectShownError(s),
     })),
   );
@@ -138,6 +148,8 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
           onAction={retryOwed}
         />
       )}
+
+      {namesElsewhere && <BannerRow icon={TriangleAlert} tone="warning" text={NAMES_ELSEWHERE_COPY} />}
 
       {errorText && (
         <BannerRow

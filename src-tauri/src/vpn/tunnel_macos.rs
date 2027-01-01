@@ -343,7 +343,11 @@ impl UtunTunnel {
         // `block drop all`, so the start FAILS — it used to log and carry on,
         // and an automatic reconnect reached Connected with nothing getting
         // through.
-        if let Err(e) = crate::commands::killswitch::tunnel_interface_up(&utun_name).await {
+        //
+        // With it goes what this session may ask for names beside the tunnel:
+        // that block and the leak block below leave the rest to this interface.
+        let names = crate::vpn::pf_policy::SessionNames::of(&self.config);
+        if let Err(e) = crate::commands::killswitch::tunnel_interface_up(&utun_name, names).await {
             self.abandon_utun(&utun_name).await;
             return Err(format!(
                 "{}: the kill switch could not let the new tunnel through: {e}",
@@ -639,6 +643,11 @@ impl UtunTunnel {
         } else {
             None
         }
+    }
+
+    /// The name servers this tunnel was built with.
+    pub fn name_servers(&self) -> &[String] {
+        &self.config.dns
     }
 
     /// Time since the last completed WireGuard handshake (W1-002). `None` once
