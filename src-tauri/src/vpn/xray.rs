@@ -141,7 +141,10 @@ pub struct XrayConfig {
     pub sni: String,
     /// Flow control (e.g., "xtls-rprx-vision")
     pub flow: String,
-    /// Original WireGuard endpoint port (typically 51820)
+    /// The host of the server's WireGuard endpoint, which the Stealth server is
+    /// asked to reach (MR-826). An address, never a name (MR-2135).
+    pub wg_host: std::net::Ipv4Addr,
+    /// The port of the server's WireGuard endpoint (typically 51820)
     pub wg_port: u16,
 }
 
@@ -426,6 +429,7 @@ impl XrayManager {
             local_port,
             &server_host,
             server_port,
+            config.wg_host,
             config.wg_port,
             &config.uuid,
             &config.public_key,
@@ -1028,6 +1032,7 @@ fn build_xray_config(
     local_port: u16,
     server_host: &str,
     server_port: u16,
+    wg_host: std::net::Ipv4Addr,
     wg_port: u16,
     uuid: &str,
     public_key: &str,
@@ -1045,7 +1050,7 @@ fn build_xray_config(
             "port": local_port,
             "protocol": "dokodemo-door",
             "settings": {
-                "address": server_host,
+                "address": wg_host,
                 "port": wg_port,
                 "network": "udp"
             },
@@ -1281,6 +1286,9 @@ mod stderr_tests {
 mod tests {
     use super::*;
 
+    /// The WireGuard endpoint's host, in these tests.
+    const WG_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::new(203, 0, 113, 1);
+
     /// The route to pin is the relay's, whoever dials it.
     #[test]
     fn the_address_outside_the_tunnel_is_the_relays() {
@@ -1332,7 +1340,7 @@ mod tests {
         .expect("resolved");
         assert_eq!(got, "203.0.113.9");
 
-        let config = build_xray_config(10808, &got, 8443, 51820, "u", "k", "s", "sni", "");
+        let config = build_xray_config(10808, &got, 8443, WG_HOST, 51820, "u", "k", "s", "sni", "");
         let json = config.to_string();
         assert!(
             !json.contains("relay.example.net"),
@@ -1342,7 +1350,30 @@ mod tests {
             config["outbounds"][0]["settings"]["vnext"][0]["address"],
             "203.0.113.9"
         );
-        assert_eq!(config["inbounds"][0]["settings"]["address"], "203.0.113.9");
+    }
+
+    /// MR-826: xray connects to the Stealth server (outbound) and asks it for
+    /// the WireGuard host and port (inbound), not for itself.
+    #[test]
+    fn the_target_is_the_wireguard_host() {
+        let config = build_xray_config(
+            10808,
+            "203.0.113.9",
+            8443,
+            WG_HOST,
+            41820,
+            "u",
+            "k",
+            "s",
+            "sni",
+            "",
+        );
+        let target = &config["inbounds"][0]["settings"];
+        assert_eq!(target["address"], "203.0.113.1");
+        assert_eq!(target["port"], 41820);
+        let server = &config["outbounds"][0]["settings"]["vnext"][0];
+        assert_eq!(server["address"], "203.0.113.9");
+        assert_eq!(server["port"], 8443);
     }
 
     #[tokio::test]
@@ -1644,6 +1675,7 @@ mod tests {
             51821,
             "1.2.3.4",
             8443,
+            WG_HOST,
             51820,
             "test-uuid",
             "test-pubkey",
@@ -1672,6 +1704,7 @@ mod tests {
             51821,
             "1.2.3.4",
             8443,
+            WG_HOST,
             51820,
             "test-uuid",
             "test-pubkey",

@@ -1550,10 +1550,7 @@ pub(crate) async fn prepare_tunnel(
         )
         .await??;
     let upstream_endpoint = if stealth_endpoint.is_some() {
-        response
-            .xray_endpoint
-            .clone()
-            .or_else(|| response.endpoint.clone())
+        stealth_relay(&response)
     } else {
         None
     };
@@ -1602,6 +1599,16 @@ pub(crate) async fn prepare_tunnel(
         stealth_not_in_plan: without_stealth,
         relay_endpoint,
     })
+}
+
+/// The relay the kill switch permits while Stealth is used: the Stealth server,
+/// which is the only one this PC connects to. Never the WireGuard host, which
+/// only that server reaches (MR-826).
+pub(crate) fn stealth_relay(response: &ConnectResponse) -> Option<String> {
+    response
+        .xray_endpoint
+        .clone()
+        .or_else(|| response.endpoint.clone())
 }
 
 /// Point the kill switch's relay permit at `endpoint` before the handshake

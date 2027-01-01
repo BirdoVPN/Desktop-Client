@@ -559,17 +559,39 @@ fn stealth_failed(detail: impl AsRef<str>) -> IpcError {
     IpcError::new(IpcErrorCode::StealthFailed, detail)
 }
 
-/// Phase 1 helper: Start Xray Reality stealth tunnel if the server provided config.
-/// Returns the local `127.0.0.1:<port>` endpoint for WireGuard to route through.
-pub(crate) async fn start_stealth_tunnel(
-    app: &AppHandle,
+/// MR-826: where the Stealth server sends the WireGuard traffic: the host and
+/// the port of the server's WireGuard endpoint. A host that is not an IPv4
+/// address ends the Stealth start, so no name ever reaches xray (MR-2135). So
+/// does an endpoint without a readable port: the app does not guess one. The
+/// errors name no address, because they reach release logs (P6-CLI-D-03).
+fn stealth_wireguard_target(
+    endpoint: Option<&str>,
+    custom_port: &str,
+) -> Result<(std::net::Ipv4Addr, u16), IpcError> {
+    let endpoint =
+        endpoint.ok_or_else(|| stealth_failed("No WireGuard endpoint in server response"))?;
+    let host = parse_endpoint_ip(endpoint).ok_or_else(|| {
+        stealth_failed("Invalid WireGuard endpoint in server response: not an IPv4 address")
+    })?;
+    let port = dialable_wireguard_port(custom_port)
+        .or_else(|| {
+            let (_, port) = endpoint.rsplit_once(':')?;
+            port.parse::<u16>().ok().filter(|port| *port != 0)
+        })
+        .ok_or_else(|| {
+            stealth_failed("Invalid WireGuard endpoint in server response: no readable port")
+        })?;
+    Ok((host, port))
+}
+
+/// What xray is started with, from a response that carries Stealth parameters.
+/// xray connects to the Stealth endpoint, which is also the only relay the
+/// kill switch permits (`session::stealth_relay`). The WireGuard endpoint is
+/// only what the Stealth server is asked to reach (MR-826).
+pub(crate) fn stealth_config(
     response: &ConnectResponse,
     custom_port: &str,
-) -> Result<Option<String>, IpcError> {
-    if !response.stealth_enabled.unwrap_or(false) || response.xray_endpoint.is_none() {
-        return Ok(None);
-    }
-
+) -> Result<crate::vpn::xray::XrayConfig, IpcError> {
     // SEC: Validate all Xray parameters from the server response before use.
     // A compromised or MitM'd server could send malformed values to crash the client.
     let uuid = response.xray_uuid.clone().unwrap_or_default();
@@ -640,32 +662,37 @@ pub(crate) async fn start_stealth_tunnel(
         )));
     }
 
-    // P1-dk-xray-wgport-hardcoded: derive the far-side WireGuard port from the
-    // port setting (as far as `dialable_wireguard_port` allows), else from the
-    // server-supplied WG endpoint, falling back to the relays' port only when
-    // neither yields one. The previous hardcoded 51820 made any node on a
-    // non-default port unreachable through stealth with no diagnostic.
-    let wg_port = dialable_wireguard_port(custom_port)
-        .or_else(|| {
-            response
-                .endpoint
-                .as_deref()
-                .and_then(|ep| ep.rfind(':').map(|i| &ep[i + 1..]))
-                .and_then(|p| p.parse::<u16>().ok())
-        })
-        .unwrap_or(RELAY_WIREGUARD_PORT);
+    let endpoint = response.xray_endpoint.clone().ok_or_else(|| {
+        stealth_failed("Server indicated stealth mode but provided no Xray endpoint")
+    })?;
+    let (wg_host, wg_port) = stealth_wireguard_target(response.endpoint.as_deref(), custom_port)?;
+    if parse_endpoint_ip(&endpoint) != Some(wg_host) {
+        tracing::info!("Stealth: the WireGuard server is not the Stealth server");
+    }
 
-    let xray_config = crate::vpn::xray::XrayConfig {
-        endpoint: response.xray_endpoint.clone().ok_or_else(|| {
-            stealth_failed("Server indicated stealth mode but provided no Xray endpoint")
-        })?,
+    Ok(crate::vpn::xray::XrayConfig {
+        endpoint,
         uuid,
         public_key,
         short_id,
         sni,
         flow,
+        wg_host,
         wg_port,
-    };
+    })
+}
+
+/// Phase 1 helper: Start Xray Reality stealth tunnel if the server provided config.
+/// Returns the local `127.0.0.1:<port>` endpoint for WireGuard to route through.
+pub(crate) async fn start_stealth_tunnel(
+    app: &AppHandle,
+    response: &ConnectResponse,
+    custom_port: &str,
+) -> Result<Option<String>, IpcError> {
+    if !response.stealth_enabled.unwrap_or(false) || response.xray_endpoint.is_none() {
+        return Ok(None);
+    }
+    let xray_config = stealth_config(response, custom_port)?;
 
     let app_data_dir = app
         .path()
@@ -2366,6 +2393,96 @@ mod tests {
                 "{stealth:?}"
             );
         }
+    }
+
+    /// A Stealth response as the API sends it, with the two endpoints given.
+    fn stealth_response(stealth: &str, wireguard: Option<&str>) -> ConnectResponse {
+        let mut response = serde_json::json!({
+            "success": true,
+            "stealthEnabled": true,
+            "xrayEndpoint": stealth,
+            "xrayUuid": "123e4567-e89b-12d3-a456-426614174000",
+            "xrayPublicKey": "A".repeat(43),
+            "xrayShortId": "abcdef01",
+            "xraySni": "www.example.com",
+        });
+        if let Some(wireguard) = wireguard {
+            response["endpoint"] = wireguard.into();
+        }
+        serde_json::from_value(response).unwrap()
+    }
+
+    /// `stealth_config`, and what it logged.
+    fn stealth_config_logged(
+        response: &ConnectResponse,
+        custom_port: &str,
+    ) -> (Result<crate::vpn::xray::XrayConfig, IpcError>, String) {
+        use std::io::{Read, Seek};
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
+            .finish();
+        let config =
+            tracing::subscriber::with_default(subscriber, || stealth_config(response, custom_port));
+        let mut text = String::new();
+        log.rewind().unwrap();
+        log.read_to_string(&mut text).unwrap();
+        (config, text)
+    }
+
+    /// MR-826: with two different servers, xray connects to the Stealth one
+    /// and asks it for the WireGuard one, and the kill switch permits the
+    /// Stealth one only. Today the API sends the same address for both. (That
+    /// the two reach xray's config as they should:
+    /// `xray::tests::the_target_is_the_wireguard_host`.)
+    #[test]
+    fn stealth_connects_to_its_own_server_and_targets_the_wireguard_one() {
+        let response = stealth_response("203.0.113.9:8443", Some("203.0.113.1:41820"));
+        let (config, log) = stealth_config_logged(&response, "auto");
+        let config = config.expect("a valid Stealth response");
+        assert_eq!(config.endpoint, "203.0.113.9:8443");
+        assert_eq!(config.wg_host, std::net::Ipv4Addr::new(203, 0, 113, 1));
+        assert_eq!(config.wg_port, 41820);
+        assert_eq!(
+            crate::commands::session::stealth_relay(&response).as_deref(),
+            Some("203.0.113.9:8443")
+        );
+        // The difference is logged once, without the addresses.
+        assert_eq!(log.matches("not the Stealth server").count(), 1, "{log}");
+        assert!(!log.contains("203.0.113"), "{log}");
+
+        // One server, as today: nothing to log.
+        let response = stealth_response("203.0.113.1:8443", Some("203.0.113.1:41820"));
+        let (config, log) = stealth_config_logged(&response, "auto");
+        let config = config.expect("a valid Stealth response");
+        assert_eq!(config.wg_host, std::net::Ipv4Addr::new(203, 0, 113, 1));
+        assert_eq!(config.wg_port, 41820);
+        assert!(!log.contains("not the Stealth server"), "{log}");
+    }
+
+    /// MR-826: without a WireGuard address and port that can be read, Stealth
+    /// does not start. No port is guessed.
+    #[test]
+    fn stealth_does_not_start_without_a_readable_wireguard_endpoint() {
+        for endpoint in [
+            None,
+            Some("203.0.113.1"),
+            Some("203.0.113.1:"),
+            Some("203.0.113.1:0"),
+            Some("203.0.113.1:65536"),
+            Some("203.0.113.1:port"),
+            Some(":41820"),
+            Some("relay.example.net:41820"),
+            Some("[2001:db8::1]:41820"),
+        ] {
+            let response = stealth_response("203.0.113.1:8443", endpoint);
+            let error = stealth_config(&response, "auto").expect_err("no target to give xray");
+            assert_eq!(error.code, IpcErrorCode::StealthFailed, "{endpoint:?}");
+        }
+        // A saved "51820" is the user's own word for the port, not a guess.
+        let response = stealth_response("203.0.113.1:8443", Some("203.0.113.1"));
+        assert_eq!(stealth_config(&response, "51820").unwrap().wg_port, 51820);
     }
 
     /// WIN-FIX-3 P0: `get_vpn_status` answers while every lock the engine has
