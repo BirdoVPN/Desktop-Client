@@ -4657,6 +4657,277 @@ mod tests {
         let end = &end[..end.find("Flow::Stop").unwrap()];
         assert!(end.contains("self.quiet_rebuilds.reset();"), "{end}");
     }
+
+    /// A re-dial asks for the transport the session had: Stealth
+    /// Mode when the user chose it, and not otherwise.
+    #[test]
+    fn a_re_dial_asks_for_the_stealth_mode_of_the_session() {
+        for stealth_mode in [false, true] {
+            let info = ReconnectInfo {
+                stealth_mode,
+                ..session_on_record()
+            };
+            let asked = reconnect_connect_request(&info, "pc", "key".into(), None, None);
+            assert_eq!(asked.stealth_mode, stealth_mode.then_some(true));
+        }
+    }
+
+    /// The Stealth helper's exit wakes the loop. A helper that runs does not,
+    /// nor does a session without one, nor a channel whose sender is gone:
+    /// each would wake it without a pause, and end a healthy session.
+    #[tokio::test(start_paused = true)]
+    async fn only_an_exit_of_the_stealth_helper_wakes_the_loop() {
+        async fn wakes(exits: &mut Option<watch::Receiver<u64>>) -> bool {
+            let minute = Duration::from_secs(60);
+            timeout(minute, transport_exit(exits)).await.is_ok()
+        }
+        assert!(!wakes(&mut None).await, "no helper");
+        let (helper, exits) = watch::channel(0);
+        let mut exits = Some(exits);
+        assert!(!wakes(&mut exits).await, "it runs");
+        helper.send_modify(|n| *n += 1);
+        assert!(wakes(&mut exits).await, "it exited");
+        drop(helper);
+        assert!(!wakes(&mut exits).await, "nobody is left to say so");
+    }
+
+    /// A loop that was told to end takes no further step: that step could be
+    /// a re-dial behind the user's Disconnect.
+    #[tokio::test]
+    async fn a_loop_told_to_end_takes_no_further_step() {
+        let (_tx, shutdown) = watch::channel(true);
+        let lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        let run = lp.run(Duration::from_millis(10));
+        let ended = timeout(Duration::from_secs(5), run).await;
+        assert!(ended.is_ok(), "it went on");
+    }
+
+    /// A look watches the session that is up. Once it is not, all that was
+    /// seen of it is forgotten: the next tunnel has its own start and route.
+    #[tokio::test]
+    async fn a_session_is_watched_while_it_is_up() {
+        let (_tx, shutdown) = watch::channel(false);
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        lp.step(Wake::Tick).await;
+        assert!(lp.session.connected_since.is_some());
+        let vm = Arc::clone(&lp.vpn_manager);
+        vm.set_state(ConnectionState::Disconnected).await.unwrap();
+        lp.step(Wake::Tick).await;
+        assert!(lp.session.connected_since.is_none());
+    }
+
+    /// A session that is lost has a tunnel to take down only if one is still
+    /// held. Read as holding one, the loop would take down nothing for ever,
+    /// and never dial. (Its dial would ask the server: a source check.)
+    #[test]
+    fn a_lost_session_has_a_tunnel_only_if_one_is_held() {
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let step = &source[source.find("    async fn step(").unwrap()..];
+        let tick = &step[step.find("let tick = Tick {").unwrap()..];
+        let tick = &tick[..tick.find("};").unwrap()];
+        assert!(tick.contains(
+            "holds_tunnel: observed == Observed::NotConnected && vm.holds_tunnel().await,"
+        ));
+    }
+
+    fn over(interface: u32) -> Option<PhysicalRoute> {
+        let gateway = std::net::Ipv4Addr::new(192, 168, 0, 1);
+        Some(PhysicalRoute { gateway, interface })
+    }
+
+    /// The first look takes the session's start, its route and the resumes so
+    /// far; the next ones leave them. A resume from before the session proves
+    /// nothing about it. And the server accepted the key at the start, not at
+    /// every look: a key it reaps after a silence would read as one it took
+    /// away, and the session would end instead of being dialled again.
+    #[tokio::test]
+    async fn only_the_first_look_takes_the_sessions_start() {
+        let (_tx, shutdown) = watch::channel(false);
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        lp.session.resumes_seen = u64::MAX;
+        let up = Instant::now();
+        for now in [up, up + Duration::from_secs(60)] {
+            let look = lp.check_liveness(&Wake::Tick, over(1), now).await;
+            assert_eq!(look, Liveness::Healthy);
+            assert_eq!(lp.session.connected_since, Some(up));
+            assert_eq!(lp.session.pinned_route, over(1));
+            assert_eq!(lp.session.verify_since, None);
+            assert_eq!(lp.alive.map(|key| key.at), Some(up));
+        }
+    }
+
+    /// The time a tunnel has to prove its path runs only while there is one.
+    /// It starts when the network is back or the machine woke up, and starts
+    /// over while the network is away. A session that came up without a route
+    /// takes the first one it sees, and another one after that is a new path.
+    /// (Windows follows a new path in place, which needs a tunnel.)
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn a_path_has_to_be_proven_only_while_there_is_one() {
+        let (_tx, shutdown) = watch::channel(false);
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        let up = Instant::now();
+        let at = |seconds: u64| up + Duration::from_secs(seconds);
+        // Seconds since the start, the route, and since when it is to be proven.
+        for (now, route, proven_since) in [
+            (0, None, None),
+            (10, over(1), Some(10)),
+            (12, over(1), Some(10)),
+            (20, None, Some(20)),
+            (25, None, Some(25)),
+            (30, over(1), Some(30)),
+        ] {
+            let look = lp.check_liveness(&Wake::Tick, route, at(now)).await;
+            assert_eq!(look, Liveness::Healthy, "{now}");
+            assert_eq!(lp.session.verify_since, proven_since.map(at), "{now}");
+            let pinned = if now == 0 { None } else { over(1) };
+            assert_eq!(lp.session.pinned_route, pinned, "{now}");
+        }
+
+        let resumes = lp.session.resumes_seen;
+        lp.session.resumes_seen = resumes.wrapping_add(1);
+        for now in [40, 42] {
+            lp.check_liveness(&Wake::Tick, over(1), at(now)).await;
+            assert_eq!(lp.session.verify_since, Some(at(40)), "woken up once");
+        }
+        assert_eq!(
+            lp.check_liveness(&Wake::Tick, over(2), at(50)).await,
+            Liveness::Dead(DropCause::PathChanged)
+        );
+    }
+
+    /// The two halves of that proof that need a tunnel, read from the source:
+    /// a path that is back is asked for a handshake at once, or an idle
+    /// tunnel would run out of time and be dialled again; and the answer ends
+    /// the wait, or a tunnel that proved itself would be.
+    #[test]
+    fn a_path_is_proven_by_a_handshake_that_ends_the_wait() {
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let look = &source[source.find("    async fn check_liveness(").unwrap()..];
+        let look = &look[..look.find("\n    }\n").unwrap()];
+        let between = |from: &str, to: &str| {
+            let block = &look[look.find(from).expect(from)..];
+            &block[..block.find(to).expect(to)]
+        };
+        let back = between(
+            "if link == LinkState::Returned {",
+            "if reconnect_policy::heartbeat_reprove(",
+        );
+        assert!(back.contains("            vm.force_handshake().await;\n        }\n"));
+        let answered = between(
+            "if verify_elapsed.is_some_and(|elapsed| proof_age < elapsed) {",
+            "let age = reconnect_policy::judged_age(",
+        );
+        assert!(answered.contains("session.verify_since = None;"));
+    }
+
+    /// With no network the loop waits, and says so: the session reads as
+    /// reconnecting, not as still connected.
+    #[tokio::test]
+    async fn a_wait_for_the_network_reads_as_reconnecting() {
+        let _off = killswitch::test_switch::off().await;
+        let (_tx, shutdown) = watch::channel(false);
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        let pause = Action::PauseOffline { attempt: 3 };
+        assert!(matches!(
+            lp.execute(pause, Instant::now()).await,
+            Flow::Continue
+        ));
+        assert_eq!(
+            lp.vpn_manager.get_state().await,
+            ConnectionState::Reconnecting {
+                attempt: 3,
+                last_error: None,
+            }
+        );
+    }
+
+    /// A tunnel that was taken down counts as the attempt that comes next,
+    /// and leaves nothing of what was seen of it to the one after.
+    #[tokio::test]
+    async fn a_teardown_starts_the_next_attempt_with_a_clean_look() {
+        let _off = killswitch::test_switch::off().await;
+        let (_tx, shutdown) = watch::channel(false);
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        let now = Instant::now();
+        lp.check_liveness(&Wake::Tick, over(1), now).await;
+        let down = Action::TearDown {
+            cause: DropCause::PathChanged,
+        };
+        assert!(matches!(lp.execute(down, now).await, Flow::Again));
+        assert_eq!(lp.session.connected_since, None);
+        assert_eq!(lp.session.pinned_route, None);
+        let state = lp.vpn_manager.get_state().await;
+        assert!(
+            matches!(state, ConnectionState::Reconnecting { attempt: 1, .. }),
+            "{state:?}"
+        );
+    }
+
+    /// A dial says how long it may be silent, or the watchdog would restart
+    /// the loop in the middle of it. One that fails is shown with its reason.
+    #[tokio::test]
+    async fn a_dial_that_fails_is_shown_and_was_announced() {
+        let _off = killswitch::test_switch::off().await;
+        let (_tx, shutdown) = watch::channel(false);
+        // Nothing on record: the dial ends before any request.
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        let delay = Duration::from_millis(1);
+        assert!(matches!(lp.dial(2, delay).await, Flow::Again));
+        let announced = lp.pulse.read().expect("it checked in").allowance;
+        assert_eq!(announced, delay + DIAL_ALLOWANCE);
+        let state = lp.vpn_manager.get_state().await;
+        assert!(
+            matches!(
+                state,
+                ConnectionState::Reconnecting {
+                    attempt: 2,
+                    last_error: Some(_),
+                }
+            ),
+            "{state:?}"
+        );
+    }
+
+    /// A dial the user's Disconnect cut short writes nothing: whatever ended
+    /// it owns the state, and "reconnecting" would stand over it. (A dial
+    /// that gets that far needs the app: a source check.)
+    #[test]
+    fn a_dial_cut_short_writes_no_state() {
+        let source = include_str!("auto_reconnect.rs").replace('\r', "");
+        let dial = &source[source.find("    async fn dial(").unwrap()..];
+        let dial = &dial[..dial.find("\n    }\n").unwrap()];
+        let cut_short = dial
+            .find("Err(e) if e.code == IpcErrorCode::Cancelled => Flow::Continue,")
+            .expect("told apart");
+        let failed = dial.find("vm.set_reconnecting(attempt, Some(e), max)");
+        assert!(cut_short < failed.expect("shown"));
+    }
+
+    /// The end of a session takes the settings it ran with along: they are
+    /// what a change that cannot be applied goes back to, and those of an
+    /// older session would be written over the user's.
+    #[tokio::test]
+    async fn an_ended_session_leaves_no_settings_to_go_back_to() {
+        let svc = service();
+        svc.store_connected_settings(Some(AppSettings::default()))
+            .await;
+        assert!(svc.connected_settings().await.is_some());
+        svc.clear_last_config().await;
+        assert!(svc.connected_settings().await.is_none());
+    }
+
+    /// A loop that ends clears its own sign of life only: the one that took
+    /// its place would go unwatched.
+    #[test]
+    fn a_loop_that_ends_leaves_the_next_ones_pulse() {
+        let pulse = Pulse::default();
+        pulse.beat(2, Duration::from_secs(1));
+        pulse.clear(1);
+        assert_eq!(pulse.read().map(|beat| beat.generation), Some(2));
+        pulse.clear(2);
+        assert!(pulse.read().is_none());
+    }
 }
 
 /// A switch that got no answer keeps its tunnel, which may be dead. The look at

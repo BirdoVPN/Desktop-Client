@@ -1889,4 +1889,158 @@ mod tests {
         xray.stop().await;
         assert_eq!(kill_recorded_xray(&xray.recorded_pid), None);
     }
+
+    /// One that is over and reaped, so that the first look finds it dead.
+    fn dead_child() -> Child {
+        let mut child = long_running_child();
+        child.kill().expect("kill the child");
+        child.wait().expect("reap the child");
+        child
+    }
+
+    /// W1-005: an xray that dies under the session is reported once, to the
+    /// loop that waits for it and in the count a connect compares, and leaves
+    /// the slot. Unreported, the app reads Connected with a dead transport.
+    #[tokio::test(start_paused = true)]
+    async fn an_xray_that_dies_under_the_session_is_reported_once() {
+        let xray = XrayManager::new();
+        xray.adopt_for_test(dead_child()).await;
+        let exits = xray.exits.subscribe();
+        xray.start_health_monitor(0).await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 4).await;
+        assert_eq!(*exits.borrow(), 1);
+        assert_eq!(xray.ended_count(), 1);
+        assert_eq!(recorded(&xray.recorded_pid), None);
+        assert!(xray.process.lock().await.is_none(), "still in the slot");
+    }
+
+    /// REVIEW-WIN-004, driven: a stop, or a new monitor, that comes while the
+    /// old one waits for the slot has cancelled it. It says nothing: read as a
+    /// crash, a stop on purpose would tear down the next session.
+    #[tokio::test(start_paused = true)]
+    async fn a_monitor_cancelled_during_its_check_reports_nothing() {
+        let xray = XrayManager::new();
+        xray.adopt_for_test(dead_child()).await;
+        let exits = xray.exits.subscribe();
+        xray.start_health_monitor(0).await;
+
+        let slot = Arc::clone(&xray.process);
+        let held = slot.lock().await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 2).await;
+        // The second monitor's own check comes an interval later.
+        xray.start_health_monitor(0).await;
+        drop(held);
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL / 2).await;
+        assert_eq!(*exits.borrow(), 0, "replaced");
+
+        let held = slot.lock().await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 2).await;
+        tokio::join!(xray.stop(), async { drop(held) });
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 2).await;
+        assert_eq!(*exits.borrow(), 0, "stopped");
+        assert_eq!(xray.ended_count(), 1, "by the stop alone");
+    }
+
+    /// A status read that finds the slot taken gives the last look's answer,
+    /// and a look at a running xray leaves its PID on record for `Drop`.
+    #[tokio::test]
+    async fn the_last_look_answers_while_the_slot_is_held() {
+        let xray = XrayManager::new();
+        assert!(!xray.is_running().await, "none was started");
+
+        let child = long_running_child();
+        let pid = child.id();
+        xray.adopt_for_test(child).await;
+        assert!(xray.is_running().await);
+        assert_eq!(recorded(&xray.recorded_pid), Some(pid));
+        let held = xray.hold_slot_for_test().await;
+        assert!(xray.is_running_now());
+        drop(held);
+
+        xray.stop().await;
+        assert_eq!(xray.ended_count(), 1);
+        assert!(!xray.is_running_now());
+        let _held = xray.hold_slot_for_test().await;
+        assert!(!xray.is_running_now());
+    }
+
+    /// An xray found dead by a status read has ended once, however many reads
+    /// follow.
+    #[tokio::test]
+    async fn an_xray_found_dead_by_a_look_has_ended_once() {
+        let xray = XrayManager::new();
+        xray.adopt_for_test(dead_child()).await;
+        for _ in 0..2 {
+            assert!(!xray.is_running().await);
+            assert_eq!(xray.ended_count(), 1);
+        }
+    }
+
+    /// The port given to xray is free for TCP and for UDP. One that something
+    /// holds for either is passed over: xray would fail on it, and with it
+    /// every connect with Stealth Mode.
+    #[test]
+    fn a_port_held_for_either_protocol_is_passed_over() {
+        let local = ("127.0.0.1", 0u16);
+        // The next free port can be someone else's by the time it is tried,
+        // so one good answer in twenty is enough; the held port is never one.
+        let passed_over = |held: u16| {
+            let port = find_available_port(held);
+            assert_ne!(port, Some(held));
+            port.is_some_and(|port| {
+                TcpListener::bind(("127.0.0.1", port)).is_ok()
+                    && UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            })
+        };
+        assert!((0..20).any(|_| {
+            let udp = UdpSocket::bind(local).unwrap();
+            passed_over(udp.local_addr().unwrap().port())
+        }));
+        assert!((0..20).any(|_| {
+            let tcp = TcpListener::bind(local).unwrap();
+            passed_over(tcp.local_addr().unwrap().port())
+        }));
+    }
+
+    /// The relay's endpoint comes from the server. One without a host is an
+    /// error: a port alone used as if there were a host in front of it would
+    /// end the app (`panic = "abort"`).
+    #[test]
+    fn a_relay_endpoint_without_a_host_is_an_error() {
+        for endpoint in ["", "8443", "relay", "relay:", "relay:port", "relay:65536"] {
+            assert!(parse_endpoint(endpoint).is_err(), "{endpoint:?}");
+        }
+    }
+
+    /// Each word xray uses for its own end marks the line as a crash.
+    #[test]
+    fn every_word_for_a_crash_marks_the_line() {
+        for line in ["panic: a", "fatal error: b", "[FATAL] c"] {
+            assert!(xray_stderr_line(line).0, "{line}");
+        }
+    }
+
+    /// P1-dk-xray-orphan-on-early-return: xray is on record and in the slot
+    /// before anything can fail, and a start that fails then stops it. Left
+    /// running, it holds the port and a session with the relay, and no stop
+    /// finds it. (A start needs the real xray: a source check.)
+    #[test]
+    fn a_start_that_fails_leaves_no_xray_running() {
+        let source = include_str!("xray.rs").replace('\r', "");
+        let start = &source[source.find("    pub async fn start(").unwrap()..];
+        let mut rest = &start[..start.find("\n    }\n").unwrap()];
+        for step in [
+            "let recorded = RecordedXray::of(&child);",
+            "*lock_pid(&self.recorded_pid) = Some(recorded);",
+            "*slot = Some(child);",
+            "let setup_result: Result<(), String> =",
+            "if let Err(e) = setup_result {",
+            "self.stop().await;",
+            "return Err(e);",
+            "self.start_health_monitor(local_port).await;",
+        ] {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
 }

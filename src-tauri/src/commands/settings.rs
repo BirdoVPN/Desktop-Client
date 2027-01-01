@@ -2482,6 +2482,10 @@ mod tests {
         assert!(verify_hmac(data, &expected.to_uppercase(), key));
         // one flipped bit in the stored tag is a tamper
         assert!(!verify_hmac(data, &expected.replace("5bdc", "5bdd"), key));
+        // and what is no tag at all verifies nothing
+        for bad in ["", "zz", &expected[..62]] {
+            assert!(!verify_hmac(data, bad, key), "{bad:?}");
+        }
     }
 
     /// A settings file signed by a pre-multi-hop build must still verify via
@@ -3124,6 +3128,11 @@ mod tests {
             "unverified defaults must not switch the log on"
         );
         assert!(!file_logging_for_session(None, false));
+        // The load at launch says that of them.
+        let source = include_str!("settings.rs");
+        let load = &source[source.find("pub fn load_startup_settings(").unwrap()..];
+        let load = &load[..load.find("Loaded::Quarantined").unwrap()];
+        assert!(load.contains("Loaded::AdminOwned(settings)) => (Some(settings), false),"));
     }
 
     /// MR-808 (review F4): a quarantine resets every setting to its default
@@ -3365,12 +3374,19 @@ mod tests {
         // Nothing to forget: nothing to write.
         assert!(!forget_account_choices(&mut settings));
 
-        // A route alone is still the account's.
-        let mut route_only = AppSettings {
-            multi_hop_exit_node_id: Some("is-1".into()),
-            ..AppSettings::default()
-        };
-        assert!(forget_account_choices(&mut route_only));
+        // Each of them alone is still the account's.
+        for (choice, value) in [
+            ("preferred_server_id", serde_json::json!("node-7")),
+            ("preferred_server_country", serde_json::json!("DE")),
+            ("multi_hop_entry_node_id", serde_json::json!("ch-1")),
+            ("multi_hop_exit_node_id", serde_json::json!("is-1")),
+            ("multi_hop_enabled", serde_json::json!(true)),
+        ] {
+            let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+            json[choice] = value;
+            let mut settings: AppSettings = serde_json::from_value(json).unwrap();
+            assert!(forget_account_choices(&mut settings), "{choice}");
+        }
     }
 
     /// REVIEW-WIN2-023: the account-boundary read-modify-write holds the
@@ -3941,6 +3957,33 @@ mod tests {
         let failed = failed.unwrap_err();
         assert!(!failed.message.contains("was set aside"), "{failed:?}");
         drop(held);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the user's settings");
+    }
+
+    /// The same on Linux and macOS: a file that cannot be moved aside is not
+    /// saved over. The user's settings would be gone, with no copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_that_cannot_move_the_file_aside_saves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // no mode keeps root out
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "the user's settings").unwrap();
+        let set_mode = |mode| {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o500);
+        let mut saved = false;
+        let failed = reset_over(&path, false, || {
+            saved = true;
+            Ok(())
+        });
+        set_mode(0o700);
+        assert!(failed.is_err() && !saved, "saved over it: {failed:?}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "the user's settings");
     }
 

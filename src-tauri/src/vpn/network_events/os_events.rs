@@ -967,6 +967,86 @@ mod tests {
         assert!(!netlink_default_route_change(&lying, 0));
     }
 
+    /// The numbers are the kernel's. With another one, a new address (another
+    /// Wi-Fi) or a route is not seen, and the tunnel stays on the old network.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_message_numbers_are_the_kernels() {
+        for (ours, kernels) in [
+            (RTM_NEWROUTE, libc::RTM_NEWROUTE),
+            (RTM_DELROUTE, libc::RTM_DELROUTE),
+            (RTM_NEWLINK, libc::RTM_NEWLINK),
+            (RTM_DELLINK, libc::RTM_DELLINK),
+            (RTM_NEWADDR, libc::RTM_NEWADDR),
+            (RTM_DELADDR, libc::RTM_DELADDR),
+            (RTA_OIF, libc::RTA_OIF),
+            (RTA_TABLE, libc::RTA_TABLE),
+            (IFLA_WIRELESS, libc::IFLA_WIRELESS),
+        ] {
+            assert_eq!(ours, kernels);
+        }
+        assert_eq!(i32::from(NLMSG_ERROR), libc::NLMSG_ERROR);
+        assert_eq!(i32::from(NLMSG_DONE), libc::NLMSG_DONE);
+    }
+
+    /// The route the kernel tells about lists its table and its metric before
+    /// the interface. Ours is known by the interface; read as the network's
+    /// it would have the tunnel rebuilt again and again.
+    #[test]
+    fn our_own_default_route_is_known_wherever_its_interface_stands() {
+        const RTA_PRIORITY: u16 = 6;
+        let attrs = [(RTA_TABLE, 254), (RTA_PRIORITY, 0), (RTA_OIF, 9)];
+        let ours = nl_route(RTM_NEWROUTE, 2, 0, 254, &attrs);
+        assert!(!netlink_default_route_change(&ours, 9));
+        assert!(netlink_default_route_change(&ours, 3));
+    }
+
+    /// A message without a body is passed over, and nothing is read after the
+    /// end of an answer or an error.
+    #[test]
+    fn an_empty_message_is_passed_over_and_an_end_ends_it() {
+        let route = nl_route(RTM_NEWROUTE, 2, 0, 254, &[]);
+        let link = nl_if(RTM_DELLINK, 0, 3);
+        for (kind, seen) in [(1, true), (NLMSG_ERROR, false), (NLMSG_DONE, false)] {
+            let mut empty = (NLMSG_HDRLEN as u32).to_ne_bytes().to_vec();
+            empty.extend_from_slice(&kind.to_ne_bytes());
+            empty.resize(NLMSG_HDRLEN, 0);
+            let before = |rest: &[u8]| [empty.as_slice(), rest].concat();
+            assert_eq!(
+                netlink_default_route_change(&before(&route), 0),
+                seen,
+                "a route after {kind}"
+            );
+            assert_eq!(
+                netlink_link_or_addr_change(&before(&link), 0),
+                seen,
+                "a link after {kind}"
+            );
+        }
+    }
+
+    /// A route message cut short is no default route, and an attribute that
+    /// runs past its message is not read.
+    #[test]
+    fn a_route_message_is_read_only_as_far_as_it_goes() {
+        let mut short = nl_route(RTM_NEWROUTE, 2, 0, 254, &[]);
+        short.truncate(NLMSG_HDRLEN + 4);
+        short[..4].copy_from_slice(&((NLMSG_HDRLEN + 4) as u32).to_ne_bytes());
+        assert!(!netlink_default_route_change(&short, 0));
+
+        let mut lying = nl_route(RTM_NEWROUTE, 2, 0, 254, &[(RTA_OIF, 9)]);
+        let at = NLMSG_HDRLEN + RTMSG_LEN;
+        lying[at..at + 2].copy_from_slice(&200u16.to_ne_bytes());
+        assert!(netlink_default_route_change(&lying, 9));
+    }
+
+    /// An attribute may have no value. The change that comes with it counts.
+    #[test]
+    fn a_link_change_counts_beside_an_attribute_without_a_value() {
+        let change = nl_newlink(IFF_RUNNING, &[(4, &[]), (5, &[0; 4])]);
+        assert!(netlink_link_or_addr_change(&change, 0));
+    }
+
     /// One PF_ROUTE message: header, then DST and optional GATEWAY and
     /// NETMASK sockaddrs.
     fn pf_route(kind: u8, dst: [u8; 4], mask: Option<&[u8]>) -> Vec<u8> {

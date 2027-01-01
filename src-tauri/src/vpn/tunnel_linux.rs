@@ -4441,6 +4441,147 @@ mod resolv_conf_restore_tests {
             "/proc/birdo-review-327-absent/resolv.conf"
         )));
     }
+
+    /// Who may write a file decides whether a link to it is trusted. The
+    /// folder is reached through this process's own handle on it: by its path
+    /// in /tmp, the shared folder above it would answer first.
+    #[test]
+    fn a_path_others_can_write_is_not_the_systems() {
+        use super::only_the_system_writes;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::{Path, PathBuf};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resolv.conf");
+        std::fs::write(&file, "nameserver 10.0.0.9\n").unwrap();
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Sticky counts for root's own folder only.
+        let roots = handle.metadata().unwrap().uid() == 0;
+        for (folder_mode, file_mode, want) in [
+            (0o755, 0o644, [true, true, true]),
+            (0o755, 0o664, [true, false, true]),
+            (0o755, 0o646, [true, false, true]),
+            (0o775, 0o644, [false, false, false]),
+            (0o757, 0o644, [false, false, false]),
+            (0o1777, 0o644, [roots, roots, false]),
+        ] {
+            set(dir.path(), folder_mode);
+            set(&file, file_mode);
+            // The folder, a file in it, and one that is not there yet.
+            let got = [
+                only_the_system_writes(&folder),
+                only_the_system_writes(&folder.join("resolv.conf")),
+                only_the_system_writes(&folder.join("absent")),
+            ];
+            assert_eq!(got, want, "{folder_mode:o} {file_mode:o}");
+        }
+        // Root's own shared folder: nobody else can put another in its place.
+        assert!(only_the_system_writes(Path::new("/tmp")));
+        // Open to everyone and root's, but no folder.
+        assert!(!only_the_system_writes(Path::new("/dev/null")));
+    }
+
+    /// Outside the runtime folders only root's own path will do, sticky or not.
+    #[test]
+    fn a_path_is_roots_only_all_the_way() {
+        use super::root_only_all_the_way;
+        use std::path::Path;
+
+        for path in ["/etc/passwd", "/etc/birdo-absent/resolv.conf"] {
+            assert!(root_only_all_the_way(Path::new(path)), "{path}");
+        }
+        for path in ["/tmp", "/tmp/birdo-absent", "/dev/null"] {
+            assert!(!root_only_all_the_way(Path::new(path)), "{path}");
+        }
+    }
+
+    /// The function `signature` starts, checked for `steps` in this order. They
+    /// write the machine's DNS settings, so they are read, not run.
+    fn in_order(signature: &str, steps: &[&str]) {
+        let source = include_str!("tunnel_linux.rs").replace('\r', "");
+        let body = &source[source.find(signature).expect(signature)..];
+        let mut rest = &body[..body.find("\n}\n").expect("its end")];
+        for step in steps {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
+
+    /// Names are asked for inside the tunnel or the connect fails: the file is
+    /// written with the tunnel's servers, and where that or a step of
+    /// systemd-resolved fails there is no session that sends lookups past the
+    /// tunnel. What stood there before is on record first.
+    #[test]
+    fn dns_that_could_not_be_moved_into_the_tunnel_fails_the_connect() {
+        in_order(
+            "async fn configure_dns(",
+            &[
+                "if !stub_in_use {\n        let mut contents",
+                "for dns in dns_servers {\n            contents.push_str(",
+                "crate::vpn::dns_journal::record_linux(",
+                "std::fs::rename(tmp, RESOLV_CONF)",
+                "pinned_file = true;",
+                "if !uses_resolved {\n                    return Err(",
+                "if uses_resolved {\n        // systemd-resolved",
+                "args.extend(dns_servers.iter().cloned());",
+                "if !output.status.success() {",
+                "return Err(format!(\"resolvectl dns failed: {}\", stderr));",
+                ".args([\"domain\", tun_name, \"~.\"])",
+                "if !output.status.success() {",
+                "return Err(format!(\"resolvectl domain failed: {}\", stderr));",
+                "Ok(pinned_file)",
+            ],
+        );
+    }
+
+    /// A disconnect writes /etc/resolv.conf only where this session had
+    /// written it, and says so when that did not work.
+    #[test]
+    fn only_a_file_this_session_wrote_is_put_back() {
+        in_order(
+            "fn restore_dns(",
+            &[
+                "if !snapshot.resolv_conf_pinned {",
+                "return outcome;",
+                "restore_resolv_conf_link_verified(",
+                "snapshot.resolv_conf_backup.is_some(),",
+                "write_resolv_conf_verified(RESOLV_CONF, &contents)",
+                "outcome.note(restored, ||",
+            ],
+        );
+    }
+
+    /// Local Network Sharing leaves the home network's routes at its router.
+    #[test]
+    fn local_network_sharing_adds_the_lans_routes() {
+        in_order(
+            "async fn configure_routes(",
+            &[
+                "if local_network_sharing {",
+                "for cidr in LAN_SHARING_CIDRS {",
+                "via: Some(default_gw.clone()),",
+                "add_owned_route(route, owned)",
+            ],
+        );
+    }
+
+    /// A target that steps back after a folder is not followed: the folder can
+    /// be a link into a place a user writes.
+    #[test]
+    fn a_target_that_steps_back_after_a_folder_is_refused() {
+        use super::resolved_from_etc as resolved;
+        let names = |target| resolved(target).map(|p| p.display().to_string());
+        let run = Some("/run/resolv.conf".to_owned());
+        assert_eq!(names("../run/resolv.conf"), run);
+        assert_eq!(names("/run/./resolv.conf"), run);
+        assert_eq!(names("/run/x/../resolv.conf"), None);
+        assert_eq!(names("../run/x/../resolv.conf"), None);
+    }
 }
 
 /// Bug B: a route is deleted with exactly the qualifiers it was added with.
@@ -4582,6 +4723,15 @@ mod owned_route_tests {
         }
     }
 
+    /// A route the kernel does not list as ours is not taken over. (The
+    /// address is for documentation: no machine has a route to it.)
+    #[test]
+    fn a_route_that_is_not_listed_is_not_taken_over() {
+        let owned = OwnedRoutes::default();
+        assert!(!super::adopt_identical_route(endpoint(), &owned));
+        assert!(owned.lock().unwrap().is_empty());
+    }
+
     // MR-2039: a LinuxTunnel dropped on a runtime worker hands its cleanup
     // to a thread of its own, and start() never runs underneath one. Each
     // test builds its own `TeardownHooks`: none touches the machine or a
@@ -4709,6 +4859,145 @@ mod owned_route_tests {
             crate::commands::ipc_error::IpcError::from_tunnel_failure(&err).retryable,
             "the refusal must be retryable"
         );
+    }
+
+    // What the server sends is checked before start() changes anything, and a
+    // refused value starts no command.
+
+    /// A config as the server sends it, with IPv6.
+    fn sent() -> VpnConfig {
+        VpnConfig {
+            endpoint: "relay-1.example.com:51820".into(),
+            dns: vec!["10.0.0.1".into()],
+            client_ipv6: Some("fd00:f001::2/128".into()),
+            allowed_ips_v6: vec!["::/0".into()],
+            ..config()
+        }
+    }
+
+    /// The answer for `sent()` with one thing changed.
+    fn checked(change: impl FnOnce(&mut VpnConfig)) -> Result<(), String> {
+        let mut config = sent();
+        change(&mut config);
+        super::validate_config(&config)
+    }
+
+    #[test]
+    fn an_endpoint_is_an_address_or_a_plain_host_name() {
+        let long = format!("{}.example", "a".repeat(245));
+        assert_eq!(long.len(), 253);
+        for good in ["192.0.2.1", "relay-1.example.com", "relay", long.as_str()] {
+            let endpoint = format!("{good}:51820");
+            assert_eq!(checked(|c| c.endpoint = endpoint), Ok(()), "{good}");
+        }
+        let too_long = format!("a{long}");
+        for bad in [
+            "",
+            "-relay.example.com",
+            "-4",
+            ".example.com",
+            "relay example.com",
+            "relay_1.example.com",
+            "relay.example.com;id",
+            "$(id).example.com",
+            "relay/example.com",
+            "relé.example.com",
+            too_long.as_str(),
+        ] {
+            let endpoint = format!("{bad}:51820");
+            let refused = checked(|c| c.endpoint = endpoint).expect_err(bad);
+            assert!(
+                refused.starts_with("Invalid endpoint hostname"),
+                "{bad}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn addresses_ranges_and_the_mtu_are_checked() {
+        let most = crate::vpn::buffer_pool::MAX_MTU;
+        assert_eq!(checked(|_| {}), Ok(()));
+        for mtu in [576, most] {
+            assert_eq!(checked(|c| c.mtu = mtu), Ok(()), "{mtu}");
+        }
+        let halves = checked(|c| c.allowed_ips = vec!["0.0.0.0/1".into(), "128.0.0.0/1".into()]);
+        assert_eq!(halves, Ok(()));
+
+        let range = |cidr: &str| {
+            let cidr = cidr.to_string();
+            checked(|c| c.allowed_ips.push(cidr)).unwrap_err()
+        };
+        for (refused, want) in [
+            (
+                checked(|c| c.client_ip = "10.0.0".into()).unwrap_err(),
+                "Invalid client_ip",
+            ),
+            (
+                checked(|c| c.dns.push("dns.example".into())).unwrap_err(),
+                "Invalid DNS address",
+            ),
+            (range("10.0.0.0"), "Invalid CIDR format"),
+            (range("10.0.0.0/8/8"), "Invalid CIDR format"),
+            (range("10.0.0/8"), "Invalid network in CIDR"),
+            (range("10.0.0.0/x"), "Invalid prefix in CIDR"),
+            (range("10.0.0.0/33"), "Prefix out of range"),
+            (checked(|c| c.mtu = 575).unwrap_err(), "Invalid MTU"),
+            (checked(|c| c.mtu = most + 1).unwrap_err(), "Invalid MTU"),
+        ] {
+            assert!(refused.starts_with(want), "{want}: {refused}");
+        }
+    }
+
+    /// A tunnel that does not take all traffic is refused here, before
+    /// `configure_ipv6` could go on with an empty list of IPv6 routes.
+    #[test]
+    fn a_partial_tunnel_is_refused() {
+        for refused in [
+            checked(|c| c.allowed_ips = vec!["10.0.0.0/8".into()]),
+            checked(|c| c.allowed_ips.clear()),
+            checked(|c| c.allowed_ips_v6.clear()),
+            checked(|c| c.allowed_ips_v6 = vec!["::/1".into()]),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("do not cover the full"), "{refused}");
+        }
+        // Without an IPv6 address the tunnel has no IPv6 to route.
+        let v4_only = checked(|c| {
+            c.client_ipv6 = None;
+            c.allowed_ips_v6.clear();
+        });
+        assert_eq!(v4_only, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_configuration_makes_no_tunnel() {
+        let mut config = sent();
+        config.mtu = 575;
+        let refused = LinuxTunnel::create(config, false).await.err();
+        assert_eq!(refused, checked(|c| c.mtu = 575).err());
+        assert!(refused.is_some());
+        assert!(LinuxTunnel::create(sent(), false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_odd_device_name_reaches_no_command() {
+        use super::{configure_ipv6, configure_tun_address};
+
+        for name in ["-6", "birdo0;id", "birdo 0", "../birdo0", "birdo.0"] {
+            let refused = configure_ipv6(name, &sent()).await.unwrap_err();
+            assert_eq!(refused, format!("Invalid TUN device name: {name}"));
+            let refused = configure_tun_address(name, "10.0.0.2", &1420).unwrap_err();
+            assert_eq!(refused, format!("Invalid TUN device name: {name}"));
+        }
+        for (address, want) in [
+            (None, "configure_ipv6 called without a client_ipv6"),
+            (Some("fd00::x/128"), "Invalid client IPv6 address: fd00::x"),
+        ] {
+            let mut config = sent();
+            config.client_ipv6 = address.map(String::from);
+            let refused = configure_ipv6("birdo0", &config).await.unwrap_err();
+            assert_eq!(refused, want);
+        }
     }
 }
 

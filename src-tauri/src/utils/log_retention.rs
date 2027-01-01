@@ -1058,6 +1058,69 @@ mod tests {
         );
     }
 
+    /// A log without a date in it that was last written before the window is
+    /// emptied: all of it is older than what may be kept.
+    #[test]
+    fn an_undated_log_from_before_the_window_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        for (day, left) in [(1, ""), (20, "no date\n")] {
+            let p = write(dir.path(), "birdo.log", "no date\n");
+            let file = std::fs::File::options().write(true).open(&p).unwrap();
+            file.set_modified(at(day).into()).unwrap();
+            drop(file);
+            assert_eq!(enforce_at(&p, cutoff(at(21))).unwrap(), Retention::Undated);
+            assert_eq!(read(&p), left, "written on the {day}th");
+        }
+    }
+
+    /// A log that cannot be rotated goes on until it is twice its cap and then
+    /// stops: it must not fill the disk. The refusal is noted once, not with
+    /// every line.
+    #[test]
+    fn a_log_that_cannot_be_rotated_stops_at_twice_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "birdo.log", &line(20, &"x".repeat(1_100)));
+        // A directory where the rotated file goes: the rename is refused.
+        std::fs::create_dir(rotated_path(&p)).unwrap();
+        let log = RotatingLog::open(here(dir.path()), "birdo.log", 1_000).unwrap();
+        let filler = "y".repeat(1_000);
+        for body in ["still written", filler.as_str(), "one too many"] {
+            log.writer().write_all(line(20, body).as_bytes()).unwrap();
+        }
+        let text = read(&p);
+        assert!(text.contains("still written"), "{text}");
+        assert!(text.contains(&filler), "{text}");
+        assert!(!text.contains("one too many"), "{text}");
+        assert_eq!(text.matches("rotation failed").count(), 1, "{text}");
+    }
+
+    /// The switch works at once, not with the next line: on writes what was
+    /// held, off lets go of the file.
+    #[test]
+    fn the_switch_opens_and_closes_the_file_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("birdo.log");
+        let gate: &'static LogGate = Box::leak(Box::new(LogGate::undecided()));
+        let log = RotatingLog::gated(here(dir.path()), "birdo.log", 1_000, gate);
+        log.writer().write_all(b"held\n").unwrap();
+        assert!(!p.exists());
+
+        gate.set(true);
+        log.sync();
+        assert_eq!(read(&p), "held\n");
+        assert!(log.lock().file.is_some());
+        gate.set(false);
+        log.sync();
+        assert!(log.lock().file.is_none(), "still open after the switch");
+
+        gate.set(true);
+        log.writer().write_all(b"on\n").unwrap();
+        gate.set(false);
+        drop(log.writer());
+        assert!(log.lock().file.is_none(), "still open after a line");
+        assert_eq!(read(&p), "held\non\n");
+    }
+
     #[test]
     fn the_retention_sweep_is_still_wired_into_main() {
         let main_rs = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1107,7 +1170,11 @@ mod tests {
         for name in &recent {
             write(dir.path(), name, "BirdoVPN Crash Report\n");
         }
-        write(dir.path(), "notes.txt", "not ours");
+        // As old as the reports that go: its name alone keeps it.
+        let notes = write(dir.path(), "notes.txt", "not ours");
+        let notes = std::fs::File::options().write(true).open(notes).unwrap();
+        notes.set_modified(at(1).into()).unwrap();
+        drop(notes);
 
         prune_crash_reports(&here(dir.path()), at(20), KEEP_CRASH_REPORTS);
 

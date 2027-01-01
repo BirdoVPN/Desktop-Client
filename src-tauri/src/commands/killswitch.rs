@@ -2748,11 +2748,8 @@ async fn pf_deactivate_blocking() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::test_switch::FLAG_TESTS;
     use super::*;
-
-    /// Every test that writes `KILLSWITCH_ENABLED` holds this, so one test's
-    /// armed intent is never another's precondition.
-    static FLAG_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn lift_into(
         lifted: &'static AtomicBool,
@@ -4414,6 +4411,89 @@ mod tests {
         }
     }
 
+    /// `steps` stand in `text`, in this order.
+    fn in_order(text: &str, steps: &[&str]) {
+        let mut from = 0;
+        for step in steps {
+            let at = text[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {text}"));
+            from += step.len();
+        }
+    }
+
+    /// MR-3329: a block is put back only behind an intent that a Disconnect or
+    /// an OFF clears; once up it is watched; and one that could not be verified
+    /// leaves no intent, or the next re-load would put it up after all. Only
+    /// macOS compiles it, so its text is read here.
+    #[test]
+    fn a_block_put_back_is_wanted_and_watched_or_neither() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let put = fn_body(
+            non_test(&source),
+            "fn put_block_back(pf: &mut PfState) -> bool {",
+        );
+        in_order(
+            &put,
+            &[
+                "if !intent_on_since(intent_seq()) {",
+                "return false;",
+                "match pf.hold_over(&Pfctl, &pf_inputs()) {",
+                "Ok(()) => {",
+                "ensure_pf_watchdog();",
+                "true",
+                "Err(e) => {",
+                "intent_off();",
+                "false",
+            ],
+        );
+    }
+
+    /// A start that could not clean up after the last run says so, and the
+    /// watchdog goes on trying. Only macOS compiles it, so its text is read.
+    #[test]
+    fn a_start_that_could_not_clean_up_says_so_and_goes_on() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let settle = fn_body(
+            non_test(&source),
+            "pub fn settle_last_run(switch_on: bool) -> Settled {",
+        );
+        in_order(
+            &settle,
+            &[
+                "let Ok(mut pf) = PF.try_lock() else {",
+                "return Settled::StillLoaded;",
+                "let settled = match &reconciled {",
+                "_ if held => Settled::BlockHeld,",
+                "Some(Err(_)) => Settled::StillLoaded,",
+                "match reconciled {",
+                "Some(Err(e)) => {",
+                "ensure_pf_watchdog();",
+                "mirror(&pf);\n    settled",
+            ],
+        );
+    }
+
+    /// MR-3329: a start that cannot read the saved preferences takes the
+    /// switch for on, as arming does, and Local Network Sharing for off. It
+    /// marks itself as running and hands the sharing over before it settles
+    /// the last run; and a block that is held gets its question and its end.
+    #[test]
+    fn a_start_that_cannot_read_the_preference_holds_the_block() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        in_order(
+            &main,
+            &[
+                "crate::utils::running_copy::note_running();",
+                "set_lan_sharing(saved.is_some_and(|s| s.local_network_sharing));",
+                "let switch_on = saved.is_none_or(|s| s.killswitch_enabled);",
+                "settle_last_run(switch_on) == Settled::BlockHeld",
+                "if block_held {",
+                "app.state::<VpnManager>().refresh_status();",
+                "commands::killswitch::watch_held_block(",
+            ],
+        );
+    }
+
     /// A pf that goes on refusing the wanted block is one error, by the load
     /// that opens the streak; the ones after it are for the debug log. Only
     /// macOS compiles the pass, so its text is read here.
@@ -4955,5 +5035,211 @@ mod tests {
         let tick = fn_body(&source, "async fn iptables_watchdog_tick(");
         let counted = tick.find("failing.record(").expect("failures counted");
         assert!(counted < tick.find("match watched").unwrap());
+    }
+}
+
+/// The switch as tests hold it, here and in `session` and `auto_reconnect`:
+/// the intent and its observer are the process's, and the tests of a run
+/// share them.
+#[cfg(test)]
+pub(crate) mod test_switch {
+    use std::cell::Cell;
+
+    /// Every test that writes the intent holds this, so one test's armed
+    /// intent is never another's precondition.
+    pub(crate) static FLAG_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The switch in one position until this is dropped, which turns it off.
+    pub(crate) struct Held {
+        _tests: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    pub(crate) async fn off() -> Held {
+        let held = Held {
+            _tests: FLAG_TESTS.lock().await,
+        };
+        super::intent_off();
+        held
+    }
+
+    pub(crate) async fn on() -> Held {
+        let held = off().await;
+        assert!(super::intent_on_since(super::intent_seq()));
+        held
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            super::intent_off();
+        }
+    }
+
+    thread_local! {
+        static TOLD: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// How often the observer was told on this thread that the block may have
+    /// changed. A test's runtime runs on the test's own thread, so it counts
+    /// its own steps alone.
+    pub(crate) fn told() -> u32 {
+        super::set_blocking_observer(|| TOLD.with(|told| told.set(told.get() + 1)));
+        TOLD.with(Cell::get)
+    }
+}
+
+/// Lines whose fault no other test here sees.
+#[cfg(test)]
+mod switch_tests {
+    use super::test_switch::{self, told};
+    use super::*;
+    use std::cell::Cell;
+
+    /// With the switch off an activation loads nothing. One that did would
+    /// cut the traffic of a user without a kill switch at every reconnect,
+    /// until the check behind it lifts the block again.
+    #[tokio::test]
+    async fn with_the_switch_off_an_activation_loads_nothing() {
+        let _off = test_switch::off().await;
+        assert_eq!(activate_platform_block().await, Ok(false));
+        let before = told();
+        assert_eq!(activate_killswitch().await, Ok(false));
+        assert_eq!(told(), before + 1, "the published status looks again");
+    }
+
+    /// A switch that flips under every step is followed for four lifts and
+    /// then left with the last block up: too much is blocked, not too little.
+    #[tokio::test]
+    async fn a_switch_that_never_settles_ends_blocked() {
+        let _off = test_switch::off().await;
+        let up = Cell::new(true);
+        let lifts = Cell::new(0);
+        let result = unless_turned_off(
+            std::future::ready(Ok(true)),
+            || {
+                up.set(false);
+                lifts.set(lifts.get() + 1);
+                assert!(intent_on_since(intent_seq()));
+                std::future::ready(Ok(true))
+            },
+            || {
+                up.set(true);
+                intent_off();
+                std::future::ready(Ok(true))
+            },
+            || up.get(),
+        )
+        .await;
+        assert_eq!((result, up.get()), (Ok(true), true));
+        assert_eq!(lifts.get(), 4);
+    }
+
+    /// Without the rights to change the firewall the arm says that nothing is
+    /// armed, and leaves the switch as the user has it: read as an OFF, the
+    /// preference ON would clear it, and no later drop would be blocked.
+    #[tokio::test]
+    async fn an_arm_without_the_rights_leaves_the_switch_on() {
+        if is_elevated() {
+            return; // It would put a real block up.
+        }
+        let _on = test_switch::on().await;
+        let seen = intent_seq();
+        assert_eq!(arm_with_preference(true, seen).await, Ok(false));
+        assert!(is_enabled());
+        assert_eq!(intent_seq(), seen, "nothing was written");
+    }
+
+    /// The status shows whether traffic is blocked, so it looks again after
+    /// every step that may have changed that: a relay that moved, a lift, a
+    /// Disconnect. Not told, the window goes on showing a block that is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_relay_that_moved_tells_the_status() {
+        let _off = test_switch::off().await;
+        let before = told();
+        assert_eq!(rearm_for_relay().await, Ok(false));
+        assert_eq!(told(), before + 1);
+    }
+
+    /// The same for the two steps that change the firewall.
+    #[test]
+    fn a_lift_and_a_disconnect_tell_the_status() {
+        in_order(
+            "pub async fn deactivate_killswitch(",
+            &[
+                "let result = deactivate_platform_block().await;",
+                "blocking_may_have_changed();",
+                "\n    result",
+            ],
+        );
+        in_order(
+            "async fn deactivate_platform_block(",
+            &[
+                "firewall_linux::deactivate_blocking().await",
+                "return Err(",
+                "\n    Ok(true)",
+            ],
+        );
+        in_order(
+            "pub async fn disarm(",
+            &[
+                "disarm_with(disarm_platform()).await;",
+                "blocking_may_have_changed();",
+                "\n    result",
+            ],
+        );
+    }
+
+    /// `steps` stand in this order in the function `signature` begins. For
+    /// what needs the app itself, or a host that may change the firewall.
+    fn in_order(signature: &str, steps: &[&str]) {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let body = &source[source.find(signature).expect(signature)..];
+        let mut rest = &body[..body.find("\n}\n").expect("its end")];
+        for step in steps {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
+
+    /// The live ON arms a session that is up or coming up, and no other: with
+    /// none, its block would take the PC offline with nothing connected.
+    #[test]
+    fn a_live_on_without_a_session_arms_nothing() {
+        in_order(
+            "pub async fn set_killswitch_live(",
+            &[
+                "if enabled {",
+                "if !(state.is_tunnel_active() || state.can_disconnect()) {",
+                "return Ok(false);",
+                "arm_since(&app, seen)",
+            ],
+        );
+    }
+
+    /// Settings that cannot be read count as a kill switch that is on.
+    #[test]
+    fn a_preference_that_cannot_be_read_arms() {
+        in_order(
+            "pub(crate) async fn arm_since(",
+            &[
+                "load_settings_off_runtime(app)",
+                ".map(|s| s.killswitch_enabled)",
+                ".unwrap_or(true)",
+            ],
+        );
+    }
+
+    /// The Linux watchdog waits before each pass. Without the wait it holds
+    /// the chains' lock without end, and an activation waits behind it.
+    #[test]
+    fn the_linux_watchdog_rests_between_its_passes() {
+        in_order(
+            "fn ensure_iptables_watchdog(",
+            &[
+                "loop {",
+                "tokio::time::sleep(IPTABLES_WATCHDOG_INTERVAL).await;",
+                "iptables_watchdog_tick(&mut failing).await;",
+            ],
+        );
     }
 }

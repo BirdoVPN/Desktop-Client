@@ -237,12 +237,17 @@ mod tests {
         assert!(said.contains("quit by SIGTERM"), "{status}: {said}");
     }
 
-    /// A quit that never ends the process does not make it unkillable.
+    /// A quit that never ends the process does not make it unkillable. But it
+    /// has its time first: the app's quit only asks for the teardown, and
+    /// ended before that has run, the app leaves the block and the DNS behind.
     #[test]
     fn a_quit_that_hangs_ends_by_the_signal() {
         let app = start("hangs");
+        let asked = std::time::Instant::now();
         send(&app.0, libc::SIGTERM);
         assert_eq!(ended(app).0.signal(), Some(libc::SIGTERM));
+        let took = asked.elapsed();
+        assert!(took >= Duration::from_millis(300), "{took:?}");
     }
 
     /// main.rs listens once the teardown has all it needs, and ends the app the

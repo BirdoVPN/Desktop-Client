@@ -2377,6 +2377,41 @@ mod lifecycle_tests {
         );
     }
 
+    /// A Multi-Hop connect goes on only over the two servers it asked for,
+    /// and names them as the server confirmed them.
+    #[test]
+    fn only_the_route_asked_for_is_connected() {
+        use serde_json::{json, Value};
+        let answer = |route: Value| {
+            let body = json!({ "success": true, "keyId": "key-1", "multiHop": route });
+            let response = serde_json::from_value(body).unwrap();
+            super::verified_multi_hop_response(response, "ch-1", "is-1")
+        };
+        let node =
+            |id: &str| json!({ "id": id, "name": id.to_uppercase(), "country": "", "region": "" });
+        let route = |entry: &str, exit: &str| json!({ "entryNode": node(entry), "exitNode": node(exit), "route": "" });
+
+        let (response, shown) = answer(route("ch-1", "is-1")).unwrap();
+        assert_eq!(response.key_id.as_deref(), Some("key-1"));
+        assert_eq!(
+            shown,
+            super::MultiHopStatus {
+                entry_id: "ch-1".into(),
+                entry_name: "CH-1".into(),
+                exit_id: "is-1".into(),
+                exit_name: "IS-1".into(),
+            }
+        );
+        for other in [
+            route("ch-1", "de-1"),
+            route("de-1", "is-1"),
+            route("is-1", "ch-1"),
+            Value::Null,
+        ] {
+            assert!(answer(other.clone()).is_err(), "{other}");
+        }
+    }
+
     /// WIN-FIX-3: quitting never depends on the async runtime. Its teardown
     /// is a task on that runtime; a runtime that cannot run it (every worker
     /// stuck, the T5 hang) held the exit open for good, with the block up. A
@@ -3073,8 +3108,16 @@ mod lifecycle_tests {
                 "account_deleted: false",
             ],
         );
-        assert!(body("pub async fn handle_session_expired(")
-            .contains("end_expired(app, ended, had).await"));
+        // Once, however many requests in flight report it.
+        order(
+            body("pub async fn handle_session_expired("),
+            &[
+                "if EXPIRY_IN_FLIGHT.swap(true, Ordering::SeqCst) {",
+                "return;",
+                "end_expired(app, ended, had).await",
+                "EXPIRY_IN_FLIGHT.store(false, Ordering::SeqCst)",
+            ],
+        );
         let handled = body("async fn end_expired(");
         order(
             handled,
@@ -3083,6 +3126,7 @@ mod lifecycle_tests {
                 "if api.access_token_value().await.as_deref() != expired {",
                 "return;",
                 "end_session(",
+                "if deleted {",
                 "EndReason::AccountDeleted",
                 "EndReason::SessionExpired",
                 "if !api.clear_tokens_if(expired).await {",
@@ -5320,5 +5364,133 @@ mod hostname_relay_tests {
                 );
             }
         }
+    }
+}
+
+/// Lines of a connect whose fault no other test here sees.
+#[cfg(test)]
+mod connect_step_tests {
+    use super::*;
+
+    /// The notice that rides a connect is the server's text: shown trimmed
+    /// and bounded, with a link only when it stays on the website, and not at
+    /// all without a sentence.
+    #[test]
+    fn a_device_notice_needs_a_sentence() {
+        let payload = |message: Option<&str>, path: &str| {
+            device_notice_payload(&crate::api::types::DeviceNotice {
+                message: message.map(str::to_string),
+                manage_path: Some(path.to_string()),
+            })
+        };
+        for nothing in [None, Some(""), Some(" \n ")] {
+            assert_eq!(payload(nothing, "/dashboard/devices"), None);
+        }
+        assert_eq!(
+            payload(Some(" One sentence. "), "/dashboard/devices"),
+            Some(serde_json::json!({
+                "message": "One sentence.",
+                "managePath": "/dashboard/devices",
+            }))
+        );
+        let long = payload(Some(&"x ".repeat(500)), "//example.com").unwrap();
+        let shown = long["message"].as_str().map_or(0, str::len);
+        assert!((1..=400).contains(&shown), "{shown}");
+        assert!(long["managePath"].is_null());
+    }
+
+    /// `steps` stand in this order in the function of `source` that
+    /// `signature` begins. For what needs the app itself.
+    fn in_order(source: &str, signature: &str, steps: &[&str]) {
+        let source = source.replace('\r', "");
+        let body = &source[source.find(signature).expect(signature)..];
+        let mut rest = &body[..body.find("\n}\n").expect("its end")];
+        for step in steps {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
+
+    /// A block that is held for the whole session stays when a rebuild is
+    /// over: lifted there, traffic leaves in the clear as soon as the new
+    /// tunnel dies. One that was never put up is left alone.
+    #[test]
+    fn a_rebuild_leaves_the_block_the_session_holds() {
+        in_order(
+            include_str!("session.rs"),
+            "async fn release_rebuild_block(",
+            &[
+                "if !engaged || killswitch::holds_block_while_connected() {",
+                "return;",
+                "killswitch::deactivate_killswitch().await",
+            ],
+        );
+    }
+
+    /// A refusal ends the attempt before anything is built on it. And only a
+    /// rebuild counts the session as live: a first connect that did would end
+    /// a failure with the PC blocked.
+    #[test]
+    fn a_refused_connect_builds_nothing_and_a_first_one_guards_nothing() {
+        in_order(
+            include_str!("session.rs"),
+            "async fn attempt(",
+            &[
+                "if !response.success {",
+                "return Err(refused(target, &response));",
+                "prepare_tunnel(",
+                "let guard_rebuild = ctx.was_live || vm.held_tunnel().await.protects();",
+                "if guard_rebuild {",
+                "ctx.was_live = true;",
+                "ctx.block_engaged = true;",
+                "apply_relay_permit(",
+            ],
+        );
+    }
+
+    /// Only a connect that was cancelled, or that a newer one replaced, ends
+    /// without a word. Any other failure is shown.
+    #[test]
+    fn only_a_cancelled_connect_fails_in_silence() {
+        in_order(
+            include_str!("session.rs"),
+            "async fn fail_connect(",
+            &[
+                "failure_outcome(",
+                "error.code == IpcErrorCode::Cancelled || !vm.is_current(ctx.epoch),",
+                "FailureOutcome::Cancelled => return IpcError::cancelled(),",
+            ],
+        );
+    }
+
+    /// With Stealth Mode the kill switch permits the relay, not the local
+    /// helper the tunnel talks to: its own block would cut the helper off.
+    #[test]
+    fn the_block_permits_the_relay_behind_the_stealth_helper() {
+        in_order(
+            include_str!("session.rs"),
+            "pub(crate) async fn prepare_tunnel(",
+            &[
+                "let upstream_endpoint = if stealth_endpoint.is_some() {",
+                ".xray_endpoint",
+                "config.endpoint = stealth_ep.clone();",
+                "upstream_endpoint.unwrap_or_else(|| config.endpoint.clone());",
+            ],
+        );
+    }
+
+    /// The list of Multi-Hop routes can be the first request after a start:
+    /// without the stored session put back it is refused, and the user sent
+    /// to the sign-in page.
+    #[test]
+    fn the_route_list_puts_the_stored_session_back_first() {
+        in_order(
+            include_str!("vpn_multi_hop.rs"),
+            "pub async fn get_multi_hop_routes(",
+            &[
+                "ensure_signed_in(&api, &credentials).await?;",
+                "api.get_multi_hop_routes()",
+            ],
+        );
     }
 }

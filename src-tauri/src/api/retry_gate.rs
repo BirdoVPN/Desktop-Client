@@ -464,6 +464,9 @@ mod tests {
             (Method::POST, "/auth/2fa/verify"),
             (Method::POST, "/auth/logout"),
             (Method::POST, "/AUTH/Login/Desktop?x=1"),
+            // Counted there wherever they are, as the backend does.
+            (Method::POST, "/partners/login"),
+            (Method::POST, "/partners/register"),
         ];
         let key = |method: &Method, path: &str| hold_key(method, path);
         let login = key(&Method::POST, "/auth/login/desktop");
@@ -631,6 +634,27 @@ mod tests {
         assert_eq!(held_for(&gate, &refresh, later), None);
         gate.refresh_failed(&refresh, &ApiError::ServerError(503), later, 0.0);
         assert_eq!(held_for(&gate, &refresh, later), Some((503, 1)));
+    }
+
+    /// MR-2532: a Sign Out ends the session with the refresh token both while
+    /// the refresh is held and when it got no verdict before the hold ran out.
+    #[test]
+    fn a_held_refresh_and_an_owed_one_both_count_at_sign_out() {
+        let refresh = hold_key(
+            &reqwest::Method::POST,
+            super::super::endpoints::auth::REFRESH,
+        );
+        let t0 = Instant::now();
+        let gate = RetryGate::default();
+        assert!(!gate.refresh_held_or_owed(&refresh, t0));
+        let limited = ApiError::RateLimited {
+            retry_after_secs: Some(60),
+        };
+        gate.note(&refresh, &limited, t0);
+        assert!(gate.refresh_held_or_owed(&refresh, t0), "held");
+        assert!(!gate.refresh_held_or_owed(&refresh, t0 + s(60)));
+        gate.refresh_failed(&refresh, &ApiError::ServerError(503), t0, 0.0);
+        assert!(gate.refresh_held_or_owed(&refresh, t0 + s(1000)), "owed");
     }
 
     /// MR-2500 / MR-1771: the hold after a failed flight never cuts short

@@ -1727,6 +1727,23 @@ mod response_watch_tests {
         assert!(!is_initiation(&data));
         assert!(!is_initiation(&init[..32]));
     }
+
+    /// A relay that answered and then went silent again is dead by
+    /// its second run alone. Counted from the first one, the answer in between
+    /// would hide the second for good, and the app would say Protected until
+    /// the 180 s rule.
+    #[test]
+    fn a_relay_that_goes_silent_again_is_dead_again() {
+        let t0 = Instant::now();
+        let mut w = dead_path(t0);
+        w.answered(t0 + s(31));
+        w.outbound(t0 + s(40));
+        for retry in 0..4u64 {
+            w.initiation_sent(t0 + s(50) + s(5 * retry));
+        }
+        assert!(!peer_unresponsive(&w, t0 + s(64)));
+        assert!(peer_unresponsive(&w, t0 + s(65)));
+    }
 }
 
 /// Interface loss (device test, 2026-10-07): which send errors mean the
@@ -1933,6 +1950,25 @@ pub(crate) mod handshake_tests {
         let r = responder(false, 0).await;
         let session = connect(&r).await.expect("handshake");
         assert!(session.tunnel.lock().time_since_last_handshake().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_key_of_another_length_is_refused_before_anything_is_sent() {
+        let r = responder(false, 0).await;
+        let good = r.server_public_b64.as_str();
+        for len in [1, 31, 33, 64] {
+            let odd = BASE64.encode(vec![7u8; len]);
+            for (server, preshared, whose) in [
+                (good, Some(odd.as_str()), "preshared"),
+                (odd.as_str(), None, "server"),
+            ] {
+                let key = WgPrivateKey::generate();
+                let refused = WireGuardSession::new(key, server, &r.endpoint, preshared, 0).await;
+                let want = format!("Invalid {whose} key length: {len}");
+                assert_eq!(refused.err(), Some(want));
+            }
+        }
+        assert_eq!(r.initiations_seen.load(Ordering::SeqCst), 0);
     }
 
     /// MR-2114: a session's first initiation carries a sender index of its
@@ -2655,6 +2691,120 @@ pub(crate) mod handshake_tests {
             handshake_reply(TunnResult::Done, true),
             HandshakeReply::Established { confirm: None }
         ));
+    }
+
+    /// A message boringtun wants sent ends the handshake only with a session
+    /// behind it: without one the connect would report a tunnel it has not.
+    #[test]
+    fn a_message_for_the_relay_is_not_a_session() {
+        let mut message = [2u8; 92];
+        assert!(matches!(
+            handshake_reply(TunnResult::WriteToNetwork(&mut message), false),
+            HandshakeReply::Respond(_)
+        ));
+        assert!(matches!(
+            handshake_reply(TunnResult::WriteToNetwork(&mut message), true),
+            HandshakeReply::Established { confirm: Some(_) }
+        ));
+    }
+
+    /// The fast dead-path rule counts our initiations until the relay answers
+    /// one: the first, which a packet opens, and those boringtun's timer sends
+    /// after it. Uncounted, a relay that is gone reads healthy for three
+    /// minutes. A packet queued behind one is none, and a nudge sends no
+    /// second one while the first is on its way: the relay's answer to that
+    /// would fit neither.
+    #[tokio::test]
+    async fn every_unanswered_initiation_counts_and_nothing_else() {
+        let (session, _relay) = a_session_without_keys(1).await;
+        let count = || session.responses.lock().unanswered;
+        let (mut dst, before) = ([0u8; 2048], Instant::now());
+        assert_eq!(count(), 0);
+
+        let opened = session.seal(&ipv4_packet(1), &mut dst);
+        assert!(matches!(opened, Outbound::Send(data) if is_initiation(data)));
+        let queued = session.seal(&ipv4_packet(2), &mut dst);
+        assert!(matches!(queued, Outbound::Queued));
+        session.force_handshake().await;
+        assert_eq!(count(), 1);
+        let watch = *session.responses.lock();
+        assert!(watch.first_unanswered >= Some(before) && watch.last_tx >= Some(before));
+
+        // boringtun's REKEY_TIMEOUT, on a clock of its own.
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        let again = session.tick_timers(&mut dst).expect("no error");
+        assert!(again.is_some_and(is_initiation));
+        assert_eq!(count(), 2);
+    }
+
+    /// With keys a packet is traffic, not an initiation: counted as one, a
+    /// few packets the relay need not answer would read as a dead relay, and
+    /// a healthy tunnel would be torn down.
+    #[tokio::test]
+    async fn a_packet_sent_with_keys_is_no_initiation() {
+        let r = responder(false, 0).await;
+        let session = connect(&r).await.expect("handshake");
+        let (mut dst, before) = ([0u8; 2048], Instant::now());
+        for tag in 0..4 {
+            let sent = session.seal(&ipv4_packet(tag), &mut dst);
+            assert!(matches!(sent, Outbound::Send(_)));
+        }
+        let watch = *session.responses.lock();
+        assert_eq!((watch.unanswered, watch.first_unanswered), (0, None));
+        assert!(watch.last_tx >= Some(before));
+    }
+
+    /// Each timer tick is the packet path's sign of life, which the stall
+    /// rule reads. A path that never showed one would never count as stalled.
+    #[tokio::test]
+    async fn a_timer_tick_is_the_packet_paths_sign_of_life() {
+        let r = responder(false, 0).await;
+        let session = connect(&r).await.expect("handshake");
+        assert_eq!(session.last_progress(), None, "still starting");
+        let before = Instant::now();
+        let mut dst = [0u8; WIREGUARD_OVERHEAD];
+        session.tick_timers(&mut dst).expect("no error");
+        assert!(session.last_progress() >= Some(before));
+    }
+
+    /// A network that answers with something else is not one that swallows
+    /// the handshake: only silence is what the Stealth Mode retry is for.
+    #[tokio::test]
+    async fn an_answer_that_is_no_handshake_is_not_silence() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = socket.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+                let _ = socket.send_to(b"not WireGuard", from).await;
+            }
+        });
+        let relay = BASE64.encode([9u8; 32]);
+        let key = WgPrivateKey::generate();
+        let refused = WireGuardSession::new(key, &relay, &endpoint, None, 0).await;
+        let error = refused.err().expect("no handshake");
+        assert!(!error.contains(ERR_HANDSHAKE_NO_RESPONSE), "{error}");
+        assert!(error.contains("Handshake failed: "), "{error}");
+    }
+
+    /// The relay's endpoint comes from the server. One that is none is an
+    /// error that says what is wrong with it, before anything is looked up: a
+    /// port alone used as if a host stood in front of it would end the app
+    /// (`panic = "abort"`).
+    #[tokio::test]
+    async fn an_endpoint_that_is_none_is_an_error() {
+        let relay = BASE64.encode([9u8; 32]);
+        for (endpoint, wrong) in [
+            ("51820", "Invalid endpoint format"),
+            ("relay", "Invalid endpoint format"),
+            ("relay:port", "Invalid port in endpoint"),
+            ("[2001:db8::1]:port", "Invalid port in endpoint"),
+        ] {
+            let key = WgPrivateKey::generate();
+            let refused = WireGuardSession::new(key, &relay, endpoint, None, 0).await;
+            let error = refused.err().expect(endpoint);
+            assert!(error.starts_with(wrong), "{endpoint}: {error}");
+        }
     }
 }
 

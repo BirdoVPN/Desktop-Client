@@ -115,4 +115,21 @@ mod tests {
             );
         }
     }
+
+    /// After a start the session is only in the credential store. The list is
+    /// asked for with it, or the user is told to sign in again.
+    #[test]
+    fn the_server_list_puts_the_stored_session_back_first() {
+        let source = include_str!("servers.rs").replace('\r', "");
+        let mut rest = &source[source.find("pub async fn get_servers(").unwrap()..];
+        rest = &rest[..rest.find("\n}\n").unwrap()];
+        for step in [
+            "if let Ok(tokens) = credentials.get_tokens().await {",
+            "api.restore_tokens_if_absent(",
+            "api.get_servers().await",
+        ] {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
 }

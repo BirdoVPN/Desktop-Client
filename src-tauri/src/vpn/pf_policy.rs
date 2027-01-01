@@ -3264,6 +3264,14 @@ mod tests {
         }
     }
 
+    /// A ruleset without an anchor line gets the hold at its end, never none.
+    #[test]
+    fn a_ruleset_without_an_anchor_still_gets_the_hold() {
+        let hold = dns_hold_rules(&exempt("203.0.113.9:51820", false));
+        let plain = "scrub in all\npass quick on lo0 all\n";
+        assert_eq!(with_dns_hold(plain, &hold), format!("{plain}{hold}"));
+    }
+
     /// The marker anchors are told apart exactly.
     #[test]
     fn the_hold_marker_is_its_own() {
@@ -3335,6 +3343,23 @@ mod tests {
         assert_eq!(pf.loads.get(), loads);
         assert_eq!(state.disengage(&pf), Ok(()));
         assert!(!holds_dns(&pf) && ipv6_contained(&pf));
+    }
+
+    /// The same while pf cannot be read. The leak block is not loaded over the
+    /// block-all then: it drops IPv6 and the hold's traffic only, so the rest
+    /// would go out beside the tunnel with the kill switch on.
+    #[test]
+    fn a_hold_released_under_an_unread_block_all_leaves_it_in_force() {
+        let (pf, mut state) = engaged();
+        assert_eq!(state.ipv6_on(&pf), Ok(()));
+        assert_eq!(
+            state.dns_hold_on(&pf, exempt("203.0.113.9:51820", false), 1),
+            Ok(())
+        );
+        pf.unreadable.set(true);
+        assert_eq!(state.dns_hold_off(&pf, 1), Ok(()));
+        assert!(block_all_loaded(&pf.live.borrow()), "replaced");
+        assert!(state.loaded && state.dns_hold.is_none());
     }
 
     /// A late release of an older hold (a cancelled switch's guard, run on
@@ -4213,6 +4238,19 @@ mod tests {
         assert_eq!(state.reconcile(&pf), Some(Ok(())));
         assert!(!state.loaded && !state.enforcing && !state.stale);
         assert!(!marker_loaded(&pf.rules().unwrap()));
+    }
+
+    /// Nothing of an earlier run is wanted once it was cleaned away: the
+    /// watchdog does not ask for it again.
+    #[test]
+    fn a_block_cleaned_away_at_startup_is_not_asked_for_again() {
+        let pf = left_behind(&ruleset(Some("utun4"), &[DOH]), true);
+        let mut state = PfState::new();
+        state.wanted = true;
+        assert_eq!(state.reconcile(&pf), Some(Ok(())));
+        assert!(!state.wanted);
+        assert_eq!(state.watchdog(&pf, inputs, 1), None);
+        assert!(!block_all_loaded(&pf.live.borrow()));
     }
 
     /// N8: in a DISABLED pf the stale block-all enforces nothing. The old

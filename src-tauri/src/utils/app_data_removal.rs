@@ -330,6 +330,26 @@ mod tests {
         assert!(!home.join(".config/BirdoVPN").exists());
     }
 
+    /// A folder that cannot be looked at is reported, not taken for one that
+    /// is not there. The others still go, a file in a folder's place too.
+    #[test]
+    fn a_folder_that_cannot_be_removed_is_reported() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        // No folder can be under it: the config folder's two.
+        write(&home.join(".config"), "a file");
+        write(&home.join(".cache").join(APP_IDENTIFIER), "a file");
+        let done = remove_app_data_with(&roots_in(home), |_| Ok(false));
+        assert_eq!(
+            done,
+            Removed {
+                folders: 1,
+                keystore_entries: 0,
+                failed: 2
+            }
+        );
+    }
+
     /// The four entries are the ones the Windows uninstaller deletes from
     /// Credential Manager ("<name>.BirdoVPN"), and the app's own writers name
     /// them so.
@@ -370,6 +390,12 @@ mod tests {
         assert!(swept(&settings), "{}", settings.display());
         let pq = dirs::config_local_dir().unwrap().join("BirdoVPN");
         assert!(folders.contains(&pq));
+        // The WebView's storage in the home folder is macOS's.
+        let web_kit = dirs::home_dir().unwrap().join("Library/WebKit");
+        assert_eq!(
+            folders.contains(&web_kit.join(APP_IDENTIFIER)),
+            cfg!(target_os = "macos")
+        );
         assert!(include_str!("../vpn/birdo_pq.rs").contains("OwnedDir::new(base, &[\"BirdoVPN\"])"));
     }
 

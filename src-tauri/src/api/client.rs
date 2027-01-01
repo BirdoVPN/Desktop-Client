@@ -3641,6 +3641,27 @@ mod around_the_tunnel_tests {
         assert!(!taken.contains(".await"), "{taken}");
     }
 
+    /// A deletion that cannot leave around the tunnel goes through it, and the
+    /// refusal of one that waits keeps the server's sentence. Read from the
+    /// source: this request always goes to the real server.
+    #[test]
+    fn a_deletion_that_never_left_goes_through_the_tunnel() {
+        let source = include_str!("client.rs").replace('\r', "");
+        let mut rest = &source[source.find("async fn send_gdpr_delete(").unwrap()..];
+        rest = &rest[..rest.find("\n    }\n").unwrap()];
+        for step in [
+            "Self::gdpr_delete_request_on(&around, token.as_str(), body)",
+            "Err(e) if never_left(&e) => {",
+            "self.gdpr_delete_request(token.as_str(), body)?.send().await",
+            "other => other,",
+            "if body.step_up_method.is_some() {",
+            "Self::hold_refusal_keeps_its_sentence(outcome, &text)",
+        ] {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
+
     /// The client around the tunnel is the hardened one, only bound.
     #[test]
     fn the_client_around_the_tunnel_builds_from_the_hardened_builder() {
@@ -7504,6 +7525,53 @@ pub(crate) mod scripted {
         );
     }
 
+    /// The new access token can be refused as well: then this request renews
+    /// the session in its turn.
+    #[tokio::test]
+    async fn a_token_that_another_request_renewed_can_run_out_too() {
+        let server = Server::start(&[EXPIRED, EXPIRED, (503, "")]).await;
+        let api = server.api.clone();
+        api.set_tokens("old".into(), "old-refresh".into()).await;
+        let renewing = api.refresh_lock.lock().await;
+        let asked = tokio::spawn({
+            let api = api.clone();
+            async move { api.disconnect_vpn("key-1").await }
+        });
+        server.is_asked(1).await;
+        api.set_tokens("new".into(), "new-refresh".into()).await;
+        drop(renewing);
+        let failed = asked.await.unwrap().unwrap_err();
+        assert!(!matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("DELETE /vpn/connections/key-1", Some("old")),
+                sent("DELETE /vpn/connections/key-1", Some("new")),
+                sent("POST /auth/refresh", None),
+            ]
+        );
+    }
+
+    /// A request that carries a proof renews the session as any other does.
+    #[tokio::test]
+    async fn a_proof_sent_with_an_old_token_asks_for_a_new_one() {
+        let server = Server::start(&[EXPIRED, (503, "")]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let failed = api
+            .post_proof_checked(api.sign_ins(), "/proof", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(!matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /proof", Some("access")),
+                sent("POST /auth/refresh", None),
+            ]
+        );
+    }
+
     /// What belongs to an account is asked for with its token. A release that
     /// went without one left the device's slot taken.
     #[tokio::test]
@@ -7520,6 +7588,33 @@ pub(crate) mod scripted {
                 sent("DELETE /vpn/port-forwards/forward-1", Some("access")),
             ]
         );
+    }
+
+    /// The same for all that the app reads for the account, and for a connect
+    /// over two servers. What comes back does not matter here.
+    #[tokio::test]
+    async fn every_read_for_the_account_carries_its_token() {
+        let server = Server::start(&[(200, "{}"); 9]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let _ = api.get_profile().await;
+        let _ = api.get_subscription().await;
+        let _ = api.get_usage_stats().await;
+        let _ = api.get_servers().await;
+        let _ = api.get_multi_hop_routes().await;
+        let _ = api.get_port_forwards().await;
+        let _ = api.deletion_preflight().await;
+        let _ = api.export_user_data().await;
+        let _ = api
+            .connect_multi_hop(
+                "entry", "exit", "device", "key", false, None, false, None, false, None,
+            )
+            .await;
+        let sent = server.sent();
+        assert!(sent.len() >= 9, "{sent:?}");
+        for (line, bearer) in &sent {
+            assert_eq!(bearer.as_deref(), Some("access"), "{line}");
+        }
     }
 
     /// A sign-in has no token yet: it is sent without one, once.
@@ -7546,6 +7641,22 @@ pub(crate) mod scripted {
                 sent("POST /auth/login/anonymous", None),
             ]
         );
+    }
+
+    /// MR-2335: a pending deletion or change of the account can be taken back
+    /// for a day. The answer says whether it was still there, and an id that
+    /// cannot be one is not sent.
+    #[tokio::test]
+    async fn a_pending_change_can_be_taken_back() {
+        const GONE: (u16, &str) = (404, r#"{"error":"pending_change_not_found"}"#);
+        let server = Server::start(&[(200, "{}"), GONE]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        assert!(api.cancel_pending_change("own-1").await.unwrap());
+        assert!(!api.cancel_pending_change("own-1").await.unwrap());
+        api.cancel_pending_change("../me").await.unwrap_err();
+        let cancelled = sent("POST /auth/pending-changes/own-1/cancel", Some("access"));
+        assert_eq!(server.sent(), [cancelled.clone(), cancelled]);
     }
 
     /// MR-2613 (D-6): the session a refresh renewed after its Sign Out is
