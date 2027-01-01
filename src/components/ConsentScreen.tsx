@@ -31,10 +31,11 @@ export const CONSENT_COPY = {
     "Our VPN servers don't record the sites you visit, your DNS queries or your traffic. " +
     "While you're connected, our account system keeps a live record of your session " +
     '(server, device, connect time). It is deleted when you disconnect and is left out ' +
-    'of our nightly backups. We also count your data use per billing period.',
+    'of our nightly backups. For accounts on the free plan we also count data use per ' +
+    'billing period.',
   accountHolds:
-    'Your email (or anonymous account number), plan, the devices you add, and your ' +
-    'usage totals. Full list: birdo.app/privacy.',
+    'Your email (or anonymous account number), plan, the devices you add, and, on the free ' +
+    'plan, your usage totals. Full list: birdo.app/privacy.',
   noAds: "No advertising or analytics SDKs. We don't sell your data or share it with advertisers.",
 } as const;
 
@@ -46,10 +47,11 @@ interface ConsentScreenProps {
 /**
  * Consent screen shown on first launch, before sign-in or any connection.
  *
- * "I Agree & Continue" accepts BOTH the Terms of Service and the Privacy
- * Policy and confirms the user is 18 or over (the Terms' age). Every desktop
- * sign-up path (email, anonymous, SSO) sits behind this screen, so this is
- * where the Terms are accepted on desktop (audit B-13).
+ * "I Agree & Continue" agrees to the Terms of Service, acknowledges that the
+ * Privacy Policy was read (it informs, nobody agrees to it: MR-3424) and
+ * confirms the user is 18 or over (the Terms' age). Every desktop sign-up
+ * path (email, anonymous, SSO) sits behind this screen, so this is where the
+ * Terms are accepted on desktop (audit B-13).
  */
 export function ConsentScreen({ onAccept, onDecline }: ConsentScreenProps) {
   return (
@@ -158,7 +160,8 @@ export function ConsentScreen({ onAccept, onDecline }: ConsentScreenProps) {
             transition={{ duration: motionTokens.slow, delay: 0.32 }}
           >
             You must be 18 or over to use BirdoVPN. By selecting &ldquo;I Agree &amp;
-            Continue&rdquo; you accept the Terms of Service and the Privacy Policy.
+            Continue&rdquo; you agree to the Terms of Service and acknowledge that you have read
+            the Privacy Policy.
           </motion.p>
 
           {/* Accept button */}
@@ -200,7 +203,8 @@ export function ConsentScreen({ onAccept, onDecline }: ConsentScreenProps) {
             animate={{ opacity: 1 }}
             transition={{ duration: motionTokens.slow, delay: 0.45 }}
           >
-            You must accept the Terms of Service and the Privacy Policy to use BirdoVPN.
+            To use BirdoVPN, you must agree to the Terms of Service and acknowledge that you have
+            read the Privacy Policy.
           </motion.p>
         </motion.div>
       </div>

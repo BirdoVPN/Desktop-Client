@@ -73,6 +73,11 @@ describe('ConsentScreen copy', () => {
     expect(CONSENT_COPY.noActivityLogs).toContain('keeps a live record of your session');
     // Second-pass #2: the nightly dump leaves it out; the 7-day PITR copy can hold it.
     expect(CONSENT_COPY.noActivityLogs).toContain('is left out of our nightly backups');
+    // MR-2185: only the free plan has a cap, so only its data use is counted.
+    expect(CONSENT_COPY.noActivityLogs).toContain(
+      'For accounts on the free plan we also count data use per billing period.',
+    );
+    expect(CONSENT_COPY.accountHolds).toContain('and, on the free plan, your usage totals.');
   });
 
   it('never repeats a withdrawn claim', () => {
@@ -90,16 +95,27 @@ describe('ConsentScreen copy', () => {
       /never included in backups/i,
       /never in backups/i,
       /not in any backup/i,
+      // MR-2185: not on a paid plan.
+      /count your data use/i,
+      // MR-3424: the policy informs; nobody accepts it.
+      /(accept|agree to)[^.]*(and|or) the Privacy Policy/i,
     ]) {
       expect(text).not.toMatch(banned);
     }
   });
 
-  it('states the age requirement and that continuing accepts both documents', () => {
+  it('states the age requirement, and agrees to the Terms only (MR-3424)', () => {
     render(<ConsentScreen onAccept={onAccept} onDecline={onDecline} />);
     expect(screen.getByText(/You must be 18 or over to use BirdoVPN/)).toBeInTheDocument();
     expect(
-      screen.getByText(/you accept the Terms of Service and the Privacy Policy/),
+      screen.getByText(
+        /By selecting .I Agree & Continue. you agree to the Terms of Service and acknowledge that you have read the Privacy Policy\.$/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'To use BirdoVPN, you must agree to the Terms of Service and acknowledge that you have read the Privacy Policy.',
+      ),
     ).toBeInTheDocument();
   });
 });
@@ -142,15 +158,19 @@ describe('ConsentScreen controls', () => {
  * A tripwire, not a lock (REVIEW-WIN2-028): it fires when the text changes,
  * but a hash edited in place under the same number would pass. What stops
  * that is review: an entry here is never changed, only added — one list per
- * version, which the first test checks. A second text under the same number is
- * for a change that only takes a use of data away (`src/lib/consent.ts`): what
- * the user agreed to before still covers it, so nobody is asked again.
+ * version, which the first test checks. Another text under the same number is
+ * for a change that only takes something away, a use of data or a part of the
+ * agreement (`src/lib/consent.ts`): what the user agreed to before still
+ * covers it, so nobody is asked again.
  */
 const CONSENT_TEXT_FINGERPRINTS: Record<number, string[]> = {
   2: [
     '5fcddce0de685ce26e80ef04a509b9b0bd694e5bb4f11a2d40c15ca31628bf49',
     // 1.4.57: the crash-report item and its switch are gone, and nothing else.
     'daee175519a3432a818ce0f3e6e2615ee45508d0837c69eb60c138c0ab29a93b',
+    // 1.4.59: data use is counted on the free plan only (MR-2185), and the
+    // Privacy Policy is read, not accepted (MR-3424).
+    'cd41017ce4ea1c4f7bc737cdae7b6183bbeba2d29acc8118ca6fd04c42b9e399',
   ],
 };
 

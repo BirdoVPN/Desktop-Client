@@ -35,12 +35,12 @@ Our VPN servers don't record the sites you visit, your DNS queries or your
 traffic. While you're connected, our account system keeps a live record of your
 session (server, device, connect time). It is deleted when you disconnect and is
 left out of our nightly backups. Our daily encrypted copy of the database files
-(kept 4 days, used for point-in-time recovery) does not contain it either. We also
-count your data use per billing period.
+(kept 4 days, used for point-in-time recovery) does not contain it either. For
+accounts on the free plan we also count data use per billing period.
 
 **What Your Account Holds**
-Your email (or anonymous account number), plan, the devices you add, and your
-usage totals. Full list: birdo.app/privacy.
+Your email (or anonymous account number), plan, the devices you add, and, on the
+free plan, your usage totals. Full list: birdo.app/privacy.
 
 **WireGuard® Protocol**
 Built on the modern WireGuard protocol for fast connections with minimal CPU
