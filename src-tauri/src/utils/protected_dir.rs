@@ -297,6 +297,41 @@ pub fn take_failed_update() -> Option<String> {
     }
 }
 
+/// MR-3065: the installer's record of an MSI-era install it could not remove
+/// (nsis-hooks.nsh, `BIRDO_OLD_VERSION_LEFT_VALUE`), and the value with which an
+/// in-app update asks the app to say so (`BIRDO_OLD_VERSION_NOTICE_VALUE`).
+/// Pinned by a test.
+pub const OLD_VERSION_LEFT_VALUE: &str = "OldVersionLeft";
+pub const OLD_VERSION_NOTICE_VALUE: &str = "OldVersionLeftNotice";
+
+/// MR-3065: whether an in-app update asked the app to tell the user that an
+/// older version could not be removed, once: the request is deleted as it is
+/// read, and one that cannot be deleted is not used (it would be used at every
+/// start). The record itself stays: the next install that removes the old
+/// version deletes it. A request without its record is not used either. Only
+/// an administrator can write there, so no unelevated process can leave one.
+pub fn take_old_version_notice() -> bool {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
+    use winreg::RegKey;
+    let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(STATE_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    else {
+        return false;
+    };
+    if key.get_raw_value(OLD_VERSION_NOTICE_VALUE).is_err() {
+        return false;
+    }
+    match key.delete_value(OLD_VERSION_NOTICE_VALUE) {
+        Ok(()) => key.get_raw_value(OLD_VERSION_LEFT_VALUE).is_ok(),
+        Err(e) => {
+            tracing::warn!(
+                "Could not delete the installer's old-version request ({e}); ignoring it"
+            );
+            false
+        }
+    }
+}
+
 /// The fallback directory name recorded in HKLM, if any (M3). HKLM is writable
 /// only by administrators, so a user cannot point this at a directory of
 /// theirs.
@@ -1276,6 +1311,13 @@ mod tests {
         // MR-3026: and the note of a failed update.
         assert!(hooks.contains(&format!(
             r#"!define BIRDO_UPDATE_FAILED_VALUE "{UPDATE_FAILED_VALUE}""#
+        )));
+        // MR-3065: and the record of an old version it could not remove.
+        assert!(hooks.contains(&format!(
+            r#"!define BIRDO_OLD_VERSION_LEFT_VALUE "{OLD_VERSION_LEFT_VALUE}""#
+        )));
+        assert!(hooks.contains(&format!(
+            r#"!define BIRDO_OLD_VERSION_NOTICE_VALUE "{OLD_VERSION_NOTICE_VALUE}""#
         )));
     }
 

@@ -461,6 +461,8 @@ const FRONTEND_COMMANDS = [
   // The session an update ended, resumed once (MR-1861)
   'take_update_resume',
   'take_failed_update',
+  // MR-3065: an MSI-era install the installer could not remove
+  'take_old_version_left',
   // A-M50: the Linux new-version notice (GitHub Releases), and its release-page opener
   'check_linux_release',
   'open_linux_release_page',
