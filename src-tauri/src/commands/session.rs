@@ -5632,7 +5632,7 @@ mod connect_step_tests {
             "pub(crate) async fn prepare_tunnel(",
             &[
                 "let upstream_endpoint = if stealth_endpoint.is_some() {",
-                ".xray_endpoint",
+                "stealth_relay(&response)",
                 "config.endpoint = stealth_ep.clone();",
                 "upstream_endpoint.unwrap_or_else(|| config.endpoint.clone());",
             ],

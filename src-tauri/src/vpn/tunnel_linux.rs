@@ -4631,13 +4631,13 @@ mod resolv_conf_restore_tests {
     #[test]
     fn only_a_file_this_session_wrote_is_put_back() {
         in_order(
-            "fn restore_dns(",
+            "fn restore_dns_at(",
             &[
                 "if !snapshot.resolv_conf_pinned {",
                 "return outcome;",
                 "restore_resolv_conf_link_verified(",
-                "snapshot.resolv_conf_backup.is_some(),",
-                "write_resolv_conf_verified(RESOLV_CONF, &contents)",
+                "snapshot.resolv_conf_backup.is_some());",
+                "write_resolv_conf_verified(path, &contents)",
                 "outcome.note(restored, ||",
             ],
         );
@@ -4649,7 +4649,7 @@ mod resolv_conf_restore_tests {
         in_order(
             "async fn configure_routes(",
             &[
-                "if local_network_sharing {",
+                "if let (true, Some(default_gw)) = (local_network_sharing, default_gw) {",
                 "for cidr in LAN_SHARING_CIDRS {",
                 "via: Some(default_gw.clone()),",
                 "add_owned_route(route, owned)",
