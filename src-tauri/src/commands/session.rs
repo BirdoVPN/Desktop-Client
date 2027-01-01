@@ -33,7 +33,7 @@ use crate::commands::vpn::{
     stealth_not_in_plan, transport_fallback_reason,
 };
 use crate::storage::CredentialStore;
-use crate::vpn::auto_reconnect::{ReconnectInfo, SERVER_LIST_TIMEOUT};
+use crate::vpn::auto_reconnect::{heartbeat_failure, ReconnectInfo, SERVER_LIST_TIMEOUT};
 use crate::vpn::birdo_pq::PqSession;
 use crate::vpn::manager::{
     ConnectPhase, ConnectionState, DialFor, HeldTunnel, MultiHopStatus, PublishedStatus,
@@ -893,7 +893,10 @@ fn give_back(app: &AppHandle, old_key: String) {
         let api = app.state::<BirdoApi>();
         match timeout(Duration::from_secs(10), api.disconnect_vpn(&old_key)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::info!("The old tunnel's key was not given back: {}", e),
+            Ok(Err(e)) => tracing::info!(
+                "The old tunnel's key was not given back: {}",
+                heartbeat_failure(&e)
+            ),
             Err(_) => tracing::info!("The old tunnel's key was not given back in time"),
         }
     });
@@ -1910,7 +1913,10 @@ async fn end_the_tunnel(app: &AppHandle, reason: EndReason) {
             };
             match timeout(Duration::from_secs(3), release).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::info!("Backend disconnect notify failed: {}", e),
+                Ok(Err(e)) => tracing::info!(
+                    "Backend disconnect notify failed: {}",
+                    heartbeat_failure(&e)
+                ),
                 Err(_) => tracing::info!("Backend disconnect notify timed out"),
             }
         }
@@ -2704,6 +2710,31 @@ mod lifecycle_tests {
         );
         assert_eq!(asking.matches("generate_wireguard_keypair()").count(), 1);
         assert!(!attempt.contains("generate_wireguard_keypair()"));
+    }
+
+    /// A transport error names the URL, and the URL of the call that
+    /// gives a key back holds that key's id. The log gets the kind of the
+    /// failure, as for a heartbeat.
+    #[test]
+    fn a_key_that_was_not_given_back_is_logged_without_its_id() {
+        for (function, line) in [
+            (
+                "fn give_back(",
+                "The old tunnel's key was not given back: {}",
+            ),
+            (
+                "async fn end_the_tunnel(",
+                "Backend disconnect notify failed: {}",
+            ),
+        ] {
+            let said: String = body(function)
+                .split(line)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{function} does not say: {line}"))
+                .split_whitespace()
+                .collect();
+            assert!(said.starts_with("\",heartbeat_failure(&e)"), "{said:.60}");
+        }
     }
 
     /// A switch asks through the old tunnel and names its key, on both

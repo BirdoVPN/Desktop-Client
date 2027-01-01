@@ -2401,8 +2401,9 @@ fn misses_after_failure(misses: u32, e: &crate::api::ApiError) -> u32 {
 
 /// What a failed heartbeat met, for the log: a status or a kind, never the
 /// error's text — a transport error names the URL, and the heartbeat's URL
-/// carries the session's key id (the node-agent privacy convention).
-fn heartbeat_failure(e: &crate::api::ApiError) -> String {
+/// carries the session's key id (the node-agent privacy convention). The call
+/// that gives a key back has the same URL shape, so session.rs asks here too.
+pub(crate) fn heartbeat_failure(e: &crate::api::ApiError) -> String {
     use crate::api::ApiError as E;
     match e {
         E::Network(_) => "network error".into(),
