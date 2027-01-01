@@ -3,11 +3,12 @@
 //! cover: `CreateDirectoryW`, `GetFinalPathNameByHandleW` and
 //! `SetFileInformationByHandle` (`Win32_Storage_FileSystem`),
 //! `ConvertStringSecurityDescriptorToSecurityDescriptorW`
-//! (`Win32_Security_Authorization`) and `SHGetKnownFolderPath`
-//! (`Win32_UI_Shell`).
+//! (`Win32_Security_Authorization`), `SHGetKnownFolderPath`
+//! (`Win32_UI_Shell`) and the list of processes
+//! (`Win32_System_Diagnostics_ToolHelp`).
 //!
 //! Declared by hand against kernel32, advapi32 and shell32, whose import
-//! libraries every MSVC toolchain links, rather than turning on three more
+//! libraries every MSVC toolchain links, rather than turning on four more
 //! `windows` features: no dependency, and no feature, changes. Everything the
 //! enabled features do cover (`Win32_Security`, `Win32_Foundation`, ...) is
 //! used from the `windows` crate as usual.
@@ -16,8 +17,9 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows::core::GUID;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -34,6 +36,9 @@ extern "system" {
     ) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
     fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, len: u32) -> u32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+    fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
+    fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
 }
 
 /// Expand `%VAR%` references in `s` (e.g. a REG_EXPAND_SZ `ProfileImagePath`),
@@ -440,6 +445,89 @@ pub fn program_data() -> io::Result<PathBuf> {
     path
 }
 
+/// When the process `pid` started, in 100 ns since 1601. Windows gives an id
+/// to another process once its own is over, but no start time changes: the two
+/// together name one process. `None` when no process runs under this id, or the
+/// one that does ends `within` that time; an error when Windows does not let
+/// this process look at it.
+pub fn process_started(pid: u32, within: Duration) -> io::Result<Option<u64>> {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+
+    let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: takes no pointers.
+    let process = match unsafe { OpenProcess(rights, false, pid) } {
+        Ok(process) => process,
+        // What it answers for an id no process has.
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // SAFETY: opened above; closed here, once, on every path.
+    let _open = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    // A process that ended can still be opened while anybody holds a handle to
+    // it. SAFETY: `process` is open.
+    if unsafe { WaitForSingleObject(process, within.as_millis() as u32) } == WAIT_OBJECT_0 {
+        return Ok(None);
+    }
+    let [mut started, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: `process` is open for the query, and the four times are writable.
+    unsafe { GetProcessTimes(process, &mut started, &mut ended, &mut kernel, &mut user) }?;
+    Ok(Some(
+        (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime),
+    ))
+}
+
+/// What `Process32FirstW` and `Process32NextW` fill in (tlhelp32.h).
+#[repr(C)]
+struct ProcessEntry {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    default_heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    base_priority: i32,
+    flags: u32,
+    exe_file: [u16; 260],
+}
+
+/// The ids of the running processes whose program file is called `exe` (ASCII
+/// case aside), in every Windows session. The list has the processes of every
+/// user, also those that may not be opened. Empty when Windows gives no list.
+pub fn processes_named(exe: &str) -> Vec<u32> {
+    use windows::Win32::Foundation::HANDLE;
+    const TH32CS_SNAPPROCESS: u32 = 0x2;
+
+    let mut found = Vec::new();
+    // SAFETY: takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if HANDLE(snapshot).is_invalid() {
+        return found;
+    }
+    // SAFETY: opened above; closed here, once, on every path.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    // SAFETY: a struct of integers, and zero is a value of each.
+    let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
+    entry.size = std::mem::size_of::<ProcessEntry>() as u32;
+    // SAFETY: the snapshot is open; `entry` is writable and says its size.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        let name = entry.exe_file.split(|&unit| unit == 0).next();
+        let named = OsString::from_wide(name.unwrap_or_default()).eq_ignore_ascii_case(exe);
+        // The list is a moment old: what is on it can be over by now.
+        if named && !matches!(process_started(entry.pid, Duration::ZERO), Ok(None)) {
+            found.push(entry.pid);
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +633,66 @@ mod tests {
         delete_on_handle(&file).unwrap();
         drop(file);
         assert!(!path.exists());
+    }
+
+    /// A real process that runs for about `seconds`.
+    fn ping_for(seconds: u32) -> std::process::Child {
+        crate::utils::hidden_cmd("ping")
+            .args(["-n", &(seconds + 1).to_string(), "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("ping runs")
+    }
+
+    /// A process keeps its start time while it runs, and is gone once it ended,
+    /// also while somebody still holds a handle to it (here the `Child`).
+    #[test]
+    fn a_process_is_seen_until_it_ends() {
+        let now = Duration::ZERO;
+        // Another tick of the clock than this process started in.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut child = ping_for(30);
+        let id = child.id();
+        let looks = [
+            process_started(id, now),
+            process_started(id, Duration::from_millis(100)),
+        ];
+        let listed = processes_named("ping.exe").contains(&id);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let [started, again] = looks.map(|look| look.unwrap().expect("it runs"));
+        assert_eq!(started, again);
+        assert!(listed, "it runs");
+        let this = process_started(std::process::id(), now).unwrap();
+        assert_ne!(this.expect("this one runs"), started);
+
+        assert_eq!(process_started(id, now).unwrap(), None, "it ended");
+        assert!(!processes_named("ping.exe").contains(&id), "it ended");
+        drop(child);
+        assert_ne!(process_started(id, now).ok().flatten(), Some(started));
+    }
+
+    /// The uninstaller stops the app and asks about it right after, when it may
+    /// still be ending.
+    #[test]
+    fn a_process_that_is_about_to_end_is_waited_for() {
+        let mut child = ping_for(1);
+        let look = process_started(child.id(), Duration::from_secs(30));
+        child.wait().unwrap();
+        assert_eq!(look.unwrap(), None);
+    }
+
+    #[test]
+    fn a_process_is_found_by_the_name_of_its_program() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        for name in [name.to_string(), name.to_ascii_uppercase()] {
+            assert!(
+                processes_named(&name).contains(&std::process::id()),
+                "{name}"
+            );
+        }
+        assert!(processes_named("no program is called this.exe").is_empty());
     }
 }

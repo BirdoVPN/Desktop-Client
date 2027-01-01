@@ -181,14 +181,14 @@ const RECONCILE_AND_EXIT: &str = "--reconcile-and-exit";
 /// parked, routes a crash stranded. The same journal-driven reconcile `setup()`
 /// runs at every start, with no window, tray or single-instance plugin.
 ///
-/// Only for a machine where BirdoVPN is NOT running: it deletes every route
-/// the journal names and rewrites the journal, and beside a live session
-/// those are that session's routes — its tunnel dies and its record is lost
-/// (REVIEW-WIN2-008). The uninstaller therefore stops the app first
-/// (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL). On macOS, where the user runs it
-/// in Terminal and it also lifts the kill switch's block (MR-3329), it refuses
-/// while another copy runs, or when that cannot be told
-/// ([`RECONCILE_REFUSED_EXIT`]).
+/// Only for a machine where BirdoVPN is NOT running (REVIEW-WIN2-008). On
+/// Linux it undoes what the journals name, and beside a live session those are
+/// the routes and the DNS in use. On Windows it leaves the journal of a copy
+/// that is still alive alone, and so puts nothing back beside one: the
+/// uninstaller stops the app first (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL).
+/// On macOS, where the user runs it in Terminal and it also lifts the kill
+/// switch's block (MR-3329), it refuses while another copy runs, or when that
+/// cannot be told ([`RECONCILE_REFUSED_EXIT`]).
 fn reconcile_and_exit() -> ! {
     // MR-808: this run never reaches setup(), so the on-device log is decided
     // here from settings.json: on when it says on, or there is none (the
@@ -822,7 +822,10 @@ fn main() {
             // can heal them. Safe unconditionally for the same reason as the
             // arms above: no tunnel can be up this early, so a journal on disk
             // means exactly one thing — the previous session did not restore
-            // DNS. Each platform still re-checks that the live state is the one
+            // DNS. Except on Windows: another user's copy can be connected, as
+            // the lock against a second one is per Windows session, so the
+            // journal of a copy that is still alive is left alone there.
+            // Each platform still re-checks that the live state is the one
             // it left before touching anything. MR-740: on Linux and macOS the
             // same call removes the routes a killed session left via the
             // physical gateway (vpn::route_journal), which Windows keeps in this

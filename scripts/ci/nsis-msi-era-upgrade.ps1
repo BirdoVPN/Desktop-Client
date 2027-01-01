@@ -55,6 +55,9 @@
 #   under another account in another session, or a process that only has its
 #   name, does not count. Phase F's runs as an administrator's
 #   silent install: no restart and no note.
+#   In E also, with this build installed: the clean-up that every start does
+#   leaves the record of routes alone while BirdoVPN under another account, which
+#   wrote it, still runs.
 # Phases G and H - MR-3065: an MSI-era install that msiexec cannot remove is
 #   said, never passed over as a success. G: another installation holds Windows
 #   Installer (a small MSI that waits, then fails and rolls back). Busy for longer
@@ -1120,6 +1123,40 @@ function Test-ClosableExe {
     }
 }
 
+# Another Windows user starts BirdoVPN beside a live one: the app's lock against a
+# second copy is per session. --reconcile-and-exit is the clean-up of that start,
+# without the window. A process with the app's name, in SYSTEM's session, is the
+# live copy. The planted record names one route between two documentation
+# addresses and no boot: cleaned up or not, only the record itself changes.
+$journal = Join-Path $env:ProgramData 'BirdoVPN\dns-restore.json' # vpn/mod.rs dns_journal::path
+function Assert-Reconcile([string]$what, $writer, [bool]$kept) {
+    $route = @{ dest = '203.0.113.7'; prefix_len = 32; next_hop = '192.0.2.1'; if_index = 1 }
+    $record = @{ os = 'windows'; routes = @($route); writer = $writer } | ConvertTo-Json -Depth 4 -Compress
+    [System.IO.File]::WriteAllText($journal, $record) # no BOM: the app refuses one
+    $rc = Invoke-Bounded $exe @('--reconcile-and-exit') 'this version (--reconcile-and-exit)'
+    if ($rc -ne 0) { Fail "this version exited $rc beside $what" }
+    $left = if (Test-Path -LiteralPath $journal) { [System.IO.File]::ReadAllText($journal) } else { $null }
+    if ($kept -and $left -cne $record) { Fail "$what was not left alone: '$left', expected '$record'" }
+    if (-not $kept -and $null -ne $left) { Fail "$what was not cleaned up: '$left'" }
+    Write-Host "   $what`: $(if ($kept) { 'left alone' } else { 'cleaned up' })"
+}
+function Test-ReconcileBesideAnotherUser {
+    try {
+        Step 'BirdoVPN runs under another account: a start leaves its record of routes alone'
+        Start-SystemStandIns $LongHoldSec
+        $id = $script:systemPids[1]
+        $started = (Get-Process -Id $id).StartTime.ToFileTimeUtc()
+        Assert-Reconcile 'the record of the copy that runs' @{ pid = $id; started = $started } $true
+        Assert-Reconcile 'a record that names no writer' $null $true
+        Assert-Reconcile 'the record of an earlier process with the same id' @{ pid = $id; started = $started - 1 } $false
+        if (-not (Test-SystemStandIns)) { Fail 'the stand-ins under SYSTEM ended too early: this run proves nothing (raise -LongHoldSec)' }
+        Stop-SystemStandIns
+        Assert-Reconcile 'the record of the copy, once it has ended' @{ pid = $id; started = $started } $false
+    } finally {
+        Stop-SystemStandIns -Cleanup
+    }
+}
+
 # MR-3050: the same two cases for our uninstaller, which asks the same question.
 function Test-HeldUninstall {
     try {
@@ -1162,6 +1199,7 @@ $entries = @(Get-ProductEntries)
 if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
 Test-RetakenExe 'copying the files'
 Test-ClosableExe
+Test-ReconcileBesideAnotherUser
 Test-HeldUninstall
 if ($null -ne (Get-InstallWait)) { Fail "$stateKey $waitValue outlived the install" }
 Assert-Clean 'after phase E'

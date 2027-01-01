@@ -443,6 +443,13 @@ pub mod dns_journal {
         #[serde(default)]
         boot: Option<u64>,
 
+        /// Windows: the run that wrote this record. While it is alive, the
+        /// record is no leftover: another Windows user can start BirdoVPN
+        /// beside it. `None` in records older builds wrote.
+        #[cfg(target_os = "windows")]
+        #[serde(default)]
+        writer: Option<super::win_machine_state::Writer>,
+
         /// macOS: every enabled service `configure_dns` repointed, with the
         /// resolvers it had (empty = networksetup's "empty", i.e. back to DHCP).
         #[cfg(target_os = "macos")]
@@ -587,15 +594,16 @@ pub mod dns_journal {
     ///
     /// Rewrite an unverified %APPDATA% journal for a takeover OUTSIDE the
     /// legacy-upgrade window (D6c): drop every route (nothing is deleted on an
-    /// unverified record) and heal every recorded adapter to DHCP / automatic
-    /// DNS rather than to its journal-supplied resolver values. `None` when the
-    /// bytes do not parse or the record does not serialise again: the caller
-    /// then takes nothing over and never falls back to the bytes as they are
-    /// (MR-2017).
+    /// unverified record) and the writer it names, and heal every recorded
+    /// adapter to DHCP / automatic DNS rather than to its journal-supplied
+    /// resolver values. `None` when the bytes do not parse or the record does
+    /// not serialise again: the caller then takes nothing over and never falls
+    /// back to the bytes as they are (MR-2017).
     #[cfg(windows)]
     fn sanitize_unverified_journal(bytes: &[u8]) -> Option<Vec<u8>> {
         let mut journal: DnsJournal = serde_json::from_slice(bytes).ok()?;
         journal.routes.clear();
+        journal.writer = None;
         for adapter in &mut journal.adapters {
             adapter.dns_servers.clear();
             adapter.dns_servers_v6.clear();
@@ -1304,12 +1312,22 @@ pub mod dns_journal {
         adapters: &[super::tunnel::AdapterDnsSnapshot],
         routes: &[super::win_machine_state::OwnedRoute],
     ) -> Result<(), String> {
-        write(&DnsJournal {
+        write(&record_of_this_run(adapters, routes))
+    }
+
+    /// What [`record_windows`] writes.
+    #[cfg(target_os = "windows")]
+    fn record_of_this_run(
+        adapters: &[super::tunnel::AdapterDnsSnapshot],
+        routes: &[super::win_machine_state::OwnedRoute],
+    ) -> DnsJournal {
+        DnsJournal {
             os: std::env::consts::OS.to_string(),
             adapters: adapters.to_vec(),
             routes: routes.to_vec(),
             boot: super::win_machine_state::boot_epoch_ms(),
-        })
+            writer: super::win_machine_state::Writer::this_run(),
+        }
     }
 
     /// Record the services `configure_dns` is about to repoint, and the tunnel
@@ -1363,6 +1381,11 @@ pub mod dns_journal {
     /// means exactly one thing. The startup call is the ONLY thing that can heal
     /// a SIGKILL, an OOM kill or a power cut, none of which reach the hook.
     ///
+    /// Except on Windows, where another user's BirdoVPN can have a tunnel up
+    /// (the lock against a second copy is per Windows session): a record whose
+    /// writer is still alive is that session's, and nothing is put back
+    /// (`win_machine_state::in_use_by_another_run`).
+    ///
     /// Each platform re-checks that the live state is still the state it left
     /// before touching anything, so a machine the user has already fixed by
     /// hand is examined once and then left alone. The record is dropped only
@@ -1403,6 +1426,7 @@ pub mod dns_journal {
                 &journal.adapters,
                 &journal.routes,
                 journal.boot,
+                journal.writer,
             )
         }
 
@@ -1931,9 +1955,10 @@ pub mod dns_journal {
         #[test]
         fn an_unverified_journal_is_sanitised_outside_the_window() {
             use super::super::tunnel::AdapterDnsSnapshot;
-            use super::super::win_machine_state::OwnedRoute;
+            use super::super::win_machine_state::{OwnedRoute, Writer};
             use std::net::{IpAddr, Ipv4Addr};
 
+            let writer = Some(Writer { pid: 4, started: 5 });
             let make = || DnsJournal {
                 os: std::env::consts::OS.to_string(),
                 adapters: vec![AdapterDnsSnapshot {
@@ -1952,6 +1977,7 @@ pub mod dns_journal {
                     if_index: 7,
                 }],
                 boot: Some(123),
+                writer,
             };
             let bytes = serde_json::to_vec(&make()).unwrap();
 
@@ -1976,6 +2002,7 @@ pub mod dns_journal {
                 "adapter must be healed to DHCP"
             );
             assert_eq!(a.adapter_guid, "{GUID}", "the adapter identity is kept");
+            assert!(got.writer.is_none(), "it cannot say who is running");
 
             // Inside the window: trusted verbatim.
             let d2 = dirs();
@@ -1987,6 +2014,7 @@ pub mod dns_journal {
             let kept: DnsJournal =
                 serde_json::from_slice(&std::fs::read(&d2.protected).unwrap()).unwrap();
             assert_eq!(kept.routes.len(), 1, "routes kept inside the window");
+            assert_eq!(kept.writer, writer);
             assert_eq!(
                 kept.adapters[0].dns_servers,
                 vec!["203.0.113.53".to_string()]
@@ -3040,6 +3068,24 @@ pub mod dns_journal {
             let path = dir.path().join("dns-restore.json");
             write_bytes_atomically(&path, &record_for_this_os()).unwrap();
             assert!(read_at(&path).is_some());
+        }
+
+        /// A record names the run that wrote it, so that a start beside that
+        /// run can leave it alone. An older build's names none.
+        #[cfg(windows)]
+        #[test]
+        fn a_record_names_the_run_that_wrote_it() {
+            use super::super::win_machine_state::Writer;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dns-restore.json");
+            let record = super::record_of_this_run(&[], &[]);
+            write_bytes_atomically(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+            let writer = read_at(&path).unwrap().writer.expect("this run");
+            assert_eq!(writer.pid, std::process::id());
+            assert_eq!(Writer::this_run(), Some(writer));
+
+            write_bytes_atomically(&path, &record_for_this_os()).unwrap();
+            assert!(read_at(&path).unwrap().writer.is_none());
         }
 
         #[test]

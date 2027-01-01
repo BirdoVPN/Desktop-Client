@@ -38,6 +38,10 @@
 //!   re-resolved at restore time.
 //! * **I10 ROUTE OWNERSHIP** — a route is deleted only by the owner that
 //!   installed it, matched on (destination prefix, interface index, next hop).
+//!   The record names the run of BirdoVPN that wrote it: while that run is
+//!   alive, as when another Windows user starts BirdoVPN beside it, the
+//!   reconcile leaves the record and its routes alone
+//!   ([`in_use_by_another_run`]).
 //!   An unattributable route (interface index 0) is never deleted (#100).
 //!   Gateway routes are held across a transition; the session that takes over
 //!   keeps those it installs itself and deletes the others once it is up.
@@ -54,6 +58,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::tunnel::{AdapterDnsSnapshot, ADAPTER_GUID, ADAPTER_NAME};
 use super::wfp_policy::DnsGuard;
@@ -125,6 +130,32 @@ impl OwnedRoute {
         !self.next_hop.is_unspecified()
     }
 }
+
+/// The run of BirdoVPN that wrote a record: its process id, and when it
+/// started, because Windows gives the id to another process once it is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Writer {
+    pub(super) pid: u32,
+    pub(super) started: u64,
+}
+
+impl Writer {
+    /// This run. `None` when Windows does not say when it started.
+    pub(super) fn this_run() -> Option<Self> {
+        let pid = std::process::id();
+        let started = crate::utils::win_api::process_started(pid, Duration::ZERO);
+        Some(Self {
+            pid,
+            started: started.ok().flatten()?,
+        })
+    }
+}
+
+/// How long the reconcile waits for the writer of a record to end before it
+/// takes it for alive. The uninstaller stops the app, by force if it must, and
+/// runs `--reconcile-and-exit` right after: the app may still be ending then.
+/// A start beside another user's live session takes this much longer.
+const WRITER_END_WAIT: Duration = Duration::from_millis(500);
 
 struct MachineState {
     /// The generation permitted to mutate. `None` = nothing is held.
@@ -215,6 +246,11 @@ pub(super) trait MachineIo {
     fn delete_route(&self, route: &OwnedRoute) -> bool;
     fn install_dns_guard(&self, guard: &DnsGuard) -> Result<(), String>;
     fn release_dns_guard(&self);
+    /// When the process `pid` started; `None` when it does not run, or ends
+    /// within [`WRITER_END_WAIT`].
+    fn process_started(&self, pid: u32) -> Result<Option<u64>, String>;
+    /// The process ids of the copies of BirdoVPN that run, this one included.
+    fn copies(&self) -> Vec<u32>;
 }
 
 /// The real implementation: native IP Helper for enumeration and routes, WFP
@@ -290,6 +326,14 @@ impl MachineIo for SystemIo {
         if let Err(e) = crate::vpn::wfp::set_dns_guard(None) {
             tracing::warn!("Could not lift the DNS guard: {}", e);
         }
+    }
+
+    fn process_started(&self, pid: u32) -> Result<Option<u64>, String> {
+        crate::utils::win_api::process_started(pid, WRITER_END_WAIT).map_err(|e| e.to_string())
+    }
+
+    fn copies(&self) -> Vec<u32> {
+        crate::utils::win_api::processes_named(concat!(env!("CARGO_PKG_NAME"), ".exe"))
     }
 }
 
@@ -1275,14 +1319,37 @@ pub(super) fn boot_epoch_ms() -> Option<u64> {
     now.checked_sub(uptime)
 }
 
+/// Does the record belong to another run of BirdoVPN that is still alive? The
+/// app's lock against a second copy is per Windows session, so one user can
+/// start BirdoVPN while another user's is connected, and the record is then
+/// that session's.
+///
+/// Where the writer cannot be told, any other copy that runs counts: Windows
+/// does not let this process look at it, or the record names none (written by
+/// an older version, or taken over from %APPDATA%).
+fn in_use_by_another_run(io: &dyn MachineIo, writer: Option<Writer>) -> bool {
+    let this = std::process::id();
+    let alive = match writer {
+        // The panic hook: this run's own record.
+        Some(writer) if writer.pid == this => Some(false),
+        Some(writer) => io
+            .process_started(writer.pid)
+            .ok()
+            .map(|started| started == Some(writer.started)),
+        None => None,
+    };
+    alive.unwrap_or_else(|| io.copies().iter().any(|pid| *pid != this))
+}
+
 /// The crash twin: put back whatever a PREVIOUS process left behind, driven
 /// entirely off the on-disk record — gateway routes a crash stranded (W1-041)
-/// and adapters an older build parked.
+/// and adapters an older build parked. The record of a run that is still alive
+/// is no leftover and is left alone ([`in_use_by_another_run`]).
 ///
-/// Runs at start-up (no tunnel can be up that early), from the uninstaller's
-/// `--reconcile-and-exit`, and from the panic hook. Deliberately never BLOCKS
-/// on the global lock: the panic hook's thread may already hold it, and a
-/// `std::sync::Mutex` re-entered on one thread deadlocks.
+/// Runs at start-up (this process has no tunnel that early), from the
+/// uninstaller's `--reconcile-and-exit`, and from the panic hook. Deliberately
+/// never BLOCKS on the global lock: the panic hook's thread may already hold
+/// it, and a `std::sync::Mutex` re-entered on one thread deadlocks.
 ///
 /// Owns the record's lifecycle itself — entries it could not verifiably
 /// restore stay on disk.
@@ -1290,10 +1357,11 @@ pub(super) fn reconcile_record(
     entries: &[AdapterDnsSnapshot],
     routes: &[OwnedRoute],
     boot: Option<u64>,
+    writer: Option<Writer>,
 ) -> bool {
     let io = SystemIo;
     let this_boot = same_boot(boot, boot_epoch_ms());
-    reconcile_record_with(&STATE, &io, entries, routes, this_boot)
+    reconcile_record_with(&STATE, &io, entries, routes, this_boot, writer)
 }
 
 /// Core of [`reconcile_record`]; `running` is the state of this process.
@@ -1303,8 +1371,16 @@ fn reconcile_record_with(
     entries: &[AdapterDnsSnapshot],
     routes: &[OwnedRoute],
     this_boot: bool,
+    writer: Option<Writer>,
 ) -> bool {
     if entries.is_empty() && routes.is_empty() {
+        return false;
+    }
+    if in_use_by_another_run(io, writer) {
+        tracing::info!(
+            "Another BirdoVPN is running on this computer — leaving the routes and DNS on \
+             record to it"
+        );
         return false;
     }
     // REVIEW-WIN2-032: a route whose delete failed stays on record, for the
@@ -1655,7 +1731,12 @@ mod tests {
         delete_fails: Vec<OwnedRoute>,
         guard: Option<DnsGuard>,
         guard_fails: bool,
+        processes: Vec<Running>,
     }
+
+    /// A process of the made-up machine: its id, when it started (`None`:
+    /// Windows does not let us ask), and whether it is a copy of BirdoVPN.
+    type Running = (u32, Option<u64>, bool);
 
     struct FakeIo(RefCell<Machine>);
 
@@ -1785,6 +1866,18 @@ mod tests {
 
         fn release_dns_guard(&self) {
             self.with(|m| m.guard = None);
+        }
+
+        fn process_started(&self, pid: u32) -> Result<Option<u64>, String> {
+            self.with(|m| match m.processes.iter().find(|p| p.0 == pid) {
+                Some((_, None, _)) => Err("access is denied".to_string()),
+                Some((_, started, _)) => Ok(*started),
+                None => Ok(None),
+            })
+        }
+
+        fn copies(&self) -> Vec<u32> {
+            self.with(|m| m.processes.iter().filter(|p| p.2).map(|p| p.0).collect())
         }
     }
 
@@ -1998,7 +2091,7 @@ mod tests {
             delete_fails: vec![stuck],
             ..Machine::default()
         });
-        reconcile_record_with(&nothing_held(), &io, &[], &[stuck, gone], true);
+        reconcile_record_with(&nothing_held(), &io, &[], &[stuck, gone], true, None);
         assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![gone]);
         assert_eq!(io.journaled_routes(), vec![stuck]);
 
@@ -2036,7 +2129,7 @@ mod tests {
             ..Machine::default()
         });
         let running = nothing_held();
-        reconcile_record_with(&running, &io, &[], &[stuck], true);
+        reconcile_record_with(&running, &io, &[], &[stuck], true, None);
         let mut st = running.into_inner().unwrap();
         assert_eq!(st.owner, None, "a route alone needs no owner");
 
@@ -2299,7 +2392,7 @@ mod tests {
         let split = route("0.0.0.0", 1, "0.0.0.0", 27);
 
         let io = FakeIo::new(Machine::default());
-        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint, split], true);
+        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint, split], true, None);
         assert_eq!(
             io.with(|m| m.deleted_routes.clone()),
             vec![endpoint],
@@ -2311,11 +2404,109 @@ mod tests {
         );
 
         let io = FakeIo::new(Machine::default());
-        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint], false);
+        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint], false, None);
         assert!(
             io.with(|m| m.deleted_routes.is_empty()),
             "a reboot already removed it — and the index may name another adapter now"
         );
+    }
+
+    /// The BirdoVPN of another Windows user. Windows gives this id to no
+    /// process: its ids are multiples of four.
+    const OTHER: Writer = Writer {
+        pid: 900_000_001,
+        started: 134_000_000_000_000_000,
+    };
+
+    /// One user is connected, and after "Switch user" another one starts
+    /// BirdoVPN. The app's lock against a second copy is per Windows session,
+    /// so that start gets as far as the reconcile: it leaves the connected
+    /// user's routes, and the record of them, alone.
+    #[test]
+    fn a_start_beside_another_users_live_session_changes_nothing() {
+        let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
+        let lan = route("10.0.0.0", 8, "192.168.1.1", 12);
+        let entry = snap("{A}", "Wi-Fi", true, &[], true, &[]);
+        let record = (vec![entry], vec![endpoint, lan]);
+        let io = FakeIo::new(Machine {
+            adapters: vec![(adapter("{A}", "Wi-Fi"), parked("{A}", "Wi-Fi"))],
+            persisted: Some(record.clone()),
+            processes: vec![(OTHER.pid, Some(OTHER.started), true)],
+            ..Machine::default()
+        });
+        let running = nothing_held();
+        let restored =
+            reconcile_record_with(&running, &io, &record.0, &record.1, true, Some(OTHER));
+
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "they are in use");
+        assert_eq!(io.with(|m| m.persisted.clone()), Some(record));
+        assert_eq!(io.live("{A}"), parked("{A}", "Wi-Fi"));
+        assert!(!restored);
+        let st = running.into_inner().unwrap();
+        assert!(st.owner.is_none() && st.park.is_empty() && st.left_over.is_empty());
+    }
+
+    /// Does a start delete the route on a record of `writer`, and the record
+    /// with it, while `processes` run? It does both or neither.
+    fn cleans_up(writer: Option<Writer>, processes: Vec<Running>) -> bool {
+        let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
+        let io = FakeIo::new(Machine {
+            persisted: Some((Vec::new(), vec![endpoint])),
+            processes,
+            ..Machine::default()
+        });
+        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint], true, writer);
+        let deleted = io.with(|m| m.deleted_routes == [endpoint]);
+        assert_eq!(io.with(|m| m.persisted.is_none()), deleted);
+        deleted
+    }
+
+    /// After a crash nothing runs under the writer's id, or another process
+    /// does by now. A copy that another user opened since does not keep it.
+    #[test]
+    fn the_record_of_a_run_that_is_over_is_cleaned_up() {
+        let later = Some(OTHER.started + 1);
+        for processes in [
+            vec![],
+            vec![(OTHER.pid, later, false)],
+            vec![(OTHER.pid, later, true)],
+            vec![(OTHER.pid + 4, later, true)],
+        ] {
+            assert!(cleans_up(Some(OTHER), processes.clone()), "{processes:?}");
+        }
+    }
+
+    /// The panic hook: a run that dies takes its own routes with it.
+    #[test]
+    fn a_run_cleans_up_its_own_record() {
+        let (pid, started) = (std::process::id(), 5);
+        let this = Writer { pid, started };
+        assert!(cleans_up(Some(this), vec![(pid, Some(started), true)]));
+    }
+
+    /// The record names no writer (an older version's), or one that Windows
+    /// does not let us look at: cleaned up as ever, but not while another copy
+    /// of BirdoVPN is seen.
+    #[test]
+    fn without_word_of_the_writer_any_other_copy_that_runs_keeps_the_record() {
+        let this = (std::process::id(), Some(5), true);
+        let copy = (OTHER.pid + 4, Some(7), true);
+        let closed = |ours| (OTHER.pid, None, ours);
+        for (writer, processes, cleaned) in [
+            (None, vec![], true),
+            (None, vec![this], true),
+            (None, vec![this, copy], false),
+            (Some(OTHER), vec![this, closed(true)], false),
+            // Its id is another program's by now.
+            (Some(OTHER), vec![this, closed(false)], true),
+            (Some(OTHER), vec![this, closed(false), copy], false),
+        ] {
+            assert_eq!(
+                cleans_up(writer, processes.clone()),
+                cleaned,
+                "{writer:?} {processes:?}"
+            );
+        }
     }
 
     #[test]
