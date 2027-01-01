@@ -504,6 +504,8 @@ const FRONTEND_COMMANDS = [
   'get_app_version',
   'check_for_updates',
   'install_update',
+  // The restart into the installed update, after the teardown (macOS)
+  'restart_into_update',
   'get_required_update',
   // The session an update ended, resumed once (MR-1861)
   'take_update_resume',
@@ -668,6 +670,15 @@ describe('IPC Contract: command registry cross-check (frontend ↔ Rust)', () =>
         remote: undefined,
       });
     }
+  });
+
+  // A restart that does not go through restart_into_update would skip its order:
+  // the session ends first, and the new version starts only once it is gone.
+  it('the window can quit the app, but not restart it past Rust', () => {
+    const granted = loadCapabilities().flatMap(({ cap }) =>
+      (cap.permissions as unknown[]).map((p) => (typeof p === 'string' ? p : (p as { identifier: string }).identifier)),
+    );
+    expect(granted.filter((id) => id.startsWith('process:'))).toEqual(['process:allow-exit']);
   });
 
   it('every registered command is either invoked by the UI or listed as not granted, with a reason (MR-2011)', () => {

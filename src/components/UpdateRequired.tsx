@@ -1,5 +1,5 @@
 import { useCallback, useEffect } from 'react';
-import { relaunch, exit } from '@tauri-apps/plugin-process';
+import { exit } from '@tauri-apps/plugin-process';
 import { openUrl as openExternal } from '@tauri-apps/plugin-opener';
 import { TriangleAlert, Download, LoaderCircle, RefreshCw, ShieldOff } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
@@ -12,7 +12,10 @@ import {
   installEnds,
   installExitsApp,
   installUpdate,
+  RESTART_HELD_COPY,
+  RESTART_WORDS,
   RESTART_YOURSELF_COPY,
+  restartIntoUpdate,
   updateErrorText,
   useUpdater,
   type InstallEnds,
@@ -95,7 +98,7 @@ const HELD_BLOCK_GONE =
  * this page covers, so that one goes.
  */
 export function UpdateRequired({ info }: { info: RequiredUpdate }) {
-  const { phase, progress, error, notInstalled } = useUpdater();
+  const { phase, progress, error, notInstalled, restart } = useUpdater();
   const { tunnelActive, connected, blocked, stateText, blockLifted, blockGone, ends, disconnecting } = useAppStore(
     useShallow((s) => {
       const d = selectDisplayState(s);
@@ -229,7 +232,12 @@ export function UpdateRequired({ info }: { info: RequiredUpdate }) {
       )}
       {phase === 'ready' && !exitsApp && (
         <p role="status" className="max-w-xs text-xs" style={{ color: white.w60 }}>
-          The update is installed. Press Restart to finish.
+          {[
+            restart === 'held' ? RESTART_HELD_COPY : 'The update is installed. Press Restart to finish.',
+            RESTART_WORDS[ends],
+          ]
+            .filter(Boolean)
+            .join(' ')}
         </p>
       )}
       {phase === 'error' && error && (
@@ -249,11 +257,12 @@ export function UpdateRequired({ info }: { info: RequiredUpdate }) {
         {phase === 'ready' && !exitsApp ? (
           <button
             type="button"
-            onClick={() => relaunch().catch(() => {})}
-            className="flex items-center gap-2 rounded-lg bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700"
+            onClick={() => void restartIntoUpdate()}
+            disabled={restart === 'asked'}
+            className="flex items-center gap-2 rounded-lg bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-60"
           >
             <RefreshCw size={16} aria-hidden />
-            Restart to finish
+            {restart === 'asked' ? 'Restarting…' : 'Restart to finish'}
           </button>
         ) : (
           <button

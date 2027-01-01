@@ -298,6 +298,33 @@ pub async fn cut_short(
     false
 }
 
+/// Where the exit stands when the run ends ([`end_of_run`]).
+pub struct ExitFlags<'a> {
+    /// Its teardown was begun, by an exit that is held open for it (Quit).
+    pub started: &'a std::sync::atomic::AtomicBool,
+    /// And that teardown is over.
+    pub done: &'a std::sync::atomic::AtomicBool,
+    /// It is a restart.
+    pub restarting: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Wait at most `limit` for a teardown that another exit began, until it is
+/// `done`. `None` when it is already, else whether it was in time.
+fn wait_until_done(
+    done: &std::sync::atomic::AtomicBool,
+    limit: std::time::Duration,
+) -> Option<bool> {
+    let over = || done.load(std::sync::atomic::Ordering::SeqCst);
+    if over() {
+        return None;
+    }
+    let begun = std::time::Instant::now();
+    while !over() && begun.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Some(over())
+}
+
 /// The end of the run (`RunEvent::Exit`), in its order, apart from `main.rs`
 /// so a test can drive it with fakes (MA-DESK-013): first `record` whether
 /// the exit teardown had `started` (MR-1861: an exit that kept the session
@@ -307,21 +334,28 @@ pub async fn cut_short(
 /// restart (MR-3350 / MR-3170), and `teardown` is told whether it is one, as
 /// `restarting` says ([`tear_down_unless_started`], at most `limit`); and last
 /// `clear` (MR-2013: the clipboard), which runs whatever the teardown did,
-/// however long it took. Returns what [`tear_down_unless_started`] returned,
-/// `None` when it was not run.
+/// however long it took.
+///
+/// A Quit is held open for its teardown, but a restart or macOS's Cmd+Q can end
+/// the run before that is `done`. It is waited for then, as long as an own one
+/// would be: ending the process under it would leave the rest of the session in
+/// the system.
+///
+/// Returns whether the teardown it ran or waited for was in time, `None` when
+/// there was none.
 pub fn end_of_run(
-    started: &std::sync::atomic::AtomicBool,
-    restarting: &std::sync::atomic::AtomicBool,
+    exit: ExitFlags<'_>,
     tears_down: bool,
     limit: std::time::Duration,
     record: impl FnOnce(bool),
     teardown: impl FnOnce(bool) + Send + 'static,
     clear: impl FnOnce(),
 ) -> Option<bool> {
-    record(started.load(std::sync::atomic::Ordering::SeqCst));
-    let restarting = restarting.load(std::sync::atomic::Ordering::SeqCst);
+    record(exit.started.load(std::sync::atomic::Ordering::SeqCst));
+    let restarting = exit.restarting.load(std::sync::atomic::Ordering::SeqCst);
     let ran = if tears_down {
-        tear_down_unless_started(started, limit, move || teardown(restarting))
+        tear_down_unless_started(exit.started, limit, move || teardown(restarting))
+            .or_else(|| wait_until_done(exit.done, limit))
     } else {
         None
     };
@@ -758,6 +792,7 @@ mod bounded_process_tests {
         use std::time::Duration;
 
         let run = |started: bool, restarting: bool, tears_down: bool, wedged: bool| {
+            let done = AtomicBool::new(started);
             let started = AtomicBool::new(started);
             let restarting = AtomicBool::new(restarting);
             let log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -767,8 +802,11 @@ mod bounded_process_tests {
             let held = wedge.lock().unwrap();
             let wanted = Arc::clone(&wedge);
             let ran = super::end_of_run(
-                &started,
-                &restarting,
+                super::ExitFlags {
+                    started: &started,
+                    done: &done,
+                    restarting: &restarting,
+                },
                 tears_down,
                 Duration::from_millis(if wedged { 100 } else { 5_000 }),
                 move |kept| record_log.lock().unwrap().push(format!("record({kept})")),
@@ -822,6 +860,51 @@ mod bounded_process_tests {
         let (ran, log, _) = run(false, false, true, true);
         assert_eq!(ran, Some(false));
         assert_eq!(log, ["record(false)", "teardown", "clear"]);
+    }
+
+    /// A restart, or macOS's Cmd+Q, that comes while a Quit is still tearing
+    /// down: the process must not end under that teardown. The end of the run
+    /// waits for it, starts no second one, and gives it up at the limit.
+    #[test]
+    fn the_end_of_the_run_waits_for_a_teardown_that_is_under_way() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        for in_time in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::<&str>::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let quit = in_time.then(|| {
+                let (log, done) = (Arc::clone(&log), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    log.lock().unwrap().push("the Quit is torn down");
+                    done.store(true, Ordering::SeqCst);
+                })
+            });
+            let second = Arc::clone(&log);
+            let ran = super::end_of_run(
+                super::ExitFlags {
+                    started: &AtomicBool::new(true),
+                    done: &done,
+                    restarting: &AtomicBool::new(true),
+                },
+                true,
+                Duration::from_millis(if in_time { 20_000 } else { 100 }),
+                |_| {},
+                move |_| second.lock().unwrap().push("a second teardown"),
+                || log.lock().unwrap().push("clear"),
+            );
+            let mut wanted = vec!["the Quit is torn down", "clear"];
+            if !in_time {
+                wanted.remove(0);
+            }
+            assert_eq!(*log.lock().unwrap(), wanted);
+            assert_eq!(ran, Some(in_time));
+            if let Some(quit) = quit {
+                quit.join().unwrap();
+            }
+        }
     }
 }
 

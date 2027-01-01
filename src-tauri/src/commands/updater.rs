@@ -542,7 +542,7 @@ async fn end_session_then_install<G, T, E, F>(
     install: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E>
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future,
 {
     record();
     end().await;
@@ -550,18 +550,80 @@ where
     install()
 }
 
+/// The restart into an installed update: the click on "Restart" in Settings, or
+/// on "Restart to finish" on the "Update required" screen, and nothing else.
+/// What is up ends first ([`end_session_to_restart`]), and the new version
+/// starts only once that is gone. Answers `false` when this version stays
+/// instead: the teardown did not run to its end, or something is left
+/// ([`left_in_the_system`]). The window then says so.
+///
+/// macOS only, today: the window offers the restart after an install inside the
+/// app, and Linux has no such install. Before Linux gets one, decide anew
+/// whether a restart may lift the kill switch's block there.
+#[tauri::command]
+pub async fn restart_into_update(app: AppHandle) -> bool {
+    restart_once_ended(end_session_to_restart(&app), left_in_the_system, || {
+        app.request_restart()
+    })
+    .await
+}
+
+/// [`restart_into_update`]'s order, apart from the app so a test can drive it:
+/// the `end` of the session, a look at what is `left` of it, then `restart`.
+async fn restart_once_ended(
+    end: impl std::future::Future<Output = bool>,
+    left: impl FnOnce() -> bool,
+    restart: impl FnOnce(),
+) -> bool {
+    if !end.await {
+        tracing::error!("Not restarted into the update: the teardown did not run to its end");
+        return false;
+    }
+    if left() {
+        tracing::error!(
+            "Not restarted into the update: the session's block or its name servers are still there"
+        );
+        return false;
+    }
+    restart();
+    true
+}
+
+/// What a session can leave behind that takes this version's rights to remove:
+/// the kill switch's block, and name servers that were not put back.
+///
+/// On macOS a block that is loaded counts even while pf is off, because it
+/// blocks again as soon as pf is switched on. An IPv6 leak block that stayed is
+/// not seen here; the teardown logs it.
+fn left_in_the_system() -> bool {
+    #[cfg(target_os = "macos")]
+    let block = crate::commands::killswitch::pf_blocking_active();
+    #[cfg(not(target_os = "macos"))]
+    let block = crate::commands::killswitch::platform_is_blocking();
+    block || !crate::vpn::dns_journal::degradation_report().is_empty()
+}
+
 /// MR-3350 / MR-3170: the end of a session at the restart into an installed
-/// update (macOS and Linux: the buttons "Restart" in Settings and "Restart to
-/// finish" on the "Update required" screen; `main.rs` runs it at the end of the
-/// run). `install_update` ended the session of its time, but the old version
-/// runs on until the restart and can connect again. That session used to end
+/// update. [`restart_into_update`] runs it before it asks for the restart, and
+/// `main.rs` once more at the end of the run, for what came up in between.
+///
+/// `install_update` ended the session of its time, but the old version runs on
+/// until the restart and can connect again. That session gets the same
 /// teardown, so that no name server, IPv6 block or kill switch block of it
+/// outlives the process.
 ///
 /// It is the update that ends this session too, not the user, so the new
 /// version puts it back (MR-1861): it goes on record, in place of the one
 /// `install_update` put there, and ends with [`EndReason::Update`], the one end
 /// that keeps the record. With no session up, the record stays as it is.
-pub async fn end_session_to_restart(app: &AppHandle) {
+///
+/// The kill switch's block goes as well. macOS starts the new version, through
+/// `open`, and it may not have the rights to lift a block: one left up would
+/// keep the Mac offline. The text beside both buttons says so before a click
+/// (`RESTART_WORDS` in `session/updater.ts`).
+///
+/// Answers what [`end_session`] does: whether the teardown ran to its end.
+pub async fn end_session_to_restart(app: &AppHandle) -> bool {
     let up = app
         .state::<AutoReconnectService>()
         .current_info()
@@ -570,21 +632,25 @@ pub async fn end_session_to_restart(app: &AppHandle) {
     record_then_end(up, crate::commands::update_resume::record, || {
         end_session(app, EndReason::Update)
     })
-    .await;
+    .await
 }
 
 /// [`end_session_to_restart`], apart from the app so a test can drive it:
 /// `record` the session that is `up`, if one is, then `end` it. The end runs
 /// either way: a connection attempt or a block without a tunnel is no session
-/// on record, and must not outlive the app either.
-async fn record_then_end<S, F>(up: Option<S>, record: impl FnOnce(&S), end: impl FnOnce() -> F)
+/// on record, and must not outlive the app either. Answers what the end does.
+async fn record_then_end<S, F>(
+    up: Option<S>,
+    record: impl FnOnce(&S),
+    end: impl FnOnce() -> F,
+) -> F::Output
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future,
 {
     if let Some(session) = &up {
         record(session);
     }
-    end().await;
+    end().await
 }
 
 /// MR-1722: this process's temporary directory, pointed at a fresh
@@ -843,6 +909,71 @@ mod tests {
             "end_session(app, EndReason::Update)",
         ] {
             assert!(body.contains(wired), "`{wired}` is not wired");
+        }
+    }
+
+    /// The new version starts only once the old session has ended and nothing
+    /// of it is left, and only after both. Otherwise this version stays, and
+    /// the window hears that. Driven with fakes through the function
+    /// `restart_into_update` calls.
+    #[tokio::test]
+    async fn the_new_version_starts_only_once_the_old_session_is_gone() {
+        for (ended, left, wanted) in [
+            (true, false, vec!["end", "look", "restart"]),
+            (true, true, vec!["end", "look"]),
+            (false, false, vec!["end"]),
+            (false, true, vec!["end"]),
+        ] {
+            let log = std::sync::Mutex::new(Vec::new());
+            let step = |name| log.lock().unwrap().push(name);
+            let restarted = super::restart_once_ended(
+                async {
+                    tokio::task::yield_now().await;
+                    step("end");
+                    ended
+                },
+                || {
+                    step("look");
+                    left
+                },
+                || step("restart"),
+            )
+            .await;
+            assert_eq!(*log.lock().unwrap(), wanted, "ended {ended}, left {left}");
+            assert_eq!(restarted, wanted.contains(&"restart"));
+        }
+    }
+
+    /// What the test above cannot see: what `restart_into_update` hands that
+    /// function, and that neither this file nor `main.rs` restarts the app in
+    /// another place. (The window cannot either: `ipc-contracts.test.ts`.)
+    #[test]
+    fn the_app_restarts_in_one_place_and_after_the_real_teardown() {
+        let source = include_str!("updater.rs");
+        let body = |head: &str| {
+            let (_, body) = source.split_once(head).expect(head);
+            &body[..body.find("\n}").unwrap()]
+        };
+        let command = body("\npub async fn restart_into_update(");
+        for wired in [
+            "restart_once_ended(end_session_to_restart(&app), left_in_the_system, || {",
+            "app.request_restart()",
+        ] {
+            assert!(command.contains(wired), "`{wired}` is not wired");
+        }
+        let left = body("\nfn left_in_the_system(");
+        for asked in [
+            // macOS: loaded, not only in force.
+            "killswitch::pf_blocking_active()",
+            "killswitch::platform_is_blocking()",
+            "dns_journal::degradation_report()",
+        ] {
+            assert!(left.contains(asked), "`{asked}` is not asked");
+        }
+        let (code, _) = source.split_once("\n#[cfg(test)]").unwrap();
+        for (call, times) in [(".request_restart()", 1), (".restart()", 0)] {
+            assert_eq!(code.matches(call).count(), times, "{call}");
+            assert!(!include_str!("../main.rs").contains(call), "{call}");
         }
     }
 

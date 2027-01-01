@@ -1812,9 +1812,12 @@ const RELEASE_DEADLINE: Duration = Duration::from_secs(40);
 /// block (`disarm` clears the kill switch's intent), and a new connect waits
 /// for it on the commit lock it holds.
 ///
+/// Answers whether the teardown ran to its end: `false` when it was given up on
+/// or died, and the block was released without it.
+///
 /// Except the block a start put back, when the sign-in ended under it
 /// ([`keeps_held_block`]).
-pub async fn end_session(app: &AppHandle, reason: EndReason) {
+pub async fn end_session(app: &AppHandle, reason: EndReason) -> bool {
     tracing::info!("Ending the VPN session ({reason:?})");
     // MR-1861: only the session an update ends is put back by the version it
     // installs; any other end is the user's (or the server's) choice. MR-3661:
@@ -1843,13 +1846,14 @@ pub async fn end_session(app: &AppHandle, reason: EndReason) {
             .set_state(ConnectionState::Disconnected)
             .await;
     })
-    .await;
+    .await
 }
 
 /// [`end_session`]'s wait, apart from the `AppHandle` so a test can drive it
 /// on paused time (MR-1408): wait for `teardown` up to [`RELEASE_DEADLINE`]
-/// and run `release` unless it finished. A teardown that finished released
-/// the block and wrote Disconnected itself, under its commit lock.
+/// and run `release` unless it finished, which is the answer. A teardown that
+/// finished released the block and wrote Disconnected itself, under its commit
+/// lock.
 ///
 /// A teardown still running at the deadline is not cancelled, only no longer
 /// waited for: `end_session` passes the word of a task of its own, which runs
@@ -1857,9 +1861,9 @@ pub async fn end_session(app: &AppHandle, reason: EndReason) {
 async fn release_unless_torn_down<E: std::fmt::Display>(
     teardown: impl std::future::Future<Output = Result<(), E>>,
     release: impl std::future::Future<Output = ()>,
-) {
+) -> bool {
     match timeout(RELEASE_DEADLINE, teardown).await {
-        Ok(Ok(())) => return,
+        Ok(Ok(())) => return true,
         Ok(Err(e)) => tracing::error!(
             "The session teardown failed ({e}) — releasing the kill switch's block anyway"
         ),
@@ -1870,6 +1874,7 @@ async fn release_unless_torn_down<E: std::fmt::Display>(
         ),
     }
     release.await;
+    false
 }
 
 /// The whole teardown of [`end_session`], in order. `over` tells it when.
@@ -2502,8 +2507,9 @@ mod lifecycle_tests {
             exit,
             &[
                 "utils::end_of_run(",
-                "&EXIT_TEARDOWN_STARTED,",
-                "&EXIT_RESTARTING,",
+                "started: &EXIT_TEARDOWN_STARTED,",
+                "done: &EXIT_TEARDOWN_DONE,",
+                "restarting: &EXIT_RESTARTING,",
                 "cfg!(not(target_os = \"windows\")),",
                 "EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN,",
                 "record_if_exit_kept_the_session(",
@@ -5319,7 +5325,7 @@ mod release_deadline_tests {
         assert!(!wait.is_finished());
 
         advance(Duration::from_millis(1)).await;
-        wait.await.unwrap();
+        assert!(!wait.await.unwrap(), "a wedged teardown is not over");
         assert_eq!(release.at(), Some(start + DEADLINE));
     }
 
@@ -5331,7 +5337,7 @@ mod release_deadline_tests {
             sleep(DEADLINE - Duration::from_secs(1)).await;
             Ok::<(), String>(())
         };
-        release_unless_torn_down(teardown, release.run()).await;
+        assert!(release_unless_torn_down(teardown, release.run()).await);
         assert_eq!(start.elapsed(), DEADLINE - Duration::from_secs(1));
         assert_eq!(release.at(), None, "it released the block itself");
     }
@@ -5344,7 +5350,7 @@ mod release_deadline_tests {
             sleep(Duration::from_secs(5)).await;
             Err::<(), _>("the teardown task panicked")
         };
-        release_unless_torn_down(teardown, release.run()).await;
+        assert!(!release_unless_torn_down(teardown, release.run()).await);
         assert_eq!(release.at(), Some(start + Duration::from_secs(5)));
     }
 
@@ -5362,7 +5368,7 @@ mod release_deadline_tests {
                 finished.store(true, Ordering::SeqCst);
             }
         });
-        release_unless_torn_down(teardown, release.run()).await;
+        assert!(!release_unless_torn_down(teardown, release.run()).await);
         assert_eq!(release.at(), Some(start + DEADLINE));
         assert!(!finished.load(Ordering::SeqCst));
 

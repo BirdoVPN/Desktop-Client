@@ -410,6 +410,7 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::updater::get_app_version,
         commands::updater::check_for_updates,
         commands::updater::install_update,
+        commands::updater::restart_into_update,
         commands::updater::get_required_update,
         commands::update_resume::take_update_resume, // MR-1861: the session an update ended
         commands::update_resume::take_failed_update, // MR-3026: the last update did not go in
@@ -1183,13 +1184,19 @@ fn main() {
                 // undo neither the name servers nor the blocks of a session
                 // that was up.
                 //
+                // A Quit's teardown that this exit overtook is waited for here:
+                // EXIT_TEARDOWN_DONE says when it is over.
+                //
                 // The order (record, teardown, clear) and its conditions are
                 // `utils::end_of_run`, driven in
                 // `utils::tests::the_end_of_the_run_records_then_tears_down_then_clears`.
                 let app = app_handle.clone();
                 let ran = utils::end_of_run(
-                    &EXIT_TEARDOWN_STARTED,
-                    &EXIT_RESTARTING,
+                    utils::ExitFlags {
+                        started: &EXIT_TEARDOWN_STARTED,
+                        done: &EXIT_TEARDOWN_DONE,
+                        restarting: &EXIT_RESTARTING,
+                    },
                     cfg!(not(target_os = "windows")),
                     EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN,
                     |started| {
@@ -1213,8 +1220,8 @@ fn main() {
                 }
             }
             if let RunEvent::ExitRequested { code, api, .. } = &event {
-                // A restart (`plugin-process` relaunch: the frontend's
-                // relaunch() after an install on macOS/Linux) cannot be held
+                // A restart (`updater::restart_into_update`, after an install
+                // on macOS, once the session has ended) cannot be held
                 // open — prevent_exit() is a documented no-op for
                 // RESTART_EXIT_CODE — and must not be turned into a plain exit.
                 // Let it through: off Windows the teardown runs at the end of

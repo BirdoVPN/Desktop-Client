@@ -8,7 +8,6 @@
  * it asks first, on every system: installing ends both.
  */
 import { useEffect, useState } from 'react';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { Download, Check, LoaderCircle, RefreshCw } from 'lucide-react';
 import { BirdoButton, BirdoCard, BirdoDialog } from '@/components/birdo';
 import { brand, hairline, status, surface, white } from '@/lib/birdo-theme';
@@ -21,7 +20,10 @@ import {
   installEnds,
   installExitsApp,
   installUpdate,
+  RESTART_HELD_COPY,
+  RESTART_WORDS,
   RESTART_YOURSELF_COPY,
+  restartIntoUpdate,
   UPDATE_WAITING_BLOCK_GONE_COPY,
   UPDATE_WAITING_COPY,
   updateErrorText,
@@ -48,9 +50,8 @@ const CONFIRM_WORDS: Record<'restarts' | 'staysOpen', Record<InstallEnds, string
 };
 
 export function UpdateChecker() {
-  const { phase, info, progress, error, reconnectOffered } = useUpdater();
+  const { phase, info, progress, error, reconnectOffered, restart } = useUpdater();
   const [confirmInstall, setConfirmInstall] = useState(false);
-  const [restartError, setRestartError] = useState<string | null>(null);
   const ends = useAppStore(installEnds);
   const blocked = useAppStore(selectBlockedWithoutTunnel);
   const blockGone = useAppStore(heldBlockIsGone);
@@ -81,11 +82,13 @@ export function UpdateChecker() {
     phase === 'available' ? `Current: v${info?.currentVersion ?? ''}`
     : phase === 'installing' ? (exitsApp ? 'BirdoVPN will close and restart to finish.' : 'Please wait…')
     : phase === 'waiting' ? (blockGone ? UPDATE_WAITING_BLOCK_GONE_COPY : UPDATE_WAITING_COPY)
-    : phase === 'ready' ? 'Restart to apply the update'
+    : phase === 'ready'
+      ? [restart === 'held' && RESTART_HELD_COPY, RESTART_WORDS[ends]].filter(Boolean).join(' ') ||
+        'Restart to apply the update'
     : phase === 'error' ? updateErrorText(error, blocked)
     // Nothing under an idle row (owner, 2026-10-21: no descriptions): the
     // title and the Check button say it all.
-    : restartError ?? '';
+    : '';
 
   return (
     // Styled as a Settings row (SettingsRows.tsx, mobile SettingsScreen.kt).
@@ -139,10 +142,9 @@ export function UpdateChecker() {
         {phase === 'waiting' && <UpdateAction label="Cancel" onClick={cancelUpdateWait} />}
         {phase === 'ready' && !exitsApp && (
           <UpdateAction
-            label="Restart"
-            onClick={() => {
-              relaunch().catch(() => setRestartError('Failed to restart. Please close and reopen BirdoVPN.'));
-            }}
+            label={restart === 'asked' ? 'Restarting…' : 'Restart'}
+            disabled={restart === 'asked'}
+            onClick={() => void restartIntoUpdate()}
           />
         )}
       </div>
@@ -199,12 +201,13 @@ export function UpdateChecker() {
   );
 }
 
-function UpdateAction({ label, onClick }: { label: string; onClick: () => void }) {
+function UpdateAction({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="shrink-0 rounded-birdo-sm px-3 py-2 text-[13px] font-semibold transition-all hover:brightness-125"
+      disabled={disabled}
+      className="shrink-0 rounded-birdo-sm px-3 py-2 text-[13px] font-semibold transition-all hover:brightness-125 disabled:opacity-60"
       style={{ backgroundColor: brand.accentBg, color: brand.accentSoft }}
     >
       {label}

@@ -8,6 +8,7 @@
  *  - on macOS and Linux a block with no tunnel holds the download back until a
  *    Disconnect, and the app stays open after the install, so the person
  *    restarts it. (Linux has no update feed today. Its words are the same.)
+ *    That restart ends what is up by then, and the text beside its button says it.
  *
  * And the question before a sign-out, which ends the same two things, and what
  * the "Update required" page says once the session behind it has ended, and
@@ -19,7 +20,6 @@ import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { Dashboard } from '@/components/Dashboard';
 import { UpdateChecker } from '@/components/UpdateChecker';
 import { UpdateRequired } from '@/components/UpdateRequired';
@@ -33,7 +33,7 @@ import { defaultSettings, useAppStore, type AppStateSnapshot } from '@/store/app
 vi.mock('@tauri-apps/api/core');
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
-vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: vi.fn().mockResolvedValue(undefined), exit: vi.fn() }));
+vi.mock('@tauri-apps/plugin-process', () => ({ exit: vi.fn() }));
 vi.mock('@tauri-apps/plugin-notification', () => ({
   isPermissionGranted: vi.fn().mockResolvedValue(false),
   requestPermission: vi.fn().mockResolvedValue('denied'),
@@ -94,7 +94,6 @@ const box = () =>
 beforeEach(() => {
   mockedInvoke.mockReset();
   rust({});
-  vi.mocked(relaunch).mockClear();
   resetUpdater();
   resetSessionData();
   useAppStore.getState().logout();
@@ -359,16 +358,118 @@ describe('once the update is in, on macOS', () => {
     rust({
       check_for_updates: () => ({ version: '9.9.9', currentVersion: '1.0.0' }),
       install_update: () => true,
+      restart_into_update: never,
     });
     at({ connectionState: 'connected' });
     render(<UpdateChecker />);
     await userEvent.click(await screen.findByRole('button', { name: 'Download' }));
     await userEvent.click(screen.getByRole('button', { name: 'Install' }));
     expect(await screen.findByText('Update installed')).toBeInTheDocument();
+    // The install has ended the session.
+    act(() => at({}));
     expect(screen.getByText('Restart to apply the update')).toBeInTheDocument();
-    expect(relaunch).not.toHaveBeenCalled();
+    expect(callsTo('restart_into_update')).toHaveLength(0);
     await userEvent.click(await screen.findByRole('button', { name: 'Restart' }));
-    expect(relaunch).toHaveBeenCalledTimes(1);
+    expect(callsTo('restart_into_update')).toHaveLength(1);
+  });
+
+  // The old version runs on until then and can connect again.
+  const after = 'Until BirdoVPN connects again, your internet works without the VPN.';
+  const session = `Restarting disconnects the VPN and lifts any Kill Switch block. ${after}`;
+  const block = `Restarting lifts the Kill Switch block. ${after}`;
+  const blocked: State = { connectionState: 'error', killSwitchBlocking: true };
+
+  describe.each([
+    ['Settings', () => <UpdateChecker />, '', 'Restart to apply the update', 'Restart'],
+    [
+      'the "Update required" page',
+      () => <UpdateRequired info={{}} />,
+      'The update is installed. Press Restart to finish. ',
+      'The update is installed. Press Restart to finish.',
+      'Restart to finish',
+    ],
+  ])('%s says before the click what the restart ends', (_where, page, lead, nothing, button) => {
+    beforeEach(async () => {
+      // The check of this run is done: opening Settings starts no other.
+      await checkForUpdates();
+      useUpdater.setState({ phase: 'ready' });
+      mockedInvoke.mockClear();
+      rust({ restart_into_update: never });
+    });
+
+    it.each<[string, State, string]>([
+      ['connected', { connectionState: 'connected' }, lead + session],
+      ['connected, with the block behind the tunnel', { connectionState: 'connected', killSwitchBlocking: true }, lead + session],
+      ['reconnecting', { connectionState: 'reconnecting' }, lead + session],
+      ['reconnecting behind the block', { connectionState: 'reconnecting', killSwitchBlocking: true }, lead + block],
+      ['a connection error behind the block', { connectionState: 'error', killSwitchBlocking: true }, lead + block],
+      ['a connection error', { connectionState: 'error' }, nothing],
+      ['nothing up', {}, nothing],
+    ])('%s', (_name, state, says) => {
+      at(state);
+      render(page());
+      expect(screen.getByText(says)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: button })).toBeEnabled();
+      expect(callsTo('restart_into_update')).toHaveLength(0);
+    });
+
+    it('with the page open, the words change as the state does', () => {
+      render(page());
+      for (const [state, says] of [
+        [{}, nothing],
+        [blocked, lead + block],
+        [{ connectionState: 'connected' }, lead + session],
+        [{}, nothing],
+      ] as [State, string][]) {
+        act(() => at(state));
+        expect(screen.getByText(says)).toBeInTheDocument();
+      }
+      expect(callsTo('restart_into_update')).toHaveLength(0);
+    });
+
+    // Only Rust can lift the block or restart the app, so a page that asks it
+    // for nothing does neither.
+    it('only a click restarts: a day with a block up asks Rust for nothing', async () => {
+      const pass = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+      try {
+        at(blocked);
+        render(page());
+        await pass(0);
+        mockedInvoke.mockClear();
+        for (const state of [{}, { connectionState: 'connected' }, blocked] as State[]) {
+          act(() => at(state));
+          await pass(8 * 60 * 60 * 1000);
+        }
+        expect(mockedInvoke).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+      await userEvent.click(screen.getByRole('button', { name: button }));
+      expect(mockedInvoke.mock.calls).toEqual([['restart_into_update']]);
+      expect(screen.getByRole('button', { name: 'Restarting…' })).toBeDisabled();
+    });
+
+    it.each<[string, () => unknown]>([
+      ['something of the session is left', () => false],
+      [
+        'the command fails',
+        () => {
+          throw new Error('x');
+        },
+      ],
+    ])('%s: it says that BirdoVPN has not restarted, and can be tried again', async (_name, answer) => {
+      rust({ restart_into_update: answer });
+      at(blocked);
+      render(page());
+      await userEvent.click(screen.getByRole('button', { name: button }));
+      expect(await screen.findByText(`${RESTART_HELD_COPY} ${block}`)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: button }));
+      expect(callsTo('restart_into_update')).toHaveLength(2);
+    });
   });
 });
 
@@ -383,6 +484,7 @@ describe('the way from the "Update required" page to the update', () => {
         if (!lifted) throw { code: 'held_by_kill_switch', message: 'x', reconnect: 'none' };
         return true;
       },
+      restart_into_update: never,
       disconnect_vpn: () => {
         lifted = true;
       },
@@ -411,7 +513,7 @@ describe('the way from the "Update required" page to the update', () => {
     expect(box()).toEqual(["You're not connected"]);
 
     await userEvent.click(screen.getByRole('button', { name: 'Restart to finish' }));
-    expect(relaunch).toHaveBeenCalledTimes(1);
+    expect(callsTo('restart_into_update')).toHaveLength(1);
   });
 
   // The block is up behind the old tunnel, and Rust does not say "blocking".

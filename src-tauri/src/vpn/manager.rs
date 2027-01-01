@@ -662,8 +662,8 @@ impl VpnManager {
     /// cannot await.
     ///
     /// WHY THIS EXISTS. Two exits cannot run the async teardown:
-    ///   * `RunEvent::ExitRequested` with `RESTART_EXIT_CODE` (a
-    ///     `plugin-process` relaunch) returns before `teardown_for_exit`,
+    ///   * `RunEvent::ExitRequested` with `RESTART_EXIT_CODE`
+    ///     (`updater::restart_into_update`) returns before `teardown_for_exit`,
     ///     because a restart cannot be held open — `prevent_exit()` is a
     ///     documented no-op for it;
     ///   * the Windows updater's `on_before_exit` hook, which runs immediately

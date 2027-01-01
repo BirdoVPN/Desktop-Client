@@ -75,6 +75,11 @@ interface UpdaterState {
    * page says so; elsewhere the session controller's notice does.
    */
   notInstalled: boolean;
+  /**
+   * The restart into the installed update: `asked` for with a click, or `held`,
+   * when BirdoVPN stayed open because the old session did not end completely.
+   */
+  restart: 'none' | 'asked' | 'held';
   appVersion: string | null;
 }
 
@@ -85,6 +90,7 @@ export const useUpdater = create<UpdaterState>(() => ({
   error: null,
   reconnectOffered: false,
   notInstalled: false,
+  restart: 'none',
   appVersion: null,
 }));
 
@@ -232,6 +238,7 @@ export function resetUpdater(): void {
     error: null,
     reconnectOffered: false,
     notInstalled: false,
+    restart: 'none',
     appVersion: null,
   });
 }
@@ -257,6 +264,41 @@ export function installEnds(
   if (selectBlockedWithoutTunnel(s)) return 'block';
   const d = selectDisplayState(s);
   return d === 'disconnected' || d === 'error' ? 'nothing' : 'session';
+}
+
+/**
+ * Beside the button that restarts into the installed update (macOS; Linux has
+ * no in-app update), by what that ends.
+ *
+ * Rust ends the session and lifts the kill switch's block before the new
+ * version starts (`updater::end_session_to_restart`): macOS starts that one,
+ * and it may not have the rights to lift a block. One left up would keep the
+ * Mac offline.
+ */
+export const RESTART_WORDS: Record<InstallEnds, string> = {
+  session:
+    'Restarting disconnects the VPN and lifts any Kill Switch block. Until BirdoVPN connects again, your internet ' +
+    'works without the VPN.',
+  block:
+    'Restarting lifts the Kill Switch block. Until BirdoVPN connects again, your internet works without the VPN.',
+  nothing: '',
+};
+
+/** Rust did not restart the app: the old session did not end completely. */
+export const RESTART_HELD_COPY =
+  'BirdoVPN has not restarted, because the VPN or the Kill Switch block could not be ended completely. Try again. ' +
+  'If that does not help, restart your Mac, then start BirdoVPN again as an administrator.';
+
+/**
+ * The click on "Restart" or "Restart to finish", and nothing else: Rust ends
+ * what is up and only then starts the new version (`restart_into_update`). The
+ * app is gone after that, so the one answer to deal with is that it stayed.
+ */
+export async function restartIntoUpdate(): Promise<void> {
+  if (useUpdater.getState().restart === 'asked') return;
+  useUpdater.setState({ restart: 'asked' });
+  const restarts = await invoke<boolean>('restart_into_update').catch(() => false);
+  if (!restarts) useUpdater.setState({ restart: 'held' });
 }
 
 export async function loadAppVersion(): Promise<void> {
@@ -308,6 +350,7 @@ async function runInstall(retryNowIfHeld: boolean): Promise<void> {
     error: null,
     reconnectOffered: false,
     notInstalled: false,
+    restart: 'none',
   });
   const unlisten = listen<{ downloaded: number; contentLength?: number | null }>(
     'updater-download-progress',

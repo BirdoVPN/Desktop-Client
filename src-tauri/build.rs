@@ -68,6 +68,7 @@ const APP_COMMANDS: &[&str] = &[
     "get_app_version",
     "check_for_updates",
     "install_update",
+    "restart_into_update",
     "get_required_update",
     "take_update_resume",
     "take_failed_update",
