@@ -49,7 +49,14 @@ Download from the [latest release](https://github.com/BirdoVPN/Desktop-Client/re
   sudo apt install ./BirdoVPN_<version>_Linux_amd64.deb
   ```
   Upgrade by installing the next release's `.deb` the same way. The tunnel needs
-  root: start BirdoVPN as root, for example `sudo -E birdo-vpn-desktop`.
+  root, so start BirdoVPN in a terminal:
+  ```bash
+  sudo birdo-vpn-desktop
+  ```
+  If you have started it with `sudo -E` so far, BirdoVPN kept its settings in
+  your own home folder. Without `-E` it uses root's folder, so it starts like new
+  once: sign in and choose your settings again. Ubuntu 26.04 ignores `-E`, so
+  there this happens after the upgrade.
 
 **No AppImage any more.** Owner decision 2026-10-28: the AppImage carried its own
 copies of about 100 Ubuntu libraries, with the licence duties that brings, so Linux

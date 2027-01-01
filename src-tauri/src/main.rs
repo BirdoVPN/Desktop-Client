@@ -641,9 +641,9 @@ fn main() {
         }
     }
 
-    // Linux: TUN device creation requires root (or CAP_NET_ADMIN).
-    // In production, the .deb should be launched via pkexec or
-    // the binary should have CAP_NET_ADMIN capability set.
+    // Linux: every connect asks for root (`is_elevated`); CAP_NET_ADMIN on the
+    // program is not enough. `sudo` keeps DISPLAY and XAUTHORITY, so the window
+    // opens. `pkexec` drops both.
     #[cfg(target_os = "linux")]
     {
         use crate::utils::elevation::is_elevated;
@@ -651,8 +651,8 @@ fn main() {
             info!("Running with root privileges [OK]");
         } else {
             info!(
-                "Not running as root — TUN creation will require pkexec elevation. \
-                 For best experience, run with: sudo birdo-vpn, or set CAP_NET_ADMIN."
+                "Not running as root: BirdoVPN cannot connect. Start it with: \
+                 sudo birdo-vpn-desktop"
             );
         }
     }

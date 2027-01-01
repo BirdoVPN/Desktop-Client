@@ -17,8 +17,10 @@ platform. (MR-654.)
 | The app window's storage and cache | `~/Library/WebKit/uk.birdo.vpn.desktop`, `~/Library/Caches/uk.birdo.vpn.desktop` | `/root/.local/share/uk.birdo.vpn.desktop`, `/root/.cache/uk.birdo.vpn.desktop` |
 
 On macOS, `~` is the home folder BirdoVPN was started with (with `sudo`,
-usually yours). On Linux the folders are root's when BirdoVPN is started with
-`pkexec`, and your own when it is started with `sudo -E`.
+usually yours). On Linux the folders are root's. If you started BirdoVPN with
+`sudo -E`, for example on Ubuntu 24.04, they are in your own home folder instead
+(`~/.config/BirdoVPN` and so on). Ubuntu 26.04 ignores `-E`: after an upgrade
+from 24.04, BirdoVPN uses root's folders, and the old ones stay in yours.
 
 On Linux, BirdoVPN runs as root, and some systems do not let root use your
 keyring. BirdoVPN then keeps your sign-in in `/var/lib/birdovpn-session`, in a
@@ -50,10 +52,10 @@ If BirdoVPN is ended by force while its kill switch is on (Force Quit on a Mac,
 `kill -9`), its block and its name server settings stay. The computer is then
 offline until they are removed. Do this before you remove the app:
 
-1. Start BirdoVPN again as an administrator (with `sudo`, or `pkexec` on
-   Linux). At its start it puts the name server settings back. On Linux it also
-   removes the block. On a Mac the block stays, and the window asks: choose
-   **Turn the internet back on**. You do not need to sign in for that.
+1. Start BirdoVPN again as an administrator, with `sudo`. At its start it puts
+   the name server settings back. On Linux it also removes the block. On a Mac
+   the block stays, and the window asks: choose **Turn the internet back on**.
+   You do not need to sign in for that.
 2. Quit BirdoVPN.
 
 The Mac app asks once for each time it was ended by force. If BirdoVPN closes
@@ -116,15 +118,18 @@ them, as Debian keeps a removed package's configuration; an upgrade keeps them
 too. One exception: `apt remove` already deletes the sign-in in
 `/var/lib/birdovpn-session`.
 
-Two things the purge cannot reach, because the package manager runs without
-your desktop session: the tokens in a Secret Service keyring, and the folders
-of a BirdoVPN started with `sudo -E` (they are in your home, not root's). To
-remove those as well, run this **before** `apt purge`, the same way you start
-BirdoVPN:
+Two things the purge cannot reach: what BirdoVPN keeps in your keyring, and the
+folders in your own home, if you have ever started it with `sudo -E`. To remove
+those as well, run both lines **before** `apt purge`:
 
 ```sh
-sudo -E birdo-vpn-desktop --remove-leftovers-and-exit --with-app-data
+sudo env HOME="$HOME" birdo-vpn-desktop --remove-leftovers-and-exit --with-app-data
+birdo-vpn-desktop --remove-leftovers-and-exit --with-app-data
 ```
+
+The first line deletes the folders. It may say that it could not delete the
+keystore entries, because root often cannot reach your keyring. The second line,
+without `sudo`, deletes those.
 
 ## Linux (an AppImage from 1.4.50 or earlier)
 
