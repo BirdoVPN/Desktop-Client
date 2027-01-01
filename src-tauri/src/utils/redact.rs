@@ -292,13 +292,19 @@ pub fn sanitize_always(msg: &str) -> String {
         // Matches common hostname patterns. P1-dk-redaction-incomplete: two
         // labels are enough ("birdo.app" is as identifying as "api.birdo.app"),
         // so the repeated-label group is now optional. The last label is
-        // captured for `looks_like_a_host`. The first form is a name with the
-        // mark of an IPv4 address in it.
+        // captured for `looks_like_a_host`.
         static HOST_RE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?-u:\b)(?:[a-zA-Z0-9][a-zA-Z0-9.-]*(?:\[redacted-ipv4\][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)*)+|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,})\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-token\]))",
+                r"(?-u:\b)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?){0,}\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-token\]))",
             )
             .expect("hostname regex")
+        });
+        // A name with the mark of an IPv4 address in it.
+        static HOST_WITH_ADDRESS_RE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"(?-u:\b)[a-zA-Z0-9][a-zA-Z0-9.-]*(?:\[redacted-ipv4\][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)*)+\.(?:([a-zA-Z]{2,})(?-u:\b)|(\[redacted-token\]))",
+            )
+            .expect("hostname with an address regex")
         });
         // A host with `_` beside it. Code names have the same shape
         // (`settings.kill_switch`), so only these endings count here.
@@ -393,18 +399,22 @@ pub fn sanitize_always(msg: &str) -> String {
                 .to_string();
         }
 
-        let result = HOST_RE
-            .replace_all(&result, |caps: &regex::Captures| {
-                let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
-                let start = caps.get(0).map_or(0, |m| m.start());
-                let after_separator = follows_a_path_separator(&result[..start]);
-                if looks_like_a_host(&caps[0], part(1), after_separator) {
-                    format!("[redacted-host]{}", part(2))
-                } else {
-                    caps[0].to_string()
-                }
-            })
-            .to_string();
+        // The names with an address first. One that ends like a file stays, and
+        // can still have a host in it: that one is for the second rule.
+        for rule in [&HOST_WITH_ADDRESS_RE, &HOST_RE] {
+            result = rule
+                .replace_all(&result, |caps: &regex::Captures| {
+                    let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
+                    let start = caps.get(0).map_or(0, |m| m.start());
+                    let after_separator = follows_a_path_separator(&result[..start]);
+                    if looks_like_a_host(&caps[0], part(1), after_separator) {
+                        format!("[redacted-host]{}", part(2))
+                    } else {
+                        caps[0].to_string()
+                    }
+                })
+                .to_string();
+        }
 
         // P2-20: Truncate to 200 chars (aligned with Android InputValidator.sanitizeErrorMessage)
         truncate_for_display(result)
@@ -632,6 +642,22 @@ mod tests {
             (
                 "https://dsl-198.51.100.7.dyn.example.net:443 refused",
                 "https://[redacted-host]:443 refused",
+            ),
+            (
+                "open vpn.example.com-198.51.100.7.log failed",
+                "open [redacted-host]-[redacted-ipv4].log failed",
+            ),
+            (
+                r"open C:\x\vpn.example.com-198.51.100.7.conf failed",
+                r"open C:\x\[redacted-host]-[redacted-ipv4].conf failed",
+            ),
+            (
+                "open /tmp/vpn.example.com.198.51.100.7.zip failed",
+                "open /tmp/[redacted-host].[redacted-ipv4].zip failed",
+            ),
+            (
+                "open srv1.2.3.4.example.com-.txt failed",
+                "open srv[redacted-ipv4].[redacted-host]-.txt failed",
             ),
             (
                 "jane@srv1.2.3.4.example.com is taken",
