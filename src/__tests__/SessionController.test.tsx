@@ -1568,6 +1568,32 @@ describe('a session that could not hold the always-on block', () => {
     emit('vpn-status-changed', { state: 'disconnected', seq: 4, kill_switch_blocking: false, error: null });
     expect(useAppStore.getState().alwaysOnFallback).toBeNull();
   });
+
+  // Always-on stays saved while the kill switch is off, and Rust tries it as it
+  // is saved. The standard kill switch then protects nothing: no word about it.
+  it.each([
+    ['the kill switch is off', 'standard', { killswitch_enabled: false }, null],
+    ['the kill switch is off', 'none', { killswitch_enabled: false }, null],
+    ['always-on is off again', 'standard', { lockdown_mode: false }, null],
+    ['always-on is off again', 'none', { lockdown_mode: false }, ALWAYS_ON_FALLBACK_COPY.none],
+  ] as const)('%s: with "%s" left, the notice says no more than is so', async (_when, left, saved, said) => {
+    rustSettings = { ...rustSettings, ...saved };
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    await waitFor(() => expect(useAppStore.getState().settingsHydrated).toBe(true));
+    emit('vpn-status-changed', {
+      state: 'connected',
+      seq: 2,
+      kill_switch_blocking: false,
+      kill_switch_always_on: false,
+      error: null,
+    });
+
+    emit('always-on-unavailable', left);
+    expect(useAppStore.getState().notice?.text ?? null).toBe(said);
+    // Kept all the same: `useNotInForce` needs it once both are on again.
+    expect(useAppStore.getState().alwaysOnFallback).toBe(left);
+  });
 });
 
 /** birdo-web #590: the Free allowance, inside and after its grace window. */

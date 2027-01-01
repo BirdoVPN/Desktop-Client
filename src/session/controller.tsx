@@ -654,6 +654,9 @@ function useKillSwitchAcrossDials(): void {
  * (`standard`), or on none (`none`). The switch still shows the saved choice,
  * so this says what is in force, and a line stays for as long as that is so
  * (`useNotInForce`). Retry rebuilds the tunnel, which tries it again.
+ *
+ * Rust tries always-on as it is saved, also while the kill switch is off. Then
+ * the standard kill switch protects nothing, so the notice may not say it does.
  */
 function useAlwaysOnUnavailableNotice(): void {
   useEffect(
@@ -662,6 +665,8 @@ function useAlwaysOnUnavailableNotice(): void {
         listen('always-on-unavailable', (e) => {
           const left = e.payload === 'none' ? 'none' : 'standard';
           useAppStore.setState({ alwaysOnFallback: left });
+          const { killSwitchEnabled, lockdownMode } = useAppStore.getState().settings;
+          if (!killSwitchEnabled || (left === 'standard' && !lockdownMode)) return;
           useAppStore.getState().showNotice({
             text: ALWAYS_ON_FALLBACK_COPY[left],
             tone: 'danger',
