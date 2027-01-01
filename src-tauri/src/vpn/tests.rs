@@ -709,6 +709,20 @@ mod windows_route_tests {
         ] {
             assert_eq!(tunnel.matches(line).count(), 1, "{line}");
         }
+
+        // Each IPv6 route is laid and kept on record. The start lifts the IPv6
+        // block when this loop is through, so a route left out would be a leak.
+        let each_v6 = [
+            "for (dest, prefix_len) in super::win_routes::v6(&self.config.allowed_ips_v6)? {",
+            "add_route6_native(dest, prefix_len, if_index, 5)?;",
+            "record_v6(dest, prefix_len);",
+            "}",
+        ];
+        let lines: Vec<&str> = tunnel.lines().map(str::trim).collect();
+        assert!(
+            lines.windows(each_v6.len()).any(|part| part == each_v6),
+            "an IPv6 route is not laid, or not recorded"
+        );
     }
 }
 

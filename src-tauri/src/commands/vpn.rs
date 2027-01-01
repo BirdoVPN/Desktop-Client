@@ -3019,6 +3019,9 @@ mod tests {
             serde_json::json!({ "stealthUnavailableReason": "entitlement" }),
             // Granted, and nowhere to run it to.
             serde_json::json!({ "stealthEnabled": true }),
+            // Somewhere to run it to, and no word that it was granted.
+            serde_json::json!({ "xrayEndpoint": "203.0.113.7:443" }),
+            serde_json::json!({ "stealthEnabled": null, "xrayEndpoint": "203.0.113.7:443" }),
             serde_json::json!({
                 "stealthEnabled": true, "stealthUnavailableReason": "entitlement"
             }),
