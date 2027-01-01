@@ -6,6 +6,7 @@ pub mod app_data_removal;
 pub mod console_log;
 pub mod device_id;
 pub mod elevation;
+pub mod environment;
 pub mod file_log;
 pub mod log_policy;
 pub mod log_retention;
@@ -70,7 +71,7 @@ pub(crate) use assert_not_impl_any;
 /// CMD window to the user. `CREATE_NO_WINDOW` (0x0800_0000) suppresses this.
 ///
 /// On non-Windows platforms, this returns a plain `Command`.
-pub fn hidden_cmd(program: &str) -> std::process::Command {
+pub fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]

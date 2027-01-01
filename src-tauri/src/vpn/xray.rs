@@ -468,11 +468,7 @@ impl XrayManager {
         );
 
         // Start Xray process — pipe config via stdin to avoid writing secrets to disk
-        let mut cmd = Command::new(&xray_binary);
-        cmd.args(["run", "-c", "stdin:"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = helper_command(&xray_binary, &["run", "-c", "stdin:"]);
 
         // CREATE_NO_WINDOW on Windows to hide console
         #[cfg(target_os = "windows")]
@@ -1126,6 +1122,18 @@ fn udp_port_held(port: u16) -> bool {
     }
 }
 
+/// The helper's command line. Its configuration goes over stdin and nowhere
+/// else, so it gets no environment.
+fn helper_command(program: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::utils::environment::without_environment(&mut cmd);
+    cmd
+}
+
 /// Find the bundled xray binary: next to the app executable, in its
 /// resources, or where the macOS / Linux packages stage them. Nowhere else.
 ///
@@ -1396,6 +1404,40 @@ mod tests {
             resolved < built,
             "xray's config is built before the relay is resolved"
         );
+    }
+
+    /// The helper is started with no environment. The program in its place
+    /// here prints the one it got.
+    #[test]
+    fn the_helper_gets_no_environment() {
+        assert!(std::env::vars_os().next().is_some(), "nothing to hold back");
+        #[cfg(unix)]
+        let mut cmd = helper_command(std::path::Path::new("/usr/bin/env"), &[]);
+        #[cfg(windows)]
+        let mut cmd = helper_command(
+            &crate::utils::environment::windows_program("cmd.exe"),
+            &["/d", "/c", "set"],
+        );
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        // What it printed stays out of the message: it would be the
+        // environment of whoever runs the tests.
+        #[cfg(unix)]
+        assert!(out.stdout.is_empty(), "{} bytes", out.stdout.len());
+        // cmd.exe adds a few variables of its own.
+        #[cfg(windows)]
+        {
+            let said = String::from_utf8_lossy(&out.stdout).to_uppercase();
+            assert!(said.contains("SYSTEMROOT="), "without %SystemRoot%");
+            assert!(!said.contains("USERPROFILE="), "with the user's variables");
+        }
+
+        let source = include_str!("xray.rs").replace('\r', "");
+        let start = &source[source.find("    pub async fn start(").expect("start()")..];
+        let start = &start[..start.find("\n    }\n").expect("its end")];
+        let started = "let mut cmd = helper_command(&xray_binary, &[\"run\", \"-c\", \"stdin:\"]);";
+        assert!(start.contains(started));
+        assert!(!start.contains("Command::new(") && !start.contains(".env"));
     }
 
     /// MR-1724: the lookup never consults PATH. It used to fall back to

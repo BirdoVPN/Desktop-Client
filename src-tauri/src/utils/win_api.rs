@@ -4,13 +4,14 @@
 //! `SetFileInformationByHandle` (`Win32_Storage_FileSystem`),
 //! `ConvertStringSecurityDescriptorToSecurityDescriptorW`
 //! (`Win32_Security_Authorization`), `SHGetKnownFolderPath`
-//! (`Win32_UI_Shell`) and the list of processes
-//! (`Win32_System_Diagnostics_ToolHelp`).
+//! (`Win32_UI_Shell`), the list of processes
+//! (`Win32_System_Diagnostics_ToolHelp`) and `CreateEnvironmentBlock`
+//! (`Win32_System_Environment`).
 //!
-//! Declared by hand against kernel32, advapi32 and shell32, whose import
-//! libraries every MSVC toolchain links, rather than turning on four more
-//! `windows` features: no dependency, and no feature, changes. Everything the
-//! enabled features do cover (`Win32_Security`, `Win32_Foundation`, ...) is
+//! Declared by hand against kernel32, advapi32, shell32 and userenv, whose
+//! import libraries every MSVC toolchain links, rather than turning on five
+//! more `windows` features: no dependency, and no feature, changes. Everything
+//! the enabled features do cover (`Win32_Security`, `Win32_Foundation`, ...) is
 //! used from the `windows` crate as usual.
 
 use std::ffi::{c_void, OsStr, OsString};
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use windows::core::GUID;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -39,6 +41,56 @@ extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
     fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
     fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
+}
+
+#[link(name = "userenv")]
+extern "system" {
+    fn CreateEnvironmentBlock(block: *mut *mut c_void, token: *mut c_void, inherit: i32) -> i32;
+    fn DestroyEnvironmentBlock(block: *mut c_void) -> i32;
+}
+
+/// The environment Windows gives to a program of the machine itself, with no
+/// user's variables in it: `NAME=value`, each ended by a NUL. `None` if
+/// Windows does not answer. `SystemDrive` and `SystemRoot` in it, and what is
+/// made of them, are those of this process, right or wrong.
+pub fn machine_environment() -> Option<Vec<u16>> {
+    let mut block: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `block` is writable; no token asks for the system's variables.
+    let made = unsafe { CreateEnvironmentBlock(&mut block, std::ptr::null_mut(), 0) };
+    if made == 0 || block.is_null() {
+        return None;
+    }
+    let units: *const u16 = block.cast();
+    let mut len = 0;
+    // SAFETY: the block ends with two NULs in a row, and nothing behind the
+    // second of them is read.
+    while unsafe { *units.add(len) != 0 || *units.add(len + 1) != 0 } {
+        len += 1;
+    }
+    // SAFETY: the loop above read these units and the NUL behind them.
+    let found = unsafe { std::slice::from_raw_parts(units, len + 1) }.to_vec();
+    // SAFETY: `block` comes from CreateEnvironmentBlock; it is freed once.
+    unsafe { DestroyEnvironmentBlock(block) };
+    Some(found)
+}
+
+/// The folder Windows stands in, as Windows has it: not what `%SystemRoot%`
+/// says.
+pub fn windows_dir() -> Option<PathBuf> {
+    folder(GetSystemWindowsDirectoryW)
+}
+
+/// The folder of Windows' own programs, found the same way.
+pub fn system_dir() -> Option<PathBuf> {
+    folder(GetSystemDirectoryW)
+}
+
+fn folder(ask: unsafe fn(Option<&mut [u16]>) -> u32) -> Option<PathBuf> {
+    let mut path = [0u16; 261];
+    // SAFETY: the buffer goes in with its length.
+    let len = unsafe { ask(Some(&mut path)) } as usize;
+    // 0 is a failure, more than fits is the length it would need.
+    (len > 0 && len < path.len()).then(|| OsString::from_wide(&path[..len]).into())
 }
 
 /// Expand `%VAR%` references in `s` (e.g. a REG_EXPAND_SZ `ProfileImagePath`),

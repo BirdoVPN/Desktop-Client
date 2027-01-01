@@ -440,6 +440,11 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
 }
 
 fn main() {
+    // Before everything else: what is loaded or started from here on reads the
+    // environment (`utils::environment`).
+    #[cfg(windows)]
+    crate::utils::environment::keep_only_known();
+
     // Set custom panic hook for crash recovery
     setup_panic_hook();
 

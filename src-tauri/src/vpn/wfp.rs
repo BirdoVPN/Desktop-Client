@@ -1566,8 +1566,14 @@ fn resolve_app_path(name: &str) -> Option<String> {
         return Some(name.to_string());
     }
 
-    // Try to resolve using `where.exe` (searches PATH, App Paths registry, etc.)
-    if let Ok(output) = crate::utils::hidden_cmd("where.exe").arg(name).output() {
+    // Try to resolve using `where.exe` (searches PATH, App Paths registry, etc.),
+    // with the user's own folders in the PATH: it is their program.
+    let mut search =
+        crate::utils::hidden_cmd(crate::utils::environment::windows_program("where.exe"));
+    if let Some(path) = crate::utils::environment::first_path() {
+        search.env("PATH", path);
+    }
+    if let Ok(output) = search.arg(name).output() {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if let Some(first_line) = stdout.lines().next() {

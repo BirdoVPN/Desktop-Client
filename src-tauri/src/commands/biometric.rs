@@ -179,7 +179,7 @@ async fn authenticate() -> Result<bool, String> {
         // so we deliberately do NOT impose a hard timeout that could cut off a legitimate
         // (slow) verification attempt.
         let output = tokio::task::spawn_blocking(move || {
-            Command::new("powershell")
+            Command::new(crate::utils::environment::powershell())
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -293,7 +293,7 @@ fn is_windows_hello_available() -> bool {
     // CREATE_NO_WINDOW — this runs on the Settings screen mount; without it a
     // PowerShell console window flashes up every time Settings opens.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new("powershell")
+    let output = Command::new(crate::utils::environment::powershell())
         .args([
             "-NoProfile",
             "-NonInteractive",
