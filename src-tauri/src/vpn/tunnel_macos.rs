@@ -651,6 +651,16 @@ impl UtunTunnel {
             .map(|session| session.handshake_age())
     }
 
+    /// Time since the relay last answered an initiation of ours (see
+    /// `WireGuardSession::proof_age`). `None` with no session.
+    pub async fn proof_age(&self) -> Option<std::time::Duration> {
+        self.wg_session
+            .read()
+            .await
+            .as_ref()
+            .map(|session| session.proof_age())
+    }
+
     /// Start a handshake now unless one is in flight (see
     /// `WireGuardSession::force_handshake`).
     pub async fn force_handshake(&self) {

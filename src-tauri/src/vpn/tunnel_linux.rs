@@ -1146,6 +1146,16 @@ impl LinuxTunnel {
             .map(|session| session.handshake_age())
     }
 
+    /// Time since the relay last answered an initiation of ours (see
+    /// `WireGuardSession::proof_age`). `None` with no session.
+    pub async fn proof_age(&self) -> Option<std::time::Duration> {
+        self.wg_session
+            .read()
+            .await
+            .as_ref()
+            .map(|session| session.proof_age())
+    }
+
     /// Start a handshake now unless one is in flight (see
     /// `WireGuardSession::force_handshake`).
     pub async fn force_handshake(&self) {
@@ -1793,6 +1803,51 @@ mod tun_read_tests {
         assert_eq!((n.expect("the held device"), buf[0]), (1, b'x'));
         assert!(read_end_is_closed(w));
         unsafe { libc::close(w) };
+    }
+}
+
+#[cfg(test)]
+impl LinuxTunnel {
+    /// A tunnel that is only a live WireGuard session (and that session): no
+    /// device, no routes, no packet loop, so its Drop has nothing to undo.
+    pub(crate) fn over_for_test(
+        session: WireGuardSession,
+    ) -> (Self, Arc<RwLock<Option<WireGuardSession>>>) {
+        let session = Arc::new(RwLock::new(Some(session)));
+        let tunnel = Self {
+            config: VpnConfig {
+                server_id: "node-1".into(),
+                key_id: "k".into(),
+                public_key: "q".into(),
+                server_public_key: "s".into(),
+                preshared_key: None,
+                endpoint: "203.0.113.1:51820".into(),
+                allowed_ips: vec!["0.0.0.0/0".into()],
+                dns: vec!["10.0.0.1".into()],
+                custom_dns: false,
+                client_ip: "10.0.0.2".into(),
+                client_ipv6: None,
+                allowed_ips_v6: vec![],
+                mtu: 1420,
+                persistent_keepalive: 25,
+            },
+            relay_endpoint: "203.0.113.1:51820".into(),
+            running: Arc::new(AtomicBool::new(true)),
+            bytes_sent: Arc::default(),
+            bytes_received: Arc::default(),
+            packets_sent: Arc::default(),
+            packets_received: Arc::default(),
+            wg_session: Arc::clone(&session),
+            shutdown_tx: Arc::default(),
+            tun_name: Arc::default(),
+            tun_fd: Arc::new(RwLock::new(None)),
+            network_snapshot: Arc::default(),
+            local_network_sharing: false,
+            owned_routes: Arc::new(OwnedRoutes::default()),
+            packet_loop: Arc::default(),
+            teardown: TeardownHooks::system(),
+        };
+        (tunnel, session)
     }
 }
 

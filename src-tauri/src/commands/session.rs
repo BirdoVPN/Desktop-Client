@@ -1237,6 +1237,13 @@ fn failure_outcome(
     }
 }
 
+/// Whether a failed connect never heard from our server. A switch asks through
+/// the tunnel it is about to replace, so then that tunnel may be what is dead.
+/// Any answer, a refusal included, has come back through it.
+fn got_no_answer(error: &IpcError) -> bool {
+    error.code == IpcErrorCode::NetworkOffline
+}
+
 /// Land a failed user connect in a state the contract can explain (W1-010):
 /// never an unexplained block, never a silent revert to another server.
 async fn fail_connect(
@@ -1296,6 +1303,9 @@ async fn fail_connect(
             release_rebuild_block(ctx.block_engaged).await;
             let ar = app.state::<AutoReconnectService>();
             if ar.current_info().await.is_some() {
+                if got_no_answer(&error) {
+                    ar.prove_the_tunnel().await;
+                }
                 if let Err(e) = ar.start().await {
                     tracing::warn!(
                         "Failed to restart auto-reconnect after a failed switch: {}",
@@ -2977,6 +2987,64 @@ mod lifecycle_tests {
                 "FailureOutcome::Error { hold_block } => hold_block,",
             ],
         );
+    }
+
+    /// A switch that got no answer keeps the old tunnel, and that tunnel is
+    /// asked for proof before the loop starts, not after a new grace period.
+    /// By then the session reads Connected again and the block this connect
+    /// raised is gone; proving touches neither.
+    #[test]
+    fn a_tunnel_kept_after_no_answer_is_asked_for_proof_at_once() {
+        order(
+            body("async fn fail_connect("),
+            &[
+                "FailureOutcome::KeepOldSession => {",
+                "vm.set_state(ConnectionState::Connected)",
+                "release_rebuild_block(ctx.block_engaged).await;",
+                "if ar.current_info().await.is_some() {",
+                "if got_no_answer(&error) {",
+                "ar.prove_the_tunnel().await;",
+                "ar.start().await",
+                "return error;",
+                "FailureOutcome::Error { hold_block } => hold_block,",
+            ],
+        );
+        let ar = include_str!("../vpn/auto_reconnect.rs").replace('\r', "");
+        let prove = &ar[ar.find("pub async fn prove_the_tunnel(&self)").unwrap()..];
+        let prove = &prove[..prove.find("\n    }\n").unwrap()];
+        for other in ["killswitch", "disconnect", "set_state", "dial"] {
+            assert!(!prove.contains(other), "proving calls `{other}`: {prove}");
+        }
+    }
+
+    /// Any answer of the server came back through the old tunnel, so only
+    /// silence asks for its proof.
+    #[test]
+    fn only_a_request_without_an_answer_doubts_the_kept_tunnel() {
+        use super::got_no_answer;
+        use crate::api::ApiError;
+        use crate::commands::ipc_error::IpcError;
+        let silence = IpcError::from(ApiError::Network("timed out".into()));
+        assert!(got_no_answer(&silence));
+        for answered in [
+            ApiError::Unauthorized,
+            ApiError::Forbidden,
+            ApiError::NotFound,
+            ApiError::ServerError(503),
+            ApiError::RateLimited {
+                retry_after_secs: None,
+            },
+            ApiError::Rejected {
+                status: 409,
+                message: "x".into(),
+            },
+            ApiError::TlsIntercepted,
+            ApiError::CertificatePinningFailed("x".into()),
+        ] {
+            let error = IpcError::from(answered);
+            assert!(!got_no_answer(&error), "{:?}", error.code);
+        }
+        assert!(!got_no_answer(&IpcError::cancelled()));
     }
 
     /// REVIEW-WIN-012: a command-level `session_expired` ends the session in

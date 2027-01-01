@@ -224,6 +224,20 @@ pub fn judged_age(handshake_age: Duration, proof_age: Duration, verifying: bool)
     }
 }
 
+/// Since when a kept tunnel owes a handshake, now that a switch has asked the
+/// server through it and got no answer: since the window that is already
+/// `open`, or from `now` on when there is none or the relay has answered in
+/// the meantime (`proof_age`). A switch that fails while a window is open does
+/// not start it over, however often the user picks.
+pub fn proof_owed_since(
+    open: Option<Instant>,
+    proof_age: Option<Duration>,
+    now: Instant,
+) -> Instant {
+    open.filter(|since| proof_age.is_none_or(|age| age >= now.duration_since(*since)))
+        .unwrap_or(now)
+}
+
 /// Heartbeats that failed on the network in a row (no answer, or no
 /// connection — not an HTTP status, which crossed the tunnel to arrive)
 /// before the tunnel is asked to prove itself.
@@ -1176,6 +1190,36 @@ impl ReconnectPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A switch that got no answer starts the wait for the tunnel's proof, and
+    /// the next one does not start it over: a dead tunnel is dead ten seconds
+    /// after the FIRST, inside what the grace of a new loop would cover. An
+    /// answer in between has kept the tunnel, and the wait starts anew.
+    #[test]
+    fn a_switch_without_an_answer_does_not_restart_the_wait_for_proof() {
+        let s = Duration::from_secs;
+        let t0 = Instant::now() + s(1000);
+        // However long ago the relay last answered, or with no reading at all.
+        assert_eq!(proof_owed_since(None, Some(s(90)), t0), t0);
+        assert_eq!(proof_owed_since(None, None, t0), t0);
+
+        // The relay answered last at t0 - 90 s; the user picks on.
+        for at in [0, 4, 8, 16, 40] {
+            let owed = proof_owed_since(Some(t0), Some(s(90 + at)), t0 + s(at));
+            assert_eq!(owed, t0, "the pick at {at} s started it over");
+        }
+        assert_eq!(proof_owed_since(Some(t0), None, t0 + s(8)), t0);
+        let look = |at: u64| liveness(Duration::ZERO, s(90 + at), Some(s(at)));
+        assert_eq!(look(8), Liveness::Nudge);
+        assert_eq!(look(10), Liveness::Dead(DropCause::PathChanged));
+        // Without the window the same look finds nothing for a minute.
+        assert_eq!(liveness(Duration::ZERO, s(100), None), Liveness::Healthy);
+
+        // It answered at 3 s: at 8 s that is 5 s ago.
+        let again = t0 + s(8);
+        assert_eq!(proof_owed_since(Some(t0), Some(s(5)), again), again);
+        assert_eq!(liveness(s(8), s(5), Some(s(8))), Liveness::Healthy);
+    }
 
     fn budget() -> Budget {
         Budget {

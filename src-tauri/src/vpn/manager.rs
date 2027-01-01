@@ -1782,7 +1782,6 @@ impl VpnManager {
 
     /// Time since the relay last answered an initiation of ours (see
     /// `WireGuardSession::proof_age`). `None` with no tunnel.
-    #[cfg(target_os = "windows")]
     pub async fn proof_age(&self) -> Option<Duration> {
         let guard = timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await.ok()?;
         guard.as_ref()?.proof_age().await
@@ -1946,6 +1945,18 @@ impl VpnManager {
                 p.stealth_not_in_plan = stealth_not_in_plan;
             })
             .await;
+    }
+
+    /// Hold a tunnel that is this live `session` and nothing else: no device,
+    /// no routes, no packet loop.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn hold_for_test(
+        &self,
+        session: super::wireguard_new::WireGuardSession,
+    ) -> Arc<RwLock<Option<super::wireguard_new::WireGuardSession>>> {
+        let (tunnel, session) = PlatformTunnel::over_for_test(session);
+        *self.tunnel.write().await = Some(tunnel);
+        session
     }
 }
 

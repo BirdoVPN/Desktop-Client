@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use parking_lot::Mutex as FastMutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{watch, Mutex as TokioMutex, RwLock};
@@ -406,6 +407,12 @@ pub struct AutoReconnectService {
     /// Shared with every loop of the session (MR-2369).
     quiet_rebuilds: QuietRebuildCap,
 
+    /// The re-prove window as the last look left it. A new pick stops the
+    /// loop, and the next loop goes on from here ([`prove_the_tunnel`]).
+    ///
+    /// [`prove_the_tunnel`]: Self::prove_the_tunnel
+    proof_owed: Arc<FastMutex<Option<Instant>>>,
+
     /// The running loop's last check-in, read by the watchdog.
     pulse: Pulse,
 
@@ -560,6 +567,7 @@ impl AutoReconnectService {
             live_loops: Arc::new(AtomicUsize::new(0)),
             quota_notice: QuotaNotice::default(),
             quiet_rebuilds: QuietRebuildCap::default(),
+            proof_owed: Arc::default(),
             pulse: Pulse::default(),
             watchdog: Arc::new(AtomicBool::new(false)),
             restarts: Arc::new(AtomicUsize::new(0)),
@@ -587,6 +595,8 @@ impl AutoReconnectService {
         // settings reapply, an update's resume) starts a new episode. The
         // reconnect loop's own re-dials never come through here.
         self.quiet_rebuilds.reset();
+        // The new tunnel does not owe what the old one did.
+        *self.proof_owed.lock() = None;
         *self.last_reconnect_info.write().await = Some(info);
     }
 
@@ -647,6 +657,27 @@ impl AutoReconnectService {
         // waits for that. A newer connect, or a Disconnect, that comes first
         // settles the records itself.
         let _ = vm.commit_step(vm.current_epoch(), follow).await;
+    }
+
+    /// A switch asked the server through the tunnel it was to replace, got no
+    /// answer, and the tunnel is kept. Either our server is slow or the tunnel
+    /// is dead, and the relay can tell: it is asked for a handshake now, and
+    /// the loop that starts next gives it [`PATH_VERIFY_WINDOW`] instead of a
+    /// fresh grace period. A relay that answers keeps its tunnel, however slow
+    /// our server is. One that does not has its tunnel torn down behind the
+    /// block like any dead one.
+    ///
+    /// Call it while the loop is stopped, before [`start`](Self::start).
+    ///
+    /// [`PATH_VERIFY_WINDOW`]: reconnect_policy::PATH_VERIFY_WINDOW
+    pub async fn prove_the_tunnel(&self) {
+        let now = Instant::now();
+        let proof_age = self.vpn_manager.proof_age().await;
+        {
+            let mut owed = self.proof_owed.lock();
+            *owed = Some(reconnect_policy::proof_owed_since(*owed, proof_age, now));
+        }
+        self.vpn_manager.force_handshake().await;
     }
 
     /// Start the health check monitoring loop. Idempotent.
@@ -735,6 +766,7 @@ impl AutoReconnectService {
             session: SessionWatch::default(),
             quota_notice: self.quota_notice.clone(),
             quiet_rebuilds: self.quiet_rebuilds.clone(),
+            proof_owed: Arc::clone(&self.proof_owed),
             rng: reconnect_policy::unit_random,
             alive: None,
             pulse: self.pulse.clone(),
@@ -931,6 +963,8 @@ struct ReconnectLoop {
     quota_notice: QuotaNotice,
     /// The session's quiet-rebuild cap (MR-2369), shared with the service.
     quiet_rebuilds: QuietRebuildCap,
+    /// The re-prove window, shared with the service.
+    proof_owed: Arc<FastMutex<Option<Instant>>>,
     /// The quiet rebuild's jitter source (`reconnect_policy::unit_random`).
     rng: fn() -> f64,
     /// When the session was last known to be alive on the server — it
@@ -1252,6 +1286,7 @@ impl ReconnectLoop {
             self.quiet_rebuilds.with(QuietRebuilds::interrupted);
             Liveness::Healthy
         };
+        *self.proof_owed.lock() = self.session.verify_since;
         let tick = Tick {
             now,
             observed,
@@ -1300,6 +1335,7 @@ impl ReconnectLoop {
         let connected_since = *session.connected_since.get_or_insert_with(|| {
             session.pinned_route = route;
             session.resumes_seen = network_events::resume_count();
+            session.verify_since = *self.proof_owed.lock();
             now
         });
 
@@ -1441,11 +1477,10 @@ impl ReconnectLoop {
             return Liveness::Healthy;
         };
         // A re-prove window closes only on the relay's answer to an
-        // initiation of OURS (`reconnect_policy::judged_age`).
-        #[cfg(target_os = "windows")]
+        // initiation of OURS (`reconnect_policy::judged_age`). Not on
+        // boringtun's age: that is up to one timer tick too old, so an answer
+        // that comes right after the window opened would not close it.
         let proof_age = vm.proof_age().await.unwrap_or(age);
-        #[cfg(not(target_os = "windows"))]
-        let proof_age = age;
         let mut verify_elapsed = session.verify_since.map(|t| now.duration_since(t));
         if verify_elapsed.is_some_and(|elapsed| proof_age < elapsed) {
             tracing::info!("Tunnel re-proven — the relay answered a handshake on this path");
@@ -3396,6 +3431,7 @@ mod tests {
             session: SessionWatch::default(),
             quota_notice: QuotaNotice::default(),
             quiet_rebuilds: QuietRebuildCap::default(),
+            proof_owed: Arc::default(),
             rng: reconnect_policy::unit_random,
             alive: None,
             pulse: Pulse::default(),
@@ -3753,6 +3789,7 @@ mod tests {
             session: SessionWatch::default(),
             quota_notice: QuotaNotice::default(),
             quiet_rebuilds: cap,
+            proof_owed: Arc::default(),
             rng,
             alive: None,
             pulse: Pulse::default(),
@@ -4619,6 +4656,212 @@ mod tests {
         let end = &code[code.find("async fn end_by_server(").unwrap()..];
         let end = &end[..end.find("Flow::Stop").unwrap()];
         assert!(end.contains("self.quiet_rebuilds.reset();"), "{end}");
+    }
+}
+
+/// A switch that got no answer keeps its tunnel, which may be dead. The look at
+/// it starts at once and is not started over by the next pick; a tunnel whose
+/// relay answers stays, however slow our server is.
+#[cfg(test)]
+mod kept_tunnel_tests {
+    use super::*;
+
+    const ROUTE: PhysicalRoute = PhysicalRoute {
+        gateway: std::net::Ipv4Addr::new(192, 0, 2, 1),
+        interface: 2,
+    };
+
+    fn service(vm: Arc<VpnManager>) -> AutoReconnectService {
+        AutoReconnectService::new(vm, Arc::new(BirdoApi::new()))
+    }
+
+    /// What `start` builds after a failed switch. The loop needs its sender.
+    fn next_loop(svc: &AutoReconnectService) -> (watch::Sender<bool>, ReconnectLoop) {
+        let (tx, shutdown) = watch::channel(false);
+        let lp = svc.new_loop(&AutoReconnectConfig::default(), shutdown, 1);
+        (tx, lp)
+    }
+
+    /// The first pick opens the window, the second leaves it, and the loop
+    /// that starts after either goes on from it. A new session starts without.
+    #[tokio::test]
+    async fn the_next_pick_and_the_next_loop_go_on_with_the_same_window() {
+        let svc = service(Arc::new(VpnManager::new()));
+        let (_tx, mut lp) = next_loop(&svc);
+        lp.check_liveness(&Wake::Tick, Some(ROUTE), Instant::now())
+            .await;
+        assert_eq!(lp.session.verify_since, None, "nothing was owed");
+
+        svc.prove_the_tunnel().await;
+        let owed = svc.proof_owed.lock().expect("a handshake is owed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        svc.prove_the_tunnel().await;
+        assert_eq!(*svc.proof_owed.lock(), Some(owed), "started over");
+
+        let (_tx, mut lp) = next_loop(&svc);
+        lp.check_liveness(&Wake::Tick, Some(ROUTE), Instant::now())
+            .await;
+        assert_eq!(lp.session.verify_since, Some(owed));
+
+        svc.store_last_config(ReconnectInfo {
+            server_id: "node-2".into(),
+            server_name: "New session".into(),
+            local_network_sharing: false,
+            custom_mtu: 0,
+            custom_port: "auto".into(),
+            custom_dns: None,
+            stealth_mode: false,
+            quantum_protection: false,
+            dns_filtering: false,
+            fallback_reason: None,
+            multi_hop: None,
+            origin: SelectionOrigin::User,
+        })
+        .await;
+        assert_eq!(*svc.proof_owed.lock(), None);
+    }
+
+    /// Each step leaves its window for the loop after it: an open one, a
+    /// closed one, and none once the session is not up.
+    #[tokio::test]
+    async fn a_step_hands_its_window_on() {
+        let vm = Arc::new(VpnManager::new());
+        vm.set_state(ConnectionState::Connected).await.unwrap();
+        let svc = service(Arc::clone(&vm));
+        let (_tx, mut lp) = next_loop(&svc);
+        lp.step(Wake::Tick).await;
+        assert_eq!(*svc.proof_owed.lock(), None);
+
+        lp.session.verify_since = Some(Instant::now());
+        lp.step(Wake::Tick).await;
+        assert!(svc.proof_owed.lock().is_some());
+        assert_eq!(*svc.proof_owed.lock(), lp.session.verify_since);
+
+        vm.set_state(ConnectionState::Switching).await.unwrap();
+        lp.step(Wake::Tick).await;
+        assert_eq!(*svc.proof_owed.lock(), None);
+    }
+
+    /// Over a real WireGuard session on loopback (Linux: the one system this
+    /// suite can build a tunnel without a device on).
+    #[cfg(target_os = "linux")]
+    mod over_a_real_session {
+        use super::*;
+        use crate::vpn::wireguard_new::handshake_tests::{
+            a_session_and_its_relay_by_hand, connect, responder, Responder,
+        };
+        use crate::vpn::wireguard_new::{Opened, WireGuardSession};
+        use boringtun::noise::TunnResult;
+
+        /// A connected service over a live session. Nobody reads the session's
+        /// socket unless the test does, so left alone the tunnel is dead.
+        async fn connected() -> (
+            AutoReconnectService,
+            Arc<RwLock<Option<WireGuardSession>>>,
+            Responder,
+        ) {
+            let relay = responder(false, 0).await;
+            let vm = Arc::new(VpnManager::new());
+            let session = connect(&relay).await.expect("handshake");
+            let session = vm.hold_for_test(session).await;
+            vm.set_state(ConnectionState::Connected).await.unwrap();
+            (service(vm), session, relay)
+        }
+
+        async fn look(svc: &AutoReconnectService) -> (Liveness, Option<Instant>) {
+            let (_tx, mut lp) = next_loop(svc);
+            let liveness = lp
+                .check_liveness(&Wake::Tick, Some(ROUTE), Instant::now())
+                .await;
+            (liveness, lp.session.verify_since)
+        }
+
+        /// Two picks five seconds apart, both without an answer: the tunnel is
+        /// declared dead ten seconds after the FIRST. As `PathChanged`, which
+        /// does not ask the old key: a switch of ours may have ended it.
+        #[tokio::test]
+        async fn a_dead_tunnel_is_found_although_the_user_goes_on_picking() {
+            let (svc, _session, relay) = connected().await;
+            assert_eq!(look(&svc).await.0, Liveness::Healthy, "nothing asked yet");
+
+            svc.prove_the_tunnel().await;
+            let asked = Instant::now();
+            while relay.initiations_seen.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(5),
+                    "the relay was not asked for a handshake"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(look(&svc).await.0, Liveness::Nudge);
+
+            tokio::time::sleep(reconnect_policy::PATH_VERIFY_WINDOW / 2).await;
+            svc.prove_the_tunnel().await;
+            assert_eq!(look(&svc).await.0, Liveness::Nudge);
+
+            tokio::time::sleep(reconnect_policy::PATH_VERIFY_WINDOW / 2).await;
+            let (liveness, _) = look(&svc).await;
+            assert_eq!(liveness, Liveness::Dead(DropCause::PathChanged));
+            assert!(!reconnect_policy::asks_the_old_key(DropCause::PathChanged));
+        }
+
+        /// The relay's answer keeps the tunnel at the very next look, before
+        /// any timer tick has published boringtun's own handshake age, and the
+        /// next pick without an answer asks afresh.
+        #[tokio::test]
+        async fn a_tunnel_whose_relay_answers_stays() {
+            let (svc, session, _relay) = connected().await;
+            svc.prove_the_tunnel().await;
+            let owed = svc.proof_owed.lock().expect("a handshake is owed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            {
+                let guard = session.read().await;
+                let session = guard.as_ref().expect("the session");
+                session.recv_packet().await.expect("the relay's answer");
+                assert!(session.handshake_age() >= owed.elapsed(), "no tick yet");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(look(&svc).await, (Liveness::Healthy, None));
+
+            svc.prove_the_tunnel().await;
+            assert!(svc.proof_owed.lock().expect("owed again") > owed);
+        }
+
+        /// A handshake that the relay starts makes boringtun read the session
+        /// as fresh. It says nothing about our own way to the relay, so the
+        /// window stays open until the relay has answered us.
+        #[tokio::test]
+        async fn a_handshake_the_relay_started_proves_nothing() {
+            let (session, mut relay, _socket) = a_session_and_its_relay_by_hand().await;
+            let vm = Arc::new(VpnManager::new());
+            let session = vm.hold_for_test(session).await;
+            vm.set_state(ConnectionState::Connected).await.unwrap();
+            let svc = service(vm);
+
+            svc.prove_the_tunnel().await;
+            let owed = svc.proof_owed.lock().expect("a handshake is owed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            {
+                let guard = session.read().await;
+                let session = guard.as_ref().expect("the session");
+                let (mut buf, mut out) = ([0u8; 2048], [0u8; 2048]);
+                let init = match relay.format_handshake_initiation(&mut buf, true) {
+                    TunnResult::WriteToNetwork(init) => init.to_vec(),
+                    _ => panic!("the relay could not initiate"),
+                };
+                // The packet loop's ticks around it: they set boringtun's
+                // clock and publish its handshake age.
+                session.tick_timers(&mut out).expect("a tick");
+                assert!(matches!(session.open(&init, &mut out), Opened::Reply(_)));
+                session.tick_timers(&mut out).expect("a tick");
+                assert!(session.handshake_age() < owed.elapsed(), "read as fresh");
+            }
+            assert_eq!(look(&svc).await, (Liveness::Nudge, Some(owed)));
+
+            tokio::time::sleep(reconnect_policy::PATH_VERIFY_WINDOW).await;
+            let (liveness, _) = look(&svc).await;
+            assert_eq!(liveness, Liveness::Dead(DropCause::PathChanged));
+        }
     }
 }
 

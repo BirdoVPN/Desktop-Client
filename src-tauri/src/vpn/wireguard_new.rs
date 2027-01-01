@@ -1471,7 +1471,6 @@ impl WireGuardSession {
     /// it RESPONDED to as established before its answer has left. On a path
     /// that still delivers but no longer sends (the interface-loss outage),
     /// the age kept reading fresh and closed every re-prove window.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn proof_age(&self) -> Duration {
         self.responses
             .lock()
@@ -1816,16 +1815,16 @@ mod send_health_tests {
 /// The establish-time handshake against a real in-process responder on
 /// loopback — boringtun on both ends, no mocks.
 #[cfg(test)]
-mod handshake_tests {
+pub(crate) mod handshake_tests {
     use super::*;
     use boringtun::noise::rate_limiter::RateLimiter;
     use std::sync::atomic::AtomicUsize;
 
-    struct Responder {
+    pub(crate) struct Responder {
         endpoint: String,
         server_public_b64: String,
         client_secret: StaticSecret,
-        initiations_seen: Arc<AtomicUsize>,
+        pub(crate) initiations_seen: Arc<AtomicUsize>,
         /// The sender index of every initiation, as it crossed the wire
         /// (bytes 4..8, little-endian).
         sender_indices: Arc<FastMutex<Vec<u32>>>,
@@ -1834,7 +1833,7 @@ mod handshake_tests {
     /// A WireGuard responder on 127.0.0.1. `under_load` makes it demand a
     /// cookie (rate-limit limit 0) — the path W1-033 is about. `ignore_first`
     /// drops that many initiations unanswered — a lossy or filtering network.
-    async fn responder(under_load: bool, ignore_first: usize) -> Responder {
+    pub(crate) async fn responder(under_load: bool, ignore_first: usize) -> Responder {
         let server_secret = crate::utils::os_rng::x25519_static_secret();
         let server_public = PublicKey::from(&server_secret);
         let client_secret = crate::utils::os_rng::x25519_static_secret();
@@ -1878,7 +1877,7 @@ mod handshake_tests {
         }
     }
 
-    async fn connect(r: &Responder) -> Result<WireGuardSession, String> {
+    pub(crate) async fn connect(r: &Responder) -> Result<WireGuardSession, String> {
         WireGuardSession::new(
             WgPrivateKey(Box::new(r.client_secret.clone())),
             &r.server_public_b64,
@@ -1887,6 +1886,34 @@ mod handshake_tests {
             0,
         )
         .await
+    }
+
+    /// A session with the relay it shook hands with. The relay is run by hand
+    /// from there on: it reads and says nothing unless the test makes it.
+    /// Its one caller, `over_a_real_session` in auto_reconnect.rs, is Linux's.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn a_session_and_its_relay_by_hand() -> (WireGuardSession, Tunn, UdpSocket) {
+        let server_secret = crate::utils::os_rng::x25519_static_secret();
+        let server_public = PublicKey::from(&server_secret);
+        let client_secret = crate::utils::os_rng::x25519_static_secret();
+        let client_public = PublicKey::from(&client_secret);
+        let mut relay = Tunn::new(server_secret, client_public, None, None, 1, None);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = socket.local_addr().unwrap().to_string();
+        let public_b64 = BASE64.encode(server_public.as_bytes());
+        let private_key = WgPrivateKey(Box::new(client_secret));
+
+        let connecting = WireGuardSession::new(private_key, &public_b64, &endpoint, None, 0);
+        let answering = async {
+            let (mut buf, mut out) = ([0u8; 2048], [0u8; 2048]);
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            match relay.decapsulate(Some(from.ip()), &buf[..n], &mut out) {
+                TunnResult::WriteToNetwork(answer) => socket.send_to(answer, from).await.unwrap(),
+                _ => panic!("the relay did not answer"),
+            }
+        };
+        let (session, _) = tokio::join!(connecting, answering);
+        (session.expect("handshake"), relay, socket)
     }
 
     #[tokio::test]
