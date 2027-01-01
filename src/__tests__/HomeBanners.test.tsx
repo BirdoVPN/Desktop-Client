@@ -13,7 +13,10 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DNS_DEGRADED_COPY, HomeBanners } from '@/components/home/HomeBanners';
 import {
+  ADDRESS_BLOCKED_COPY,
+  DEVICE_LIMIT_COPY,
   KILLSWITCH_HOLDING_COPY,
+  MULTI_HOP_NOT_IN_PLAN_COPY,
   SERVER_UNAVAILABLE_BLOCKED_COPY,
   SESSION_LOST_BLOCKED_COPY,
   SESSION_LOST_COPY,
@@ -183,6 +186,87 @@ describe('a connection the server has no record of', () => {
     render(<HomeBanners onAction={() => {}} />);
     expect(screen.getByText(SESSION_LOST_COPY)).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/block/i);
+    expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
+  });
+});
+
+/**
+ * The automatic reconnect gave up over something another location cannot
+ * change. The banner and the announcement name it, with the button that helps.
+ */
+describe('a give-up whose code names the cause', () => {
+  // As Rust sends it: the code decides, the message is Rust's own.
+  const gaveUpOver = (code: string, attempts: number, blocking = false) =>
+    act(() => {
+      const st = parseVpnStatus({
+        state: 'error',
+        gaveUp: { attempts },
+        kill_switch_blocking: blocking,
+        error: { code, message: 'x', retryable: false, retry_after_secs: null },
+      });
+      useAppStore.getState().applyVpnStatus(st!);
+    });
+  const show = (onAction = vi.fn()) => {
+    render(
+      <>
+        <HomeBanners onAction={onAction} />
+        <LiveAnnouncer />
+      </>,
+    );
+    return onAction;
+  };
+
+  it('sends nobody to another location over a blocked address', async () => {
+    const onAction = show();
+    gaveUpOver('address_blocked', 10);
+    const text =
+      'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' + ADDRESS_BLOCKED_COPY;
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.getByTestId('vpn-announcer').textContent).toContain(text);
+    expect(document.body.textContent).toMatch(/use a different network/);
+    expect(document.body.textContent).not.toMatch(/another location|keeps dropping/);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onAction).toHaveBeenCalledExactlyOnceWith('retry');
+  });
+
+  it('offers the plans over the device limit, after the first answer', async () => {
+    const onAction = show();
+    gaveUpOver('device_limit', 1);
+    expect(
+      screen.getByText(
+        `BirdoVPN stopped reconnecting after 1 attempt. Traffic is no longer being blocked. ${DEVICE_LIMIT_COPY}`,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Connect' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'View plans' }));
+    expect(onAction).toHaveBeenCalledExactlyOnceWith('view_plans');
+  });
+
+  it('has no button of its own while the kill switch still blocks', () => {
+    show();
+    gaveUpOver('device_limit', 1, true);
+    expect(document.body.textContent).toMatch(/still blocking traffic; click Disconnect/);
+    expect(document.body.textContent).toContain(DEVICE_LIMIT_COPY);
+    expect(screen.queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('names the plan while Multi-Hop is on, and no other cause once it is off', async () => {
+    const multiHop = (multiHopEnabled: boolean) =>
+      act(() => useAppStore.setState((s) => ({ settings: { ...s.settings, multiHopEnabled } })));
+    multiHop(true);
+    const onAction = show();
+    gaveUpOver('multi_hop_not_in_plan', 1);
+    const stopped = 'BirdoVPN stopped reconnecting after 1 attempt. Traffic is no longer being blocked. ';
+    expect(screen.getByText(stopped + MULTI_HOP_NOT_IN_PLAN_COPY)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Turn off Multi-Hop' }));
+    expect(onAction).toHaveBeenCalledExactlyOnceWith('turn_off_multi_hop');
+
+    multiHop(false);
+    const over = `${stopped}Click Connect to try again.`;
+    expect(screen.getByText(over)).toBeInTheDocument();
+    expect(screen.getByTestId('vpn-announcer').textContent).toContain(over);
+    expect(document.body.textContent).not.toMatch(/keeps dropping|Multi-Hop/);
     expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
   });
 });

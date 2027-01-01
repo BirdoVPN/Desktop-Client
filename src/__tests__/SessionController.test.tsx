@@ -206,6 +206,26 @@ describe('give-up (REVIEW-WIN-009)', () => {
       ),
     );
   });
+
+  it('the notification names a cause that another location cannot change', async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    emit('vpn-status-changed', { state: 'connected', seq: 2, server_id: 'b', error: null });
+    emit('vpn-status-changed', {
+      state: 'error',
+      seq: 3,
+      gaveUp: { attempts: 10 },
+      error: { code: 'address_blocked', message: '', retryable: true, retry_after_secs: null },
+    });
+    await waitFor(() =>
+      expect(sendNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'Connection error',
+          body: expect.stringMatching(/stopped reconnecting after 10 attempts\..*or use a different network\.$/),
+        }),
+      ),
+    );
+  });
 });
 
 describe('session expiry (W2-006, contract §3.3)', () => {

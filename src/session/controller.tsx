@@ -20,7 +20,7 @@ import { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { parseQuotaWarning, parseSessionExpired, parseVpnStats, parseVpnStatus } from '@/lib/ipc';
-import { giveUpMessage, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
+import { giveUpCopy, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
 import { openWebsite, websiteUrl } from '@/lib/links';
 import { useAppStore, type Server } from '@/store/app-store';
 import { selectTunnelActive } from '@/store/selectors';
@@ -391,7 +391,7 @@ function useConnectionNotifications(): void {
           const err = next.vpnError ?? next.commandError;
           notifyConnectionError(
             next.giveUp
-              ? giveUpMessage(next.giveUp.kind, next.giveUp.attempts, next.killSwitchBlocking)
+              ? giveUpCopy(next.giveUp, err, next.killSwitchBlocking).message
               : err
                 ? vpnErrorCopy(err, next.killSwitchBlocking).message
                 : 'The VPN connection stopped. Open BirdoVPN to reconnect.',

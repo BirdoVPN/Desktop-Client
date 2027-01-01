@@ -13,6 +13,7 @@ import {
   CONSENT_REQUIRED_COPY,
   errorCopy,
   errorText,
+  giveUpCopy,
   giveUpKind,
   HOLD_UNAVAILABLE_COPY,
   giveUpMessage,
@@ -32,6 +33,7 @@ import {
   SESSION_LOST_BLOCKED_COPY,
   SESSION_LOST_COPY,
   STEALTH_FAILED_COPY,
+  STEALTH_FAILED_GIVE_UP_COPY,
   TLS_INTERCEPTED_COPY,
   UPDATE_REQUIRED_COPY,
   vpnErrorCopy,
@@ -360,8 +362,92 @@ describe('reconnect give-up (P1-parity-020)', () => {
     expect(giveUpKind(err('revoked'))).toBe('revoked');
     expect(giveUpKind(err('evicted'))).toBe('revoked');
     expect(giveUpKind(err('server_unreachable'))).toBe('never_established');
-    expect(giveUpKind(err('adapter_failed'))).toBe('died_after_handshake');
     expect(giveUpKind(null)).toBe('died_after_handshake');
+  });
+
+  // "The connection to this server keeps dropping ... pick another location"
+  // helps with none of these.
+  it('shows the cause and the button of a code that has words of its own', () => {
+    for (const code of [
+      'address_blocked',
+      'request_blocked',
+      'network_offline',
+      'connection_blocked',
+      'tls_intercepted',
+      'cert_pin_failed',
+      'server_unavailable',
+      'server_error',
+      'rate_limited',
+      'device_limit',
+      'subscription_required',
+      'upgrade_required',
+      'client_attestation_required',
+      'not_elevated',
+      'adapter_failed',
+      'pq_failed',
+      'pq_key_mismatch',
+    ] as const) {
+      const e = err(code);
+      expect(giveUpKind(e), code).toBe('named');
+      expect(giveUpCopy({ kind: 'named', attempts: 10 }, e, false), code).toEqual({
+        message:
+          'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' +
+          errorCopy(e, 'vpn').message,
+        action: errorCopy(e, 'vpn').action,
+      });
+    }
+  });
+
+  it('reads as one text, for a blocked address and for the device limit', () => {
+    expect(giveUpCopy({ kind: 'named', attempts: 10 }, err('address_blocked'), false).message).toBe(
+      'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' +
+        'Too many requests came from this network, so BirdoVPN has blocked its address for a while. ' +
+        'On a shared network, such as a hotel or an office, this can be somebody else. Try again later, ' +
+        'or use a different network.',
+    );
+    expect(giveUpCopy({ kind: 'named', attempts: 1 }, err('device_limit'), true)).toEqual({
+      message:
+        'BirdoVPN stopped reconnecting after 1 attempt. The kill switch is still blocking traffic; click ' +
+        'Disconnect to restore your connection. This account is already connected on the maximum number of ' +
+        'devices for its plan. Disconnect another device or upgrade your plan.',
+      action: null,
+    });
+  });
+
+  it('never says that nothing is sent unprotected after the block is gone', () => {
+    const e = err('stealth_failed');
+    const { message, action } = giveUpCopy({ kind: giveUpKind(e), attempts: 3 }, e, false);
+    expect(message).toBe(
+      `BirdoVPN stopped reconnecting after 3 attempts. Traffic is no longer being blocked. ${STEALTH_FAILED_GIVE_UP_COPY}`,
+    );
+    expect(message).not.toMatch(/unprotected/);
+    expect(action).toBe('retry');
+  });
+
+  it('keeps the old words where the code says nothing about the cause', () => {
+    for (const code of ['unknown', 'cancelled'] as const) {
+      expect(giveUpKind(err(code)), code).toBe('died_after_handshake');
+    }
+    for (const kind of ['died_after_handshake', 'killswitch_failed', 'revoked'] as const) {
+      expect(giveUpCopy({ kind, attempts: 10 }, err('unknown'), false), kind).toEqual({
+        message: giveUpMessage(kind, 10, false),
+        action: 'connect',
+      });
+    }
+    expect(giveUpCopy({ kind: 'never_established', attempts: 10 }, err('server_unreachable'), false)).toEqual({
+      message: giveUpMessage('never_established', 10, false),
+      action: 'choose_server',
+    });
+    expect(giveUpCopy({ kind: 'never_established', attempts: 10 }, err('server_unreachable'), true).action).toBeNull();
+  });
+
+  it('names no other cause when the one it had is over', () => {
+    expect(giveUpCopy({ kind: 'named', attempts: 10 }, null, false)).toEqual({
+      message:
+        'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' +
+        'Click Connect to try again.',
+      action: 'connect',
+    });
   });
 
   it('says what stopped, how many tries, and the next step', () => {
@@ -376,7 +462,7 @@ describe('reconnect give-up (P1-parity-020)', () => {
   // user to another location, when the cause is on this device.
   it('names the kill switch when it is why reconnecting stopped', () => {
     expect(giveUpKind(err('killswitch_failed'))).toBe('killswitch_failed');
-    const m = giveUpMessage(giveUpKind(err('killswitch_failed')), 10, false);
+    const m = giveUpMessage('killswitch_failed', 10, false);
     expect(m).toBe(
       "BirdoVPN stopped reconnecting after 10 attempts: the kill switch couldn't be armed on this " +
         "device, so BirdoVPN didn't reconnect without it. Traffic is no longer being blocked. " +

@@ -435,7 +435,7 @@ export function errorText(e: unknown, context: ErrorContext = 'general'): string
 
 /**
  * Why auto-reconnect stopped, in the three kinds iOS's TunnelCircuitBreaker
- * distinguishes, plus one of the desktop's own. The final `error` status says
+ * distinguishes, plus two of the desktop's own. The final `error` status says
  * THAT it gave up (`gaveUp`, REVIEW-WIN-009) and its error code says why
  * (§3.4); these are the codes that map onto the kinds.
  *
@@ -443,14 +443,45 @@ export function errorText(e: unknown, context: ErrorContext = 'general'): string
  * a re-dial or a dead tunnel's teardown, so recovery stopped rather than go
  * on unprotected. Read as `died_after_handshake`, it blamed the server and
  * sent the user to another location, when the cause is on this device.
+ *
+ * `named`: the code names a cause and has words of its own (`COPY`): a
+ * blocked address, the device limit, no internet, missing rights. Those were
+ * read as `died_after_handshake` too, and another location helps with none of
+ * them. It is the rule, so that a new code shows its own words as well; only
+ * a code that says nothing about the cause is left to `died_after_handshake`.
  */
-export type GiveUpKind = 'revoked' | 'never_established' | 'died_after_handshake' | 'killswitch_failed';
+export type GiveUpKind = 'revoked' | 'never_established' | 'died_after_handshake' | 'killswitch_failed' | 'named';
 
 export function giveUpKind(error: IpcError | null | undefined): GiveUpKind {
-  if (error?.code === 'revoked' || error?.code === 'evicted') return 'revoked';
-  if (error?.code === 'server_unreachable') return 'never_established';
-  if (error?.code === 'killswitch_failed') return 'killswitch_failed';
-  return 'died_after_handshake';
+  switch (error?.code) {
+    case 'revoked':
+    case 'evicted':
+      return 'revoked';
+    case 'server_unreachable':
+      return 'never_established';
+    case 'killswitch_failed':
+      return 'killswitch_failed';
+    case undefined:
+    case 'unknown':
+    case 'cancelled':
+      return 'died_after_handshake';
+    default:
+      return 'named';
+  }
+}
+
+/** The start of every give-up sentence but the server's own ending. */
+function stoppedAfter(attempts: number | null): string {
+  return `BirdoVPN stopped reconnecting${
+    attempts && attempts > 0 ? ` after ${attempts} attempt${attempts === 1 ? '' : 's'}` : ''
+  }`;
+}
+
+/** Whether traffic is still blocked, from the real `kill_switch_blocking` bit. */
+function blockedSentence(stillBlocking: boolean): string {
+  return stillBlocking
+    ? 'The kill switch is still blocking traffic; click Disconnect to restore your connection.'
+    : 'Traffic is no longer being blocked.';
 }
 
 /**
@@ -461,11 +492,13 @@ export function giveUpKind(error: IpcError | null | undefined): GiveUpKind {
  * "traffic is no longer being blocked" over a machine that is still firewalled
  * is the exact failure this message exists to end.
  */
-export function giveUpMessage(kind: GiveUpKind, attempts: number | null, stillBlocking: boolean): string {
-  const blocked = stillBlocking
-    ? 'The kill switch is still blocking traffic; click Disconnect to restore your connection.'
-    : 'Traffic is no longer being blocked.';
-  const tries = attempts && attempts > 0 ? ` after ${attempts} attempt${attempts === 1 ? '' : 's'}` : '';
+export function giveUpMessage(
+  kind: Exclude<GiveUpKind, 'named'>,
+  attempts: number | null,
+  stillBlocking: boolean,
+): string {
+  const blocked = blockedSentence(stillBlocking);
+  const stopped = stoppedAfter(attempts);
   switch (kind) {
     case 'revoked':
       return (
@@ -475,18 +508,53 @@ export function giveUpMessage(kind: GiveUpKind, attempts: number | null, stillBl
       );
     case 'never_established':
       return (
-        `BirdoVPN stopped reconnecting${tries}: the tunnel came up but never reached this ` +
+        `${stopped}: the tunnel came up but never reached this ` +
         `server, so no traffic could pass. ${blocked} Try a different location, or a different network.`
       );
     case 'died_after_handshake':
       return (
-        `BirdoVPN stopped reconnecting${tries}: the connection to this server keeps dropping. ` +
+        `${stopped}: the connection to this server keeps dropping. ` +
         `${blocked} Click Connect to retry, or pick another location.`
       );
     case 'killswitch_failed':
       return (
-        `BirdoVPN stopped reconnecting${tries}: the kill switch couldn't be armed on this ` +
+        `${stopped}: the kill switch couldn't be armed on this ` +
         `device, so BirdoVPN didn't reconnect without it. ${blocked} Click Connect to try again.`
       );
   }
+}
+
+/**
+ * `stealth_failed` at a give-up. The sentence for a connect ends "Not
+ * connecting, so your traffic isn't sent unprotected", which is not true any
+ * more once the give-up has released the block.
+ */
+export const STEALTH_FAILED_GIVE_UP_COPY = "Stealth Mode couldn't start. Try again, or choose another location.";
+
+/**
+ * A give-up as the Home banner, the screen-reader announcement and the error
+ * notification word it, with the banner's button. While traffic is still
+ * blocked there is no button: the sentence names Disconnect, which is on the
+ * screen already.
+ */
+export function giveUpCopy(
+  { kind, attempts }: { kind: GiveUpKind; attempts: number | null },
+  error: IpcError | null | undefined,
+  stillBlocking: boolean,
+): ErrorCopy {
+  let copy: ErrorCopy;
+  if (kind === 'named') {
+    // No error: its cause is over, as Multi-Hop that is off by now.
+    const own: ErrorCopy = error
+      ? errorCopy(error, 'vpn')
+      : { message: 'Click Connect to try again.', action: 'connect' };
+    const cause = error?.code === 'stealth_failed' ? STEALTH_FAILED_GIVE_UP_COPY : own.message;
+    copy = { message: `${stoppedAfter(attempts)}. ${blockedSentence(stillBlocking)} ${cause}`, action: own.action };
+  } else {
+    copy = {
+      message: giveUpMessage(kind, attempts, stillBlocking),
+      action: kind === 'never_established' ? 'choose_server' : 'connect',
+    };
+  }
+  return stillBlocking ? { ...copy, action: null } : copy;
 }

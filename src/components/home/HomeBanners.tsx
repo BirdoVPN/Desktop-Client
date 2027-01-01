@@ -16,7 +16,7 @@
 import { useId, useState } from 'react';
 import { CircleAlert, EyeOff, TriangleAlert, ShieldAlert, type LucideIcon } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { giveUpMessage, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
+import { giveUpCopy, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { status } from '@/lib/birdo-theme';
 import { MacAdminNotice } from '@/components/MacAdminNotice';
 import { useAppStore } from '@/store/app-store';
@@ -79,8 +79,9 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
   if (giveUp) {
     // Takes priority over the generic error, as on iOS: it is the one message
     // that says reconnecting stopped and whether traffic is still blocked.
-    errorText = giveUpMessage(giveUp.kind, giveUp.attempts, blocking);
-    action = blocking ? null : giveUp.kind === 'never_established' ? 'choose_server' : 'connect';
+    const copy = giveUpCopy(giveUp, error, blocking);
+    errorText = copy.message;
+    action = copy.action;
   } else if (error && error.code !== 'cancelled') {
     // A kill-switch failure while traffic is held (the kept tunnel, MR-2111)
     // says so, with Disconnect: Try again would repeat the failure.
