@@ -2755,10 +2755,13 @@ pub mod dns_journal {
         #[test]
         fn an_old_msi_that_stays_is_said() {
             // Asked again only while another installation runs, within the
-            // time that this install's waits share.
+            // time that this install's waits share: from what it has waited
+            // before, and what it waits here is added.
             in_order(
                 hook_function("BirdoMsiexecRemove"),
                 &[
+                    "IntOp $3 $BirdoInstallWaitedMs + 0",
+                    "IntOp $2 $2 - $3",
                     "ExecWait",
                     "${If} $1 != 1618",
                     "${ExitDo}",
@@ -2766,6 +2769,7 @@ pub mod dns_journal {
                     "${ExitDo}",
                     "Sleep ${BIRDO_MSI_BUSY_RETRY_MS}",
                     "${Loop}",
+                    "StrCpy $BirdoInstallWaitedMs $3",
                 ],
             );
             in_order(

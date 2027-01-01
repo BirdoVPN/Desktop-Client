@@ -329,7 +329,7 @@ jobs:
       # all; G and H keep Windows Installer busy or lose the old MSI (MR-3065),
       # about 2 min more.
       - name: Upgrade over an MSI-era install leaves one entry and no MSI (WIN2-012)
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           $nsis = @(Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe")
           if ($nsis.Count -ne 1) { throw "expected one NSIS installer, found $($nsis.Count)" }
