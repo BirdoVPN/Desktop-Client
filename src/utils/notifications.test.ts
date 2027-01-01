@@ -122,6 +122,12 @@ describe('connectionNotification — which Rust transitions are news', () => {
     expect(connectionNotification(t('connected'), t('disconnected'), true)).toBeNull();
     expect(connectionNotification(t('disconnecting'), t('disconnected'), false)).toBeNull();
     expect(connectionNotification(t('connecting'), t('error'), false)).toBeNull();
+    // The block outlives the tunnel for a moment under the always-on kill
+    // switch, whoever ended the session, and goes with it.
+    for (const pressed of [true, false]) {
+      expect(connectionNotification(t('connected'), t('disconnecting', true), pressed)).toBeNull();
+      expect(connectionNotification(t('disconnecting', true), t('disconnected'), pressed)).toBeNull();
+    }
     // An unrequested drop to disconnected IS news.
     expect(connectionNotification(t('connected'), t('disconnected'), false)).toEqual({ kind: 'not_connected' });
   });

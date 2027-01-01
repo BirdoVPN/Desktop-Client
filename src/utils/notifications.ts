@@ -148,7 +148,10 @@ export function connectionNotification(
   next: { state: ConnectionState; blocking: boolean },
   userInitiated: boolean,
 ): ConnectionNotification | null {
-  if (next.blocking && !prev.blocking) return { kind: 'blocking' };
+  // Not while a session is being taken down: its block stays until the tunnel
+  // is gone, and goes with the session. "Traffic is held until the VPN
+  // reconnects" came at every Disconnect under the always-on kill switch.
+  if (next.blocking && !prev.blocking && next.state !== 'disconnecting') return { kind: 'blocking' };
   if (prev.state === next.state) return null;
   if (next.state === 'connected') {
     return { kind: 'protected', reconnected: prev.state === 'reconnecting' };
