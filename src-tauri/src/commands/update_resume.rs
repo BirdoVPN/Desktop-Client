@@ -1230,7 +1230,10 @@ mod tests {
         quits.discard_at_exit();
         assert!(!dir.path().join(FILE_NAME).exists());
         quits.record(single("node-7"), "1.4.47", T);
-        assert!(!dir.path().join(FILE_NAME).exists(), "recorded after a quit");
+        assert!(
+            !dir.path().join(FILE_NAME).exists(),
+            "recorded after a quit"
+        );
     }
 
     /// A run that is refused the record on disk, as one without root is

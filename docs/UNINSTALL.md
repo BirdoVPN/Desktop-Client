@@ -46,6 +46,11 @@ as a link, and what it points to is left alone.
 Disconnect and quit BirdoVPN. Signing out first also deletes the sign-in
 tokens from the keychain, wherever the cleanup below cannot reach them.
 
+On Linux, closing the window does not quit BirdoVPN. Choose **Quit BirdoVPN** in
+the menu of its tray icon. If there is no tray icon, press Ctrl+C in the terminal
+that BirdoVPN was started from, or run `sudo pkill -f birdo-vpn-desktop` in any
+terminal. Since version 1.4.57 both disconnect first, as Quit does.
+
 ## No internet after BirdoVPN was ended by force (macOS, Linux)
 
 If BirdoVPN is ended by force while its kill switch is on (Force Quit on a Mac,

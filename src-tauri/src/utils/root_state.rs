@@ -388,6 +388,14 @@ pub(crate) fn create_new_private(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// `meta`, of an open file: a regular file that is ours alone.
+pub(crate) fn check_private_file(meta: &std::fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(refused("the file", "is not a regular file"));
+    }
+    check_owner(meta, "the file")
+}
+
 /// Open `path` for reading only if it is a regular file, not a link, that is
 /// ours alone. `NotFound` when there is none. O_NONBLOCK so a FIFO at the name
 /// cannot hang the open; it does nothing to a regular file's reads.
@@ -396,11 +404,7 @@ pub(crate) fn open_private(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(refused("the file", "is not a regular file"));
-    }
-    check_owner(&meta, "the file")?;
+    check_private_file(&file.metadata()?)?;
     Ok(file)
 }
 

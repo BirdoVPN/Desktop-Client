@@ -172,6 +172,14 @@ fn deliver_deep_link(app: &tauri::AppHandle, url: &str) {
     }
 }
 
+/// Linux: how long a start waits for a copy of the app that is just ending.
+#[cfg(target_os = "linux")]
+const ENDING_COPY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Linux: another copy of the app is running, so this start did nothing.
+#[cfg(target_os = "linux")]
+const ALREADY_RUNNING_EXIT: i32 = 4;
+
 /// The uninstaller's PREUNINSTALL hook (nsis-hooks.nsh) runs the exe with this
 /// flag: put back what a previous session left behind, then exit (W1-008).
 const RECONCILE_AND_EXIT: &str = "--reconcile-and-exit";
@@ -690,6 +698,22 @@ fn main() {
         .manage(PendingDeepLink::default())
         .setup(|app| {
             info!("Setting up Birdo VPN application...");
+
+            // One copy of the app at a time runs on a machine, and only that
+            // copy cleans up below: it holds a lock from here until its
+            // process ends, however it ends (utils::running_copy). A start
+            // beside it says so and ends, before it changes anything.
+            #[cfg(target_os = "linux")]
+            if !crate::utils::running_copy::is_the_only_copy(ENDING_COPY_PATIENCE) {
+                crate::utils::file_log::decide_from_saved_choice();
+                info!("BirdoVPN is already running: this start ends here");
+                eprintln!(
+                    "BirdoVPN is already running. To see it, choose \"Show Window\" in the \
+                     menu of its tray icon. To start it again, choose \"Quit BirdoVPN\" there \
+                     first. Nothing was changed."
+                );
+                std::process::exit(ALREADY_RUNNING_EXIT);
+            }
 
             // Settings first: the on-device log's switch must be applied before
             // anything else in setup can fail, and `start_minimized` is read
@@ -1367,6 +1391,13 @@ fn cleanup_on_crash() {
 
     #[cfg(not(target_os = "windows"))]
     {
+        // Beside another copy of the app, what is there now is that copy's.
+        #[cfg(target_os = "linux")]
+        if !crate::utils::running_copy::is_the_only_copy(std::time::Duration::ZERO) {
+            error!("Emergency cleanup left out: another BirdoVPN is running");
+            return;
+        }
+
         // MR-3329: if the kill switch's block was up, the next start puts it
         // back and asks. Here it goes down: with no app running, nothing on
         // the screen could say why the Mac is offline, or end it.

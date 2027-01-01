@@ -20,8 +20,8 @@ pub mod redact;
 #[cfg(unix)]
 pub mod root_state;
 // MR-3329: whether a copy of the app is running, for `--reconcile-and-exit` on
-// macOS. Compiled into the Linux test build too, so its tests run there.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+// macOS and for every start on Linux.
+#[cfg(unix)]
 pub mod running_copy;
 pub mod safe_fs;
 pub mod webview2;

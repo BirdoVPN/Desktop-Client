@@ -52,7 +52,7 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 /// The record directory: root-only, on storage the OS clears at boot.
 #[cfg(target_os = "linux")]
-const RECORD_DIR: &str = "/run/birdovpn";
+pub(crate) const RECORD_DIR: &str = "/run/birdovpn";
 #[cfg(target_os = "macos")]
 pub(crate) const RECORD_DIR: &str = "/var/run/birdovpn";
 
