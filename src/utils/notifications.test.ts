@@ -18,6 +18,7 @@ import {
   notifyKillSwitchActive,
   notifyQuotaGrace,
   notifyReconnected,
+  notifyServerNotChanged,
   notifyWithoutStealth,
 } from './notifications';
 import { useAppStore } from '@/store/app-store';
@@ -62,6 +63,7 @@ describe('notifications — detail toggles + gating', () => {
     notifyDisconnected();
     notifyConnectionLost();
     notifyConnectionError('Something went wrong');
+    notifyServerNotChanged("You're still connected.");
     notifyQuotaGrace('You have used your free data allowance.');
     notifyKillSwitchActive();
     notifyWithoutStealth('This connection is not disguised.');
@@ -72,6 +74,7 @@ describe('notifications — detail toggles + gating', () => {
       'Not connected',
       'Reconnecting…',
       'Connection error',
+      'Server not changed',
       'Free data allowance used',
       'Kill Switch — all traffic blocked',
       'Connected without Stealth Mode',

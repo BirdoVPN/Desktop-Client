@@ -32,6 +32,7 @@ export const NOTIFICATION_TITLES = {
   notConnected: 'Not connected',
   reconnecting: 'Reconnecting…',
   connectionError: 'Connection error',
+  serverNotChanged: 'Server not changed',
   quotaGrace: 'Free data allowance used',
   killSwitch: 'Kill Switch — all traffic blocked',
 } as const;
@@ -128,6 +129,11 @@ export function notifyConnectionLost(): void {
 
 export function notifyConnectionError(message: string): void {
   notify(NOTIFICATION_TITLES.connectionError, message);
+}
+
+/** A change of server that failed and kept the old connection: no "Connection error", it still runs (MR-3616). */
+export function notifyServerNotChanged(message: string): void {
+  notify(NOTIFICATION_TITLES.serverNotChanged, message);
 }
 
 export function notifyQuotaGrace(message: string): void {

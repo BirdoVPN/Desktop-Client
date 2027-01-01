@@ -47,6 +47,7 @@ import {
   UPDATE_NOT_INSTALLED_LEAD,
 } from '@/session/vpn-actions';
 import { UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
+import { setHiddenToTray } from '@/session/window-visible';
 
 vi.mock('@tauri-apps/api/core');
 
@@ -829,8 +830,11 @@ describe('a switch that failed and kept the old connection', () => {
       .filter((n) => n.title === 'Protected')
       .map((n) => n.body);
 
-  /** Protected on Node a; then `connect_vpn` publishes `after` and rejects with `error`, or resolves. */
-  async function connectedThenSwitch(after: Record<string, unknown>, error: unknown) {
+  /**
+   * Protected on Node a; then `connect_vpn` publishes `after` and rejects with
+   * `error`, or resolves. `closed`: the window goes to the tray meanwhile.
+   */
+  async function connectedThenSwitch(after: Record<string, unknown>, error: unknown, closed = false) {
     render(<VpnSessionController />);
     await waitFor(() => expect(useAppStore.getState().servers.map((s) => s.id)).toEqual(['a', 'b', 'c']));
     emit('vpn-status-changed', { state: 'connected', seq: 5, ...onA });
@@ -842,6 +846,7 @@ describe('a switch that failed and kept the old connection', () => {
     mockedInvoke.mockImplementation(async (cmd, args, options) => {
       if (cmd !== 'connect_vpn') return scripted?.(cmd, args, options);
       emit('vpn-status-changed', { state: 'switching', seq: 6, ...onA });
+      if (closed) emit('app-hidden');
       status = { seq: 7, ...onA, ...after };
       emit('vpn-status-changed', status);
       if (error) throw error;
@@ -876,6 +881,33 @@ describe('a switch that failed and kept the old connection', () => {
     });
     expect(notice?.text).not.toMatch(/internet connection|still connected|try again/i);
     expect(currentServer?.id).toBe('a');
+  });
+
+  describe('with the window closed to the tray meanwhile (MR-3616)', () => {
+    afterEach(() => setHiddenToTray(false));
+
+    it.each(['server_unreachable', 'network_offline'])(
+      '%s: the same words go out once, as a system notification',
+      async (code) => {
+        await expect(connectedThenSwitch({ state: 'connected' }, { ...unreachable, code }, true)).resolves.toBe(false);
+        const text = useAppStore.getState().notice?.text;
+        expect(text).toMatch(/Node a|wasn't changed/);
+        // All of it: nothing says "Protected" about the server the user wanted to leave.
+        expect(sendNotification.mock.calls).toEqual([[{ title: 'Server not changed', body: text }]]);
+      },
+    );
+
+    it('a switch that works is told once, by the new server', async () => {
+      const after = { state: 'connected', server_id: 'b', connected_at: '2026-12-24T12:05:00+00:00' };
+      await expect(connectedThenSwitch(after, null, true)).resolves.toBe(true);
+      expect(sendNotification.mock.calls).toEqual([[{ title: 'Protected', body: 'via Node b' }]]);
+    });
+  });
+
+  it('a window on the screen says it itself: no system notification', async () => {
+    await connectedThenSwitch({ state: 'connected' }, unreachable);
+    expect(useAppStore.getState().notice).not.toBeNull();
+    expect(sendNotification).not.toHaveBeenCalled();
   });
 
   it('sends no "Protected via" the server the user wanted to leave', async () => {

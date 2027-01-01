@@ -28,8 +28,10 @@ import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
 import { command } from '@/session/command';
 import { expireSession } from '@/session/session';
+import { windowVisible } from '@/session/window-visible';
 import { useAppStore, type PendingAction, type Server } from '@/store/app-store';
 import { selectDisplayState, selectTunnelActive } from '@/store/selectors';
+import { notifyServerNotChanged } from '@/utils/notifications';
 
 /** Re-read Rust's state now. A failed read changes nothing. */
 export async function resyncStatus(): Promise<void> {
@@ -61,18 +63,26 @@ const SWITCH_UNANSWERED_COPY =
  * again, which clears `commandError`, so the card went back to the old server
  * and nothing said why. The notice says it, with the server the traffic still
  * goes through. An ended session has its own words on Login.
+ *
+ * With the window in the tray the notice is over before anybody looks, and no
+ * other word comes: the same sentence goes out as a system notification
+ * (MR-3616).
  */
 function noticeKeptSession(err: IpcError): void {
   const s = useAppStore.getState();
   if (s.connectionState !== 'connected' || err.code === 'session_expired') return;
+  const say = (text: string) => {
+    s.showNotice({ text, tone: 'danger' });
+    if (!windowVisible()) notifyServerNotChanged(text);
+  };
   if (err.code === 'network_offline') {
-    s.showNotice({ text: SWITCH_UNANSWERED_COPY, tone: 'danger' });
+    say(SWITCH_UNANSWERED_COPY);
     return;
   }
   const live = findLiveServer(s.servers, s.liveServerId, s.liveServerName);
   const name = live ? serverTitle(live) : s.liveServerName;
   const kept = name && !s.liveMultiHop ? `You're still connected to ${name}.` : "You're still connected.";
-  s.showNotice({ text: `${vpnErrorCopy(err, s.killSwitchBlocking).message} ${kept}`, tone: 'danger' });
+  say(`${vpnErrorCopy(err, s.killSwitchBlocking).message} ${kept}`);
 }
 
 async function run(

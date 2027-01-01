@@ -53,6 +53,7 @@ import {
 } from '@/session/settings-persist';
 import { useCustomDnsGate } from '@/session/custom-dns-gate';
 import { recordConsentInRust, UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
+import { setHiddenToTray, windowVisible } from '@/session/window-visible';
 import {
   connectionNotification,
   connectionSeen,
@@ -77,14 +78,6 @@ function unlistenLater(p: Promise<UnlistenFn>): () => void {
   };
 }
 
-/**
- * Whether anyone can see the window. `document.hidden` alone is not enough:
- * whether WebView2 flips it on hide-to-tray is unverified (W2 §e), and Rust's
- * `app-hidden` / `app-shown` events are the certain signal for that case.
- */
-let hiddenToTray = false;
-const windowVisible = () => !document.hidden && !hiddenToTray;
-
 function useStatusSync(): void {
   useEffect(() => {
     let disposed = false;
@@ -101,13 +94,13 @@ function useStatusSync(): void {
     const offStatus = unlistenLater(listen('vpn-status-changed', (e) => apply(e.payload)));
     const offShown = unlistenLater(
       listen('app-shown', () => {
-        hiddenToTray = false;
+        setHiddenToTray(false);
         resync();
       }),
     );
     const offHidden = unlistenLater(
       listen('app-hidden', () => {
-        hiddenToTray = true;
+        setHiddenToTray(true);
       }),
     );
     const onVisibility = () => {
