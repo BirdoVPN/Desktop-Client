@@ -109,6 +109,14 @@ export const QUOTA_EXCEEDED_COPY =
   "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.";
 export const SESSION_EXPIRED_COPY = 'Your session has expired. Sign in again.';
 /**
+ * MR-3300: the server ended the sign-in and named why (the refresh's 401, by
+ * its `error` code). The Android and iPhone apps get the same two sentences.
+ */
+export const SIGNED_OUT_SESSION_LIMIT_COPY =
+  "You were signed out because your account signed in on another app and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, check the sessions in your account on birdo.app.";
+export const SIGNED_OUT_DEVICE_CONFLICT_COPY =
+  "You were signed out because another device on your account kept using the free plan's connection. Sign in again. If this wasn't you, check the sessions in your account on birdo.app.";
+/**
  * MR-2483: a retried deletion found the account already gone (the first
  * try's answer was lost on the way back). Not "sign in again": there is no
  * account to sign in to.

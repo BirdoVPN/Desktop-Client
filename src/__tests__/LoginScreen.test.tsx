@@ -86,6 +86,23 @@ describe('Email sign-in', () => {
     expect(useAppStore.getState().sessionEndedReason).toBeNull();
   });
 
+  // Word for word: the Android and iPhone apps get the same.
+  it.each([
+    [
+      'signed_out_session_limit',
+      "You were signed out because your account signed in on another app and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, check the sessions in your account on birdo.app.",
+    ],
+    [
+      'signed_out_device_conflict',
+      "You were signed out because another device on your account kept using the free plan's connection. Sign in again. If this wasn't you, check the sessions in your account on birdo.app.",
+    ],
+  ] as const)('says why the server ended the sign-in: %s (MR-3300)', (reason, sentence) => {
+    useAppStore.setState({ sessionEndedReason: reason });
+    render(<Login />);
+    expect(screen.getByRole('status')).toHaveTextContent(sentence);
+    expect(screen.queryByText(SESSION_EXPIRED_COPY)).not.toBeInTheDocument();
+  });
+
   it('says the account is deleted when a retried deletion found it gone, not "sign in again" (MR-2483)', () => {
     useAppStore.setState({ sessionEndedReason: 'deleted' });
     render(<Login />);

@@ -2,7 +2,7 @@ import { useState, useRef, useId, useEffect, type FormEvent, type KeyboardEvent 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { useAppStore } from '@/store/app-store';
+import { useAppStore, type SessionEndedReason } from '@/store/app-store';
 import { useShallow } from 'zustand/react/shallow';
 import { ShieldCheck, KeyRound, Copy, Check, ShieldAlert, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -15,6 +15,8 @@ import {
   ACCOUNT_ALREADY_DELETED_COPY,
   errorCopy,
   SESSION_EXPIRED_COPY,
+  SIGNED_OUT_DEVICE_CONFLICT_COPY,
+  SIGNED_OUT_SESSION_LIMIT_COPY,
   VPN_ENDED_WITH_SIGN_IN_COPY,
   type ErrorContext,
 } from '@/lib/errors';
@@ -83,6 +85,15 @@ const ErrorBanner = ({ message }: { message: string }) => (
     {message}
   </motion.div>
 );
+
+/** The banner for each way a session ends. */
+const SESSION_ENDED_COPY: Record<SessionEndedReason, string> = {
+  expired: SESSION_EXPIRED_COPY,
+  revoked: 'You were signed out because this session was ended. Sign in again.',
+  deleted: ACCOUNT_ALREADY_DELETED_COPY,
+  signed_out_session_limit: SIGNED_OUT_SESSION_LIMIT_COPY,
+  signed_out_device_conflict: SIGNED_OUT_DEVICE_CONFLICT_COPY,
+};
 
 export function Login() {
   const [activeTab, setActiveTab] = useState<AuthTab>('email');
@@ -419,14 +430,7 @@ export function Login() {
   };
 
   const vpnEnded = useAppStore((s) => s.vpnEndedWithSignIn);
-  const sessionBanner =
-    sessionEndedReason === 'expired'
-      ? SESSION_EXPIRED_COPY
-      : sessionEndedReason === 'revoked'
-        ? 'You were signed out because this session was ended. Sign in again.'
-        : sessionEndedReason === 'deleted'
-          ? ACCOUNT_ALREADY_DELETED_COPY
-          : null;
+  const sessionBanner = sessionEndedReason ? SESSION_ENDED_COPY[sessionEndedReason] : null;
 
   return (
     // Transparent root so the App-level PixelCanvas shows through.

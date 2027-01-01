@@ -2477,7 +2477,7 @@ pub(crate) fn heartbeat_failure(e: &crate::api::ApiError) -> String {
     match e {
         E::Network(_) => "network error".into(),
         E::NotAuthenticated => "not signed in".into(),
-        E::Unauthorized => "HTTP 401".into(),
+        E::Unauthorized | E::SignedOut(_) => "HTTP 401".into(),
         E::Forbidden | E::AddressBlocked => "HTTP 403".into(),
         E::NotFound => "HTTP 404".into(),
         E::RateLimited { .. } => "HTTP 429".into(),
@@ -2517,6 +2517,12 @@ mod tests {
         }
         assert_eq!(heartbeat_failure(&ApiError::ServerError(503)), "HTTP 503");
         assert_eq!(heartbeat_failure(&ApiError::AddressBlocked), "HTTP 403");
+        assert_eq!(
+            heartbeat_failure(&ApiError::SignedOut(
+                crate::api::error::SignedOutReason::DeviceConflict
+            )),
+            "HTTP 401"
+        );
         assert_eq!(
             heartbeat_failure(&ApiError::RateLimited {
                 retry_after_secs: Some(30)

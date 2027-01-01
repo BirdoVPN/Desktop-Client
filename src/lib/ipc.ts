@@ -14,7 +14,7 @@
  * makes. `pick()` reads the camelCase key and then the snake_case one for every
  * field, so the UI is correct under either.
  */
-import type { Server } from '@/store/app-store';
+import type { Server, SessionEndedReason } from '@/store/app-store';
 
 // ── Errors ─────────────────────────────────────────────────────────────────
 
@@ -398,14 +398,21 @@ export function parseQuotaWarning(raw: unknown): { secondsRemaining: number | nu
 /**
  * `session-expired` (contract §3.3). An unrecognised reason is treated as expiry.
  * MR-2517: `deleted` when a refresh was refused after a deletion whose answer
- * was lost (MR-2370): the session went with the account.
+ * was lost (MR-2370): the session went with the account. MR-3300: the server's
+ * own code when it ended the sign-in itself and said why.
  */
-export function parseSessionExpired(raw: unknown): 'expired' | 'revoked' | 'deleted' {
-  if (!isObj(raw)) return 'expired';
-  if (raw.reason === 'revoked') return 'revoked';
-  if (raw.reason === 'deleted') return 'deleted';
-  return 'expired';
+export function parseSessionExpired(raw: unknown): SessionEndedReason {
+  const reason = isObj(raw) ? raw.reason : null;
+  return SESSION_ENDED_REASONS.find((known) => known === reason) ?? 'expired';
 }
+
+const SESSION_ENDED_REASONS: readonly SessionEndedReason[] = [
+  'expired',
+  'revoked',
+  'deleted',
+  'signed_out_session_limit',
+  'signed_out_device_conflict',
+];
 
 /** What was on and ended with the sign-in. The kill switch is named only if it was on. */
 export type EndedWithSignIn = 'vpn' | 'vpn_and_kill_switch';

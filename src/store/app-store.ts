@@ -228,8 +228,16 @@ export interface Notice {
   onAction?: () => void;
 }
 
-/** Why the last session ended, for Login's banner. */
-export type SessionEndedReason = 'expired' | 'revoked' | 'deleted';
+/**
+ * Why the last session ended, for Login's banner. MR-3300: the two
+ * `signed_out_*` are the server's own codes for a sign-in it ended itself.
+ */
+export type SessionEndedReason =
+  | 'expired'
+  | 'revoked'
+  | 'deleted'
+  | 'signed_out_session_limit'
+  | 'signed_out_device_conflict';
 
 export interface AppState {
   // Auth

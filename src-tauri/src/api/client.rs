@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use super::connections::{PathClient, NETWORK_PATH};
 use super::endpoints;
-use super::error::{ApiError, StepUpKind};
+use super::error::{ApiError, SignedOutReason, StepUpKind};
 use super::types::*;
 
 // H-1: erased_serde is used for the generic retry interceptor
@@ -268,6 +268,13 @@ pub(crate) fn api_error_message(body: &str, status: u16) -> Option<String> {
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
+}
+
+/// MR-3300: why the server ended the session, from a refresh's 401 `body`
+/// ([`SignedOutReason::from_code`] on its `error`); None when it names none.
+fn signed_out_reason(body: &str) -> Option<SignedOutReason> {
+    let body: super::types::ApiErrorBody = serde_json::from_str(body).ok()?;
+    SignedOutReason::from_code(body.error.as_deref()?)
 }
 
 /// What a deletion that ended the account came to (`delete_account`).
@@ -1461,6 +1468,9 @@ impl BirdoApi {
     /// any other 401 (an empty body, an HTML page, another responder's JSON)
     /// stays the bare `Unauthorized`: it still ends the session (the session
     /// gate reads both alike), but it says nothing about the account.
+    ///
+    /// MR-3300: nor does a 401 that names another reason (`SignedOut`): the
+    /// session went for that reason, not with the account.
     pub(crate) fn refresh_says_gone(refused: &ApiError) -> bool {
         matches!(refused, ApiError::Rejected { status: 401, .. })
     }
@@ -3008,12 +3018,17 @@ impl BirdoApi {
     /// is the API's own (MR-2533, [`Self::refresh_says_gone`]). That is the
     /// heartbeat's (or any request's) twin of the deletion retry's
     /// `AlreadyDeleted` (MR-2483): the erasure deletes every session, so the
-    /// first refresh after it is refused.
+    /// first refresh after it is refused. MR-3300: and why, where the 401
+    /// names it.
     async fn ended_by(&self, error: &ApiError) -> super::session_gate::EndedSession {
         super::session_gate::EndedSession {
             expired: self.access_token.read().await.clone(),
             stored: super::session_gate::stored_session_after(error),
             account_deleted: self.deletion_unconfirmed() && Self::refresh_says_gone(error),
+            reason: match error {
+                ApiError::SignedOut(reason) => Some(*reason),
+                _ => None,
+            },
         }
     }
 
@@ -3156,6 +3171,10 @@ impl BirdoApi {
     /// (`session_gate::refresh_rejected`), and both reach a caller as
     /// `Unauthorized` (`session_gate::error_after_failed_refresh`). Only
     /// [`Self::refresh_says_gone`] reads the difference.
+    ///
+    /// MR-3300: and where that JSON names why the session was ended
+    /// ([`signed_out_reason`]), it is `SignedOut`, the same refusal with the
+    /// reason, for Login's banner ([`Self::ended_by`]).
     pub(crate) fn classify_refresh_error_after(
         status: StatusCode,
         error_text: &str,
@@ -3163,6 +3182,9 @@ impl BirdoApi {
     ) -> ApiError {
         if status == StatusCode::UNAUTHORIZED {
             if let Some(message) = api_error_message(error_text, 401) {
+                if let Some(reason) = signed_out_reason(error_text) {
+                    return ApiError::SignedOut(reason);
+                }
                 return ApiError::Rejected {
                     status: 401,
                     message,
@@ -6402,6 +6424,61 @@ mod retry_after_tests {
             holds_in_memory(&api, "b1", "s1").await,
             "the new session was cleared"
         );
+    }
+
+    /// MR-3300: a refusal that names why reports it, for Login's banner, and
+    /// is never read as a deleted account, a lost deletion before it or not.
+    /// Any other 401 reports no reason, and Login says the session expired.
+    #[tokio::test]
+    async fn a_refused_refresh_reports_why_the_server_ended_the_session() {
+        use crate::api::session_gate::{reported, StoredSession};
+        const LIMIT: &str =
+            r#"{"statusCode":401,"message":"m","error":"signed_out_session_limit"}"#;
+        const CONFLICT: &str =
+            r#"{"statusCode":401,"message":"m","error":"signed_out_device_conflict"}"#;
+        for (case, body, unconfirmed, reason) in [
+            ("limit", LIMIT, false, Some(SignedOutReason::SessionLimit)),
+            (
+                "limit after a lost deletion",
+                LIMIT,
+                true,
+                Some(SignedOutReason::SessionLimit),
+            ),
+            (
+                "conflict",
+                CONFLICT,
+                false,
+                Some(SignedOutReason::DeviceConflict),
+            ),
+            ("an ordinary 401", API_401, false, None),
+            ("a bare 401", "", false, None),
+        ] {
+            let _ = reported::take();
+            let api = BirdoApi::new();
+            api.set_tokens("a1".into(), "r1".into()).await;
+            if unconfirmed {
+                let lost = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, "");
+                let _ = api.conclude_gdpr_delete(false, lost).await;
+                assert!(api.deletion_unconfirmed(), "{case}");
+            }
+            let server = Arc::new(ScriptedRefresh::default());
+            let keystore = Arc::new(Keystore::default());
+            let result = startup_refresh(
+                &api,
+                &server,
+                &keystore,
+                refresh_refused(401, body),
+                answered_now(),
+            )
+            .await;
+            assert!(result.is_err(), "{case}");
+            let reports = reported::take();
+            assert_eq!(reports.len(), 1, "{case}");
+            assert_eq!(reports[0].reason, reason, "{case}");
+            assert!(!reports[0].account_deleted, "{case}");
+            assert!(reports[0].expired.as_deref() == Some("a1"), "{case}");
+            assert!(reports[0].stored == StoredSession::Discard, "{case}");
+        }
     }
 
     /// MR-2517: a refresh refused after a deletion whose 2xx could not be read

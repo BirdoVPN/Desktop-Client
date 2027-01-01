@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroize;
 
+use crate::api::error::SignedOutReason;
 use crate::api::session_gate::{EndedSession, StoredSession};
 use crate::api::types::{
     ConnectResponse, MultiHopConnectResponse, VpnConfig, VpnServer, UNKNOWN_CURRENT_KEY,
@@ -2151,10 +2152,6 @@ async fn end_expired(app: &AppHandle, ended: EndedSession, had: Protection) {
         crate::vpn::birdo_pq::record_disabled();
         crate::utils::device_id::rotate();
     }
-    // "expired" for every other end: the backend's refresh 401 carries
-    // nothing that tells a revoked session apart from an expired one.
-    // MR-2517: "deleted" puts Login's account-deleted notice up
-    // (`src/session/controller.tsx`).
     // Nobody pressed Disconnect, so the UI has to say that the VPN and
     // the block are gone. Not while a block is still up: that one is the
     // window's question (`keeps_held_block`), or a lift that has not worked.
@@ -2174,11 +2171,24 @@ async fn end_expired(app: &AppHandle, ended: EndedSession, had: Protection) {
     let _ = app.emit(
         "session-expired",
         serde_json::json!({
-            "reason": if deleted { "deleted" } else { "expired" },
+            "reason": end_word(deleted, ended.reason),
             "vpnEnded": vpn_ended,
             "killSwitchEnded": kill_switch_ended,
         }),
     );
+}
+
+/// What `session-expired` tells Login (`src/session/controller.tsx`): MR-2517,
+/// "deleted" when the account went; MR-3300, the server's own code when the
+/// refresh's 401 named why it ended the session; "expired" for every other
+/// end. An ordinary 401 carries nothing that tells a session revoked by hand
+/// apart from an expired one.
+fn end_word(account_deleted: bool, reason: Option<SignedOutReason>) -> &'static str {
+    if account_deleted {
+        "deleted"
+    } else {
+        reason.map_or("expired", SignedOutReason::code)
+    }
 }
 
 /// A command was refused with `session_expired` (REVIEW-WIN-012).
@@ -2213,6 +2223,7 @@ pub async fn end_expired_session(app: AppHandle) {
             expired,
             stored: StoredSession::Keep,
             account_deleted: false,
+            reason: None,
         },
         had,
     )
@@ -3408,10 +3419,11 @@ mod lifecycle_tests {
                 "crate::vpn::birdo_pq::purge_legacy_keypair_files();",
                 "crate::vpn::birdo_pq::record_disabled();",
                 "crate::utils::device_id::rotate();",
-                "\"reason\": if deleted { \"deleted\" } else { \"expired\" }",
+                "\"reason\": end_word(deleted, ended.reason)",
             ],
         );
         assert!(handled.contains("let deleted = ended.account_deleted;"));
+        assert_eq!(super::end_word(true, None), "deleted");
         // The same three a confirmed deletion clears.
         const AUTH: &str = include_str!("auth.rs");
         let delete = &AUTH[AUTH.find("pub async fn delete_account(").unwrap()..];
@@ -3423,6 +3435,24 @@ mod lifecycle_tests {
         ] {
             assert!(delete.contains(step), "{step}");
         }
+    }
+
+    /// MR-3300: Login is told why the server ended the session, by the
+    /// server's own code; a deleted account wins, and no reason is an expiry.
+    #[test]
+    fn the_ui_is_told_why_the_server_ended_the_session() {
+        use super::{end_word, SignedOutReason};
+        for (reason, word) in [
+            (SignedOutReason::SessionLimit, "signed_out_session_limit"),
+            (
+                SignedOutReason::DeviceConflict,
+                "signed_out_device_conflict",
+            ),
+        ] {
+            assert_eq!(end_word(false, Some(reason)), word);
+            assert_eq!(end_word(true, Some(reason)), "deleted");
+        }
+        assert_eq!(end_word(false, None), "expired");
     }
 
     /// W1-010: every way a user connect can fail ends somewhere explainable.

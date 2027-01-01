@@ -211,12 +211,20 @@ function useQuickConnectRefusal(): void {
   }, []);
 }
 
-/** Contract §3.3: Rust already tore down and cleared tokens; route to Login. */
-function useSessionExpiry(): void {
+/**
+ * Contract §3.3: Rust already tore down and cleared tokens; route to Login and
+ * say why. Renderless, and mounted by App for its whole life, signed in or not
+ * (MR-3300): Rust sends this only after the teardown, when the command that met
+ * the 401 has often signed the UI out already, and with it unmounted
+ * `VpnSessionController`. Listened to there, the event was then lost, and the
+ * reason with it. The same at a start whose stored session is refused.
+ */
+export function SessionEndListener(): null {
   useEffect(
     () => unlistenLater(listen('session-expired', (e) => endSession(parseSessionExpired(e.payload)))),
     [],
   );
+  return null;
 }
 
 function useSessionData(): void {
@@ -691,7 +699,6 @@ export function VpnSessionController(): null {
   usePreferredServerMirror();
   useCustomDnsGate();
   useQuickConnectRefusal();
-  useSessionExpiry();
   useSessionData();
   useFailedUpdateNotice();
   useAutoConnectOnce();

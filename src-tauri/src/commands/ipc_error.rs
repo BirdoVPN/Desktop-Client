@@ -404,7 +404,11 @@ impl IpcError {
                 IpcErrorCode::NetworkOffline,
                 "Couldn't reach BirdoVPN. Check your internet connection.",
             ),
-            ApiError::NotAuthenticated | ApiError::Unauthorized => Self::session_expired(),
+            // `SignedOut` is a refresh's answer and reaches a caller as
+            // `Unauthorized`; the reason travels with `session-expired`.
+            ApiError::NotAuthenticated | ApiError::Unauthorized | ApiError::SignedOut(_) => {
+                Self::session_expired()
+            }
             // Said to nobody, and it ends no session: the one that asked is
             // over, and the one signed in now did not ask.
             ApiError::SessionReplaced => Self::new(IpcErrorCode::Cancelled, error.to_string()),
@@ -964,6 +968,10 @@ mod tests {
         let cases = [
             (ApiError::Network("x".into()), IpcErrorCode::NetworkOffline),
             (ApiError::Unauthorized, IpcErrorCode::SessionExpired),
+            (
+                ApiError::SignedOut(crate::api::error::SignedOutReason::SessionLimit),
+                IpcErrorCode::SessionExpired,
+            ),
             (ApiError::NotAuthenticated, IpcErrorCode::SessionExpired),
             (ApiError::SessionReplaced, IpcErrorCode::Cancelled),
             (ApiError::Forbidden, IpcErrorCode::RequestBlocked),

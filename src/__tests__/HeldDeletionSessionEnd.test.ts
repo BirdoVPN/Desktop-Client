@@ -144,6 +144,50 @@ describe("Rust's session-expired says the account was deleted (MR-2517)", () => 
 });
 
 /**
+ * MR-3300: the server ended the sign-in and said why. Rust sends the reason
+ * after its teardown, so the command that met the 401 has often signed out as
+ * expired by then. The named reason still reaches Login; a plain expiry never
+ * replaces it, and it never replaces `deleted`.
+ */
+describe.each(['signed_out_session_limit', 'signed_out_device_conflict'] as const)(
+  "Rust's session-expired names %s (MR-3300)",
+  (reason) => {
+    const said = () => endSession(parseSessionExpired({ reason }));
+
+    it('while signed in: signed out, the hold cleared, no command', () => {
+      signedInWithAHold();
+      said();
+      expect(useAppStore.getState().isAuthenticated).toBe(false);
+      expect(useAppStore.getState().sessionEndedReason).toBe(reason);
+      expect(getHeldDeletion()).toBeNull();
+      expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+    });
+
+    it('after the command that met the 401 signed out as expired', () => {
+      signedInWithAHold();
+      expireSession();
+      said();
+      expect(useAppStore.getState().sessionEndedReason).toBe(reason);
+    });
+
+    it('before it', () => {
+      signedInWithAHold();
+      said();
+      expireSession();
+      endSession('expired');
+      expect(useAppStore.getState().sessionEndedReason).toBe(reason);
+    });
+
+    it('never over a deleted account', () => {
+      signedInWithAHold();
+      endDeletedSession();
+      said();
+      expect(useAppStore.getState().sessionEndedReason).toBe('deleted');
+    });
+  },
+);
+
+/**
  * Rust's `logout` takes the tunnel down first, for up to 40 s, and renews
  * nothing meanwhile: a request with a stale token is answered
  * `session_expired`.

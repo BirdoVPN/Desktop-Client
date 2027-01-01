@@ -15,7 +15,7 @@ import { NoticeHost } from '@/components/NoticeHost';
 import { OldVersionLeftDialog } from '@/components/OldVersionLeftDialog';
 import { MODAL_ROOT_ID } from '@/components/birdo/Dialog';
 import { UpdateRequired, type RequiredUpdate } from '@/components/UpdateRequired';
-import { VpnSessionController } from '@/session/controller';
+import { SessionEndListener, VpnSessionController } from '@/session/controller';
 import { endSession } from '@/session/session';
 import { checkForUpdates } from '@/session/updater';
 import { watchVpnEndedWithSignIn } from '@/session/vpn-ended';
@@ -453,6 +453,10 @@ function App() {
         {/* Outside the content boundary: a crash in a screen must never take
             the frameless window's only controls with it (W2-044). */}
         <TitleBar />
+
+        {/* Why a session ended, whether or not anybody is signed in by the
+            time Rust says so (MR-3300). */}
+        <SessionEndListener />
 
         {/* The session controller runs for the whole signed-in session —
             under the biometric cover and the version wall too — so the VPN

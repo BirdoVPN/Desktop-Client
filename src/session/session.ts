@@ -4,7 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { askingSession } from '@/lib/asking-session';
 import { clearHeldDeletion } from '@/lib/held-deletion';
-import { useAppStore } from '@/store/app-store';
+import { useAppStore, type SessionEndedReason } from '@/store/app-store';
 
 /** A Sign Out is under way: Rust is still ending the VPN session. */
 let signingOut = false;
@@ -18,18 +18,30 @@ let signingOut = false;
  * whose answer was lost (the heartbeat's, or any request's): Rust has cleared
  * what a deletion clears, and Login says the account is deleted, whatever
  * arrived first (`endDeletedSession`).
+ *
+ * MR-3300: a reason the server named also reaches Login when nobody is signed
+ * in here any more. The command that met the 401 has usually signed out as
+ * `expired` by then, and at a start with a stored session nobody was signed in
+ * yet. It never replaces `deleted`.
  */
-export function endSession(reason: 'expired' | 'revoked' | 'deleted'): void {
+export function endSession(reason: SessionEndedReason): void {
   if (reason === 'deleted') {
     endDeletedSession();
     return;
   }
   const s = useAppStore.getState();
-  if (!s.isAuthenticated) return;
+  if (!s.isAuthenticated) {
+    if (namedByTheServer(reason) && s.sessionEndedReason !== 'deleted') s.setSessionEndedReason(reason);
+    return;
+  }
   // MR-2335: the next account must not inherit this one's held deletion.
   clearHeldDeletion();
   s.logout();
   s.setSessionEndedReason(reason);
+}
+
+function namedByTheServer(reason: SessionEndedReason): boolean {
+  return reason === 'signed_out_session_limit' || reason === 'signed_out_device_conflict';
 }
 
 /**

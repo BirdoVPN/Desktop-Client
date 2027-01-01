@@ -757,6 +757,85 @@ mod gdpr_request_tests {
         }
     }
 
+    /// MR-3300: the refresh's 401 that names why the server ended the session
+    /// is that refusal with its reason: the session ends and the stored one is
+    /// discarded as for any refresh 401, a caller is told `Unauthorized`, and
+    /// it is not read as "the account is gone". Read by the `error` code only,
+    /// in the API's own shape only.
+    #[test]
+    fn a_refresh_401_that_names_its_reason_keeps_it() {
+        use super::super::error::SignedOutReason;
+        use super::super::session_gate;
+        let refused = |body: &str| {
+            BirdoApi::classify_refresh_error_after(StatusCode::UNAUTHORIZED, body, None)
+        };
+        for (code, reason) in [
+            ("signed_out_session_limit", SignedOutReason::SessionLimit),
+            (
+                "signed_out_device_conflict",
+                SignedOutReason::DeviceConflict,
+            ),
+        ] {
+            let body =
+                format!(r#"{{"statusCode":401,"message":"Any sentence.","error":"{code}"}}"#);
+            let answer = refused(&body);
+            assert!(
+                matches!(answer, ApiError::SignedOut(r) if r == reason),
+                "{answer:?}"
+            );
+            assert_eq!(reason.code(), code);
+            assert!(session_gate::refresh_rejected(&answer), "{code}");
+            assert_eq!(
+                session_gate::stored_session_after(&answer),
+                session_gate::StoredSession::Discard,
+                "{code}"
+            );
+            assert!(!BirdoApi::refresh_says_gone(&answer), "{code}");
+            assert_eq!(
+                super::super::refresh_policy::after_failure(&answer, 1, 0.5),
+                super::super::refresh_policy::Next::SignOut,
+                "{code}"
+            );
+            assert!(
+                matches!(
+                    session_gate::error_after_failed_refresh(answer),
+                    ApiError::Unauthorized
+                ),
+                "{code}"
+            );
+            // No other route reads it.
+            assert!(
+                matches!(
+                    BirdoApi::classify_error_response(StatusCode::UNAUTHORIZED, &body),
+                    ApiError::Unauthorized
+                ),
+                "{code}"
+            );
+            // Not the API's own shape: a bare 401, which names nothing.
+            assert!(
+                matches!(
+                    refused(&format!(r#"{{"error":"{code}"}}"#)),
+                    ApiError::Unauthorized
+                ),
+                "{code}"
+            );
+        }
+        // A sentence that sounds like it, a code this build does not know, and
+        // no code: the ordinary refusal.
+        for body in [
+            r#"{"statusCode":401,"message":"signed_out_session_limit","error":"Unauthorized"}"#,
+            r#"{"statusCode":401,"message":"x","error":"signed_out_something_new"}"#,
+            r#"{"statusCode":401,"message":"x","error":"SIGNED_OUT_SESSION_LIMIT"}"#,
+            r#"{"statusCode":401,"message":"x"}"#,
+            r#"{"statusCode":401,"message":"x","error":401}"#,
+        ] {
+            assert!(
+                matches!(refused(body), ApiError::Rejected { status: 401, .. }),
+                "{body}"
+            );
+        }
+    }
+
     /// MR-2483, by behaviour: a signed-in client whose deletion got an
     /// unreadable 2xx keeps its session and remembers it; the retry's 404
     /// (the API's own) then signs it out, as a confirmed deletion does, and

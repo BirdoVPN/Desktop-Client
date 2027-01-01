@@ -242,6 +242,10 @@ describe('session-expired (contract §3.3)', () => {
     // MR-2517: a refresh refused after a deletion whose answer was lost.
     expect(parseSessionExpired({ reason: 'deleted' })).toBe('deleted');
     expect(parseSessionExpired({ reason: 'Deleted' })).toBe('expired');
+    // MR-3300: the server's own codes for a sign-in it ended.
+    expect(parseSessionExpired({ reason: 'signed_out_session_limit' })).toBe('signed_out_session_limit');
+    expect(parseSessionExpired({ reason: 'signed_out_device_conflict' })).toBe('signed_out_device_conflict');
+    expect(parseSessionExpired({ reason: 'signed_out_something_new' })).toBe('expired');
     expect(parseSessionExpired({ reason: 42 })).toBe('expired');
   });
 

@@ -43,6 +43,37 @@ impl StepUpKind {
     }
 }
 
+/// MR-3300: why the server ended this sign-in, where the refresh's 401 names
+/// it: its `error` code, one to one (birdo-web contract README, "Device-limit
+/// notices"). Read by the code only, never by the sentence beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedOutReason {
+    /// A sign-in somewhere else went past the plan's limit on signed-in apps.
+    SessionLimit,
+    /// Another device kept taking the free plan's one connection.
+    DeviceConflict,
+}
+
+impl SignedOutReason {
+    /// `error` of a refresh's 401, or None for any other code: an ordinary
+    /// expiry, and whatever a later server may name.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "signed_out_session_limit" => Some(Self::SessionLimit),
+            "signed_out_device_conflict" => Some(Self::DeviceConflict),
+            _ => None,
+        }
+    }
+
+    /// The server's code, which `session-expired` carries to the UI as it is.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SessionLimit => "signed_out_session_limit",
+            Self::DeviceConflict => "signed_out_device_conflict",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     /// Network error (no connection, timeout, etc.)
@@ -101,6 +132,11 @@ pub enum ApiError {
     /// actionable one ("Stealth mode requires an Operative or Sovereign
     /// subscription") rather than a generic "Access denied".
     Rejected { status: u16, message: String },
+    /// MR-3300: the refresh's 401 where it names why the server ended the
+    /// session. Made only by `BirdoApi::classify_refresh_error_after`; to the
+    /// session gate it is the refusal any refresh 401 is, and a caller is told
+    /// `Unauthorized` (`session_gate::error_after_failed_refresh`).
+    SignedOut(SignedOutReason),
     /// 403 with `details.code: "registration_country_not_allowed"`: the server
     /// does not create new accounts from this country. Carries the backend's
     /// own sentence, which is the only explanation there is.
@@ -305,6 +341,9 @@ impl fmt::Display for ApiError {
             ApiError::NotAuthenticated => write!(f, "Not authenticated"),
             ApiError::SessionReplaced => write!(f, "The session that asked has ended."),
             ApiError::Unauthorized => write!(f, "Authentication failed"),
+            ApiError::SignedOut(reason) => {
+                write!(f, "The server ended this session ({})", reason.code())
+            }
             ApiError::Forbidden => write!(f, "Access denied"),
             ApiError::AddressBlocked => {
                 write!(f, "The address of this network is blocked for a while")

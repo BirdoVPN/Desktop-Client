@@ -22,7 +22,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, waitFor, act, screen } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
-import { VpnSessionController, RESYNC_INTERVAL_MS } from '@/session/controller';
+import { SessionEndListener, VpnSessionController, RESYNC_INTERVAL_MS } from '@/session/controller';
 import { useAppStore, defaultSettings, type Server } from '@/store/app-store';
 import { resetSessionData } from '@/session/session-data';
 import { signOut } from '@/session/session';
@@ -261,7 +261,7 @@ describe('give-up (REVIEW-WIN-009)', () => {
 
 describe('session expiry (W2-006, contract §3.3)', () => {
   it('the session-expired event routes to Login and says why', async () => {
-    render(<VpnSessionController />);
+    render(<SessionEndListener />);
     emit('session-expired', { reason: 'revoked' });
     expect(useAppStore.getState().isAuthenticated).toBe(false);
     expect(useAppStore.getState().sessionEndedReason).toBe('revoked');
@@ -285,7 +285,7 @@ describe('session expiry (W2-006, contract §3.3)', () => {
   });
 
   it('the session-expired EVENT does not echo back to Rust (Rust already ended it)', async () => {
-    render(<VpnSessionController />);
+    render(<SessionEndListener />);
     emit('session-expired', { reason: 'expired' });
     expect(useAppStore.getState().isAuthenticated).toBe(false);
     expect(callsTo('end_expired_session')).toHaveLength(0);
