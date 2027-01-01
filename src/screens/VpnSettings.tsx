@@ -39,6 +39,7 @@ import { isValidMtu } from '@/utils/helpers';
 import { white, status, brand } from '@/lib/birdo-theme';
 import { lowestPlanWith, planHasFeature, planName } from '@/lib/plan';
 import { persistSettings } from '@/session/settings-persist';
+import { NotInForceBanner } from '@/components/home/HomeBanners';
 import { loadSubscription } from '@/session/session-data';
 
 /** The one line Local Network Sharing keeps (owner, 2026-11-07; mobile's text). */
@@ -128,6 +129,7 @@ export function VpnSettings() {
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-1 px-4 pb-8 pt-2">
           <AdminOwnedSettingsNote />
+          <NotInForceBanner />
           {/* ── SECURITY ──────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Security" />
 
@@ -255,7 +257,9 @@ export function VpnSettings() {
               ? 'Applying settings — reconnecting…'
               : connected
                 ? 'Changes apply to your current connection automatically (brief reconnect).'
-                : 'Changes take effect on the next connection.'}
+                : connectionState === 'reconnecting'
+                  ? 'Changes apply once you have been connected again for 30 seconds (brief reconnect).'
+                  : 'Changes take effect on the next connection.'}
           </SettingsNote>
         </div>
       </div>

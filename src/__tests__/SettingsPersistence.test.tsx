@@ -18,6 +18,7 @@ import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
 import { MACOS_IPV6_NOTE, Settings } from '@/components/Settings';
 import { VpnSettings } from '@/screens/VpnSettings';
+import { HomeBanners } from '@/components/home/HomeBanners';
 import { defaultSettings, useAppStore } from '@/store/app-store';
 import {
   askToResetSettings,
@@ -30,10 +31,17 @@ import {
   resetSettings,
   setKillSwitch,
   useResetPrompt,
+  MAX_OWED_TRIES,
+  REAPPLY_GAVE_UP_COPY,
+  REAPPLY_KEPT_COPY,
   REAPPLY_REVERTED_COPY,
   REAPPLY_WAIT_MS,
+  REAPPLY_WAITING_COPY,
+  RESET_WAITING_COPY,
   scheduleReapply,
+  SETTLE_MS,
   watchKillSwitchAcrossDials,
+  watchOwedReapply,
 } from '@/session/settings-persist';
 import { settingsToRust } from '@/utils/helpers';
 import { resetUpdater } from '@/session/updater';
@@ -724,7 +732,7 @@ describe('the kill switch across dials (round 5 of the review of #222)', () => {
       intent = true; // the session's dial armed it
       useAppStore.setState({ connectionState: 'reconnecting', settings: { ...defaultSettings, killSwitchEnabled: true } });
       await resetSettings();
-      expect(useAppStore.getState().notice?.text).toBe('Your settings were reset to their defaults.');
+      expect(useAppStore.getState().notice?.text).toBe(RESET_WAITING_COPY);
       expect(pushesOn()).toHaveLength(0);
       expect(lockdown).toBe(true);
       expect(intent).toBe(true);
@@ -1231,6 +1239,577 @@ describe('a failed save is rolled back and reported (W2-013)', () => {
     await waitFor(() => expect(useAppStore.getState().reapplying).toBe(false));
     expect(useAppStore.getState().notice).toBeNull();
     expect(useAppStore.getState().settings.quantumProtection).toBe(false);
+  });
+});
+
+// The auto-reconnect re-dials on the session's own settings. A change
+// saved meanwhile is applied once the tunnel is back and has settled.
+describe('a change saved while reconnecting', () => {
+  type State = ReturnType<typeof useAppStore.getState>['connectionState'];
+  const to = (connectionState: State) => useAppStore.setState({ connectionState });
+  let tunnels = 0;
+  /** Rust brought up a new tunnel: `connected`, with its own `connectedAt`. */
+  const newTunnel = () =>
+    useAppStore.setState({ connectionState: 'connected', connectedAt: `2026-12-14T00:00:0${tunnels++ % 10}Z` });
+  const after = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  /** `after`, with a screen on show. */
+  const shownAfter = (ms: number) =>
+    act(async () => {
+      await after(ms);
+    });
+  const notice = () => useAppStore.getState().notice;
+  const GAME = ['C:\\Games\\game.exe'];
+  /** What Rust answers to each `reapply_vpn_settings`, in order; then `applied`. */
+  const rustAnswers = (...answers: string[]) =>
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'reapply_vpn_settings' ? (answers.shift() ?? 'applied') : undefined,
+    );
+  let stopWatching = () => {};
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    stopWatching = watchOwedReapply();
+  });
+  afterEach(() => {
+    stopWatching();
+    vi.useRealTimers();
+  });
+
+  it('is saved at once and applied when the tunnel has been up for 30 s: one rebuild for all of them', async () => {
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    await persistSettings({ splitTunnelApps: GAME }, { reapply: true });
+    expect(saves()).toHaveLength(2);
+    expect(saves()[1].split_tunnel_apps).toEqual(GAME);
+    await after(60_000);
+    expect(reapplies()).toHaveLength(0);
+
+    to('connected');
+    await after(SETTLE_MS - 1);
+    expect(SETTLE_MS).toBe(30_000);
+    expect(reapplies()).toHaveLength(0);
+    await after(1);
+    expect(reapplies()).toEqual([['reapply_vpn_settings', { owed: true }]]);
+
+    // Paid: the next reconnect rebuilds nothing.
+    to('reconnecting');
+    to('connected');
+    await after(60_000);
+    expect(reapplies()).toHaveLength(1);
+  });
+
+  it('a tunnel that drops again before it settled starts the wait again', async () => {
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('connected');
+    await after(20_000);
+    to('reconnecting');
+    useAppStore.setState({ notice: null });
+    await after(15_000);
+    expect(notice()).toBeNull();
+    to('connected');
+    await after(SETTLE_MS - 1);
+    expect(reapplies()).toHaveLength(0);
+    await after(1);
+    expect(reapplies()).toHaveLength(1);
+  });
+
+  // Not two reconnects, and not a switch that waits in silence.
+  it('a change made while the tunnel settles joins that one rebuild, and the app says it waits', async () => {
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    expect(notice()?.text).toBe(REAPPLY_WAITING_COPY);
+    to('connected');
+    await after(20_000);
+    useAppStore.setState({ notice: null });
+    await persistSettings({ quantumProtection: false }, { reapply: true });
+    expect(notice()?.text).toBe(REAPPLY_WAITING_COPY);
+    await after(9_999);
+    expect(reapplies()).toHaveLength(0);
+    await after(1);
+    expect(reapplies()).toHaveLength(1);
+    await after(60_000);
+    expect(reapplies()).toHaveLength(1);
+
+    // Settled: applied at once again, as a change to a live connection is.
+    useAppStore.setState({ notice: null });
+    await persistSettings({ quantumProtection: true }, { reapply: true });
+    expect(notice()).toBeNull();
+    await after(1000);
+    expect(reapplies()).toHaveLength(2);
+    expect(reapplies()[1]).toEqual(['reapply_vpn_settings']);
+  });
+
+  it('a background save waits without a word', async () => {
+    to('reconnecting');
+    await persistSettings({ customDnsEnabled: false }, { reapply: true, quiet: true });
+    expect(notice()).toBeNull();
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(1);
+  });
+
+  it.each([1000, 200])('covers a tunnel that drops inside the debounce, back after %i ms', async (gap) => {
+    to('connected');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('reconnecting');
+    await after(gap);
+    to('connected');
+    await after(SETTLE_MS - gap);
+    expect(reapplies()).toHaveLength(0);
+    await after(gap);
+    expect(reapplies()).toHaveLength(1);
+  });
+
+  it('covers a tunnel Rust saw go down first, and asks again only once it is back', async () => {
+    rustAnswers('not_connected');
+    to('connected');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    await after(60_000);
+    expect(reapplies()).toHaveLength(1);
+    to('reconnecting');
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(2);
+    to('reconnecting');
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(2);
+  });
+
+  // And it stays paid: the next drop of the new session rebuilds nothing.
+  it.each<[string, State[]]>([
+    ['a connect', ['connecting']],
+    ['a server switch', ['switching']],
+    ['Disconnect, then a connect', ['disconnecting', 'disconnected', 'connecting']],
+    ['an error, then a connect', ['error', 'connecting']],
+  ])('is paid by %s: a new tunnel was dialled from the file', async (_how, states) => {
+    newTunnel();
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    newTunnel();
+    await after(10_000);
+    states.forEach(to);
+    newTunnel();
+    await after(60_000);
+    expect(reapplies()).toHaveLength(0);
+    to('reconnecting');
+    newTunnel();
+    await after(60_000);
+    expect(reapplies()).toHaveLength(0);
+  });
+
+  // The dial that failed applied nothing, and the session runs on as it was.
+  it.each<State>(['switching', 'connecting'])(
+    'outlives a dial (%s) that failed and kept the old session: the wait starts again',
+    async (state) => {
+      to('reconnecting');
+      await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+      newTunnel();
+      await after(20_000);
+      to(state);
+      await after(15_000);
+      to('connected'); // the same tunnel
+      await after(SETTLE_MS - 1);
+      expect(reapplies()).toHaveLength(0);
+      await after(1);
+      expect(reapplies()).toEqual([['reapply_vpn_settings', { owed: true }]]);
+    },
+  );
+
+  it.each([
+    ['failed: it is applied to the old session', false, 1],
+    ['worked: the new one has it', true, 0],
+  ])('covers a server switch right after the change that %s', async (_how, worked, rebuilds) => {
+    newTunnel();
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('switching');
+    await after(5_000);
+    if (worked) newTunnel();
+    else to('connected');
+    await after(60_000);
+    expect(reapplies()).toHaveLength(rebuilds);
+  });
+
+  it('a change whose session ends right after it is left to the next connect', async () => {
+    newTunnel();
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('disconnected');
+    await after(5_000);
+    newTunnel(); // The store may not have seen `connecting`.
+    to('reconnecting');
+    newTunnel();
+    await after(60_000);
+    expect(reapplies()).toHaveLength(0);
+  });
+
+  // The change was made on a stable connection, so nothing was owed before.
+  describe('a rebuild that a server switch overtakes', () => {
+    /** Its rebuild runs, a switch starts, and `end` is how that comes out. */
+    const overtaken = async (end: () => void, answerFirst: boolean, more: object = {}) => {
+      let overtake = () => {};
+      mockedInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd !== 'reapply_vpn_settings') return undefined;
+        if (reapplies().length > 1) return 'applied';
+        return new Promise((_, reject) => {
+          overtake = () => reject({ code: 'cancelled', message: '', ...more });
+        });
+      });
+      newTunnel();
+      await persistSettings({ quantumProtection: false }, { reapply: true });
+      await after(1000);
+      expect(reapplies()).toEqual([['reapply_vpn_settings']]);
+      to('switching');
+      if (!answerFirst) end();
+      overtake();
+      await after(0);
+      if (answerFirst) end();
+    };
+
+    it.each([
+      ['the answer comes before that', true],
+      ['the answer comes after that', false],
+    ])('the switch fails: the change waits, and the old session gets it (%s)', async (_how, answerFirst) => {
+      await overtaken(() => to('connected'), answerFirst);
+      expect(useAppStore.getState().settings.quantumProtection).toBe(false);
+      expect(notice()).toMatchObject({ text: REAPPLY_WAITING_COPY, tone: 'info' });
+      await after(SETTLE_MS - 1);
+      expect(reapplies()).toHaveLength(1);
+      await after(1);
+      expect(reapplies()).toHaveLength(2);
+      expect(reapplies()[1]).toEqual(['reapply_vpn_settings', { owed: true }]);
+      await after(60_000);
+      expect(reapplies()).toHaveLength(2);
+    });
+
+    it.each<[string, () => void, boolean, object?]>([
+      ['the switch works', () => newTunnel(), true],
+      ['the switch works before the answer comes', () => newTunnel(), false],
+      ['the user disconnects', () => ['disconnecting', 'disconnected'].forEach((s) => to(s as State)), true],
+      ['Rust had put the previous settings back', () => to('connected'), true, { settings_restored: true }],
+    ])('nothing is left to apply: %s', async (_how, end, answerFirst, more) => {
+      await overtaken(end, answerFirst, more);
+      await after(60_000);
+      to('reconnecting');
+      to('connected');
+      await after(60_000);
+      expect(reapplies()).toHaveLength(1);
+    });
+  });
+
+  it('has its tries whole after an earlier change the app had given up on', async () => {
+    rustAnswers('owed', 'owed', 'not_connected');
+    const comesBack = async () => {
+      to('reconnecting');
+      to('connected');
+      await after(SETTLE_MS);
+    };
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    await comesBack();
+    await comesBack();
+    expect(notice()?.text).toBe(REAPPLY_GAVE_UP_COPY);
+    to('switching');
+    newTunnel(); // It has that change.
+    await persistSettings({ quantumProtection: false }, { reapply: true });
+    await after(1000);
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES + 1);
+    await comesBack();
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES + 2);
+  });
+
+  it('outlives its own rebuild when a newer dial supersedes that, and that one fails', async () => {
+    const answers = [
+      () => {
+        to('switching');
+        throw { code: 'cancelled', message: '' };
+      },
+      () => 'applied',
+    ];
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'reapply_vpn_settings' ? answers.shift()?.() : undefined,
+    );
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    newTunnel();
+    useAppStore.setState({ notice: null });
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(1);
+    expect(notice()).toBeNull();
+    to('connected'); // the newer dial failed too, and the old session stays
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(2);
+  });
+
+  it('is not asked for by a setting that does not shape the tunnel', async () => {
+    to('reconnecting');
+    await persistSettings({ autoConnect: true });
+    expect(notice()).toBeNull();
+    to('connected');
+    await after(60_000);
+    expect(reapplies()).toHaveLength(0);
+  });
+
+  it('a save Rust refuses owes nothing: the setting goes back, and the notice is the refusal', async () => {
+    to('reconnecting');
+    saveFails = true;
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    expect(useAppStore.getState().settings.splitTunnelingEnabled).toBe(false);
+    expect(notice()?.text).toMatch(/Couldn't save that setting/);
+    to('connected');
+    await after(60_000);
+    expect(reapplies()).toHaveLength(0);
+  });
+
+  it('a refused save does not cancel what an earlier one owes', async () => {
+    to('reconnecting');
+    await persistSettings({ splitTunnelApps: GAME }, { reapply: true });
+    saveFails = true;
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(1);
+    expect(useAppStore.getState().settings.splitTunnelApps).toEqual(GAME);
+  });
+
+  it('a settings reset is applied the same way, and says when', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => (cmd === 'reset_settings' ? true : undefined));
+    to('reconnecting');
+    await resetSettings();
+    expect(notice()?.text).toBe(RESET_WAITING_COPY);
+    to('connected');
+    await after(SETTLE_MS - 1);
+    expect(reapplies()).toHaveLength(0);
+    await after(1);
+    expect(reapplies()).toHaveLength(1);
+  });
+
+  // Rust's `owed`: the rebuild failed. An app just taken off the exceptions
+  // must not come back on to the list by itself.
+  it('survives a rebuild that fails: nothing is put back, the app says so, and it is tried once more', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'reapply_vpn_settings') return undefined;
+      // The old tunnel went with the rebuild: Rust reconnects the session.
+      to('switching');
+      to('reconnecting');
+      return 'owed';
+    });
+    useAppStore.setState({ settings: { ...defaultSettings, splitTunnelingEnabled: true, splitTunnelApps: GAME } });
+    to('reconnecting');
+    await persistSettings({ splitTunnelApps: [] }, { reapply: true });
+    const comesBack = async () => {
+      to('reconnecting');
+      to('connected');
+      await after(SETTLE_MS);
+    };
+    await comesBack();
+    expect(reapplies()).toHaveLength(1);
+    expect(useAppStore.getState().settings.splitTunnelApps).toEqual([]);
+    expect(saves()).toHaveLength(1);
+    expect(mockedInvoke.mock.calls.some(([c]) => c === 'get_settings')).toBe(false);
+    expect(notice()).toMatchObject({ text: REAPPLY_KEPT_COPY, tone: 'danger', actionLabel: 'Retry' });
+
+    await comesBack();
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES);
+    expect(notice()).toMatchObject({ text: REAPPLY_GAVE_UP_COPY, tone: 'danger', actionLabel: 'Retry' });
+    // A setting that cannot work here must not cut the connection for ever.
+    await comesBack();
+    await comesBack();
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES);
+
+    // The next change gets its own tries, and takes this one with it.
+    to('reconnecting');
+    await persistSettings({ quantumProtection: false }, { reapply: true });
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES + 1);
+    expect(reapplies().slice(-1)[0]).toEqual(['reapply_vpn_settings', { owed: true }]);
+  });
+
+  it('survives a rebuild that failed and kept the old session, also when that status comes after the answer', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'reapply_vpn_settings') return undefined;
+      to('switching');
+      return 'owed';
+    });
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('connected');
+    await after(SETTLE_MS);
+    expect(notice()?.text).toBe(REAPPLY_KEPT_COPY);
+    to('connected');
+    // Not by itself on this session: after the next reconnect.
+    await after(60_000);
+    expect(reapplies()).toHaveLength(1);
+    to('reconnecting');
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(2);
+  });
+
+  it('Retry applies it at once, and while reconnecting it waits again', async () => {
+    rustAnswers('owed', 'owed');
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('connected');
+    await after(SETTLE_MS);
+    notice()?.onAction?.();
+    await after(0);
+    expect(reapplies()).toHaveLength(2);
+    to('reconnecting');
+    notice()?.onAction?.();
+    await after(60_000);
+    expect(reapplies()).toHaveLength(2);
+    expect(notice()?.text).toBe(REAPPLY_WAITING_COPY);
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(3);
+  });
+
+  // The notice is gone after 8 seconds; the change may be owed for hours.
+  it.each([
+    ['Home', () => <HomeBanners onAction={() => {}} />],
+    ['VPN Settings', () => <VpnSettings />],
+  ])('%s shows it with Retry for as long as it is owed, and says when the app stops trying', async (_screen, ui) => {
+    rustAnswers('owed', 'owed', 'owed');
+    to('reconnecting');
+    const { unmount } = render(ui());
+    const retry = () => screen.queryByRole('button', { name: 'Retry' });
+    const comesBack = async () => {
+      act(() => to('reconnecting'));
+      act(() => to('connected'));
+      await shownAfter(SETTLE_MS);
+    };
+    await act(async () => {
+      await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    });
+    expect(retry()).toBeNull(); // It waits, and nothing has failed.
+
+    await comesBack();
+    expect(screen.getByText(REAPPLY_KEPT_COPY)).toBeInTheDocument();
+    await comesBack();
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES);
+    expect(screen.queryByText(REAPPLY_KEPT_COPY)).toBeNull();
+    const line = screen.getByText(REAPPLY_GAVE_UP_COPY);
+    // A screen reader hears the notice, once. The line itself is not read out
+    // again each time a screen shows it.
+    expect(line.closest('[aria-live], [role="status"], [role="alert"]')).toBeNull();
+    useAppStore.setState({ notice: null });
+    await shownAfter(60 * 60_000);
+    act(() => to('reconnecting'));
+    expect(retry()).not.toBeNull();
+    expect(notice()).toBeNull();
+    act(() => to('connected'));
+
+    // Retry that fails too: still owed, still there. Retry that works: gone.
+    fireEvent.click(retry()!);
+    await shownAfter(0);
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES + 1);
+    expect(retry()).not.toBeNull();
+    fireEvent.click(retry()!);
+    await shownAfter(0);
+    expect(reapplies()).toHaveLength(MAX_OWED_TRIES + 2);
+    expect(retry()).toBeNull();
+    unmount();
+  });
+
+  it.each<State>(['disconnected', 'error'])('the line goes when the session ends (%s)', async (state) => {
+    rustAnswers('owed');
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    newTunnel();
+    await after(SETTLE_MS);
+    render(<HomeBanners onAction={() => {}} />);
+    expect(screen.getByText(REAPPLY_KEPT_COPY)).toBeInTheDocument();
+    act(() => to(state));
+    act(() => newTunnel());
+    expect(screen.queryByText(REAPPLY_KEPT_COPY)).toBeNull();
+  });
+
+  it('the line goes during a server switch, comes back with the old session, and goes with a new one', async () => {
+    rustAnswers('owed');
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    newTunnel();
+    await after(SETTLE_MS);
+    render(<HomeBanners onAction={() => {}} />);
+    const line = () => screen.queryByText(REAPPLY_KEPT_COPY);
+    expect(line()).not.toBeNull();
+    act(() => to('switching'));
+    expect(line()).toBeNull();
+    notice()?.onAction?.(); // Retry on the notice: the dial reads the file itself.
+    act(() => to('connected'));
+    expect(line()).not.toBeNull();
+    act(() => to('switching'));
+    act(() => newTunnel());
+    expect(line()).toBeNull();
+    await after(60_000);
+    expect(reapplies()).toHaveLength(1);
+  });
+
+  it('a session that ended with the rebuild owes nothing', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'reapply_vpn_settings') return undefined;
+      to('switching');
+      to('error');
+      throw { code: 'server_error', message: 'x' };
+    });
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    to('connected');
+    await after(SETTLE_MS);
+    expect(reapplies()).toHaveLength(1);
+    render(<HomeBanners onAction={() => {}} />);
+    act(() => newTunnel());
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('a drop right at the rebuild is not a try', async () => {
+    rustAnswers('not_connected', 'owed', 'owed');
+    const comesBack = async () => {
+      to('reconnecting');
+      to('connected');
+      await after(SETTLE_MS);
+    };
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    for (let i = 0; i < 4; i++) await comesBack();
+    expect(reapplies()).toHaveLength(1 + MAX_OWED_TRIES);
+    expect(notice()?.text).toBe(REAPPLY_GAVE_UP_COPY);
+  });
+
+  it('the next change on a settled connection takes what is owed along, with its tries whole', async () => {
+    rustAnswers('owed', 'owed', 'owed');
+    const comesBack = async () => {
+      to('reconnecting');
+      to('connected');
+      await after(SETTLE_MS);
+    };
+    to('reconnecting');
+    await persistSettings({ splitTunnelingEnabled: true }, { reapply: true });
+    await comesBack();
+    await comesBack();
+    expect(notice()?.text).toBe(REAPPLY_GAVE_UP_COPY);
+    await persistSettings({ quantumProtection: false }, { reapply: true });
+    await after(1000);
+    expect(reapplies()).toHaveLength(3);
+    expect(reapplies()[2]).toEqual(['reapply_vpn_settings', { owed: true }]);
+    expect(notice()?.text).toBe(REAPPLY_KEPT_COPY);
+  });
+
+  it('VPN Settings says when a change applies while reconnecting', () => {
+    to('reconnecting');
+    render(<VpnSettings />);
+    expect(
+      screen.getByText('Changes apply once you have been connected again for 30 seconds (brief reconnect).'),
+    ).toBeInTheDocument();
+  });
+
+  it('is watched by the session controller', () => {
+    const controller = readFileSync(resolve(__dirname, '../session/controller.tsx'), 'utf8');
+    expect(controller).toContain('useEffect(() => watchOwedReapply(), []);');
+    const mounted = controller.slice(controller.indexOf('export function VpnSessionController()'));
+    expect(mounted).toContain('useOwedReapply();');
   });
 });
 

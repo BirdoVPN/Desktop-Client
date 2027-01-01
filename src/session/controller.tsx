@@ -44,6 +44,7 @@ import {
   persistSettings,
   reloadSettings,
   watchKillSwitchAcrossDials,
+  watchOwedReapply,
 } from '@/session/settings-persist';
 import { useCustomDnsGate } from '@/session/custom-dns-gate';
 import { recordConsentInRust, UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
@@ -619,6 +620,11 @@ function useKillSwitchAcrossDials(): void {
   useEffect(() => watchKillSwitchAcrossDials(), []);
 }
 
+/** A setting changed during a reconnect, applied once it is up (`watchOwedReapply`). */
+function useOwedReapply(): void {
+  useEffect(() => watchOwedReapply(), []);
+}
+
 /** Renderless. Mounted by App for the whole signed-in session. */
 export function VpnSessionController(): null {
   useStatusSync();
@@ -638,5 +644,6 @@ export function VpnSessionController(): null {
   useQuotaWarning();
   useDeviceNotice();
   useKillSwitchAcrossDials();
+  useOwedReapply();
   return null;
 }

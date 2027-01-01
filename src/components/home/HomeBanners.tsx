@@ -8,6 +8,8 @@
  * nothing said why (W2-008). It now reads the error Rust attaches to the
  * status, or the one the user's own command returned, mapped by code.
  *
+ * And a saved change that is not in force, which VPN Settings shows
+ * too (`NotInForceBanner`).
  * And a connection without the Stealth Mode that is switched on, because the
  * plan does not include it (`STEALTH_NOT_IN_PLAN_COPY`).
  */
@@ -21,6 +23,7 @@ import { useAppStore } from '@/store/app-store';
 import { selectStealthNotInPlan } from '@/store/selectors';
 import { persistSettings } from '@/session/settings-persist';
 import { isMacPlatform } from '@/utils/helpers';
+import { retryOwed, useNotInForce } from '@/session/settings-persist';
 
 const ACTION_LABEL: Record<Exclude<ErrorAction, null | 'update' | 'sign_in'>, string> = {
   appeal: 'Ask for a review',
@@ -126,8 +129,22 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
           onAction={action ? () => onAction(action) : undefined}
         />
       )}
+
+      <NotInForceBanner />
     </>
   );
+}
+
+/**
+ * A saved change that could not be applied to this connection, with Retry, for
+ * as long as that is so. The notice raised when it happened lasts 8 seconds.
+ * That notice is also what a screen reader hears, once: this is no live
+ * region, so it is not read out again on every screen that shows it.
+ */
+export function NotInForceBanner() {
+  const text = useNotInForce();
+  if (!text) return null;
+  return <BannerRow icon={TriangleAlert} tone="warning" text={text} actionLabel="Retry" onAction={retryOwed} />;
 }
 
 const BANNER_TONE = {

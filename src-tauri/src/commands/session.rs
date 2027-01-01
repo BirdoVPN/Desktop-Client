@@ -117,6 +117,24 @@ pub(crate) enum ConnectPurpose {
     SettingsReapply {
         fallback_reason: Option<&'static str>,
     },
+    /// A settings change that waited for an auto-reconnect to end is being
+    /// applied to the live session. Dialled like
+    /// [`SettingsReapply`](Self::SettingsReapply). When it fails, the change
+    /// stays saved, and a session whose old tunnel is gone goes back to the
+    /// auto-reconnect ([`fail_connect`]): the user asked for nothing just now
+    /// and expects to stay protected.
+    OwedSettings {
+        fallback_reason: Option<&'static str>,
+    },
+}
+
+/// Whether a connect for `purpose` that failed with its old session gone goes
+/// back to the auto-reconnect instead of ending in `Error`.
+/// `on_record`: there is a session to recover. The loop re-dials what is on
+/// record, and that is stored only by a connect that succeeded: the server
+/// and the settings the session ran on before the change.
+fn goes_back_to_auto_reconnect(purpose: ConnectPurpose, on_record: bool) -> bool {
+    on_record && matches!(purpose, ConnectPurpose::OwedSettings { .. })
 }
 
 /// What one attempt learned that the failure path needs.
@@ -312,7 +330,7 @@ pub(crate) async fn connect_session_for(
 
     let result = match result {
         Ok(()) => Ok(()),
-        Err(error) => Err(fail_connect(app, error, &ctx).await),
+        Err(error) => Err(fail_connect(app, error, &ctx, purpose).await),
     };
     ConnectOutcome {
         epoch: Some(epoch),
@@ -427,6 +445,7 @@ async fn dial<S: DialSteps>(
     let (first_transport, adaptive) = match purpose {
         ConnectPurpose::User => (None, true),
         ConnectPurpose::SettingsReapply { fallback_reason } => (fallback_reason, false),
+        ConnectPurpose::OwedSettings { fallback_reason } => (fallback_reason, false),
     };
     let mut result = steps.attempt_once(target, first_transport).await;
     // MR-2514: the server's first handshake never completed: no answer, or
@@ -1135,7 +1154,12 @@ fn failure_outcome(
 
 /// Land a failed user connect in a state the contract can explain (W1-010):
 /// never an unexplained block, never a silent revert to another server.
-async fn fail_connect(app: &AppHandle, error: IpcError, ctx: &AttemptContext) -> IpcError {
+async fn fail_connect(
+    app: &AppHandle,
+    error: IpcError,
+    ctx: &AttemptContext,
+    purpose: ConnectPurpose,
+) -> IpcError {
     let vm = app.state::<VpnManager>();
     // Under the commit lock, like a successful commit: a disconnect landing
     // now must not have its `disconnected` overwritten by this `error`, nor a
@@ -1190,6 +1214,10 @@ async fn fail_connect(app: &AppHandle, error: IpcError, ctx: &AttemptContext) ->
         }
         FailureOutcome::Error { hold_block } => hold_block,
     };
+    let ar = app.state::<AutoReconnectService>();
+    let back_to_auto_reconnect =
+        goes_back_to_auto_reconnect(purpose, ar.current_info().await.is_some());
+    let hold_block = hold_block || back_to_auto_reconnect;
     tracing::error!("Connect failed: {}", error);
 
     // The UI shows `kill_switch_blocking` with a working Disconnect, which is
@@ -1217,6 +1245,28 @@ async fn fail_connect(app: &AppHandle, error: IpcError, ctx: &AttemptContext) ->
         .is_err();
     }
     let held = vm.holds_tunnel().await;
+    // A fresh loop recovers the session from here, as after any other
+    // drop: with its whole budget, and to its own give-up. Still under the
+    // commit lock, so a Disconnect either came first (`cancelled` above) or
+    // stops this loop. A tunnel the block could not cover is left to the
+    // loop's own teardown, which holds it the same way (MR-2071).
+    if back_to_auto_reconnect {
+        tracing::warn!("The settings change could not be applied — reconnecting the session");
+        let recovering = ConnectionState::Reconnecting {
+            attempt: 1,
+            last_error: Some(error.clone()),
+        };
+        if held && !keep_tunnel {
+            let _ = vm.disconnect_to(recovering).await;
+        } else {
+            let _ = vm.set_state(recovering).await;
+        }
+        app.state::<XrayManager>().stop().await;
+        if let Err(e) = ar.start().await {
+            tracing::warn!("Failed to restart auto-reconnect: {}", e);
+        }
+        return error;
+    }
     let error = if held && keep_tunnel {
         tracing::error!(
             "The kill switch could not block traffic — keeping the tunnel in place, so \
@@ -2821,6 +2871,45 @@ mod lifecycle_tests {
         );
     }
 
+    /// A rebuild for a change that was owed, failed with the old
+    /// tunnel gone, goes back to the auto-reconnect behind the block. It never
+    /// ends in `Error`, where nothing dials again. Every other connect ends as
+    /// before, and so does one with no session on record to recover.
+    #[test]
+    fn a_failed_rebuild_for_an_owed_change_goes_back_to_the_auto_reconnect() {
+        use super::{goes_back_to_auto_reconnect, ConnectPurpose};
+        let owed = ConnectPurpose::OwedSettings {
+            fallback_reason: None,
+        };
+        let live = ConnectPurpose::SettingsReapply {
+            fallback_reason: None,
+        };
+        assert!(goes_back_to_auto_reconnect(owed, true));
+        assert!(!goes_back_to_auto_reconnect(owed, false));
+        assert!(!goes_back_to_auto_reconnect(live, true));
+        assert!(!goes_back_to_auto_reconnect(ConnectPurpose::User, true));
+
+        order(
+            body("async fn fail_connect("),
+            &[
+                "let _commit = vm.lock_commit().await;",
+                "FailureOutcome::Cancelled => return IpcError::cancelled(),",
+                "goes_back_to_auto_reconnect(purpose, ar.current_info().await.is_some());",
+                "let hold_block = hold_block || back_to_auto_reconnect;",
+                "if hold_block {",
+                "killswitch::activate_killswitch().await;",
+                "if back_to_auto_reconnect {",
+                "ConnectionState::Reconnecting {",
+                "if held && !keep_tunnel {",
+                "vm.disconnect_to(recovering).await;",
+                "app.state::<XrayManager>().stop().await;",
+                "ar.start().await",
+                "return error;",
+                "ConnectionState::Error(error.clone())",
+            ],
+        );
+    }
+
     /// MR-2070: a failed connect that still holds a tunnel holds the block
     /// before that tunnel goes — a dead one too, which the start of the
     /// connect did not count as live (the kill switch keeps one in place while
@@ -2876,9 +2965,27 @@ mod lifecycle_tests {
             super::kept_tunnel_error().code,
             crate::commands::ipc_error::IpcErrorCode::KillswitchFailed
         );
-        // A kept tunnel is torn down nowhere else on the way out, and is
-        // kept nowhere else.
-        assert_eq!(failed.matches("disconnect_to(").count(), 1);
+        // A held tunnel goes down in two places on the way out, back to the
+        // auto-reconnect and into the error. Both come after the
+        // block was tried, and each only where that covers the teardown: a
+        // kept tunnel is torn down in neither, and is kept nowhere else.
+        let tried = failed
+            .find("keep_tunnel = crate::vpn::reconnect_policy::teardown_covered(")
+            .unwrap();
+        let guards: Vec<&str> = failed
+            .match_indices("disconnect_to(")
+            .map(|(at, _)| {
+                assert!(tried < at, "torn down before the block was tried");
+                let mut above = failed[..at].lines().rev().map(str::trim);
+                above.find(|line| line.ends_with('{')).unwrap()
+            })
+            .collect();
+        assert_eq!(guards, ["if held && !keep_tunnel {", "} else if held {"]);
+        assert!(failed.replace('\r', "").contains(
+            "    if held && keep_tunnel {\n        \
+             vm.keep_tunnel_in_error(error.clone()).await;\n    \
+             } else if held {\n"
+        ));
         assert_eq!(failed.matches("keep_tunnel_in_error(").count(), 1);
     }
 
@@ -3556,6 +3663,24 @@ mod dial_tests {
             &mut world,
             &picked_by(SelectionOrigin::Automatic, "srv-fra"),
             ConnectPurpose::SettingsReapply {
+                fallback_reason: STEALTH,
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(world.dialled(), vec![("srv-fra", STEALTH)]);
+        assert_eq!(world.list_fetches, 0);
+    }
+
+    /// Nor is the rebuild for a change that was owed: one attempt, on
+    /// the server and the transport the session already has.
+    #[tokio::test]
+    async fn a_rebuild_for_an_owed_change_is_never_moved() {
+        let mut world = World::answering([Err(unanswered()), Ok(()), Ok(())]);
+        let result = dial(
+            &mut world,
+            &picked_by(SelectionOrigin::Automatic, "srv-fra"),
+            ConnectPurpose::OwedSettings {
                 fallback_reason: STEALTH,
             },
         )

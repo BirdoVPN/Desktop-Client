@@ -1242,6 +1242,10 @@ pub enum ReapplyOutcome {
     /// back and the session runs on them; the UI re-reads its settings and
     /// says so.
     Reverted,
+    /// A change that waited for a reconnect to end could not be applied.
+    /// It stays saved, and the session runs on, or is being
+    /// reconnected, on the settings it had: the UI still owes it.
+    Owed,
 }
 
 /// Live-reapply tunnel-affecting settings to the ACTIVE session (mobile parity).
@@ -1262,8 +1266,18 @@ pub enum ReapplyOutcome {
 /// went down (a failure before the old tunnel was touched keeps it, W1-010).
 /// Only if THAT fails does the rebuild end in `error`, with the block held
 /// where the kill switch is armed and a working Disconnect, as before.
+///
+/// `owed` is a change saved while the app was reconnecting, applied
+/// now that the tunnel has been up for a while. It is never reverted: the
+/// choice was made, and may be a Kill Switch exception taken away. A rebuild
+/// that fails leaves it saved and owed, and a session whose tunnel went with
+/// it goes back to the auto-reconnect ([`keep_owed_change`]).
 #[tauri::command]
-pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcError> {
+pub async fn reapply_vpn_settings(
+    app: AppHandle,
+    owed: Option<bool>,
+) -> Result<ReapplyOutcome, IpcError> {
+    let owed = owed.unwrap_or(false);
     let vm = app.state::<VpnManager>();
     if !vm.get_state().await.is_tunnel_active() {
         tracing::debug!("reapply_vpn_settings: no active session — applies at next connect");
@@ -1302,11 +1316,14 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
         info.server_id
     );
     let target = ConnectTarget::of(&info);
-    let purpose = ConnectPurpose::SettingsReapply {
-        fallback_reason: info
-            .fallback_reason
-            .as_deref()
-            .and_then(known_fallback_reason),
+    let fallback_reason = info
+        .fallback_reason
+        .as_deref()
+        .and_then(known_fallback_reason);
+    let purpose = if owed {
+        ConnectPurpose::OwedSettings { fallback_reason }
+    } else {
+        ConnectPurpose::SettingsReapply { fallback_reason }
     };
     let rebuild = connect_session_for(&app, target.clone(), purpose, None).await;
     let error = match rebuild.result {
@@ -1328,6 +1345,12 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
         Ok(()) => return Ok(ReapplyOutcome::Applied),
         Err(error) => error,
     };
+    if owed {
+        return keep_owed_change(vm.get_state().await, error, || {
+            reapply_kill_switch_settings(&app, rebuild.epoch)
+        })
+        .await;
+    }
     revert_failed_reapply(
         &AppRevert {
             app: &app,
@@ -1340,6 +1363,40 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
         rebuild.epoch,
     )
     .await
+}
+
+/// The rebuild for a change that was owed failed with `error` and left the
+/// session in `state`. The change stays saved.
+///
+/// Still connected: the old tunnel was never touched, and the session runs on.
+/// `refresh_block` rebuilds a block in force with the saved settings, so an
+/// app just taken off the exceptions is not let through it any longer.
+/// Reconnecting: `session::fail_connect` handed the session back to the
+/// auto-reconnect, behind a block made from the saved settings already.
+/// Anything else, and the user's own Disconnect, ended the session: the next
+/// connect reads the file, and the error says what happened.
+async fn keep_owed_change<F, Fut>(
+    state: ConnectionState,
+    error: IpcError,
+    refresh_block: F,
+) -> Result<ReapplyOutcome, IpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if error.code == IpcErrorCode::Cancelled {
+        return Err(error);
+    }
+    match state {
+        ConnectionState::Connected => refresh_block().await,
+        ConnectionState::Reconnecting { .. } => {}
+        _ => return Err(error),
+    }
+    tracing::warn!(
+        "The settings change could not be applied ({:?}) — it stays saved and is tried again",
+        error.code
+    );
+    Ok(ReapplyOutcome::Owed)
 }
 
 /// What the revert of a failed reapply does to the world, apart from the
@@ -1736,6 +1793,65 @@ mod revert_tests {
             .unwrap_err();
         assert!(error.settings_restored);
         assert_eq!(world.log(), ["restore", "kill switch for None"]);
+    }
+
+    /// A change that was owed and could not be applied is never
+    /// reverted. It stays owed while there is a session, on the old tunnel
+    /// (whose block is rebuilt from the saved settings) or in the hands of the
+    /// auto-reconnect. A session that ended, by the user or not, reports the
+    /// error and owes nothing.
+    #[tokio::test]
+    async fn an_owed_change_that_fails_stays_saved_and_owed() {
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 1,
+            last_error: None,
+        };
+        for (state, refreshed) in [(ConnectionState::Connected, 1), (reconnecting.clone(), 0)] {
+            let refreshes = std::cell::Cell::new(0);
+            let outcome = keep_owed_change(state.clone(), handshake_failed(), || async {
+                refreshes.set(refreshes.get() + 1);
+            })
+            .await;
+            assert_eq!(outcome.unwrap(), ReapplyOutcome::Owed, "{state:?}");
+            assert_eq!(refreshes.get(), refreshed, "{state:?}");
+        }
+        for (state, error) in [
+            (reconnecting, IpcError::cancelled()),
+            (ConnectionState::Connected, IpcError::cancelled()),
+            (ConnectionState::Disconnected, handshake_failed()),
+            (
+                ConnectionState::Error(handshake_failed()),
+                handshake_failed(),
+            ),
+        ] {
+            let code = error.code;
+            let refreshes = std::cell::Cell::new(0);
+            let reported = keep_owed_change(state, error, || async {
+                refreshes.set(refreshes.get() + 1);
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(reported.code, code);
+            assert_eq!(refreshes.get(), 0);
+            assert!(!reported.settings_restored, "nothing was saved back");
+        }
+        assert_eq!(
+            serde_json::to_value(ReapplyOutcome::Owed).unwrap(),
+            serde_json::json!("owed")
+        );
+
+        // The command: an owed change has its own purpose, and returns before
+        // the revert, which saves the previous settings back.
+        let source = include_str!("vpn.rs").replace('\r', "");
+        let command = &source[source.find("pub async fn reapply_vpn_settings(").unwrap()..];
+        let command = &command[..command.find("\n}\n").unwrap()];
+        let at = |needle: &str| command.find(needle).expect(needle);
+        assert!(at("let purpose = if owed {") < at("ConnectPurpose::OwedSettings {"));
+        assert!(at("ConnectPurpose::OwedSettings {") < at("connect_session_for("));
+        assert!(
+            at("    if owed {\n        return keep_owed_change(") < at("revert_failed_reapply(")
+        );
+        assert!(at("reapply_kill_switch_settings(&app,") < at("revert_failed_reapply("));
     }
 
     /// WIN3-005 / REVIEW-WIN4-001: the block in force is rebuilt with the
