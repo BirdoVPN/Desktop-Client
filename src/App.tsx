@@ -18,6 +18,7 @@ import { UpdateRequired, type RequiredUpdate } from '@/components/UpdateRequired
 import { VpnSessionController } from '@/session/controller';
 import { endSession } from '@/session/session';
 import { checkForUpdates } from '@/session/updater';
+import { watchVpnEndedWithSignIn } from '@/session/vpn-ended';
 import { applyWindowPlacement } from '@/lib/window-placement';
 import { installBrowserShortcutGuard } from '@/lib/keyboard';
 import { motion as motionTokens } from '@/lib/birdo-theme';
@@ -91,6 +92,10 @@ function App() {
       unlisten.then((fn) => fn()).catch(() => {});
     };
   }, []);
+
+  // Here and not in the session controller, which is gone when the
+  // window has gone to Login before Rust is done (`expireSession`).
+  useEffect(() => watchVpnEndedWithSignIn(), []);
 
   // Hide App Contents (the biometric cover). It covers the SCREEN only: the
   // session controller below keeps running behind it, so the VPN — including

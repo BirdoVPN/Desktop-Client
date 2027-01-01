@@ -28,7 +28,14 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { parseServers, parseSessionExpired, parseVpnStats, parseVpnStatus, toIpcError } from '@/lib/ipc';
+import {
+  parseServers,
+  parseSessionExpired,
+  parseVpnEnded,
+  parseVpnStats,
+  parseVpnStatus,
+  toIpcError,
+} from '@/lib/ipc';
 import { connectMultiHop, connectToServer, disconnectVpn } from '@/session/vpn-actions';
 import { persistSettings } from '@/session/settings-persist';
 import { useAppStore, type Server } from '@/store/app-store';
@@ -232,6 +239,17 @@ describe('session-expired (contract §3.3)', () => {
     expect(parseSessionExpired({ reason: 'deleted' })).toBe('deleted');
     expect(parseSessionExpired({ reason: 'Deleted' })).toBe('expired');
     expect(parseSessionExpired({ reason: 42 })).toBe('expired');
+  });
+
+  it('says that the VPN ended with it only when Rust says exactly that', () => {
+    expect(parseVpnEnded({ vpnEnded: true, killSwitchEnded: true })).toBe('vpn_and_kill_switch');
+    for (const killSwitchEnded of [false, undefined, 'true']) {
+      expect(parseVpnEnded({ vpnEnded: true, killSwitchEnded })).toBe('vpn');
+    }
+    for (const vpnEnded of [false, undefined, 'true']) {
+      expect(parseVpnEnded({ reason: 'expired', vpnEnded, killSwitchEnded: true })).toBeNull();
+    }
+    for (const raw of [null, 1]) expect(parseVpnEnded(raw)).toBeNull();
   });
 });
 

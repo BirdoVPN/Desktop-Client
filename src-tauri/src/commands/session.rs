@@ -36,8 +36,8 @@ use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::{ReconnectInfo, SERVER_LIST_TIMEOUT};
 use crate::vpn::birdo_pq::PqSession;
 use crate::vpn::manager::{
-    ConnectPhase, ConnectionState, DialFor, HeldTunnel, MultiHopStatus, RelayTarget, SessionLabel,
-    VpnManager,
+    ConnectPhase, ConnectionState, DialFor, HeldTunnel, MultiHopStatus, PublishedStatus,
+    RelayTarget, SessionLabel, VpnManager,
 };
 use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
@@ -1931,21 +1931,64 @@ async fn end_the_tunnel(app: &AppHandle, reason: EndReason) {
 
 static EXPIRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// What the user counts on while a sign-in is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protection {
+    /// A session is up or being restored, or the kill switch holds the traffic.
+    vpn: bool,
+    /// And the kill switch is on for it.
+    kill_switch: bool,
+}
+
+/// [`Protection`] right now. Asked at the moment the server refuses the
+/// sign-in and not in the teardown: the reconnect loop meets the same refusal,
+/// and by then it may have given up and lifted the block itself.
+pub fn protection_now(app: &AppHandle) -> Protection {
+    protection(
+        &app.state::<VpnManager>().published(),
+        killswitch::is_enabled(),
+    )
+}
+
+/// [`protection_now`] for a status and the kill switch's own state.
+fn protection(now: &PublishedStatus, kill_switch_on: bool) -> Protection {
+    let vpn = counts_on_the_vpn(&now.state, now.kill_switch_blocking);
+    Protection {
+        vpn,
+        kill_switch: vpn && (kill_switch_on || now.kill_switch_blocking),
+    }
+}
+
+/// Not a first connect: nothing was protected yet. Not a Disconnect under way:
+/// that is the user's own end.
+fn counts_on_the_vpn(state: &ConnectionState, blocking: bool) -> bool {
+    match state {
+        ConnectionState::Connected
+        | ConnectionState::Reconnecting { .. }
+        | ConnectionState::Switching => true,
+        ConnectionState::Disconnecting => false,
+        ConnectionState::Disconnected | ConnectionState::Connecting | ConnectionState::Error(_) => {
+            blocking
+        }
+    }
+}
+
 /// Contract §3.3: the sign-in session is over. Tear the VPN down, clear the
 /// tokens and tell the UI, which routes to sign-in with a banner.
 /// `ended.stored`: whether the keystore's copy goes too — only when the
 /// server rejected the refresh token itself (`session_gate::StoredSession`).
+/// `had`: [`protection_now`] at the refusal.
 /// Idempotent: every request in flight can report the same rejection.
-pub async fn handle_session_expired(app: &AppHandle, ended: EndedSession) {
+pub async fn handle_session_expired(app: &AppHandle, ended: EndedSession, had: Protection) {
     if EXPIRY_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
-    end_expired(app, ended).await;
+    end_expired(app, ended, had).await;
     EXPIRY_IN_FLIGHT.store(false, Ordering::SeqCst);
 }
 
 /// [`handle_session_expired`] once it is the only one running.
-async fn end_expired(app: &AppHandle, ended: EndedSession) {
+async fn end_expired(app: &AppHandle, ended: EndedSession, had: Protection) {
     let api = app.state::<BirdoApi>();
     // MR-2613 (D-2): during a Sign Out, the Sign Out ends the session. A
     // request the latch answered `NotAuthenticated` reaches the UI as
@@ -2020,9 +2063,29 @@ async fn end_expired(app: &AppHandle, ended: EndedSession) {
     // nothing that tells a revoked session apart from an expired one.
     // MR-2517: "deleted" puts Login's account-deleted notice up
     // (`src/session/controller.tsx`).
+    // Nobody pressed Disconnect, so the UI has to say that the VPN and
+    // the block are gone. Not while a block is still up: that one is the
+    // window's question (`keeps_held_block`), or a lift that has not worked.
+    let blocking = app.state::<VpnManager>().published().kill_switch_blocking;
+    let vpn_ended = had.vpn && !blocking;
+    let kill_switch_ended = had.kill_switch && !blocking;
+    if vpn_ended {
+        tracing::warn!(
+            "The VPN is off, because the sign-in ended (kill switch: {})",
+            if kill_switch_ended {
+                "off with it"
+            } else {
+                "was not on"
+            }
+        );
+    }
     let _ = app.emit(
         "session-expired",
-        serde_json::json!({ "reason": if deleted { "deleted" } else { "expired" } }),
+        serde_json::json!({
+            "reason": if deleted { "deleted" } else { "expired" },
+            "vpnEnded": vpn_ended,
+            "killSwitchEnded": kill_switch_ended,
+        }),
     );
 }
 
@@ -2045,6 +2108,7 @@ async fn end_expired(app: &AppHandle, ended: EndedSession) {
 /// launch re-checks it. Idempotent, like `handle_session_expired`.
 #[tauri::command]
 pub async fn end_expired_session(app: AppHandle) {
+    let had = protection_now(&app);
     // The session the UI saw end is the one in memory now.
     let expired = app
         .state::<BirdoApi>()
@@ -2058,6 +2122,7 @@ pub async fn end_expired_session(app: AppHandle) {
             stored: StoredSession::Keep,
             account_deleted: false,
         },
+        had,
     )
     .await;
 }
@@ -2732,14 +2797,14 @@ mod lifecycle_tests {
         order(
             body("pub async fn end_expired_session("),
             &[
+                "let had = protection_now(&app);",
                 ".access_token_value()",
                 "stored: StoredSession::Keep",
                 "account_deleted: false",
             ],
         );
-        assert!(
-            body("pub async fn handle_session_expired(").contains("end_expired(app, ended).await")
-        );
+        assert!(body("pub async fn handle_session_expired(")
+            .contains("end_expired(app, ended, had).await"));
         let handled = body("async fn end_expired(");
         order(
             handled,
@@ -2768,6 +2833,95 @@ mod lifecycle_tests {
             !handled.contains("api.clear_tokens()")
                 && handled.matches(".clear_tokens().await").count() == 1,
             "an unconditional clear wipes a session signed in during the teardown"
+        );
+    }
+
+    /// What the user counts on while the sign-in is refused. A first
+    /// connect protected nobody yet, and a Disconnect under way is the user's.
+    #[test]
+    fn the_vpn_counts_as_on_until_the_user_ends_it() {
+        use super::{counts_on_the_vpn, ConnectionState::*, IpcError, IpcErrorCode};
+        let reconnecting = Reconnecting {
+            attempt: 1,
+            last_error: None,
+        };
+        let error = Error(IpcError::new(IpcErrorCode::ServerUnreachable, "no"));
+        for state in [&Connected, &reconnecting, &Switching] {
+            assert!(counts_on_the_vpn(state, false), "{state:?}");
+            assert!(counts_on_the_vpn(state, true), "{state:?}, blocked");
+        }
+        for state in [&Disconnected, &Connecting, &error] {
+            assert!(!counts_on_the_vpn(state, false), "{state:?}");
+            assert!(counts_on_the_vpn(state, true), "{state:?}, blocked");
+        }
+        for blocking in [false, true] {
+            assert!(!counts_on_the_vpn(&Disconnecting, blocking), "{blocking}");
+        }
+    }
+
+    /// Asked at the refusal, the answer is "on". The reconnect loop
+    /// meets the same refusal, gives up and lifts the block; asked after that,
+    /// it would be "off", and the user would be told nothing.
+    #[tokio::test]
+    async fn what_the_user_counts_on_is_gone_once_the_reconnect_loop_gave_up() {
+        use super::{protection, ConnectionState, IpcError, Protection, VpnManager};
+        use crate::vpn::manager::BlockProbe;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BLOCK: AtomicBool = AtomicBool::new(true);
+        let vm = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: BLOCK.load(Ordering::SeqCst),
+            holds_block_while_connected: false,
+            permits_tunnel: false,
+            held_over: false,
+        });
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 1,
+            last_error: None,
+        };
+        vm.set_state(reconnecting).await.unwrap();
+        let had = protection(&vm.published(), true);
+        assert!(had.vpn && had.kill_switch, "{had:?}");
+
+        vm.end_in_error(IpcError::session_expired(), None).await;
+        BLOCK.store(false, Ordering::SeqCst);
+        vm.refresh_status();
+        let nothing = Protection {
+            vpn: false,
+            kill_switch: false,
+        };
+        assert_eq!(protection(&vm.published(), true), nothing);
+
+        // Without the kill switch: the VPN alone.
+        vm.set_state(ConnectionState::Connected).await.unwrap();
+        let had = protection(&vm.published(), false);
+        assert!(had.vpn && !had.kill_switch, "{had:?}");
+    }
+
+    /// It is asked at the refusal, before the reconnect loop has its
+    /// answer, and the UI is told after the teardown, once no block is left.
+    #[test]
+    fn a_sign_in_the_server_ends_says_that_the_vpn_ended_with_it() {
+        const MAIN: &str = include_str!("../main.rs");
+        let handler = &MAIN[MAIN.find("session_gate::set_handler(").expect("it")..];
+        order(
+            handler,
+            &[
+                "let had = commands::session::protection_now(&app);",
+                "tauri::async_runtime::spawn(async move {",
+                "handle_session_expired(&app, ended, had).await;",
+            ],
+        );
+        order(
+            body("async fn end_expired("),
+            &[
+                "end_session(",
+                ".kill_switch_blocking;",
+                "let vpn_ended = had.vpn && !blocking;",
+                "let kill_switch_ended = had.kill_switch && !blocking;",
+                "\"session-expired\"",
+                "\"vpnEnded\": vpn_ended",
+                "\"killSwitchEnded\": kill_switch_ended",
+            ],
         );
     }
 

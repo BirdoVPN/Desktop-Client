@@ -14,6 +14,7 @@ import {
   ACCOUNT_ALREADY_DELETED_COPY,
   errorCopy,
   SESSION_EXPIRED_COPY,
+  VPN_ENDED_WITH_SIGN_IN_COPY,
   type ErrorContext,
 } from '@/lib/errors';
 import { toIpcError } from '@/lib/ipc';
@@ -412,6 +413,7 @@ export function Login() {
     buttons?.[next]?.focus();
   };
 
+  const vpnEnded = useAppStore((s) => s.vpnEndedWithSignIn);
   const sessionBanner =
     sessionEndedReason === 'expired'
       ? SESSION_EXPIRED_COPY
@@ -465,7 +467,10 @@ export function Login() {
                 style={{ backgroundColor: white.w05, border: `1px solid ${hairline.strong}`, color: white.w80 }}
               >
                 <Info size={16} aria-hidden className="mt-0.5 shrink-0" color={white.w60} />
-                <span>{sessionBanner}</span>
+                <div className="flex flex-col gap-1">
+                  <span>{sessionBanner}</span>
+                  {vpnEnded && <span>{VPN_ENDED_WITH_SIGN_IN_COPY[vpnEnded]}</span>}
+                </div>
               </div>
             )}
 

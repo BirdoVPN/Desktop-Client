@@ -52,6 +52,7 @@ import { useCustomDnsGate } from '@/session/custom-dns-gate';
 import { recordConsentInRust, UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
 import {
   connectionNotification,
+  connectionSeen,
   initNotifications,
   notifyConnected,
   notifyConnectionError,
@@ -331,12 +332,16 @@ function useConnectionNotifications(): void {
   useEffect(() => {
     void initNotifications();
     return useAppStore.subscribe((next, prev) => {
+      // Signed out: that clears the state here, whatever the tunnel does. What
+      // became of the VPN is Rust's to say (`vpn-ended.ts`).
+      if (prev.isAuthenticated && !next.isAuthenticated) return;
       if (
         next.connectionState === prev.connectionState &&
         next.killSwitchBlocking === prev.killSwitchBlocking
       ) {
         return;
       }
+      connectionSeen(next.connectionState);
       const event = connectionNotification(
         { state: prev.connectionState, blocking: prev.killSwitchBlocking },
         { state: next.connectionState, blocking: next.killSwitchBlocking },

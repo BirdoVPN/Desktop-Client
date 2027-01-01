@@ -94,7 +94,21 @@ export function notifyReconnected(serverName: string, details?: ConnectionDetail
   notify(NOTIFICATION_TITLES.protected, connectionBody('Reconnected via', serverName, details));
 }
 
+/** "Not connected" has been said, and no connection has begun since. */
+let endTold = false;
+
+/** Each state the UI is told: anything but `disconnected` is a new connection to tell the end of. */
+export function connectionSeen(state: ConnectionState): void {
+  if (state !== 'disconnected') endTold = false;
+}
+
+/**
+ * Once for each end: an end by the server is told by the change of state, when
+ * that shows it, and by `session-expired`, which always comes.
+ */
 export function notifyDisconnected(): void {
+  if (endTold) return;
+  endTold = true;
   notify(NOTIFICATION_TITLES.notConnected, 'Your connection is no longer protected.');
 }
 

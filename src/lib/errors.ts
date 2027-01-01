@@ -7,7 +7,7 @@
  * Wording follows the canonical vocabulary in `audit/P1-parity.md`, sourced
  * from iOS where iOS has a sentence for the case.
  */
-import { toIpcError, type IpcError, type IpcErrorCode } from '@/lib/ipc';
+import { toIpcError, type EndedWithSignIn, type IpcError, type IpcErrorCode } from '@/lib/ipc';
 import { websiteUrl } from '@/lib/links';
 
 /** What the banner's button does, if it has one. */
@@ -93,6 +93,14 @@ export const SESSION_EXPIRED_COPY = 'Your session has expired. Sign in again.';
  */
 export const ACCOUNT_ALREADY_DELETED_COPY =
   'Your account has already been deleted, so you have been signed out.';
+/**
+ * A line under the reason, when the VPN was on. Nobody pressed
+ * Disconnect, so nothing else on the screen says that it is over.
+ */
+export const VPN_ENDED_WITH_SIGN_IN_COPY: Record<EndedWithSignIn, string> = {
+  vpn: 'You were signed out, so the VPN is off.',
+  vpn_and_kill_switch: 'You were signed out, so the VPN and the kill switch are off.',
+};
 export const UPDATE_REQUIRED_COPY =
   'This version of BirdoVPN is no longer supported. Update to keep connecting.';
 export const DEVICE_LIMIT_COPY =

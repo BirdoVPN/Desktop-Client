@@ -822,8 +822,11 @@ fn main() {
                 // when it was reported, not when this task first runs.
                 crate::api::session_gate::set_handler(move |ended| {
                     let app = handle.clone();
+                    // Read now as well: the reconnect loop gets this
+                    // same refusal next, and lifts the block on its own.
+                    let had = commands::session::protection_now(&app);
                     tauri::async_runtime::spawn(async move {
-                        commands::session::handle_session_expired(&app, ended).await;
+                        commands::session::handle_session_expired(&app, ended, had).await;
                     });
                 });
             }

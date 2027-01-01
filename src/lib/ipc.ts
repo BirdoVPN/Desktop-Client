@@ -392,6 +392,15 @@ export function parseSessionExpired(raw: unknown): 'expired' | 'revoked' | 'dele
   return 'expired';
 }
 
+/** What was on and ended with the sign-in. The kill switch is named only if it was on. */
+export type EndedWithSignIn = 'vpn' | 'vpn_and_kill_switch';
+
+/** The same event: what ended with the sign-in, `null` when the VPN was off. */
+export function parseVpnEnded(raw: unknown): EndedWithSignIn | null {
+  if (!isObj(raw) || raw.vpnEnded !== true) return null;
+  return raw.killSwitchEnded === true ? 'vpn_and_kill_switch' : 'vpn';
+}
+
 /**
  * `take_update_resume` (MR-1861): the session an update ended, as Rust's
  * `commands::update_resume::ResumeTarget` sends it.

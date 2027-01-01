@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { IpcError, LiveMultiHop, VpnPhase, VpnState, VpnStats, VpnStatus } from '@/lib/ipc';
+import type { EndedWithSignIn, IpcError, LiveMultiHop, VpnPhase, VpnState, VpnStats, VpnStatus } from '@/lib/ipc';
 import { giveUpKind, type GiveUpKind } from '@/lib/errors';
 import type { PlanGates, PlanId, PlanPrice } from '@/lib/plan';
 import type { SelectionOrigin } from '@/lib/server-choice';
@@ -234,6 +234,8 @@ export interface AppState {
    * `deleted`: a retried deletion found the account already gone (MR-2483).
    */
   sessionEndedReason: SessionEndedReason | null;
+  /** What was on and ended with that sign-in: Login says it too. */
+  vpnEndedWithSignIn: EndedWithSignIn | null;
 
   // Consent
   /**
@@ -617,6 +619,7 @@ export const useAppStore = create<AppState>()(
       isLoading: false,
       userEmail: null,
       sessionEndedReason: null,
+      vpnEndedWithSignIn: null,
       acceptedConsentVersion: 0,
       isOnline: true,
       account: { ...defaultAccount },
@@ -665,7 +668,9 @@ export const useAppStore = create<AppState>()(
       setAuthenticated: (auth) => set({ isAuthenticated: auth }),
       setLoading: (loading) => set({ isLoading: loading }),
       setUserEmail: (email) => set({ userEmail: email }),
-      setSessionEndedReason: (sessionEndedReason) => set({ sessionEndedReason }),
+      // Null is the next sign-in, and what ended with the last one goes with it.
+      setSessionEndedReason: (sessionEndedReason) =>
+        set({ sessionEndedReason, ...(sessionEndedReason === null ? { vpnEndedWithSignIn: null } : {}) }),
       acceptConsent: () => set({ acceptedConsentVersion: CONSENT_VERSION }),
       setAccount: (partial) => set((state) => ({ account: { ...state.account, ...partial } })),
       setPlanStatus: (planStatus) => set({ planStatus }),
