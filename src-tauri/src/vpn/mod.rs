@@ -1136,7 +1136,7 @@ pub mod dns_journal {
     /// baseline, so the older one is kept.
     ///
     /// Pure and free of `cfg` so the Windows job actually runs its tests; only
-    /// `record_macos` calls it outside them.
+    /// `record_macos` and `own_before_connect` go by it outside them.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn merge_macos_capture(
         fresh: &[(String, Vec<String>)],
@@ -1174,6 +1174,62 @@ pub mod dns_journal {
             }
         }
         merged
+    }
+
+    /// The name servers that are the user's own, service by service, from what
+    /// the services have when a session starts (macOS). They are what the
+    /// disconnect puts back, and what [`record_macos`] writes down.
+    #[cfg(target_os = "macos")]
+    pub(super) fn own_before_connect(
+        live: &[(String, Vec<String>)],
+        config: &crate::api::types::VpnConfig,
+    ) -> Vec<(String, Vec<String>)> {
+        let (services, tunnel_dns) = read()
+            .map(|old| (old.services, old.tunnel_dns))
+            .unwrap_or_default();
+        own_lists(live, &services, &tunnel_dns, &config.dns, config.custom_dns)
+    }
+
+    /// The rule of `own_before_connect` (MR-3626).
+    ///
+    /// A list that is exactly the tunnel's does not say who put it there: many
+    /// people enter 1.1.1.1 and 1.0.0.1 themselves, and the server sends those
+    /// two. Taken for a leftover it would be written down as automatic, and the
+    /// first disconnect would take the user's own name servers away. Two things
+    /// do say it. One is the record of a session that has not been put back
+    /// (`old_services`, `old_tunnel_dns`); it has the service's own list too.
+    /// The other is a name server on a private address in the list about to be
+    /// installed (`dns`): unless the user has `entered` it, it exists only
+    /// inside the tunnel, and with no record automatic is all there is to go
+    /// back to.
+    #[cfg(any(target_os = "macos", test))]
+    fn own_lists(
+        live: &[(String, Vec<String>)],
+        old_services: &[(String, Vec<String>)],
+        old_tunnel_dns: &[String],
+        dns: &[String],
+        entered: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let inside = |server: &String| {
+            let ip = server.parse::<std::net::IpAddr>();
+            ip.is_ok_and(|ip| super::dns_hold::is_lan_address(&ip))
+        };
+        let only_ours = !entered && dns.iter().any(inside);
+        let mut own = merge_macos_capture(live, old_services, old_tunnel_dns);
+        // Without the services that only the record has: they are not here now.
+        own.truncate(live.len());
+        for ((service, servers), (_, now)) in own.iter_mut().zip(live) {
+            if only_ours && servers.as_slice() == dns {
+                servers.clear();
+            }
+            if servers != now {
+                tracing::warn!(
+                    "'{service}' still has the name servers of an earlier session; what it \
+                     had before is put back at the disconnect"
+                );
+            }
+        }
+        own
     }
 
     /// The same rule for the Linux record.
@@ -1385,7 +1441,8 @@ pub mod dns_journal {
     #[cfg(test)]
     mod settle_tests {
         use super::{
-            degradation_report, merge_linux_capture, merge_macos_capture, settle, DnsRestoreOutcome,
+            degradation_report, merge_linux_capture, merge_macos_capture, own_lists, settle,
+            DnsRestoreOutcome,
         };
         use std::cell::Cell;
         use std::sync::{Mutex, MutexGuard};
@@ -1618,6 +1675,82 @@ pub mod dns_journal {
                     svc("Ethernet", &["10.0.0.1"])
                 ]
             );
+        }
+
+        // ── own_lists (MR-3626) ──────────────────────────────────────────────
+
+        /// The Mac's own name servers are the ones the session uses too: the two
+        /// that the server sends, or one that the user has entered in the app.
+        #[test]
+        fn a_list_like_the_tunnels_is_the_users_own() {
+            let old = vec![svc("Wi-Fi", &["192.168.1.1"])];
+            let other = lines(&["9.9.9.9"]);
+            for (servers, entered) in [
+                (&["1.1.1.1", "1.0.0.1"][..], false),
+                (&["192.168.1.2"][..], true),
+            ] {
+                let live = vec![svc("Wi-Fi", servers), svc("Ethernet", &[])];
+                let dns = lines(servers);
+                // No record: whatever ran before has put everything back.
+                assert_eq!(own_lists(&live, &[], &[], &dns, entered), live);
+                // Nor is it left from a session that had other name servers.
+                assert_eq!(own_lists(&live, &old, &other, &dns, entered), live);
+            }
+        }
+
+        /// A session that was never put back: its record has what was there
+        /// before, for the disconnect too and not only on the disk.
+        #[test]
+        fn a_list_left_by_a_session_gives_way_to_the_one_in_its_record() {
+            let tunnel = lines(&["1.1.1.1", "1.0.0.1"]);
+            let live = vec![
+                svc("Wi-Fi", &["1.1.1.1", "1.0.0.1"]),
+                svc("Ethernet", &["1.1.1.1", "1.0.0.1"]),
+                svc("New since then", &["1.1.1.1", "1.0.0.1"]),
+            ];
+            let old = vec![
+                svc("Wi-Fi", &["192.168.1.1"]),
+                svc("Ethernet", &["1.1.1.1", "1.0.0.1"]),
+                svc("Unplugged", &["9.9.9.9"]),
+            ];
+            for dns in [tunnel.clone(), lines(&["10.13.13.1"])] {
+                assert_eq!(
+                    own_lists(&live, &old, &tunnel, &dns, false),
+                    vec![
+                        svc("Wi-Fi", &["192.168.1.1"]),
+                        svc("Ethernet", &["1.1.1.1", "1.0.0.1"]),
+                        svc("New since then", &["1.1.1.1", "1.0.0.1"]),
+                    ]
+                );
+            }
+        }
+
+        /// A name server that exists only inside the tunnel is nobody's own.
+        #[test]
+        fn the_vpns_own_name_server_is_never_the_users() {
+            let ours = lines(&["10.13.13.1"]);
+            let live = vec![svc("Wi-Fi", &["10.13.13.1"]), svc("Ethernet", &["9.9.9.9"])];
+            assert_eq!(
+                own_lists(&live, &[], &[], &ours, false),
+                vec![svc("Wi-Fi", &[]), svc("Ethernet", &["9.9.9.9"])]
+            );
+            let old = vec![svc("Wi-Fi", &["192.168.1.1"])];
+            assert_eq!(
+                own_lists(&live, &old, &ours, &ours, false)[0],
+                svc("Wi-Fi", &["192.168.1.1"])
+            );
+        }
+
+        /// Only a Mac compiles the capture: it asks the rule, for every service.
+        #[test]
+        fn the_macs_capture_goes_by_the_rule() {
+            let mac = include_str!("tunnel_macos.rs").replace('\r', "");
+            let from = mac.find("async fn capture_network_snapshot(").expect("it");
+            let capture = &mac[from..];
+            let capture = &capture[..capture.find("\n}").expect("its end")];
+            let live = capture.find("let live: ").expect("live");
+            let own = "let all_dns = crate::vpn::dns_journal::own_before_connect(&live, config);";
+            assert!(capture[live..].contains(own), "{capture}");
         }
 
         // ── merge_linux_capture ──────────────────────────────────────────────

@@ -320,7 +320,7 @@ impl UtunTunnel {
         }
 
         // Snapshot current network config for restoration
-        let snapshot = capture_network_snapshot(&self.config.dns).await?;
+        let snapshot = capture_network_snapshot(&self.config).await?;
         tracing::info!(
             "Captured network snapshot: service={}",
             snapshot.service_name
@@ -1929,10 +1929,9 @@ fn restore_services_pass(
 
 /// Capture current network configuration for later restoration.
 ///
-/// `tunnel_dns` is what `configure_dns` is about to install; it is needed here to
-/// recognise — and refuse — a baseline left behind by a previous session that did
-/// not restore DNS.
-async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapshot, String> {
+/// `config` is the session about to start: `configure_dns` installs its name
+/// servers, and a list left behind by an earlier session is no baseline.
+async fn capture_network_snapshot(config: &VpnConfig) -> Result<NetworkSnapshot, String> {
     let service = get_primary_network_service()?;
 
     // Get current DNS servers
@@ -1955,32 +1954,18 @@ async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapsh
     // A previous session that exited dirty is reconciled at startup and by the
     // panic hook (vpn::dns_journal), so by the time a connect reaches here the
     // services hold the user's own configuration again. If that reconcile could
-    // not run — the record was lost, or the write failed — the live state may
-    // still be a dead tunnel's resolvers, and capturing THAT as "the original"
-    // latches it forever: every later disconnect faithfully restores resolvers
-    // belonging to a tunnel that no longer exists, and every new connect
-    // re-captures the same poisoned baseline, so the damage never self-heals.
-    // Refuse the resolvers we are about to install as a baseline and say so — a
-    // filtered service IS the signal that a previous session did not shut down
-    // cleanly. This mirrors the marker check tunnel_linux.rs's capture already
-    // performs; recording DHCP instead is the same fallback restore_dns uses and
-    // always yields working DNS.
-    let all_dns: Vec<(String, Vec<String>)> = list_network_services()
+    // not finish, the live state may still be a dead tunnel's resolvers, and
+    // capturing THAT as "the original" latches it forever: every later
+    // disconnect faithfully restores resolvers belonging to a tunnel that no
+    // longer exists. `own_before_connect` tells the two apart.
+    let live: Vec<(String, Vec<String>)> = list_network_services()
         .into_iter()
         .map(|s| {
-            let mut servers = dns_servers_for(&s);
-            if !servers.is_empty() && servers.as_slice() == tunnel_dns {
-                tracing::warn!(
-                    "'{}' still points at the tunnel resolvers at capture time — a previous \
-                     session exited without restoring DNS. Recording it as DHCP rather than \
-                     making those resolvers permanent.",
-                    s
-                );
-                servers = Vec::new();
-            }
+            let servers = dns_servers_for(&s);
             (s, servers)
         })
         .collect();
+    let all_dns = crate::vpn::dns_journal::own_before_connect(&live, config);
 
     Ok(NetworkSnapshot {
         service_name: service,
