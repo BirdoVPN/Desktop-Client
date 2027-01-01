@@ -32,9 +32,10 @@
 //! teardown proved the route gone. `reconcile` runs where no tunnel of this
 //! process can be up, or where the process ends with it (at start-up, from the
 //! panic hook, at an exit whose teardown was cut off and for
-//! `--reconcile-and-exit`, all through `dns_journal::reconcile`): it deletes
-//! every route on record, each with the exact qualifiers it was added with,
-//! and keeps on record any delete it could not prove.
+//! `--reconcile-and-exit`, all through `dns_journal::reconcile`, and in a new
+//! tunnel's `start` before its handshake): it deletes every route on record,
+//! each with the exact qualifiers it was added with, and keeps on record any
+//! delete it could not prove.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -667,6 +668,34 @@ mod tests {
         );
         // A second start finds nothing to do.
         assert_eq!(recover(&dir, BOOT, |_| RouteDelete::Removed), (0, vec![]));
+    }
+
+    /// A connect goes through the record before its handshake, on both
+    /// systems. A host route to the relay that an earlier session could not
+    /// delete takes the handshake with it, to a gateway that may be gone, and
+    /// the routes come only after the handshake. On Linux a dropped tunnel's
+    /// cleanup comes first: until it is over, the record names its routes.
+    #[test]
+    fn a_start_goes_through_the_record_before_its_handshake() {
+        for (file, source) in [
+            ("tunnel_linux.rs", include_str!("tunnel_linux.rs")),
+            ("tunnel_macos.rs", include_str!("tunnel_macos.rs")),
+        ] {
+            let source = source.replace('\r', "");
+            let start = source.find("    pub async fn start(").expect("start()");
+            let body = &source[start..];
+            let body = &body[..body.find("\n    }\n").expect("its end")];
+            let at = |step: &str| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("{file}: no `{step}` in start()"))
+            };
+            let cleared = at("\n        route_journal::reconcile();\n");
+            assert!(cleared < at("capture_network_snapshot("), "{file}");
+            assert!(cleared < at("WireGuardSession::new("), "{file}");
+            if file == "tunnel_linux.rs" {
+                assert!(at("emergency_teardown::settled(") < cleared, "{file}");
+            }
+        }
     }
 
     /// The snapshot round-trips: what is recorded is read back field for

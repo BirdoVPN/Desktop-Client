@@ -838,6 +838,15 @@ impl LinuxTunnel {
             ));
         }
 
+        // What the crash-recovery record names now is not this session's: it is
+        // a route that an earlier one could not delete. (No tunnel of ours is
+        // up: the manager has stopped the old one, and a dropped one's cleanup
+        // is over.) It goes before anything is sent to the relay. Left in, a
+        // host route to the relay by an old gateway took the handshake with it,
+        // and the adds of configure_routes met "File exists" and left the relay,
+        // or the local network, on that gateway.
+        route_journal::reconcile();
+
         // Snapshot current network config for restoration
         let snapshot = capture_network_snapshot().await?;
         tracing::info!(
@@ -2387,7 +2396,8 @@ impl OwnedRoute {
 
 /// MR-740: delete a route the crash-recovery record names, with the exact
 /// qualifiers it was added with. `route_journal::reconcile` calls this, at
-/// start-up, where no tunnel of this process is up.
+/// start-up and at the start of a connect, where no tunnel of this process is
+/// up.
 pub(super) fn delete_recorded_route(route: &GatewayRoute) -> RouteDelete {
     let Some(dev) = route.dev.clone() else {
         // Refused by the record's own check before it gets here.
@@ -2525,10 +2535,9 @@ async fn configure_routes(
         // MR-2051: an identical route is a leftover of ours and is taken as
         // this session's; any other is not ours, so it is not recorded and
         // teardown leaves it where it was. (A leftover via an OLD gateway
-        // that the crash-recovery record names was removed by the start-up
-        // reconcile before this connect could find it, MR-740; one left by a
-        // build before that record is not provably ours and stays, warned
-        // about below.)
+        // that the crash-recovery record names was removed by start() before
+        // the handshake, MR-740; one left by a build before that record is
+        // not provably ours and stays, warned about below.)
         if adopt_identical_route(endpoint_route, owned) {
             tracing::info!(
                 "The relay's host route was already in place exactly as this session adds it (a \
@@ -6804,6 +6813,62 @@ mod netns_teardown_tests {
             "the disconnect took a route that is not ours: {left:?}"
         );
         assert!(net().nothing_of_ours());
+    }
+
+    /// A route whose delete failed stays on the crash record, and the app goes
+    /// on. The next connect removes it before it sends its handshake: a host
+    /// route to the relay by a gateway that answers no more would take the
+    /// handshake with it. The relay is another machine here ([`Upstream`]): RELAY
+    /// is on `lo`, and no route takes that away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_route_a_disconnect_could_not_delete_goes_before_the_next_handshake() {
+        assert_isolated();
+        plain_resolv_conf();
+        let (pair, far_socket) = Upstream::start();
+        far_socket
+            .set_nonblocking(true)
+            .expect("the relay's socket, non-blocking");
+        let far = tokio::net::UdpSocket::from_std(far_socket).expect("the relay's socket");
+        let key = WgPrivateKey::generate();
+        let relay = relay_on(far, key.public_key());
+        let tunnel = LinuxTunnel::create(config(&relay), false)
+            .await
+            .expect("create the tunnel");
+        // Nobody has this gateway's address.
+        let old = OwnedRoute {
+            dst: format!("{UPSTREAM}/32"),
+            via: Some("10.99.0.254".into()),
+            dev: "uplink0".into(),
+        };
+        let old_in = ip(&old.ip_args("add"));
+        let taken = ip(&["route", "get", UPSTREAM]).1;
+        route_journal::remember(&old.gateway_record().expect("it is via a gateway"));
+
+        let started = tunnel.start(key).await;
+        let connected = ip(&["route", "show", UPSTREAM]).1;
+        let stopped = tunnel.stop().await;
+        let after = net();
+        let left = ip(&["route", "show", UPSTREAM]).1;
+        let _ = ip(&old.ip_args("del"));
+        drop(relay);
+        drop(pair);
+        assert!(old_in.0, "precondition: the old route: {old_in:?}");
+        assert!(
+            taken.contains("via 10.99.0.254 dev uplink0"),
+            "precondition: the old route takes what goes to the relay: {taken}"
+        );
+        started.expect("start(): the handshake went to the old gateway");
+        assert!(
+            connected.contains("via 10.99.0.1 dev uplink0"),
+            "the relay is not reached by the gateway of today: {connected}"
+        );
+        stopped.expect("stop()");
+        assert!(
+            after.nothing_of_ours() && left.trim().is_empty(),
+            "{after:?} {left}"
+        );
+        assert!(!Path::new("/run/birdovpn/routes.json").exists());
     }
 
     /// read(2)-family syscalls this process has made (`syscr`), what `perf

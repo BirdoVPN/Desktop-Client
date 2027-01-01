@@ -319,6 +319,15 @@ impl UtunTunnel {
             tracing::warn!("Tunnel requires root privileges for utun/route configuration");
         }
 
+        // What the crash-recovery record names now is not this session's: it is
+        // a route that an earlier one could not delete. (No tunnel of ours is
+        // up: the manager has stopped the old one, and one that was dropped
+        // deleted its routes as it went.) It goes before anything is sent to the
+        // relay. Left in, a host route to the relay by an old gateway took the
+        // handshake with it, and the adds of configure_routes met "File exists"
+        // and left the relay, or the local network, on that gateway.
+        route_journal::reconcile();
+
         // Snapshot current network config for restoration
         let snapshot = capture_network_snapshot(&self.config).await?;
         tracing::info!(
@@ -1348,7 +1357,8 @@ impl OwnedRoute {
 /// teardown deletes one of ours: only while `route -n get` still shows this
 /// destination (and mask) via the recorded gateway; a route someone else has
 /// put there since is left alone. `route_journal::reconcile` calls this, at
-/// start-up, where no tunnel of this process is up.
+/// start-up and at the start of a connect, where no tunnel of this process is
+/// up.
 pub(super) fn delete_recorded_route(route: &GatewayRoute) -> RouteDelete {
     OwnedRoute {
         dst: route.dst.clone(),
