@@ -12,7 +12,7 @@ import { Download, Check, LoaderCircle, RefreshCw } from 'lucide-react';
 import { BirdoButton, BirdoCard, BirdoDialog } from '@/components/birdo';
 import { brand, hairline, status, surface, white } from '@/lib/birdo-theme';
 import { useAppStore } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
+import { selectBlockedWithoutTunnel, selectTunnelActive } from '@/store/selectors';
 import {
   cancelUpdateWait,
   checkForUpdates,
@@ -27,6 +27,7 @@ export function UpdateChecker() {
   const { phase, info, progress, error, reconnectOffered } = useUpdater();
   const [confirmInstall, setConfirmInstall] = useState(false);
   const [restartError, setRestartError] = useState<string | null>(null);
+  const blocked = useAppStore(selectBlockedWithoutTunnel);
   const exitsApp = installExitsApp();
 
   // Once per app run (the daily check in App covers the rest); a revisit of
@@ -153,7 +154,9 @@ export function UpdateChecker() {
         iconColor={brand.accentLight}
       >
         <p className="text-[13px]" style={{ color: white.w60 }}>
-          Installing will disconnect the VPN and restart BirdoVPN.
+          {blocked
+            ? 'Installing will lift the Kill Switch block and restart BirdoVPN.'
+            : 'Installing will disconnect the VPN and restart BirdoVPN.'}
         </p>
         <div className="flex gap-2.5">
           <BirdoButton text="Cancel" variant="secondary" fullWidth onClick={() => setConfirmInstall(false)} />

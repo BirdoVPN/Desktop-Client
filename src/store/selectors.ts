@@ -31,6 +31,13 @@ export function selectTunnelActive(
   return s.connectionState !== 'disconnected' || s.pendingAction !== null || s.killSwitchBlocking;
 }
 
+/** The kill switch holds all traffic and no tunnel carries any. */
+export function selectBlockedWithoutTunnel(
+  s: Pick<AppStateSnapshot, 'connectionState' | 'killSwitchBlocking'>,
+): boolean {
+  return s.killSwitchBlocking && s.connectionState !== 'connected';
+}
+
 /**
  * The tunnel is up without the Stealth Mode it was asked for, because the plan
  * does not include it, and the switch is still on. Nobody may believe their

@@ -4,12 +4,12 @@ import { openUrl as openExternal } from '@tauri-apps/plugin-opener';
 import { TriangleAlert, Download, LoaderCircle, RefreshCw, ShieldOff } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { UPDATE_REQUIRED_COPY } from '@/lib/errors';
-import { statusPill } from '@/lib/vpn-display';
+import { KILL_SWITCH_BLOCKING_TEXT, statusPill } from '@/lib/vpn-display';
 import { status, white } from '@/lib/birdo-theme';
 import { disconnectVpn } from '@/session/vpn-actions';
 import { installExitsApp, installUpdate, UPDATE_WAITING_COPY, useUpdater } from '@/session/updater';
 import { useAppStore } from '@/store/app-store';
-import { selectDisplayState, selectTunnelActive } from '@/store/selectors';
+import { selectBlockedWithoutTunnel, selectDisplayState, selectTunnelActive } from '@/store/selectors';
 
 /** Mirrors `api::upgrade_gate::RequiredUpdate` (serde camelCase). */
 export interface RequiredUpdate {
@@ -30,7 +30,8 @@ export interface RequiredUpdate {
  * A tunnel that was up when the 426 arrived is STILL up (W2-025): the wall says
  * so and offers Disconnect, instead of claiming the app "can no longer
  * connect" over a live session the user had no in-app way to end. The session
- * controller keeps running underneath, so the tray works too.
+ * controller keeps running underneath, so the tray works too. "Connected" is
+ * said only of a tunnel that is up; a block or a re-dial is called that.
  *
  * "Update now" runs the CERT-PINNED updater (commands/updater.rs); a pin
  * failure surfaces as an error here rather than installing something
@@ -38,12 +39,14 @@ export interface RequiredUpdate {
  */
 export function UpdateRequired({ info }: { info: RequiredUpdate }) {
   const { phase, progress, error } = useUpdater();
-  const { tunnelActive, stateText, disconnecting } = useAppStore(
+  const { tunnelActive, connected, blocked, stateText, disconnecting } = useAppStore(
     useShallow((s) => {
       const d = selectDisplayState(s);
       return {
         tunnelActive: selectTunnelActive(s),
-        stateText: s.killSwitchBlocking && d !== 'connected' ? 'Kill Switch — all traffic blocked' : statusPill(d).text,
+        connected: s.connectionState === 'connected',
+        blocked: selectBlockedWithoutTunnel(s),
+        stateText: selectBlockedWithoutTunnel(s) ? KILL_SWITCH_BLOCKING_TEXT : statusPill(d).text,
         disconnecting: d === 'disconnecting',
       };
     }),
@@ -95,10 +98,13 @@ export function UpdateRequired({ info }: { info: RequiredUpdate }) {
           className="flex w-full max-w-xs flex-col items-center gap-2 rounded-birdo-md px-4 py-3"
           style={{ backgroundColor: white.w05 }}
         >
-          <p className="text-sm font-medium text-white">You&apos;re still connected</p>
+          <p className="text-sm font-medium text-white">
+            {connected ? "You're still connected" : "You're not connected"}
+          </p>
           <p className="text-xs" style={{ color: white.w60 }}>
-            {stateText}
-            {exitsApp ? '. Installing the update ends this session.' : '.'}
+            {stateText.endsWith('…') ? stateText : `${stateText}.`}
+            {exitsApp &&
+              (blocked ? ' Installing the update lifts the block.' : ' Installing the update ends this session.')}
           </p>
           <button
             type="button"

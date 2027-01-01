@@ -77,6 +77,11 @@ erased-serde = "0.4"  # H-1: trait-object serialization for retry interceptor
 
 # HTTP client
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "cookies"], default-features = false }
+# The reqwest tauri-plugin-updater builds its client with, for the one trait
+# that client's name lookup takes (`UpdaterDns` in src/commands/updater.rs).
+# No features of its own: it is the crate the plugin already compiles, no new
+# lock entry. It must be the plugin's major version; the build fails otherwise.
+reqwest-updater = { package = "reqwest", version = "0.13", default-features = false }
 
 # TLS certificate pinning (CA-chain SPKI — see src/api/cert_pin.rs).
 # Pinned to the same rustls (0.23, ring provider) reqwest's rustls-tls uses so the

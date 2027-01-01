@@ -36,6 +36,10 @@
 //! MR-1824: that GitHub download is also why a kill-switch block holds it on
 //! macOS and Linux — see [`download_route`].
 //!
+//! Both requests look their hosts up through [`UpdaterDns`]: over HTTPS, as
+//! the API client does, while a kill-switch block is up and no tunnel carries
+//! traffic, and through the system's resolver the rest of the time.
+//!
 //! MR-1722: on Windows the plugin verifies the signature on the downloaded
 //! bytes in memory, then writes the installer to a temporary directory and
 //! launches it — elevated, since this app is. That directory was the user's
@@ -103,6 +107,7 @@ struct DownloadProgress {
 /// never swallowed.
 fn pinned_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     let exit_app = app.clone();
+    let dns_app = app.clone();
     app.updater_builder()
         // W1-004 backstop. On Windows `install()` runs this hook and then
         // `std::process::exit(0)`, so no exit teardown can follow it.
@@ -132,8 +137,10 @@ fn pinned_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Stri
         // Bound the request so a black-holing middlebox cannot park the UI in
         // "checking" forever; the frontend also races its own timeout.
         .timeout(Duration::from_secs(30))
-        .configure_client(|builder| {
+        .configure_client(move |builder| {
+            let app = dns_app.clone();
             builder
+                .dns_resolver(UpdaterDns(move || blocked_without_tunnel(app.clone())))
                 // Plaintext HTTP would bypass the pin entirely; refuse it even
                 // if a future config ever names an http:// endpoint.
                 .https_only(true)
@@ -143,6 +150,42 @@ fn pinned_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Stri
         })
         .build()
         .map_err(|e| format!("Updater unavailable: {e}"))
+}
+
+/// How the updater's client finds a host. `.0` says, at each lookup, whether a
+/// block is up with no tunnel behind it: port-53 DNS does not leave the
+/// machine then, on any platform, and the app's own HTTPS does. So the lookup
+/// goes the API client's way (`api::doh_resolver`). Otherwise the system
+/// answers, as it would for a client without a resolver of its own.
+struct UpdaterDns<B>(B);
+
+impl<B, F> reqwest_updater::dns::Resolve for UpdaterDns<B>
+where
+    B: Fn() -> F + Send + Sync,
+    F: std::future::Future<Output = bool> + Send + 'static,
+{
+    fn resolve(&self, name: reqwest_updater::dns::Name) -> reqwest_updater::dns::Resolving {
+        let blocked = (self.0)();
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs: Vec<std::net::SocketAddr> = if blocked.await {
+                crate::api::doh_resolver::resolve_host(host).await?
+            } else {
+                // Port 0: the client puts the URL's port in.
+                tokio::net::lookup_host((host, 0)).await?.collect()
+            };
+            Ok(Box::new(addrs.into_iter()) as reqwest_updater::dns::Addrs)
+        })
+    }
+}
+
+/// A kill-switch block is up and no tunnel carries traffic through it.
+async fn blocked_without_tunnel(app: AppHandle) -> bool {
+    if !crate::commands::killswitch::platform_is_blocking() {
+        return false;
+    }
+    let state = app.state::<crate::vpn::VpnManager>().get_state().await;
+    !state.is_tunnel_active()
 }
 
 /// Check the pinned update endpoint. `Ok(None)` means "already up to date".
@@ -560,6 +603,56 @@ impl Drop for AdminOnlyTemp {
 
 #[cfg(test)]
 mod tests {
+    /// Behind a block with no tunnel a host is found the API client's way,
+    /// otherwise by the system. The choice is made at each lookup, so one
+    /// client follows a block that comes up or goes away.
+    #[tokio::test]
+    async fn the_updater_finds_its_hosts_behind_a_block_too() {
+        use reqwest_updater::dns::Resolve;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Only the API client's cache knows this name and this address.
+        let host = "updater-lookup.test.invalid";
+        let cached: std::net::SocketAddr = "203.0.113.25:443".parse().unwrap();
+        crate::api::doh_resolver::remember_for_test(host, vec![cached]);
+
+        let blocked = Arc::new(AtomicBool::new(false));
+        let dns = super::UpdaterDns({
+            let blocked = Arc::clone(&blocked);
+            move || std::future::ready(blocked.load(Ordering::SeqCst))
+        });
+        let look_up = |host: &str| {
+            let found = dns.resolve(host.parse().unwrap());
+            async move { found.await.map(Iterator::collect::<Vec<_>>) }
+        };
+
+        assert!(!look_up(host).await.is_ok_and(|found| found == [cached]));
+        let system = look_up("localhost").await.expect("the system's answer");
+        assert!(!system.is_empty() && system.iter().all(|a| a.ip().is_loopback() && a.port() == 0));
+        blocked.store(true, Ordering::SeqCst);
+        assert_eq!(look_up(host).await.expect("the cached answer"), [cached]);
+        blocked.store(false, Ordering::SeqCst);
+        assert!(!look_up(host).await.is_ok_and(|found| found == [cached]));
+    }
+
+    /// The updater's client really gets that lookup, and what decides it is
+    /// the platform's block and the tunnel.
+    #[test]
+    fn the_updaters_client_takes_the_lookup_that_follows_the_block() {
+        let source = include_str!("updater.rs");
+        let body = |signature: &str| {
+            let body = &source[source.find(signature).expect(signature)..];
+            &body[..body.find("\n}").unwrap()]
+        };
+        let updater = body("fn pinned_updater(");
+        let client = &updater[updater.find(".configure_client(").unwrap()..];
+        assert!(client.contains(".dns_resolver(UpdaterDns(move || blocked_without_tunnel("));
+        let decides = body("async fn blocked_without_tunnel(");
+        assert!(decides.contains("platform_is_blocking()"));
+        assert!(decides.contains("!state.is_tunnel_active()"));
+    }
+
     /// W1-004 / MR-1861 / L1 (MA-DESK-013): after the verified download, the
     /// session to resume is recorded, the session is ended, the install is
     /// prepared (TMP/TEMP redirect, clipboard clear) and only then installed,

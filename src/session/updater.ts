@@ -30,7 +30,7 @@ import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore, type AppStateSnapshot } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
+import { selectBlockedWithoutTunnel, selectTunnelActive } from '@/store/selectors';
 import { isWindowsPlatform } from '@/utils/helpers';
 
 /** Mirrors `commands::updater::UpdateInfo` (serde camelCase). */
@@ -82,6 +82,13 @@ const UPDATE_INSTALL_FAILED_RECONNECTING_COPY =
 /** MR-1824. Wording flagged for review in the PR. */
 export const UPDATE_WAITING_COPY =
   'The kill switch is blocking the download. You can download it once the VPN connects, or it starts by itself if you disconnect.';
+
+export const UPDATE_CHECK_FAILED_COPY = 'Update check unavailable right now.';
+/** After a failed check or download behind a block: retrying is not the only way on. */
+export const UPDATE_BLOCKED_HINT =
+  ' The Kill Switch is blocking traffic. If it fails again, press Disconnect first and then retry.';
+const blockedHint = (): string =>
+  selectBlockedWithoutTunnel(useAppStore.getState()) ? UPDATE_BLOCKED_HINT : '';
 
 /** `install_update`'s code for a download a kill-switch block holds back. */
 const HELD_BY_KILL_SWITCH = 'held_by_kill_switch';
@@ -160,7 +167,7 @@ function failureCopy(e: unknown): { error: string; reconnectOffered: boolean } {
   if (f.code !== 'install_failed') {
     // A pin failure lands here too: the pinned client refuses the handshake
     // rather than downloading over an unverified chain.
-    return { error: UPDATE_DOWNLOAD_FAILED_COPY, reconnectOffered: false };
+    return { error: UPDATE_DOWNLOAD_FAILED_COPY + blockedHint(), reconnectOffered: false };
   }
   return f.reconnect === 'automatic'
     ? { error: UPDATE_INSTALL_FAILED_RECONNECTING_COPY, reconnectOffered: false }
@@ -218,7 +225,7 @@ export async function checkForUpdates(force = false): Promise<UpdateInfo | null>
   } catch {
     // Offline or the endpoint is down. Neutral: it says nothing about whether
     // this is the latest version.
-    useUpdater.setState({ phase: 'error', error: 'Update check unavailable right now.' });
+    useUpdater.setState({ phase: 'error', error: UPDATE_CHECK_FAILED_COPY + blockedHint() });
     return null;
   }
 }

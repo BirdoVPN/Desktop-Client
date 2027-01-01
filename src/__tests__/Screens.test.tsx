@@ -34,9 +34,12 @@ import { UpdateChecker } from '@/components/UpdateChecker';
 import { defaultSettings, useAppStore } from '@/store/app-store';
 import {
   cancelUpdateWait,
+  checkForUpdates,
   heldUpdateStep,
   installUpdate,
   resetUpdater,
+  UPDATE_BLOCKED_HINT,
+  UPDATE_CHECK_FAILED_COPY,
   UPDATE_DOWNLOAD_FAILED_COPY,
   UPDATE_INSTALL_FAILED_COPY,
   UPDATE_WAITING_COPY,
@@ -754,6 +757,62 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
     render(<UpdateRequired info={{}} />);
     expect(screen.queryByText("You're still connected")).not.toBeInTheDocument();
     expect(screen.getByText('This version of BirdoVPN is no longer supported. Update to keep connecting.')).toBeInTheDocument();
+  });
+
+  it('a block or a re-dial is called that, and can still be ended', async () => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true });
+    useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
+    render(<UpdateRequired info={{}} />);
+    const says = (heading: string, detail: string) => {
+      expect(screen.getByText(heading)).toBeInTheDocument();
+      expect(screen.getByText(detail)).toBeInTheDocument();
+    };
+    says("You're not connected", 'Kill Switch — all traffic blocked. Installing the update lifts the block.');
+    expect(screen.queryByText("You're still connected")).not.toBeInTheDocument();
+
+    act(() => useAppStore.setState({ connectionState: 'reconnecting', killSwitchBlocking: false }));
+    says("You're not connected", 'Reconnecting… Installing the update ends this session.');
+    // The block stays up behind a tunnel on macOS and Linux.
+    act(() => useAppStore.setState({ connectionState: 'connected', killSwitchBlocking: true }));
+    says("You're still connected", 'Protected. Installing the update ends this session.');
+
+    act(() => useAppStore.setState({ connectionState: 'error' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
+    await waitFor(() => expect(callsTo('disconnect_vpn')).toHaveLength(1));
+  });
+
+  it('asks before installing while only the block is up, and says the block goes', async () => {
+    useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'check_for_updates' ? { version: '9.9.9', currentVersion: '1.0.0' } : undefined,
+    );
+    render(<UpdateChecker />);
+    await userEvent.click(await screen.findByRole('button', { name: /Download|Install and restart/ }));
+    expect(screen.getByText('Installing will lift the Kill Switch block and restart BirdoVPN.')).toBeInTheDocument();
+    expect(callsTo('install_update')).toHaveLength(0);
+  });
+
+  it('a check or a download that fails behind a block says what to do', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'check_for_updates') throw 'Update check failed';
+      if (cmd === 'install_update') throw { code: 'download_failed', message: 'x', reconnect: 'none' };
+      return undefined;
+    });
+    const errors = async () => {
+      await checkForUpdates(true);
+      const check = useUpdater.getState().error;
+      await installUpdate();
+      return [check, useUpdater.getState().error];
+    };
+    useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
+    expect(await errors()).toEqual([
+      UPDATE_CHECK_FAILED_COPY + UPDATE_BLOCKED_HINT,
+      UPDATE_DOWNLOAD_FAILED_COPY + UPDATE_BLOCKED_HINT,
+    ]);
+    useAppStore.setState({ connectionState: 'connected' });
+    expect(await errors()).toEqual([UPDATE_CHECK_FAILED_COPY, UPDATE_DOWNLOAD_FAILED_COPY]);
+    useAppStore.setState({ connectionState: 'disconnected', killSwitchBlocking: false });
+    expect(await errors()).toEqual([UPDATE_CHECK_FAILED_COPY, UPDATE_DOWNLOAD_FAILED_COPY]);
   });
 
   it('an install in progress survives leaving Settings: coming back re-offers nothing', async () => {

@@ -287,78 +287,88 @@ impl Resolve for DohApiResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
         let cache = Arc::clone(&self.cache);
+        Box::pin(async move { Ok(boxed(resolve_in(&cache, &host).await?)) })
+    }
+}
 
-        Box::pin(async move {
-            // 1) Fresh cache entry?
-            if let Some(addrs) = cache_get(&cache, &host) {
-                return Ok(boxed(addrs));
-            }
+/// A host's addresses the way the API client finds them, from the same cache,
+/// for a client that cannot take [`DohApiResolver`] itself: the updater's is
+/// built on another reqwest (`commands::updater::UpdaterDns`).
+pub(crate) async fn resolve_host(host: &str) -> Result<Vec<SocketAddr>, LookupError> {
+    resolve_in(shared_cache(), host).await
+}
 
-            // 2) DNS-over-HTTPS (cert-pinned, anti-rebinding). This is the path
-            //    that survives ISP/captive-portal DNS interference.
-            match crate::vpn::doh::resolve_all_via_doh(&host).await {
-                Ok(ips) => {
-                    let addrs: Vec<SocketAddr> = ips
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(IpAddr::V4(ip), HTTPS_PORT))
-                        .collect();
-                    // P2-4 / N5: an address the Unix block does not permit yet
-                    // is let through BEFORE it is cached or dialled.
-                    let addrs = admit_doh_answer(
-                        &cache,
-                        control_plane_memory(),
-                        &host,
-                        addrs,
-                        permit_control_plane,
-                    )
-                    .await
-                    .map_err(|e| format!("the kill switch could not permit {host}: {e}"))?;
-                    Ok(boxed(addrs))
-                }
-                Err(e) => {
-                    // 3) DoH unreachable — fall back to the system resolver so we
-                    //    never regress a working-but-restrictive network. A
-                    //    poisoned answer here is still defeated by TLS cert
-                    //    pinning on the API client (see module docs).
-                    //
-                    //    Say which of the two it was. "DoH failed" reads as a
-                    //    network problem; a pin failure is a different incident
-                    //    with a different fix (re-vendor the pin set), and it
-                    //    was previously indistinguishable in the log.
-                    if e.contains(crate::vpn::doh::ALL_PROVIDERS_PINNING_FAILED) {
-                        tracing::error!(
-                            "DoH resolution for {host} failed CERTIFICATE PINNING, \
-                             not because the network was unreachable. Falling back to the system resolver anyway: \
-                             api.birdo.app is itself CA-chain SPKI pinned \
-                             (api::cert_pin), so a poisoned address cannot mount a \
-                             MITM — but encrypted resolution is GONE for this client \
-                             and the pin sets need checking \
-                             (scripts/check-cert-pins.sh)."
-                        );
-                    } else {
-                        tracing::warn!(
-                            "DoH resolution for {host} failed ({e}); \
-                             falling back to system resolver (TLS pinning still enforced)"
-                        );
-                    }
-                    let addrs = system_resolve(&host).await?;
-                    // Cache the fallback result too, but only briefly (FALLBACK_TTL).
-                    // On the network this branch exists for (DoH endpoints blocked,
-                    // local resolver working) the DoH attempt costs ~15s; without
-                    // caching, EVERY new connection re-paid it. The short TTL means a
-                    // possibly-hostile system answer is re-checked against DoH soon
-                    // (cert pinning prevents any MITM in the meantime).
-                    cache_put(&cache, &host, addrs.clone(), FALLBACK_TTL);
-                    // P3-1: never admitted to the kill switch's table — this
-                    // answer had no anti-rebinding check and came from the
-                    // network the user is on. Stated, so it stays that way.
-                    if let Ok(mut memory) = control_plane_memory().lock() {
-                        remember_in(&mut memory, &host, &addrs, Source::System, Instant::now());
-                    }
-                    Ok(boxed(addrs))
-                }
+pub(crate) type LookupError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn resolve_in(cache: &Mutex<CacheMap>, host: &str) -> Result<Vec<SocketAddr>, LookupError> {
+    // 1) Fresh cache entry?
+    if let Some(addrs) = cache_get(cache, host) {
+        return Ok(addrs);
+    }
+
+    // 2) DNS-over-HTTPS (cert-pinned, anti-rebinding). This is the path
+    //    that survives ISP/captive-portal DNS interference.
+    match crate::vpn::doh::resolve_all_via_doh(host).await {
+        Ok(ips) => {
+            let addrs: Vec<SocketAddr> = ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(IpAddr::V4(ip), HTTPS_PORT))
+                .collect();
+            // P2-4 / N5: an address the Unix block does not permit yet
+            // is let through BEFORE it is cached or dialled.
+            let addrs = admit_doh_answer(
+                cache,
+                control_plane_memory(),
+                host,
+                addrs,
+                permit_control_plane,
+            )
+            .await
+            .map_err(|e| format!("the kill switch could not permit {host}: {e}"))?;
+            Ok(addrs)
+        }
+        Err(e) => {
+            // 3) DoH unreachable — fall back to the system resolver so we
+            //    never regress a working-but-restrictive network. A
+            //    poisoned answer here is still defeated by TLS cert
+            //    pinning on the API client (see module docs).
+            //
+            //    Say which of the two it was. "DoH failed" reads as a
+            //    network problem; a pin failure is a different incident
+            //    with a different fix (re-vendor the pin set), so the
+            //    log tells them apart.
+            if e.contains(crate::vpn::doh::ALL_PROVIDERS_PINNING_FAILED) {
+                tracing::error!(
+                    "DoH resolution for {host} failed CERTIFICATE PINNING, \
+                     not because the network was unreachable. Falling back to the system resolver anyway: \
+                     api.birdo.app is itself CA-chain SPKI pinned \
+                     (api::cert_pin), so a poisoned address cannot mount a \
+                     MITM — but encrypted resolution is GONE for this client \
+                     and the pin sets need checking \
+                     (scripts/check-cert-pins.sh)."
+                );
+            } else {
+                tracing::warn!(
+                    "DoH resolution for {host} failed ({e}); \
+                     falling back to system resolver (the TLS checks still apply)"
+                );
             }
-        })
+            let addrs = system_resolve(host).await?;
+            // Cache the fallback result too, but only briefly (FALLBACK_TTL).
+            // On the network this branch exists for (DoH endpoints blocked,
+            // local resolver working) the DoH attempt costs ~15s; without
+            // caching, EVERY new connection re-paid it. The short TTL means a
+            // possibly-hostile system answer is re-checked against DoH soon
+            // (cert pinning prevents any MITM in the meantime).
+            cache_put(cache, host, addrs.clone(), FALLBACK_TTL);
+            // P3-1: never admitted to the kill switch's table — this
+            // answer had no anti-rebinding check and came from the
+            // network the user is on. Stated, so it stays that way.
+            if let Ok(mut memory) = control_plane_memory().lock() {
+                remember_in(&mut memory, host, &addrs, Source::System, Instant::now());
+            }
+            Ok(addrs)
+        }
     }
 }
 
@@ -387,9 +397,7 @@ fn cache_put(cache: &Mutex<CacheMap>, host: &str, addrs: Vec<SocketAddr>, ttl: D
 }
 
 /// System-resolver fallback. Uses the async resolver Tokio provides.
-async fn system_resolve(
-    host: &str,
-) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+async fn system_resolve(host: &str) -> Result<Vec<SocketAddr>, LookupError> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, HTTPS_PORT)).await?.collect();
     if addrs.is_empty() {
         return Err(format!("system resolver returned no addresses for {host}").into());
@@ -409,6 +417,12 @@ async fn system_resolve(
     // resolves (there the block is not what stands in the way).
     let (v4, v6): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.into_iter().partition(|a| a.is_ipv4());
     Ok(if v4.is_empty() { v6 } else { v4 })
+}
+
+/// For another module's test: what [`resolve_host`] finds for `host`.
+#[cfg(test)]
+pub(crate) fn remember_for_test(host: &str, addrs: Vec<SocketAddr>) {
+    cache_put(shared_cache(), host, addrs, CACHE_TTL);
 }
 
 #[cfg(test)]
