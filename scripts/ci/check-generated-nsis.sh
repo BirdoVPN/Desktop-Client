@@ -27,7 +27,11 @@
 #   5. the hook starts BirdoVPN after a failed in-app update (MR-3026) on
 #      exactly one line, with the very call the generated template makes after a
 #      successful one (.onInstSuccess), and in no other way. That call decides
-#      with whose rights the app runs; another one must not slip in here.
+#      with whose rights the app runs; another one must not slip in here;
+#   6. the old files that the hook moves aside before the copy (MR-3479,
+#      BirdoOurFile) are exactly the files that the generated Install section
+#      writes. The old one of a file that the hook does not know can stay, and a
+#      silent install still ends with 0: NSIS skips what it cannot write.
 #
 # NSIS keywords are case-insensitive: `!Macro`, `!INSERTMACRO` and `!Include`
 # compile like the lower-case forms. Every keyword is therefore matched in any
@@ -95,7 +99,7 @@ name=${installers[0]##*/}
   fail "the installer is $name; tauri.conf.json says ${product}_${version}_x64-setup.exe"
 size=$(wc -c <"${installers[0]}" | tr -d ' ')
 [ "$size" -gt 1000000 ] || fail "$name is only $size bytes"
-echo "OK 1/5 installer: $name ($size bytes)"
+echo "OK 1/6 installer: $name ($size bytes)"
 
 # -- 2. the hook file is included --------------------------------------------
 included=()
@@ -105,7 +109,7 @@ while IFS= read -r inc; do
 done < <(plain "$nsi" | sed -n 's/^[[:space:]]*'"$kw_include"' "\([^"]*\)"[[:space:]]*$/\1/p')
 [ "${#included[@]}" -eq 1 ] ||
   fail "installer.nsi includes $hook ${#included[@]} times (want 1): bundle.windows.nsis.installerHooks is not reaching the bundler, so no hook is in the installer"
-echo "OK 2/5 installer.nsi includes ${included[0]} (the same bytes as $hook)"
+echo "OK 2/6 installer.nsi includes ${included[0]} (the same bytes as $hook)"
 
 # -- 3. every hook the file defines is one the template invokes --------------
 defined=$(plain "$hook" | sed -n 's/^[[:space:]]*'"$kw_macro"'[[:space:]]\{1,\}\(NSIS_HOOK_[A-Za-z0-9_]*\).*$/\1/p' | sort -u)
@@ -115,7 +119,7 @@ invoked=$(plain "$nsi" | sed -n 's/^[[:space:]]*'"$kw_insertmacro"'[[:space:]]\{
 dead=$(comm -23 <(printf '%s\n' "$defined") <(printf '%s\n' "$invoked") | tr '\n' ' ')
 [ -z "$dead" ] ||
   fail "hook never invoked: $hook defines [ ${dead}] but the generated template invokes only [ $(tr '\n' ' ' <<<"$invoked")]; !ifmacrodef skips the rest silently"
-echo "OK 3/5 hooks defined and invoked: $(tr '\n' ' ' <<<"$defined")"
+echo "OK 3/6 hooks defined and invoked: $(tr '\n' ' ' <<<"$defined")"
 
 # -- 4. CheckIfAppIsRunning: the template's form, and the full path ----------
 sig=$(cat "$nsis_dir"/*.nsh | tr -d '\r' | grep -oE "$kw_macro"' CheckIfAppIsRunning [A-Za-z_]+ [A-Za-z_]+' | sort -u || true)
@@ -135,7 +139,7 @@ echo "   hook calls:       ${ours:-<not found>} (on $call_lines line(s))"
   fail "call form mismatch: $hook calls [$ours] but the generated template ($sig) calls [$template]"
 [ "$ours" = "$want_call" ] ||
   fail "call form mismatch: $hook calls [$ours]; the uninstall hook must pass the full path [$want_call]"
-echo "OK 4/5 the hook calls CheckIfAppIsRunning exactly as the generated template does, with the full path"
+echo "OK 4/6 the hook calls CheckIfAppIsRunning exactly as the generated template does, with the full path"
 
 # -- 5. the restart after a failed update: the template's own call -----------
 # Literal NSIS text, not shell expansions.
@@ -155,4 +159,34 @@ echo "   after a failed one:        ${starts:-<not found>}"
   fail "the generated template no longer restarts the app with [$want_start] after an update - decide by hand how $hook must do it after a failed one"
 [ "$starts" = "$want_start" ] ||
   fail "restart mismatch: $hook starts programs with [$starts], expected exactly the template's [$want_start]"
-echo "OK 5/5 after a failed update the hook starts BirdoVPN as the template does after a successful one"
+echo "OK 5/6 after a failed update the hook starts BirdoVPN as the template does after a successful one"
+
+# -- 6. the old files that step aside are the files the setup writes ---------
+# Literal NSIS text, not shell expansions.
+# shellcheck disable=SC2016
+{
+  writes=$(plain "$nsi" | sed -n '/^[[:space:]]*Section Install[[:space:]]*$/,/^[[:space:]]*SectionEnd/p' |
+    sed 's/^[[:space:]]*//' | grep -iE '^(File|WriteUninstaller)[[:space:]]' || true)
+  main_src=$(plain "$nsi" | sed -n 's/^[[:space:]]*!define MAINBINARYSRCPATH "\([^"]*\)"[[:space:]]*$/\1/p')
+  main_exe=$(plain "$hook" | sed -n 's/^!define BIRDO_MAIN_EXE "\([^"]*\)"[[:space:]]*$/\1/p')
+  main_name=${main_src##*[\\/]}
+  # The three forms the template has: the exe, a resource, the uninstaller.
+  written=$(printf '%s\n' "$writes" | sed -n \
+    -e 's/^File "\${MAINBINARYSRCPATH}"[[:space:]]*$/'"$main_name"'/p' \
+    -e 's/^File \/a "\/oname=\([^"]*\)" "[^"]*"[[:space:]]*$/\1/p' \
+    -e 's/^WriteUninstaller "\$INSTDIR\\\([^"]*\)"[[:space:]]*$/\1/p' | LC_ALL=C sort)
+  aside=$(plain "$hook" | sed -n '/^Function BirdoOurFile[[:space:]]*$/,/^FunctionEnd/p' |
+    sed -n 's/^[[:space:]]*StrCpy \$0 "\([^"]*\)"[[:space:]]*$/\1/p' |
+    sed 's/^\${BIRDO_MAIN_EXE}$/'"$main_exe"'/' | LC_ALL=C sort)
+  aside_count=$(plain "$hook" | sed -n 's/^!define BIRDO_OUR_FILES \([0-9]*\)[[:space:]]*$/\1/p')
+}
+echo "   the setup writes:  $(tr '\n' ' ' <<<"$written")"
+echo "   stepping aside:    $(tr '\n' ' ' <<<"$aside") (BIRDO_OUR_FILES ${aside_count:-<not found>})"
+[ "$(lines "$writes")" -eq "$(lines "$written")" ] ||
+  fail "the generated Install section has $(lines "$writes") File and WriteUninstaller lines, and this check can read $(lines "$written") of them - re-check BirdoOurFile in $hook by hand"
+if [ -z "$written" ] || [ "$written" != "$aside" ]; then
+  fail "BirdoOurFile in $hook does not name exactly the files the setup writes (both lists above): the old one of a file it leaves out can stay behind a silent install that ends with 0 (MR-3479)"
+fi
+[ "$(lines "$aside")" = "$aside_count" ] ||
+  fail "BIRDO_OUR_FILES in $hook is ${aside_count:-<not found>}, but BirdoOurFile names $(lines "$aside") files"
+echo "OK 6/6 the old files that step aside are the files the setup writes"

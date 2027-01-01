@@ -2539,7 +2539,8 @@ pub mod dns_journal {
         /// and that it cannot close, before each check that would stop the
         /// install: before the MSI is removed, and before the files are copied.
         /// Both waits share one limit, because the VPN and the kill switch are
-        /// off meanwhile.
+        /// off meanwhile. MR-3479: the second check is the template's own too,
+        /// but the hook makes it, because after it the old exe has another name.
         #[test]
         fn the_installer_waits_for_a_program_that_has_the_exe() {
             assert!(HOOKS.contains(r#"!define BIRDO_MAIN_EXE "birdo-vpn-desktop.exe""#));
@@ -2586,6 +2587,8 @@ pub mod dns_journal {
                     r#"!insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
                     "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
                     r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    "Call BirdoMakeRoom",
                 ],
             );
             assert_eq!(pre.matches("BIRDO_WAIT_FOR_EXE").count(), 2);
@@ -2607,17 +2610,21 @@ pub mod dns_journal {
         /// a program that runs keeps its file from being replaced. The install
         /// ends it, wherever it is about to change files, and only once
         /// BirdoVPN itself is closed: right after the check that stops the
-        /// install if it is not. The last three steps of the hook are the wait,
-        /// that check and this. (nsis-install-smoke.ps1 runs it.)
+        /// install if it is not. Before the copy that is the wait, the check
+        /// and this, and then the old files step aside (MR-3479).
+        /// (nsis-install-smoke.ps1 runs it.)
         #[test]
         fn an_install_ends_our_own_xray_once_the_app_is_closed() {
             let pre = acts(hook_macro("NSIS_HOOK_PREINSTALL"));
+            let last_wait = r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#;
+            let at = pre.iter().position(|l| *l == last_wait).unwrap();
             assert_eq!(
-                pre[pre.len() - 3..],
+                pre[at + 1..at + 5],
                 [
-                    r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#,
                     "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
                     "Call BirdoEndOurXray",
+                    r#"Push "writing the files""#,
+                    "Push 0",
                 ]
             );
             let ends: Vec<usize> = (0..pre.len())
@@ -2830,6 +2837,10 @@ pub mod dns_journal {
                     r#"${If} $BirdoExeOpenIn != """#,
                     r#"Push "at the last check: open in $BirdoExeOpenIn""#,
                     "Call BirdoLogInstallWait",
+                    // MR-3479: which file it was, while that can still be
+                    // seen; and the old version is whole before it starts.
+                    "Call BirdoNameFailedCopy",
+                    "Call BirdoPutBack",
                     r#"${If} $BirdoUpdateFailed != """#,
                     "Call $BirdoUpdateFailed",
                 ],
@@ -2840,6 +2851,173 @@ pub mod dns_journal {
                 &[
                     r#"StrCpy $BirdoUpdateFailed """#,
                     r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}""#,
+                ],
+            );
+        }
+
+        /// MR-3479: a silent NSIS install skips a file that it cannot write, and
+        /// ends with 0. So each old file gets a second name before the copy, and
+        /// NSIS writes to free paths. Nothing may come between that and the copy.
+        /// Behaviour: scripts/ci/nsis-msi-era-upgrade.ps1, phase I. That the
+        /// files are the ones the installer writes: check-generated-nsis.sh.
+        #[test]
+        fn the_old_files_step_aside_before_the_copy() {
+            let pre = hook_macro("NSIS_HOOK_PREINSTALL");
+            in_order(
+                pre,
+                &[
+                    // Only a look, while the old MSI is still there to go back to.
+                    r#"BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    r#"Push "removing the old MSI""#,
+                    "Push 1",
+                    "Call BirdoMakeRoom",
+                    "!insertmacro BIRDO_STOP_INSTALL $0",
+                    r#"StrCpy $BirdoOldApp """#,
+                    "Call BirdoMsiEraEntries",
+                    // BirdoVPN is stopped first: then nobody finds it by the
+                    // exe's path any more.
+                    r#"BIRDO_WAIT_FOR_EXE "copying the files""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    r#"Push "writing the files""#,
+                    "Push 0",
+                    "Call BirdoMakeRoom",
+                    "${BIRDO_OLD_VERSION_GONE_TEXT}",
+                    "!insertmacro BIRDO_STOP_INSTALL $0",
+                ],
+            );
+            // For the template's files, which come next, and only for them.
+            assert!(pre.trim_end().ends_with("AllowSkipFiles off"));
+            for line in ["AllowSkipFiles off", "AllowSkipFiles on"] {
+                assert_eq!(HOOKS.lines().filter(|l| l.trim() == line).count(), 1);
+            }
+            in_order(
+                hook_function("BirdoMakeRoom"),
+                &[
+                    "Call BirdoNeedsRestart",
+                    r#"${If} $2 == """#,
+                    "Call BirdoWaitForFiles",
+                    "${OrIf} $1 = 1",
+                    "${ExitDo}",
+                    "Call BirdoMoveAside",
+                ],
+            );
+            // Both of Windows' lists for its next start.
+            in_order(
+                hook_function("BirdoNeedsRestart"),
+                &[
+                    r#"Push "PendingFileRenameOperations""#,
+                    "Call BirdoListedForRestart",
+                    r#"Push "PendingFileRenameOperations2""#,
+                    "Call BirdoListedForRestart",
+                ],
+            );
+            in_order(
+                hook_function("BirdoMoveAside"),
+                &[
+                    // 0: never over another file.
+                    "MoveFileExW(",
+                    r#", w "$INSTDIR\$2.$BirdoAsideTag.birdo-old", i 0)"#,
+                    r#"StrCpy $BirdoAside "m$BirdoAside""#,
+                    "Call BirdoCanWrite",
+                    "${If} $3 = 0",
+                    "Call BirdoPutBack",
+                    "${ExitFor}",
+                    r#"StrCpy $BirdoAside "w$BirdoAside""#,
+                ],
+            );
+        }
+
+        /// MR-3479: an install that stops after that puts the old files back, and
+        /// one that ends looks for the new ones first. An in-app update starts
+        /// BirdoVPN again before its window waits for a click (MR-3026).
+        #[test]
+        fn a_stopped_install_puts_the_old_files_back() {
+            in_order(
+                hook_macro("BIRDO_STOP_INSTALL"),
+                &[
+                    "${If} $UpdateMode = 1",
+                    "Call :birdo_update_failed",
+                    r#"Abort "BirdoVPN was not updated: ${why}""#,
+                    "${EndIf}",
+                    r#"Abort "BirdoVPN was not installed: ${why}""#,
+                ],
+            );
+            in_order(
+                hook_macro("NSIS_HOOK_POSTINSTALL"),
+                &[
+                    "AllowSkipFiles on",
+                    r#"GetFileTimeLocal "${MAINBINARYSRCPATH}" $0 $1"#,
+                    "Call BirdoLookAfterCopy",
+                    r#"${If} $0 != """#,
+                    "Call BirdoPutBack",
+                    // The old number only beside the old files.
+                    "Call BirdoAppStamp",
+                    "${AndIf} $1 == $BirdoOldApp",
+                    r#""DisplayVersion" $BirdoPriorVersion"#,
+                    "${EndIf}",
+                    "!insertmacro BIRDO_STOP_INSTALL $0",
+                    "${EndIf}",
+                    r#"StrCpy $BirdoAside """#,
+                    "!insertmacro BIRDO_DELETE_ASIDE",
+                    r#"StrCpy $BirdoUpdateFailed """#,
+                ],
+            );
+            // The uninstaller too: one that is left would keep the folder.
+            assert!(hook_macro("NSIS_HOOK_PREUNINSTALL")
+                .trim_end()
+                .ends_with("!insertmacro BIRDO_DELETE_ASIDE"));
+            // Second names, and nothing else.
+            let deletes: Vec<&str> = hook_macro("BIRDO_DELETE_ASIDE")
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert_eq!(
+                deletes,
+                [
+                    r#"Delete "$INSTDIR\*.birdo-old""#,
+                    r#"Delete "$INSTDIR\resources\*.birdo-old""#,
+                ]
+            );
+        }
+
+        /// MR-3479: a file that Windows refuses is not "in use": there is no
+        /// program to close, and a virus scanner may refuse it for good. A
+        /// silent install shows no window, so LastInstallWait names the file
+        /// and Windows' error, also when NSIS could not write the new one.
+        #[test]
+        fn a_refused_file_is_named_and_not_called_in_use() {
+            in_order(
+                hook_function("BirdoInTheWayText"),
+                &[
+                    r#"${If} $BirdoFileOpenIn != """#,
+                    r#""$0 is still open in another program ($BirdoFileOpenIn).""#,
+                    r#"${ElseIf} $BirdoFileWhy == "error 32""#,
+                    r#""$0 is still in use.""#,
+                    "${Else}",
+                    r#""Windows does not allow $0 to be replaced ($BirdoFileWhy). A virus scanner may be blocking it.""#,
+                    "${EndIf}",
+                ],
+            );
+            // The only place with these words, for both ways to end there.
+            for words in ["is still in use.", "does not allow $0 to be replaced"] {
+                assert_eq!(HOOKS.matches(words).count(), 1);
+            }
+            for name in ["BirdoWaitForFiles", "BirdoMakeRoom"] {
+                assert!(hook_function(name).contains("Call BirdoInTheWayText"));
+            }
+            in_order(
+                hook_function("BirdoNameFailedCopy"),
+                &[
+                    // As NSIS asks, but with OPEN_ALWAYS: it empties nothing.
+                    r#"CreateFileW(w "$INSTDIR\$2", i 0x40000000, i 1, p 0, i 4, "#,
+                    r#"StrCpy $0 "could not write $2, error $4""#,
+                    r#"${If} $3 == """#,
+                    r#"Delete "$INSTDIR\$2""#,
+                    r#"Push "while writing the files: $0""#,
+                    "Call BirdoLogInstallWait",
                 ],
             );
         }
