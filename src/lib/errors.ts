@@ -125,6 +125,13 @@ export const SETTINGS_ADMIN_OWNED_COPY =
   'Your settings are saved for BirdoVPN started as an administrator. What you see here may differ, ' +
   "and changes can't be saved. Start BirdoVPN as an administrator to see and change them.";
 
+/** Linux, MR-3369: said at a sign-in, and in Settings while it is so. */
+export const SIGN_IN_IN_FILE_NOTICE_COPY =
+  "BirdoVPN can't use this computer's keyring. Your sign-in is kept in a file that only an administrator can read.";
+export const SIGN_IN_IN_FILE_COPY =
+  "BirdoVPN can't use this computer's keyring, so your sign-in is kept in a file that only an administrator " +
+  'can read. Signing out deletes it.';
+
 export const ACCOUNT_RESTRICTED_COPY =
   'New connections on this account are paused for now. If this is a mistake, ask for a review.';
 export const EMAIL_NOT_VERIFIED_COPY =

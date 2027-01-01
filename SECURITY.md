@@ -78,6 +78,10 @@ This client is built with defence-in-depth:
 - **Credential storage** — auth tokens live in the OS credential store
   (Windows Credential Manager / macOS Keychain / Secret Service) via the
   `keyring` crate, wrapped in `Zeroizing` so old values are wiped from memory.
+  On a Linux system whose keyring refuses BirdoVPN, which runs as root there,
+  the token that renews the sign-in is kept in a file that only root can read,
+  not encrypted, until the keyring answers
+  ([docs/UNINSTALL.md](docs/UNINSTALL.md)).
   WireGuard key material is zeroized after session creation and never
   persisted.
 - **Signed releases** — Windows binaries are Authenticode-signed via Azure

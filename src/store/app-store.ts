@@ -342,6 +342,8 @@ export interface AppState {
   settingsHydrated: boolean;
   /** The saved settings are root's and this start is not root (`loadSettings`). */
   settingsAdminOwned: boolean;
+  /** Linux: the sign-in is in a file, the keyring does not answer (`loadSignInFile`). */
+  signInInFile: boolean;
   /** A live `reapply_vpn_settings` is in flight (VPN Settings says so). */
   reapplying: boolean;
 
@@ -637,6 +639,7 @@ export const useAppStore = create<AppState>()(
       settings: { ...defaultSettings },
       settingsHydrated: false,
       settingsAdminOwned: false,
+      signInInFile: false,
       reapplying: false,
 
       // See the AppState doc comment: unknown until the server says (owner

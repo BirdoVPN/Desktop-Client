@@ -423,6 +423,8 @@ const FRONTEND_COMMANDS = [
   'native_oauth_login',
   'logout',
   'get_auth_state',
+  // MR-3369: the sign-in in a file (Linux without a keyring)
+  'is_sign_in_in_file',
   'verify_2fa',
   'delete_account',
   'deletion_preflight',

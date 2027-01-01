@@ -20,6 +20,10 @@
 # keyring (dpkg has no session bus). docs/UNINSTALL.md says how to remove
 # those: the app's own flag, run before the purge.
 #
+# MR-3369: the sign-in that BirdoVPN keeps in a file while the keyring does not
+# answer it (src/storage/session_file.rs) goes at `apt remove` already: nobody
+# who uses the computer later must find it. An upgrade keeps it.
+#
 # Never follows a link: `rm -rf` removes a link, at the top or anywhere
 # below, as a link, and never enters it.
 #
@@ -27,6 +31,13 @@
 # a killed session left, which a reinstall needs to put back what that
 # session changed. Nothing in it is secret.
 set -e
+
+case "$1" in
+    remove | purge)
+        rm -rf -- /var/lib/birdovpn-session ||
+            echo "birdovpn: could not remove /var/lib/birdovpn-session" >&2
+        ;;
+esac
 
 case "$1" in
     purge)

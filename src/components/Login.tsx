@@ -19,6 +19,7 @@ import {
 import { toIpcError } from '@/lib/ipc';
 import { formatAccountNumber, identityPatch, isMacPlatform, type AuthStateIdentity } from '@/utils/helpers';
 import { loadAdminStatus } from '@/session/session-data';
+import { loadSignInFile } from '@/session/sign-in-file';
 import {
   isTwoFactorCode,
   sanitizeTwoFactorInput,
@@ -151,6 +152,8 @@ export function Login() {
   const signedIn = () => {
     setSessionEndedReason(null);
     setAuthenticated(true);
+    // MR-3369: Linux without a keyring. Rust has stored the sign-in by now.
+    void loadSignInFile({ announce: true });
   };
 
   // After a login that doesn't carry the email in its response (native SSO

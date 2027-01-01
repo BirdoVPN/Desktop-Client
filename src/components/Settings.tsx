@@ -69,6 +69,7 @@ import {
   SettingsSectionHeader,
   SettingsToggle,
 } from './settings/SettingsRows';
+import { SignInFileNote } from './settings/SignInFileNote';
 import { AdminOwnedSettingsNote } from './settings/AdminOwnedSettingsNote';
 import { ApplyNote } from './settings/ApplyNote';
 import { NotInForceBanner } from './home/HomeBanners';
@@ -335,6 +336,7 @@ export function Settings() {
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-3 px-5 pb-8 pt-4">
           <AdminOwnedSettingsNote />
+          <SignInFileNote />
           {/* ── APPEARANCE ─────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Appearance" />
           <SettingsCard padding="14px">

@@ -29,6 +29,7 @@ const APP_COMMANDS: &[&str] = &[
     "native_oauth_login",
     "logout",
     "get_auth_state",
+    "is_sign_in_in_file",
     "verify_2fa",
     "delete_account",
     "deletion_preflight",

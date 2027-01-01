@@ -282,6 +282,7 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::oauth::native_oauth_login, // native Google/GitHub SSO
         commands::auth::logout,
         commands::auth::get_auth_state,
+        commands::auth::is_sign_in_in_file,
         commands::auth::verify_2fa,     // FIX C-2: 2FA TOTP verification
         commands::auth::delete_account, // GDPR account deletion
         commands::auth::deletion_preflight, // what a deletion leaves billing

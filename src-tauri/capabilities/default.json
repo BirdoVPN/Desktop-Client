@@ -12,6 +12,7 @@
     "allow-native-oauth-login",
     "allow-logout",
     "allow-get-auth-state",
+    "allow-is-sign-in-in-file",
     "allow-verify-2fa",
     "allow-delete-account",
     "allow-deletion-preflight",

@@ -9,6 +9,7 @@ platform. (MR-654.)
 | What | Where (macOS) | Where (Linux, BirdoVPN run as root) |
 |---|---|---|
 | Sign-in tokens, the settings key, the biometric flag | Keychain, service `BirdoVPN` | Secret Service keyring, service `BirdoVPN` |
+| The sign-in, while the keyring does not answer BirdoVPN | (not used) | `/var/lib/birdovpn-session` |
 | The post-quantum (ML-KEM) key and the device id | `~/Library/Application Support/BirdoVPN` | `/root/.config/BirdoVPN` |
 | Settings, their key file, the consent record | `~/Library/Application Support/uk.birdo.vpn.desktop` | `/root/.config/uk.birdo.vpn.desktop` |
 | The diagnostic log | `~/Library/Application Support/BirdoVPN/logs` | `/root/.local/share/BirdoVPN/logs` |
@@ -18,6 +19,16 @@ platform. (MR-654.)
 On macOS, `~` is the home folder BirdoVPN was started with (with `sudo`,
 usually yours). On Linux the folders are root's when BirdoVPN is started with
 `pkexec`, and your own when it is started with `sudo -E`.
+
+On Linux, BirdoVPN runs as root, and some systems do not let root use your
+keyring. BirdoVPN then keeps your sign-in in `/var/lib/birdovpn-session`, in a
+file that only root can read, so that you stay signed in. The file is not
+encrypted. It holds a token that renews your sign-in and our internal ID for
+your account, but no password, no e-mail address and no 24-digit account
+number. Signing out deletes it, and so does the first start on which the
+keyring answers. An empty file, `keyring-is-old`, can stay in that folder: it
+tells BirdoVPN to delete an old sign-in from the keyring before it reads
+anything there.
 
 **Kept on purpose:** `/var/lib/birdovpn` (Linux) and `/var/db/birdovpn`
 (macOS). They hold the record of the network settings a session changed (DNS,
@@ -98,7 +109,8 @@ sudo apt purge birdo-vpn
 
 `apt purge` deletes the folders above for root. A plain `apt remove` keeps
 them, as Debian keeps a removed package's configuration; an upgrade keeps them
-too.
+too. One exception: `apt remove` already deletes the sign-in in
+`/var/lib/birdovpn-session`.
 
 Two things the purge cannot reach, because the package manager runs without
 your desktop session: the tokens in a Secret Service keyring, and the folders

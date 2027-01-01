@@ -1049,6 +1049,14 @@ where
     }
 }
 
+/// MR-3369: whether the sign-in is kept in a file that only root can read,
+/// because the keyring does not answer the app (Linux; false elsewhere). The
+/// UI says so at the sign-in and in Settings.
+#[tauri::command]
+pub fn is_sign_in_in_file(credentials: State<'_, CredentialStore>) -> bool {
+    credentials.is_in_file()
+}
+
 /// FIX C-2: Verify a TOTP code for two-factor authentication.
 /// Called after login returns `requires_two_factor: true` with a challenge token.
 #[derive(Debug, Deserialize)]
