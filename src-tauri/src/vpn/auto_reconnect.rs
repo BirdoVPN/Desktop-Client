@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use super::manager::{
-    ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, SessionLabel, VpnManager,
+    ConnectPhase, ConnectionState, DialFor, GaveUp, MultiHopStatus, SessionLabel, VpnManager,
 };
 use super::network_events::{self, PhysicalRoute};
 use super::reconnect_policy::{
@@ -1724,7 +1724,7 @@ impl ReconnectLoop {
             },
             &prepared.relay_endpoint,
             info.local_network_sharing,
-            epoch,
+            DialFor::SessionOnRecord { epoch },
         )
         .await
     }

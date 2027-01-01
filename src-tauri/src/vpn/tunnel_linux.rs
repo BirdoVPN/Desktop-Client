@@ -6619,6 +6619,14 @@ mod netns_teardown_tests {
         }
     }
 
+    fn user_dial(vm: &crate::vpn::manager::VpnManager) -> crate::vpn::manager::DialFor {
+        crate::vpn::manager::DialFor::NewSession {
+            epoch: vm.begin_attempt(),
+            over_session: false,
+            up_by: None,
+        }
+    }
+
     fn label(name: &str) -> crate::vpn::manager::SessionLabel {
         crate::vpn::manager::SessionLabel {
             server_name: name.into(),
@@ -6747,7 +6755,7 @@ mod netns_teardown_tests {
             label("netns-a"),
             &relay_a.endpoint,
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("session A");
@@ -6768,7 +6776,7 @@ mod netns_teardown_tests {
             label("netns-b"),
             &relay_b.endpoint,
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("the switch onto B");
@@ -6902,7 +6910,7 @@ mod netns_teardown_tests {
             label("netns-a"),
             &relay_a.endpoint,
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("session A");
@@ -6919,7 +6927,7 @@ mod netns_teardown_tests {
                 label("netns-silent"),
                 &silent.endpoint,
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         assert!(
@@ -6947,7 +6955,7 @@ mod netns_teardown_tests {
             label("netns-c"),
             &relay_c.endpoint,
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("the session after the failed switch");
@@ -7198,7 +7206,7 @@ mod netns_teardown_tests {
             label("netns-a"),
             &relay_a.endpoint,
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("session A");
@@ -7222,7 +7230,7 @@ mod netns_teardown_tests {
                 label("netns-stealth"),
                 &upstream_endpoint,
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         let (v4, routed) = (

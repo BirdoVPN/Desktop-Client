@@ -36,7 +36,7 @@ use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::{ReconnectInfo, SERVER_LIST_TIMEOUT};
 use crate::vpn::birdo_pq::PqSession;
 use crate::vpn::manager::{
-    Attempt, ConnectPhase, ConnectionState, MultiHopStatus, SessionLabel, VpnManager,
+    ConnectPhase, ConnectionState, DialFor, HeldTunnel, MultiHopStatus, SessionLabel, VpnManager,
 };
 use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
@@ -144,9 +144,11 @@ struct AttemptContext {
     /// this connect displaced a tunnel it found held (see `session_was_live`
     /// and the guard before `vm.connect`).
     was_live: bool,
-    /// `was_live` as the connect started, before the guard widened it to a
-    /// dead tunnel it found held. Only a session live then can be kept when
-    /// the switch fails before `vm.connect` (MR-2070, `old_session_gone`).
+    /// The tunnel of a live session was held as the connect started: not a
+    /// dead one, which the guard takes into `was_live`, and not one that was
+    /// never committed (`HeldTunnel::Uncommitted`). Only such a session can be
+    /// kept when the switch fails before `vm.connect` (MR-2070,
+    /// `old_session_gone`).
     live_at_start: bool,
     /// The block-all was engaged for the rebuild and must be released on
     /// success where the platform does not hold it for the session.
@@ -190,8 +192,9 @@ impl AttemptContext {
     /// tunnel still held: its stealth transport was stopped, or it was never
     /// live — a dead tunnel the guard before `vm.connect` took into
     /// `was_live`, which a switch refused at the relay permit (MR-2070) now
-    /// fails on while that tunnel is still held. Such a tunnel is never kept
-    /// as the session: a failure holds the block instead.
+    /// fails on while that tunnel is still held; or the tunnel of a connect
+    /// that this one superseded before it committed. Such a tunnel is never
+    /// kept as the session.
     fn old_session_gone(&self, xray: &XrayManager) -> bool {
         !self.live_at_start || self.old_transport_touched(xray)
     }
@@ -208,8 +211,12 @@ impl AttemptContext {
 /// nothing it had promised to hold. `Switching` with a tunnel held is exactly
 /// that case. `Reconnecting` and `Error` with a tunnel held are a DEAD tunnel
 /// the reconnect loop had not torn down yet: not a session to keep.
-fn session_was_live(state: &ConnectionState, holds_tunnel: bool) -> bool {
-    holds_tunnel
+///
+/// A tunnel reads `Connected` a moment before its connect commits it. One that
+/// is still uncommitted here is no session, and counts only for the session it
+/// replaced, if there was one ([`HeldTunnel::protects`]).
+fn session_was_live(state: &ConnectionState, held: HeldTunnel) -> bool {
+    held.protects()
         && matches!(
             state,
             ConnectionState::Connected | ConnectionState::Switching
@@ -292,7 +299,8 @@ pub(crate) async fn connect_session_for(
         return ConnectOutcome::never_began(IpcError::cancelled());
     };
 
-    let was_live = session_was_live(&vm.get_state().await, vm.holds_tunnel().await);
+    let held = vm.held_tunnel().await;
+    let was_live = session_was_live(&vm.get_state().await, held);
     // Before the state says Connecting/Switching, which is what the UI acts on.
     let intent_seen = killswitch::intent_seq();
     let _ = vm
@@ -307,7 +315,7 @@ pub(crate) async fn connect_session_for(
     let mut ctx = AttemptContext {
         epoch,
         was_live,
-        live_at_start: was_live,
+        live_at_start: was_live && held == HeldTunnel::Session,
         // A block already engaged — a reconnect this connect interrupted, or
         // a give-up — is released on success exactly like the rebuild guard:
         // left alone, a reactive block (no tunnel permit) would hold the new
@@ -972,8 +980,9 @@ async fn attempt(
     // REVIEW-WIN-001: decided by what `vm.connect` is about to displace — a
     // tunnel held right now — not only by what the start of the attempt
     // believed. Whatever it displaces was the user's protection, so a failure
-    // from here on holds the block too.
-    let guard_rebuild = ctx.was_live || vm.holds_tunnel().await;
+    // from here on holds the block too. (Not the uncommitted tunnel of a first
+    // connect: replacing that one is still a first connect.)
+    let guard_rebuild = ctx.was_live || vm.held_tunnel().await.protects();
     if guard_rebuild {
         ctx.was_live = true;
         ctx.block_engaged = true;
@@ -1029,8 +1038,9 @@ async fn attempt(
         label.clone(),
         &prepared.relay_endpoint,
         settings.local_network_sharing,
-        Attempt {
+        DialFor::NewSession {
             epoch: ctx.epoch,
+            over_session: guard_rebuild,
             up_by,
         },
     )
@@ -1041,9 +1051,11 @@ async fn attempt(
     if !vm.is_current(ctx.epoch) {
         // Superseded as the tunnel came up. Whoever superseded owns the
         // teardown: end_session disconnects after taking this lock, and a
-        // newer connect disposes of this tunnel as `displaced`.
+        // newer connect disposes of this tunnel as `displaced`, or tears it
+        // down when it fails before that: the tunnel stays uncommitted.
         return Err(IpcError::cancelled());
     }
+    vm.commit_tunnel();
 
     // AUDIT-2026-06-19 FIX (CRITICAL): arm the kill switch now that the tunnel
     // is up, so an unexpected drop fails CLOSED. Best-effort: a failure to arm
@@ -1135,6 +1147,10 @@ enum FailureOutcome {
 /// whatever the start of the connect believed — a dead one included, which
 /// the kill switch keeps in place while it cannot block (`fail_connect`,
 /// `auto_reconnect`'s hold). It used to be torn down with no block asked for.
+///
+/// `old_tunnel_held` is [`HeldTunnel::protects`]: the uncommitted tunnel of a
+/// first connect does not count. A connect that fails over it ends like a first
+/// connect that fails, and `fail_connect` tears that tunnel down.
 fn failure_outcome(
     superseded: bool,
     was_live: bool,
@@ -1169,7 +1185,7 @@ async fn fail_connect(
         error.code == IpcErrorCode::Cancelled || !vm.is_current(ctx.epoch),
         ctx.was_live,
         ctx.old_session_gone(&app.state::<XrayManager>()),
-        vm.holds_tunnel().await,
+        vm.held_tunnel().await.protects(),
     );
     let hold_block = match outcome {
         FailureOutcome::Cancelled => return IpcError::cancelled(),
@@ -2759,7 +2775,7 @@ mod lifecycle_tests {
             attempt,
             &[
                 "prepare_tunnel(",
-                "vm.holds_tunnel().await",
+                "vm.held_tunnel().await.protects()",
                 "apply_relay_permit(",
                 "guard_rebuild,",
                 "vm.connect(",
@@ -3128,9 +3144,9 @@ mod lifecycle_tests {
     #[test]
     fn a_connect_superseding_a_switch_still_sees_the_live_session() {
         use super::{failure_outcome, session_was_live, FailureOutcome};
-        use crate::vpn::manager::ConnectionState;
+        use crate::vpn::manager::{ConnectionState, HeldTunnel};
 
-        let was_live = session_was_live(&ConnectionState::Switching, true);
+        let was_live = session_was_live(&ConnectionState::Switching, HeldTunnel::Session);
         assert!(was_live, "Switching over a held tunnel is a live session");
         assert_eq!(
             failure_outcome(false, was_live, false, true),
@@ -3141,10 +3157,19 @@ mod lifecycle_tests {
             FailureOutcome::Error { hold_block: true }
         );
 
-        assert!(session_was_live(&ConnectionState::Connected, true));
+        assert!(session_was_live(
+            &ConnectionState::Connected,
+            HeldTunnel::Session
+        ));
         // Nothing held: nothing to protect, whatever the label says.
-        assert!(!session_was_live(&ConnectionState::Connected, false));
-        assert!(!session_was_live(&ConnectionState::Switching, false));
+        assert!(!session_was_live(
+            &ConnectionState::Connected,
+            HeldTunnel::None
+        ));
+        assert!(!session_was_live(
+            &ConnectionState::Switching,
+            HeldTunnel::None
+        ));
         // A dead tunnel the reconnect loop had not torn down is not a session
         // to keep (the guard before `vm.connect` still covers its rebuild).
         for dead in [
@@ -3154,8 +3179,96 @@ mod lifecycle_tests {
             },
             ConnectionState::Error(crate::commands::ipc_error::IpcError::unknown("x")),
         ] {
-            assert!(!session_was_live(&dead, true), "{dead:?}");
+            assert!(!session_was_live(&dead, HeldTunnel::Session), "{dead:?}");
         }
+    }
+
+    /// Only a committed tunnel is a session to keep. A connect that fails over
+    /// an uncommitted one ends as it would without it: like a first connect
+    /// that fails or, with a session before both, like a switch that fails
+    /// with the old tunnel gone.
+    #[test]
+    fn a_connect_that_fails_keeps_only_a_committed_session() {
+        use super::{failure_outcome, session_was_live, FailureOutcome};
+        use crate::vpn::manager::{ConnectionState, HeldTunnel};
+
+        // `connect_session_for` and `fail_connect`, over `held` in `state`.
+        let fails_over = |state: &ConnectionState, held: HeldTunnel| {
+            let was_live = session_was_live(state, held);
+            let live_at_start = was_live && held == HeldTunnel::Session;
+            failure_outcome(false, was_live, !live_at_start, held.protects())
+        };
+        for state in [
+            ConnectionState::Connected,
+            // A third connect: the second has written its own state by then.
+            ConnectionState::Connecting,
+            ConnectionState::Switching,
+        ] {
+            for (over_session, hold_block) in [(false, false), (true, true)] {
+                let held = HeldTunnel::Uncommitted { over_session };
+                assert_eq!(
+                    fails_over(&state, held),
+                    FailureOutcome::Error { hold_block },
+                    "{state:?}, {held:?}"
+                );
+            }
+        }
+        // The controls: the session itself is kept, and a first connect that
+        // fails with nothing held ends the same way as over such a tunnel.
+        assert_eq!(
+            fails_over(&ConnectionState::Connected, HeldTunnel::Session),
+            FailureOutcome::KeepOldSession
+        );
+        assert_eq!(
+            fails_over(&ConnectionState::Disconnected, HeldTunnel::None),
+            FailureOutcome::Error { hold_block: false }
+        );
+
+        // Where the answers come from.
+        order(
+            body("pub(crate) async fn connect_session_for("),
+            &[
+                "ar.stop().await;",
+                "let held = vm.held_tunnel().await;",
+                "let was_live = session_was_live(&vm.get_state().await, held);",
+                "live_at_start: was_live && held == HeldTunnel::Session,",
+            ],
+        );
+        order(
+            body("async fn attempt("),
+            &[
+                "let guard_rebuild = ctx.was_live || vm.held_tunnel().await.protects();",
+                "guard_rebuild,",
+                "vm.connect(",
+                "DialFor::NewSession {",
+                "over_session: guard_rebuild,",
+                "let _commit = vm.lock_commit().await;",
+                "if !vm.is_current(ctx.epoch) {",
+                "return Err(IpcError::cancelled());",
+                "vm.commit_tunnel();",
+                "killswitch::arm_since(app, ctx.intent_seen)",
+                "ar.store_last_config(",
+                "ar.start()",
+            ],
+        );
+        // What decides asks `held_tunnel`; what tears down asks whether a
+        // tunnel is held at all, so this one goes too.
+        order(
+            body("async fn fail_connect("),
+            &[
+                "ctx.old_session_gone(",
+                "vm.held_tunnel().await.protects(),",
+                "let held = vm.holds_tunnel().await;",
+                "} else if held {",
+                ".disconnect_to(ConnectionState::Error(error.clone()))",
+            ],
+        );
+        // One place commits.
+        let code = include_str!("session.rs").replace('\r', "");
+        let code = &code[..code.find("#[cfg(test)]\nmod ").expect("the tests")];
+        assert_eq!(code.matches(".commit_tunnel()").count(), 1);
+        let redial = include_str!("../vpn/auto_reconnect.rs");
+        assert!(redial.contains("DialFor::SessionOnRecord { epoch },"));
     }
 
     /// REVIEW-WIN-010: a switch the new node refuses before the old xray was

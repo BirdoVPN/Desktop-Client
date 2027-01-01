@@ -74,31 +74,6 @@ const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// If tunnel creation + start exceeds this, we force-fail to prevent hanging.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The attempt a [`VpnManager::connect`] runs for. An epoch alone is one
-/// without a deadline.
-#[derive(Debug, Clone, Copy)]
-pub struct Attempt {
-    pub epoch: u64,
-    /// The new tunnel is up by then, or the connect fails.
-    pub up_by: Option<Instant>,
-}
-
-impl From<u64> for Attempt {
-    fn from(epoch: u64) -> Self {
-        Self { epoch, up_by: None }
-    }
-}
-
-impl Attempt {
-    /// How long the new tunnel's build may take from now on.
-    fn build_limit(&self) -> Duration {
-        self.up_by.map_or(CONNECT_TIMEOUT, |by| {
-            by.saturating_duration_since(Instant::now())
-                .min(CONNECT_TIMEOUT)
-        })
-    }
-}
-
 /// The connection state. Every variant is set by some path (W1-034 removed the
 /// three that nothing ever wrote: Authenticating, StealthConnecting and
 /// KillSwitchActive — their detail now lives in [`ConnectPhase`] and in
@@ -420,11 +395,81 @@ impl ConnectionStats {
     // P6-CLI-X-01: `push_latency_sample()` is GONE with `latency_samples`.
 }
 
+/// Which session a connect dials for, and under which epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialFor {
+    /// The session on record, dialled again by the reconnect loop. The kill
+    /// switch is armed and the loop runs since its first connect, so the new
+    /// tunnel is that session as it comes up.
+    SessionOnRecord { epoch: u64 },
+    /// A user's connect. Its tunnel is a session only once the caller has
+    /// committed it ([`VpnManager::commit_tunnel`]). `over_session`: it
+    /// replaces a session that protected the user. `up_by`: the new tunnel is
+    /// up by then, or the connect fails; a server switch has such a deadline.
+    NewSession {
+        epoch: u64,
+        over_session: bool,
+        up_by: Option<Instant>,
+    },
+}
+
+impl DialFor {
+    fn epoch(self) -> u64 {
+        match self {
+            DialFor::SessionOnRecord { epoch } | DialFor::NewSession { epoch, .. } => epoch,
+        }
+    }
+
+    /// How long the new tunnel's build may take from now on.
+    fn build_limit(self) -> Duration {
+        match self {
+            DialFor::NewSession {
+                up_by: Some(by), ..
+            } => by
+                .saturating_duration_since(Instant::now())
+                .min(CONNECT_TIMEOUT),
+            _ => CONNECT_TIMEOUT,
+        }
+    }
+}
+
+/// What the tunnel held by the manager is ([`VpnManager::held_tunnel`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldTunnel {
+    None,
+    /// A session's, alive or dead (the [`ConnectionState`] says which).
+    Session,
+    /// Up, and its connect has yet to commit it: arm the kill switch, put it
+    /// on record, start the reconnect loop. A newer connect that begins before
+    /// that supersedes the commit, so it finds a tunnel that is no session and
+    /// never becomes one. `over_session`: see [`DialFor`].
+    Uncommitted {
+        over_session: bool,
+    },
+}
+
+impl HeldTunnel {
+    /// Whether the user was protected when this tunnel came up, so that it
+    /// goes only behind the kill switch's block. Not for the uncommitted
+    /// tunnel of a first connect: nothing was protected before it.
+    pub fn protects(self) -> bool {
+        match self {
+            HeldTunnel::None => false,
+            HeldTunnel::Session => true,
+            HeldTunnel::Uncommitted { over_session } => over_session,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VpnManager {
     state: Arc<RwLock<ConnectionState>>,
     pub(crate) stats: Arc<RwLock<ConnectionStats>>,
     tunnel: Arc<RwLock<Option<PlatformTunnel>>>,
+    /// `over_session` of the tunnel held, until its connect commits it
+    /// ([`HeldTunnel::Uncommitted`]); `None` for a session's. Written with
+    /// `tunnel`, under its lock. Means nothing while no tunnel is held.
+    uncommitted: Arc<parking_lot::Mutex<Option<bool>>>,
     // MR-822: `current_config` is gone. It held a clone of every session's
     // config with the key "scrubbed" (overwritten in place), and nothing ever
     // read it. The tunnel owns its config now, and the key never was its to
@@ -519,6 +564,7 @@ impl VpnManager {
             state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
             stats: Arc::new(RwLock::new(ConnectionStats::empty())),
             tunnel: Arc::new(RwLock::new(None)),
+            uncommitted: Arc::new(parking_lot::Mutex::new(None)),
             operation_lock: Arc::new(TokioMutex::new(())),
             status: Arc::new(StatusBus::new(probe)),
             epoch: Arc::new(epoch),
@@ -797,8 +843,10 @@ impl VpnManager {
     /// lazily, at the new start()'s handshake, inside the hold. And the Unix
     /// tunnels keep it outside their own routes.
     ///
-    /// `attempt`: the epoch, and for a server switch when the new tunnel has
-    /// to be up ([`Attempt::up_by`]).
+    /// `dial`: the session this is for. A user's connect publishes its tunnel
+    /// here and commits it afterwards, so the tunnel stays
+    /// [`HeldTunnel::Uncommitted`] until it has. For a server switch it also
+    /// says when the new tunnel has to be up.
     ///
     /// SM-002: Uses operation lock to prevent concurrent connect/disconnect
     pub async fn connect(
@@ -808,10 +856,9 @@ impl VpnManager {
         label: SessionLabel,
         relay_endpoint: &str,
         local_network_sharing: bool,
-        attempt: impl Into<Attempt>,
+        dial: DialFor,
     ) -> Result<(), IpcError> {
-        let attempt = attempt.into();
-        let epoch = attempt.epoch;
+        let epoch = dial.epoch();
         // Only the Unix server-switch hold and the Unix tunnels' routes read it.
         #[cfg(target_os = "windows")]
         let _ = relay_endpoint;
@@ -889,6 +936,17 @@ impl VpnManager {
         };
         if displaced.is_some() {
             self.set_tunnel_present(false);
+            // The server of a tunnel that never became a session is not shown
+            // any longer. A session's stays until the next one is up.
+            let uncommitted = self.uncommitted.lock().take();
+            if uncommitted.is_some() {
+                self.clear_session_stats().await;
+                self.status.publish(|p| {
+                    p.server_id = None;
+                    p.server_origin = None;
+                    p.multi_hop = None;
+                });
+            }
         }
 
         // The machine state (the DNS guard + installed routes) is deliberately
@@ -1118,7 +1176,7 @@ impl VpnManager {
         // W1-021: and race it against cancellation. A disconnect during the
         // build drops the half-built tunnel at its current await — the SAME
         // unwind the timeout performs, so it needs no new cleanup path.
-        let limit = attempt.build_limit();
+        let limit = dial.build_limit();
         let build = timeout(limit, async {
             let tunnel = PlatformTunnel::create(config, local_network_sharing)
                 .await
@@ -1201,7 +1259,13 @@ impl VpnManager {
                 // green UI with traffic on the physical NIC. If the store fails,
                 // stop the tunnel and surface the failure instead.
                 match timeout(STATE_LOCK_TIMEOUT, self.tunnel.write()).await {
-                    Ok(mut guard) => *guard = Some(tunnel),
+                    Ok(mut guard) => {
+                        *guard = Some(tunnel);
+                        *self.uncommitted.lock() = match dial {
+                            DialFor::SessionOnRecord { .. } => None,
+                            DialFor::NewSession { over_session, .. } => Some(over_session),
+                        };
+                    }
                     Err(_) => {
                         tracing::error!(
                             "Tunnel write lock timeout — stopping fresh tunnel instead of \
@@ -1468,19 +1532,7 @@ impl VpnManager {
         // Connections opened through the tunnel went with it (WIN3-001).
         self.network_path.changed();
 
-        // Update stats with timeout
-        match timeout(STATE_LOCK_TIMEOUT, self.stats.write()).await {
-            Ok(mut stats) => {
-                stats.connected_at = None;
-                stats.server_id = None;
-                stats.key_id = None;
-                stats.server_name = None;
-                // Measurements die with the session (update_stats no longer
-                // clears latency on its own, so do it at the boundary).
-                stats.latency_ms = None;
-            }
-            Err(_) => tracing::error!("Stats write lock timeout during disconnect"),
-        }
+        self.clear_session_stats().await;
 
         // STATE-FIX: ALWAYS reach the final state, even on error.
         // A stuck Disconnecting state blocks all future operations.
@@ -1505,6 +1557,22 @@ impl VpnManager {
                 // The caller doesn't need to retry disconnection.
                 Ok(())
             }
+        }
+    }
+
+    /// The tunnel is gone, and what the stats say of its session with it.
+    async fn clear_session_stats(&self) {
+        match timeout(STATE_LOCK_TIMEOUT, self.stats.write()).await {
+            Ok(mut stats) => {
+                stats.connected_at = None;
+                stats.server_id = None;
+                stats.key_id = None;
+                stats.server_name = None;
+                // Measurements die with the session (update_stats no longer
+                // clears latency on its own, so do it at the boundary).
+                stats.latency_ms = None;
+            }
+            Err(_) => tracing::error!("Stats write lock timeout during a teardown"),
         }
     }
 
@@ -1536,6 +1604,27 @@ impl VpnManager {
                 true
             }
         }
+    }
+
+    /// What the tunnel held is: a session's, or one whose connect has not
+    /// committed it. A busy lock answers as [`holds_tunnel`](Self::holds_tunnel)
+    /// does: there is one.
+    pub async fn held_tunnel(&self) -> HeldTunnel {
+        let tunnel = timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await;
+        if matches!(&tunnel, Ok(held) if held.is_none()) {
+            return HeldTunnel::None;
+        }
+        match *self.uncommitted.lock() {
+            None => HeldTunnel::Session,
+            Some(over_session) => HeldTunnel::Uncommitted { over_session },
+        }
+    }
+
+    /// The tunnel held is the session from here on. Called by the connect that
+    /// brought it up, under the commit lock and while its epoch is current:
+    /// then the tunnel held is its own.
+    pub fn commit_tunnel(&self) {
+        *self.uncommitted.lock() = None;
     }
 
     /// Time since the live tunnel's last completed WireGuard handshake
@@ -2426,7 +2515,11 @@ mod tests {
                 label(),
                 "203.0.113.1:51820",
                 false,
-                stale,
+                DialFor::NewSession {
+                    epoch: stale,
+                    over_session: false,
+                    up_by: None,
+                },
             )
             .await
             .unwrap_err();
@@ -2434,6 +2527,53 @@ mod tests {
         assert_eq!(mgr.published().seq, seq);
         assert_eq!(mgr.get_state().await, ConnectionState::Disconnected);
         assert!(!mgr.holds_tunnel().await);
+    }
+
+    /// A user's connect publishes its tunnel before it commits it. Until then
+    /// the manager says so, and whether that tunnel replaced a session. The
+    /// reconnect loop's is the session at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_is_a_session_once_its_connect_has_committed_it() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        *mgr.uncommitted.lock() = Some(true);
+        assert_eq!(mgr.held_tunnel().await, HeldTunnel::None);
+        assert!(!HeldTunnel::None.protects());
+
+        // A busy lock reads as "there is one", as in `holds_tunnel`.
+        let busy = mgr.tunnel.write().await;
+        for over_session in [false, true] {
+            *mgr.uncommitted.lock() = Some(over_session);
+            let held = mgr.held_tunnel().await;
+            assert_eq!(held, HeldTunnel::Uncommitted { over_session });
+            assert_eq!(held.protects(), over_session);
+        }
+        mgr.commit_tunnel();
+        assert_eq!(mgr.held_tunnel().await, HeldTunnel::Session);
+        assert!(HeldTunnel::Session.protects());
+        drop(busy);
+
+        // Noted with the tunnel, before it is published as `Connected`; and
+        // the server of one that was never committed goes when it is replaced.
+        let source = include_str!("manager.rs").replace('\r', "");
+        let start = source.find("    pub async fn connect(").expect("connect()");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let mut from = 0;
+        for step in [
+            "let uncommitted = self.uncommitted.lock().take();",
+            "if uncommitted.is_some() {",
+            "self.clear_session_stats().await;",
+            "p.server_id = None;",
+            "*guard = Some(tunnel);",
+            "*self.uncommitted.lock() = match dial {",
+            "DialFor::SessionOnRecord { .. } => None,",
+            "DialFor::NewSession { over_session, .. } => Some(over_session),",
+            ".write_state_with(ConnectionState::Connected,",
+        ] {
+            from += body[from..]
+                .find(step)
+                .unwrap_or_else(|| panic!("connect() has no {step} after the step before it"));
+        }
     }
 
     /// A key on record without a tunnel is not one a request can ride: the
@@ -2453,8 +2593,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_deadline_shortens_the_build_and_never_extends_it() {
         let now = Instant::now();
-        let limit = |up_by| Attempt { epoch: 1, up_by }.build_limit();
-        assert_eq!(Attempt::from(1).build_limit(), CONNECT_TIMEOUT);
+        let limit = |up_by| {
+            let dial = DialFor::NewSession {
+                epoch: 1,
+                over_session: true,
+                up_by,
+            };
+            dial.build_limit()
+        };
+        assert_eq!(limit(None), CONNECT_TIMEOUT);
+        let on_record = DialFor::SessionOnRecord { epoch: 1 };
+        assert_eq!(on_record.build_limit(), CONNECT_TIMEOUT);
         assert_eq!(
             limit(Some(now + Duration::from_secs(12))),
             Duration::from_secs(12)
@@ -2656,7 +2805,11 @@ mod tests {
             label(),
             "203.0.113.1:51820",
             false,
-            mgr.begin_attempt(),
+            DialFor::NewSession {
+                epoch: mgr.begin_attempt(),
+                over_session: false,
+                up_by: None,
+            },
         )
         .await
         .unwrap_err();
