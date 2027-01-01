@@ -101,7 +101,7 @@ describe('an older version the installer could not remove (MR-3065)', () => {
 
   it('is mounted on every screen, beside the notices, and held by the biometric cover', () => {
     const app = readFileSync(findUp('src/App.tsx'), 'utf8');
-    const host = app.indexOf('<NoticeHost />');
+    const host = app.indexOf("<NoticeHost held={bioLock !== 'open'} />");
     const dialog = app.indexOf("<OldVersionLeftDialog held={bioLock !== 'open'} />");
     expect(host).toBeGreaterThan(0);
     expect(dialog).toBeGreaterThan(host);

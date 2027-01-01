@@ -226,6 +226,12 @@ export interface Notice {
   tone: 'info' | 'danger';
   actionLabel?: string;
   onAction?: () => void;
+  /**
+   * Does not leave by itself: only when it is closed or its action is used,
+   * when another notice comes, or at sign-out. For the one text that is too
+   * long to be read in the time a notice has.
+   */
+  stays?: true;
 }
 
 /**

@@ -150,12 +150,18 @@ pub fn redact_endpoint(endpoint: &str) -> String {
 /// Split out of the `not(debug_assertions)` branch so it is reachable from tests.
 #[cfg_attr(debug_assertions, allow(dead_code))]
 fn truncate_for_display(result: String) -> String {
-    if result.chars().count() > 200 {
-        let mut truncated: String = result.chars().take(197).collect();
+    cut_at(result, 200)
+}
+
+/// `text` with at most `longest` characters, the last three of them dots if
+/// something was cut. See [`truncate_for_display`].
+fn cut_at(text: String, longest: usize) -> String {
+    if text.chars().count() > longest {
+        let mut truncated: String = text.chars().take(longest - 3).collect();
         truncated.push_str("...");
         truncated
     } else {
-        result
+        text
     }
 }
 
@@ -297,7 +303,8 @@ fn without_long_numbers(text: &str) -> String {
 /// developer reading their own console sees real addresses. That is the right
 /// trade for a developer's LOCAL log and the wrong one for anything shown to
 /// the user or kept whatever the build, so those callers use this instead: the
-/// message of every `IpcError`, a server notice, xray's stderr lines.
+/// message of every `IpcError`, xray's stderr lines. The notice of a connect
+/// has [`sanitize_device_notice`].
 ///
 /// One implementation, two thin wrappers: the same shape
 /// `tunnel_dns::parse_dns_config` uses for the v4/v6 twins, and for the same
@@ -309,6 +316,19 @@ fn without_long_numbers(text: &str) -> String {
 /// `sanitize_error` removes was previously unwritable and the tests below it
 /// could only assert that the output was non-empty.
 pub fn sanitize_always(msg: &str) -> String {
+    // P2-20: Truncate to 200 chars (aligned with Android InputValidator.sanitizeErrorMessage)
+    truncate_for_display(redacted(msg))
+}
+
+/// [`sanitize_always`] for the notice that rides a connect. The server's
+/// sentence is longer than an error and ends with the advice that protects the
+/// account, so it is cut at 400 characters and not at 200.
+pub fn sanitize_device_notice(msg: &str) -> String {
+    cut_at(redacted(msg), 400)
+}
+
+/// The redaction itself, before any cut.
+fn redacted(msg: &str) -> String {
     {
         use once_cell::sync::Lazy;
         use regex::Regex;
@@ -474,8 +494,7 @@ pub fn sanitize_always(msg: &str) -> String {
                 .to_string();
         }
 
-        // P2-20: Truncate to 200 chars (aligned with Android InputValidator.sanitizeErrorMessage)
-        truncate_for_display(without_long_numbers(&result))
+        without_long_numbers(&result)
     }
 }
 
@@ -532,6 +551,15 @@ mod tests {
     fn test_truncate_for_display_short_message_untouched() {
         let msg = "Connection timed out — retrying".to_string();
         assert_eq!(truncate_for_display(msg.clone()), msg);
+    }
+
+    /// Only the notice of a connect may be longer than an error.
+    #[test]
+    fn only_a_device_notice_is_longer_than_200_characters() {
+        let long = "word ".repeat(200);
+        assert_eq!(sanitize_always(&long).chars().count(), 200);
+        assert_eq!(for_ipc(&long).chars().count(), 200);
+        assert_eq!(sanitize_device_notice(&long).chars().count(), 400);
     }
 
     #[test]

@@ -1185,10 +1185,7 @@ async fn attempt(
 /// page when that is a plain same-site path. `None` without a sentence: there
 /// is nothing to show, and ignoring the notice loses nothing (contract).
 fn device_notice_payload(notice: &crate::api::types::DeviceNotice) -> Option<serde_json::Value> {
-    let message: String = crate::utils::redact::sanitize_always(notice.message.as_deref()?.trim())
-        .chars()
-        .take(400)
-        .collect();
+    let message = crate::utils::redact::sanitize_device_notice(notice.message.as_deref()?.trim());
     if message.is_empty() {
         return None;
     }
@@ -5570,9 +5567,58 @@ mod connect_step_tests {
             }))
         );
         let long = payload(Some(&"x ".repeat(500)), "//example.com").unwrap();
-        let shown = long["message"].as_str().map_or(0, str::len);
-        assert!((1..=400).contains(&shown), "{shown}");
+        assert_eq!(long["message"].as_str().map(str::len), Some(400));
         assert!(long["managePath"].is_null());
+    }
+
+    /// The sentence as the server sends it. It ends with what to do if the
+    /// other device is not yours, so it is shown to its last word.
+    #[test]
+    fn a_device_notice_is_shown_to_its_last_word() {
+        let sent = "Another device on your account was using the connection. The free plan \
+                    allows one connection at a time: use one device at a time, or sign out apps \
+                    you no longer use on the Devices page. If this wasn't you, set or change \
+                    your password in your account settings and sign out the devices you don't \
+                    recognise on the Devices page, so only you can sign in.";
+        assert_eq!(sent.len(), 349);
+        let payload = device_notice_payload(&crate::api::types::DeviceNotice {
+            message: Some(sent.to_string()),
+            manage_path: None,
+        })
+        .unwrap();
+        assert_eq!(payload["message"], sent);
+    }
+
+    /// The longer cut changes nothing in the redaction: an address, a name or
+    /// a key goes, also where an error would have been cut before it.
+    #[test]
+    fn a_long_device_notice_is_redacted_to_its_end() {
+        let key = "k".repeat(44);
+        let start = "Use one device at a time. ".repeat(8);
+        let sent = format!(
+            "Seen at 198.51.100.7. {start}Seen at 203.0.113.9, node.example.com and 2001:db8::7 \
+             for jane@example.com with {key}."
+        );
+        let shown = |sent: &str| {
+            let payload = device_notice_payload(&crate::api::types::DeviceNotice {
+                message: Some(sent.to_string()),
+                manage_path: None,
+            })
+            .unwrap();
+            payload["message"].as_str().unwrap().to_string()
+        };
+        // A key that begins before the cut and ends behind it: no part is left.
+        let across = shown(&format!(
+            "{}{key}.",
+            "Use one device at a time. ".repeat(15)
+        ));
+        assert!(!across.contains("kk"), "{across}");
+        let shown = shown(&sent);
+        assert!(!shown.contains("198.51.100.7"), "{shown}");
+        assert!(sent.find("203.0.113.9").unwrap() > 200);
+        let end = "Seen at [redacted-ipv4], [redacted-host] and [redacted-ipv6] for \
+                   [redacted-email] with [redacted-token].";
+        assert!(shown.ends_with(end), "{shown}");
     }
 
     /// `steps` stand in this order in the function of `source` that

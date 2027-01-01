@@ -16,12 +16,18 @@ export const NOTICE_MS = 4_500;
 /** Long enough to reach the button without hurrying, and to read why something failed. */
 export const NOTICE_LONG_MS = 8_000;
 
-export function NoticeHost() {
-  const notice = useAppStore((s) => s.notice);
+/**
+ * `held`: the biometric cover is up, which nothing about the account may show
+ * through. A notice that stays would stand there, over Unlock, for as long as
+ * the cover does: it waits in the store and comes after the unlock.
+ */
+export function NoticeHost({ held = false }: { held?: boolean }) {
+  const inStore = useAppStore((s) => s.notice);
+  const notice = held && inStore?.stays ? null : inStore;
   const dismissNotice = useAppStore((s) => s.dismissNotice);
 
   useEffect(() => {
-    if (!notice) return;
+    if (!notice || notice.stays) return;
     const t = setTimeout(
       () => dismissNotice(notice.id),
       notice.onAction || notice.tone === 'danger' ? NOTICE_LONG_MS : NOTICE_MS,
@@ -43,7 +49,11 @@ export function NoticeHost() {
           {notice && (
             <motion.div
               key={notice.id}
-              className="birdo-notice pointer-events-auto flex max-w-sm items-center gap-3 rounded-birdo-md px-4 py-3 text-xs font-medium shadow-lg"
+              // One that stays stands above Connect / Disconnect, with its
+              // buttons under the text.
+              className={`birdo-notice pointer-events-auto flex max-w-sm items-center rounded-birdo-md px-4 py-3 text-xs font-medium shadow-lg ${
+                notice.stays ? 'mb-[70px] flex-wrap justify-end gap-x-3 gap-y-2' : 'gap-3'
+              }`}
               style={{
                 backgroundColor: surface.s3,
                 border: `1px solid ${notice.tone === 'danger' ? status.redBorder : hairline.strong}`,
@@ -54,7 +64,7 @@ export function NoticeHost() {
               exit={{ opacity: 0, y: 12 }}
               transition={{ duration: motionTokens.fast, ease: motionTokens.ease }}
             >
-              <span className="flex-1 leading-snug">{notice.text}</span>
+              <span className={`leading-snug ${notice.stays ? 'basis-full' : 'flex-1'}`}>{notice.text}</span>
               {notice.actionLabel && notice.onAction && (
                 <button
                   type="button"

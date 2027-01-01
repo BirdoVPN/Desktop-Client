@@ -497,7 +497,7 @@ function App() {
               </AnimatePresence>
             </ErrorBoundary>
           </div>
-          <NoticeHost />
+          <NoticeHost held={bioLock !== 'open'} />
           {/* MR-3065: the installer could not remove an older version. Once,
               on every screen: it is about the install, not the session. Not
               over the biometric cover, which nothing may show through. */}

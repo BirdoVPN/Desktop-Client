@@ -20,9 +20,10 @@
  * Run: npx vitest run src/__tests__/SessionController.test.tsx
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, waitFor, act, screen } from '@testing-library/react';
+import { cleanup, render, waitFor, act, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
-import { SessionEndListener, VpnSessionController, RESYNC_INTERVAL_MS } from '@/session/controller';
+import { SessionEndListener, showDeviceNotice, VpnSessionController, RESYNC_INTERVAL_MS } from '@/session/controller';
 import { useAppStore, defaultSettings, type Server } from '@/store/app-store';
 import { resetSessionData } from '@/session/session-data';
 import { signOut } from '@/session/session';
@@ -1542,6 +1543,78 @@ describe('the device notice', () => {
     emit('device-notice', { message: '  ' });
     emit('device-notice', null);
     expect(useAppStore.getState().notice?.text).toBe('previous');
+  });
+
+  const SENTENCE =
+    'Another device on your account was using the connection. The free plan allows one connection at a time: ' +
+    'use one device at a time, or sign out apps you no longer use on the Devices page. ' +
+    "If this wasn't you, set or change your password in your account settings and sign out the devices you " +
+    "don't recognise on the Devices page, so only you can sign in.";
+  const arrives = () =>
+    act(() => showDeviceNotice({ message: SENTENCE, managePath: '/dashboard/devices' }));
+  const inStore = () => useAppStore.getState().notice?.text ?? null;
+
+  it('stays until it is closed, and gives way to a newer notice, which leaves after its time', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    render(<NoticeHost />);
+    arrives();
+    act(() => void vi.advanceTimersByTime(100 * NOTICE_LONG_MS));
+    expect(inStore()).toBe(SENTENCE);
+    expect(within(screen.getByRole('status')).getByText(SENTENCE)).toBeInTheDocument();
+
+    act(() => void useAppStore.getState().showNotice({ text: 'The block is off.', tone: 'danger' }));
+    expect(inStore()).toBe('The block is off.');
+    expect(screen.getByText('The block is off.')).toBeInTheDocument();
+    act(() => void vi.advanceTimersByTime(NOTICE_LONG_MS));
+    expect(inStore()).toBeNull();
+  });
+
+  it('closes with the keyboard, on a button that says so', async () => {
+    render(<NoticeHost />);
+    arrives();
+    await userEvent.tab();
+    expect(screen.getByRole('button', { name: 'Manage devices' })).toHaveFocus();
+    await userEvent.tab();
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveFocus();
+    await userEvent.keyboard('{Enter}');
+    expect(inStore()).toBeNull();
+  });
+
+  // A notice that is put up again is read out again.
+  it('is not put up a second time by the next connect while it stands, and is after it was closed', () => {
+    arrives();
+    const first = useAppStore.getState().notice!.id;
+    arrives();
+    expect(useAppStore.getState().notice?.id).toBe(first);
+    act(() => useAppStore.getState().dismissNotice(first));
+    arrives();
+    expect(inStore()).toBe(SENTENCE);
+  });
+
+  // Hide App Contents: a locked window tells nothing about the account.
+  it('waits while the biometric cover is up, and comes after the unlock', () => {
+    const { rerender } = render(<NoticeHost held />);
+    arrives();
+    expect(screen.queryByText(SENTENCE)).toBeNull();
+    expect(inStore()).toBe(SENTENCE);
+    rerender(<NoticeHost held={false} />);
+    expect(screen.getByText(SENTENCE)).toBeInTheDocument();
+  });
+
+  it('stands higher than another notice, above the Disconnect button', () => {
+    render(<NoticeHost held />);
+    act(() => void useAppStore.getState().showNotice({ text: 'Failed.', tone: 'danger' }));
+    expect(screen.getByText('Failed.').closest('.birdo-notice')).not.toHaveClass('mb-[70px]');
+    cleanup();
+    render(<NoticeHost />);
+    arrives();
+    expect(screen.getByText(SENTENCE).closest('.birdo-notice')).toHaveClass('mb-[70px]');
+  });
+
+  it('goes with the sign-out', () => {
+    arrives();
+    act(() => useAppStore.getState().logout());
+    expect(inStore()).toBeNull();
   });
 });
 

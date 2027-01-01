@@ -641,16 +641,21 @@ function useQuotaWarning(): void {
 /**
  * Rust says other devices on a free account kept taking its one connection
  * (`deviceNotice` on a successful connect). The connection is up and stays up:
- * a notice in the window, with a way to the Devices page. Never red.
+ * a notice in the window, with a way to the Devices page. Never red. It ends
+ * with what to do if the device is not the user's, so it stays until it is
+ * closed (MR-3708); a later connect does not put up the same one again.
  */
 export function showDeviceNotice(payload: unknown): void {
   const p = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {};
   const text = typeof p.message === 'string' ? p.message.trim() : '';
   if (!text) return;
+  const { notice, showNotice } = useAppStore.getState();
+  if (notice?.stays && notice.text === text) return;
   const manage = websiteUrl(typeof p.managePath === 'string' ? p.managePath : null);
-  useAppStore.getState().showNotice({
+  showNotice({
     text,
     tone: 'info',
+    stays: true,
     ...(manage ? { actionLabel: 'Manage devices', onAction: () => openWebsite(manage) } : {}),
   });
 }
