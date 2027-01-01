@@ -816,10 +816,18 @@ function Stop-ExeHolder {
 Add-Type -Namespace BirdoCi -Name Desktop -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetShellWindow();'
 $mutexScript = Join-Path $work 'mr3026-mutex.ps1'
 Set-Content -LiteralPath $mutexScript -Encoding ascii -Value @'
-param([string]$Name, [int]$Seconds, [string]$Ready, [string]$Named, [string]$Stop)
+param([string]$Name, [int]$Seconds, [string]$Ready, [string]$Named, [string]$Stop, [switch]$Open)
 $ErrorActionPreference = 'Stop'
 $other = $null
 if ($Named) { $other = Start-Process -FilePath $Named -ArgumentList @('-n', "$Seconds", '127.0.0.1') -WindowStyle Hidden -PassThru }
+if ($Open) {
+    # An administrator may ask when it started (0x1000) and wait for its end (0x100000).
+    Add-Type -Namespace BirdoCi -Name Rights -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);'
+    $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new('D:(A;;0x1fffff;;;SY)(A;;0x101000;;;BA)')
+    $bytes = [byte[]]::new($sd.BinaryLength)
+    $sd.GetBinaryForm($bytes, 0)
+    if (-not [BirdoCi.Rights]::SetKernelObjectSecurity($other.Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+}
 $m = New-Object System.Threading.Mutex($true, $Name)
 $line = '{0} {1}' -f $PID, (Get-Process -Id $PID).SessionId
 if ($other) { $line += ' {0} {1}' -f $other.Id, (Get-Process -Id $other.Id).SessionId }
@@ -869,7 +877,9 @@ function Stop-AppStandIn {
 $systemTask = 'BirdoCi-RunningElsewhere'
 $systemStop = Join-Path $work 'mr3026-system-stop.txt'
 $script:systemPids = @()
-function Start-SystemStandIns([int]$seconds) {
+# With -open the ping lets administrators look at it, as a BirdoVPN does that
+# another user of this computer started. What a task runs as SYSTEM does not.
+function Start-SystemStandIns([int]$seconds, [switch]$open) {
     $ready = Join-Path $work 'mr3026-system.txt'
     Remove-Item -LiteralPath $ready, $systemStop -Force -ErrorAction SilentlyContinue
     if (Test-AppMutex) { Fail "the mutex $BundleId-sim is there before the stand-ins: this run would prove nothing" }
@@ -877,7 +887,7 @@ function Start-SystemStandIns([int]$seconds) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $named) | Out-Null
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $named -Force
     $action = New-ScheduledTaskAction -Execute (Get-Process -Id $PID).Path -Argument (
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$mutexScript`" -Name `"$BundleId-sim`" -Seconds $seconds -Ready `"$ready`" -Named `"$named`" -Stop `"$systemStop`"")
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$mutexScript`" -Name `"$BundleId-sim`" -Seconds $seconds -Ready `"$ready`" -Named `"$named`" -Stop `"$systemStop`"$(if ($open) { ' -Open' })")
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     Register-ScheduledTask -TaskName $systemTask -Action $action -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $systemTask
@@ -1159,9 +1169,11 @@ function Assert-Reconcile([string]$what, $writer, [bool]$kept) {
 function Test-ReconcileBesideAnotherUser {
     try {
         Step 'BirdoVPN runs under another account: a start leaves its record of routes alone'
-        Start-SystemStandIns $LongHoldSec
+        Start-SystemStandIns $LongHoldSec -open
         $id = $script:systemPids[1]
-        $started = (Get-Process -Id $id).StartTime.ToFileTimeUtc()
+        $started = (Get-Process -Id $id).StartTime
+        if ($null -eq $started) { Fail 'Windows does not say when the stand-in under SYSTEM started: this run proves nothing' }
+        $started = $started.ToFileTimeUtc()
         Assert-Reconcile 'the record of the copy that runs' @{ pid = $id; started = $started } $true
         Assert-Reconcile 'a record that names no writer' $null $true
         Assert-Reconcile 'the record of an earlier process with the same id' @{ pid = $id; started = $started - 1 } $false
