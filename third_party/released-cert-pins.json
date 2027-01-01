@@ -260,6 +260,25 @@
         "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
         "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
       ]
+    },
+    "birdo.app #2": {
+      "host": "birdo.app",
+      "pins": [
+        "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+        "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+        "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
+        "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
+        "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
+        "bdrBhpj38ffhxpubzkINl0rG+UyossdhcBYj+Zx2fcc=",
+        "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+        "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+        "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+        "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4="
+      ]
     }
   },
   "versions": [
@@ -272,6 +291,7 @@
     {"app": "desktop", "version": "1.4.54", "tag": "v1.4.54", "commit": "18573ddac3731d5028ee84227f66ce8eb522c451", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.55", "tag": "v1.4.55", "commit": "5095e1bb1396829985b5114ce3349a93fdc9ac90", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #1"]}},
     {"app": "desktop", "version": "1.4.56", "tag": "v1.4.56", "commit": "af5623235e12cb0a605f0316db6e6009685c2bd1", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #2"]}},
-    {"app": "desktop", "version": "1.4.57", "tag": "v1.4.57", "commit": "ddb13bb6206a17c8f9a9b2f1b49e1057986bbb1c", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #3"]}}
+    {"app": "desktop", "version": "1.4.57", "tag": "v1.4.57", "commit": "ddb13bb6206a17c8f9a9b2f1b49e1057986bbb1c", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #1"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #3"]}},
+    {"app": "desktop", "version": "1.4.58", "tag": "v1.4.58", "commit": "e3263b27a0cc9ddac2c36931633bd82a64864209", "pins": {"src-tauri/src/api/cert_pin.rs": ["birdo.app #2"], "src-tauri/src/vpn/doh.rs": ["cloudflare-dns.com #3"]}}
   ]
 }
