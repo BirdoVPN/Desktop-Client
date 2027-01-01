@@ -10,8 +10,9 @@
  * Audit 2026-09-29, kept intact:
  *  - A-8 / C-9: deleting the account cancels a WEB (Polar) subscription but
  *    cannot cancel an App Store or Google Play one, which keeps billing. The
- *    dialog says so BEFORE the user confirms, and lists any store subscription
- *    the server reports as still billing afterwards.
+ *    dialog says so BEFORE the user confirms, and Login lists any store
+ *    subscription the server reports as still billing afterwards
+ *    (`StillBillingDialog`).
  *  - Second-pass #15: the VPN is disconnected only AFTER the server confirms
  *    the deletion (the Rust `delete_account` does it between the 2xx and
  *    clearing local state). Disconnecting first left a user who typed a wrong
@@ -260,10 +261,6 @@ export function DeleteAccountDialog({
   // A refusal of the code (wrong, or too many tries), under the code field:
   // a wrong password at the code step must not read as a wrong code.
   const [codeError, setCodeError] = useState<string | null>(null);
-  // Set once the server confirmed the deletion AND reported store
-  // subscriptions that are still billing: the account is gone, but the user
-  // has to read this before the app signs out.
-  const [stillBilling, setStillBilling] = useState<string[] | null>(null);
   // Second-pass #9: what the server says a deletion would leave billing, asked
   // for when the dialog opens. Null while loading or after a failure.
   const [preflight, setPreflight] = useState<DeletionPreflight | null>(null);
@@ -280,9 +277,6 @@ export function DeleteAccountDialog({
   const holdFiledHere =
     hold !== null &&
     (sharedHold?.id === hold.pendingChangeId ? sharedHold.filedHere : !hold.alreadyPending);
-  // Once the account is gone, every way out of the dialog must finish the
-  // sign-out; merely closing it would leave the UI on a deleted account.
-  const dismiss = stillBilling ? onDeleted : onDismiss;
 
   useEffect(() => {
     if (!open) return;
@@ -436,12 +430,18 @@ export function DeleteAccountDialog({
         },
       });
       const ns = useAppStore.getState();
+      // Somebody else has signed in since: they keep their session.
+      if (!stillSignedIn() && ns.isAuthenticated) return;
+      // Said on Login, which comes next either way. The list rides on the
+      // answer. When that one was lost, the list from before the deletion holds.
+      const billing =
+        result?.alreadyDeleted === true ? namedStores : (result?.storeSubscriptionsStillBilling ?? []);
+      if (billing.length > 0) useAppStore.setState({ stillBilling: billing });
       if (!stillSignedIn()) {
-        // Signed out while this was under way, and Rust has cleared what a
-        // deletion clears. Of an account found already deleted Login still
-        // says so (below), but not to somebody who has signed in since: they
-        // keep their session.
-        if (result?.alreadyDeleted === true && !ns.isAuthenticated) endDeletedSession();
+        // On Login already: a request met the end of the session before this
+        // answer came, and Login says "expired". It was the deletion.
+        if (result?.alreadyDeleted === true) endDeletedSession();
+        else ns.setSessionEndedReason(null);
         return;
       }
       // Confirmed: Rust has already taken the tunnel down. Mirror that now
@@ -455,12 +455,6 @@ export function DeleteAccountDialog({
         // "wrong password", not "sign in again": Rust has signed out and
         // cleared everything, and Login says the account is deleted.
         endDeletedSession();
-        return;
-      }
-      const billing = result?.storeSubscriptionsStillBilling ?? [];
-      if (billing.length > 0) {
-        setStillBilling(billing);
-        setDeleting(false);
         return;
       }
       onDeleted();
@@ -499,16 +493,14 @@ export function DeleteAccountDialog({
   return (
     <BirdoDialog
       open={open}
-      onClose={dismiss}
+      onClose={onDismiss}
       busy={deleting}
       title="Delete Account"
       icon={ShieldAlert}
       iconColor={statusTokens.red}
       titleColor={statusTokens.red}
     >
-      {stillBilling ? (
-        <StillBillingNotice stores={stillBilling} onDone={onDeleted} />
-      ) : holdEnded ? (
+      {holdEnded ? (
         <>
           <p className="text-[13px]" style={{ color: white.w80 }}>
             {holdEnded}
@@ -782,31 +774,5 @@ function TwoFactorField({
       disabled={disabled}
       autoComplete="one-time-code"
     />
-  );
-}
-
-/**
- * Shown after a CONFIRMED deletion when the server reports store
- * subscriptions it could not cancel. The account is already gone; this is the
- * user's last chance to learn that Apple or Google will keep charging.
- */
-function StillBillingNotice({ stores, onDone }: { stores: string[]; onDone: () => void }) {
-  return (
-    <>
-      <p className="text-[13px]" style={{ color: white.w80 }}>
-        Your account has been deleted. These subscriptions are still active and will keep billing
-        until you cancel them in the store:
-      </p>
-      <ul className="list-disc pl-5 text-[13px]" style={{ color: white.w80 }}>
-        {stores.map((store) => (
-          <li key={store}>{store}</li>
-        ))}
-      </ul>
-      <p className="text-[12px]" style={{ color: white.w60 }}>
-        Cancel them in your Apple or Google account settings. Birdo cannot cancel a store
-        subscription for you.
-      </p>
-      <BirdoButton text="OK" variant="primary" fullWidth onClick={onDone} />
-    </>
   );
 }

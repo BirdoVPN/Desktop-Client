@@ -8,6 +8,7 @@ import { ShieldCheck, KeyRound, Copy, Check, ShieldAlert, Info } from 'lucide-re
 import { motion, AnimatePresence } from 'framer-motion';
 import { BirdoButton, BirdoTextField, AppIconMark } from './birdo';
 import { MacAdminNotice } from './MacAdminNotice';
+import { StillBillingDialog } from './StillBillingDialog';
 import { brand, gradient, white, status, hairline, motion as motionTokens } from '@/lib/birdo-theme';
 import { copySensitive } from '@/lib/clipboard';
 import {
@@ -430,6 +431,7 @@ export function Login() {
   return (
     // Transparent root so the App-level PixelCanvas shows through.
     <div className="flex h-full flex-col">
+      <StillBillingDialog />
       {/* Scrollable: the window can be shorter than the content (a small or
           high-DPI display, W2-020). `min-h-full` keeps it centred when it fits. */}
       <div className="flex-1 overflow-y-auto">

@@ -250,12 +250,9 @@ export function Profile() {
           // still has one, and the backend will demand it.
           hasPassword={account.hasPassword}
           onDismiss={() => setShowDeleteDialog(false)}
-          onDeleted={async () => {
-            try {
-              await invoke('logout');
-            } catch {
-              /* best effort — the account is already gone server-side */
-            }
+          onDeleted={() => {
+            // Rust has ended the session and cleared everything. At once: a
+            // request sent now would be told that the session has expired.
             clearHeldDeletion();
             logout();
           }}

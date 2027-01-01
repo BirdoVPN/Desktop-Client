@@ -237,6 +237,11 @@ export interface AppState {
   sessionEndedReason: SessionEndedReason | null;
   /** What was on and ended with that sign-in: Login says it too. */
   vpnEndedWithSignIn: EndedWithSignIn | null;
+  /**
+   * The stores that go on billing an account that has just been deleted, until
+   * the user has read it (`StillBillingDialog`).
+   */
+  stillBilling: readonly string[] | null;
 
   // Consent
   /**
@@ -621,6 +626,7 @@ export const useAppStore = create<AppState>()(
       userEmail: null,
       sessionEndedReason: null,
       vpnEndedWithSignIn: null,
+      stillBilling: null,
       acceptedConsentVersion: 0,
       isOnline: true,
       account: { ...defaultAccount },
