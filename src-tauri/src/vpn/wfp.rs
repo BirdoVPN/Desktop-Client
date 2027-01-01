@@ -1403,6 +1403,7 @@ pub fn is_lockdown_mode() -> bool {
 }
 
 /// The relay the block-all currently lets the tunnel reach.
+#[cfg(test)]
 pub(crate) fn current_relay() -> Option<Relay> {
     *RELAY.lock().unwrap_or_else(|e| e.into_inner())
 }

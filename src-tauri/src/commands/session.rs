@@ -36,7 +36,8 @@ use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::{ReconnectInfo, SERVER_LIST_TIMEOUT};
 use crate::vpn::birdo_pq::PqSession;
 use crate::vpn::manager::{
-    ConnectPhase, ConnectionState, DialFor, HeldTunnel, MultiHopStatus, SessionLabel, VpnManager,
+    ConnectPhase, ConnectionState, DialFor, HeldTunnel, MultiHopStatus, RelayTarget, SessionLabel,
+    VpnManager,
 };
 use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
@@ -157,10 +158,6 @@ struct AttemptContext {
     /// session rode the stealth transport. Once the count moves, the old
     /// tunnel no longer carries traffic even if it is still held.
     old_stealth_mark: Option<u64>,
-    /// The relay the block permitted when the connect started: what a switch
-    /// that keeps the old session must point the permit back at.
-    #[cfg(target_os = "windows")]
-    old_relay: Option<crate::vpn::wfp_policy::Relay>,
     /// The kill switch intent's sequence when the dial began, for its arm
     /// (round 6 of the review of #222): an OFF the user made during the dial
     /// makes that arm stand aside (`killswitch::arm_since`).
@@ -328,8 +325,6 @@ pub(crate) async fn connect_session_for(
         } else {
             None
         },
-        #[cfg(target_os = "windows")]
-        old_relay: crate::vpn::wfp::current_relay(),
         intent_seen,
         // `attempt` records what it asks for before anything can fail.
         stealth_mode: false,
@@ -1003,13 +998,15 @@ async fn attempt(
     // its relay permit pointed back, and ends anything else in `error` with
     // the block held — or, where no block can go up, the tunnel left in
     // place.
-    apply_relay_permit(
+    //
+    // Under the commit lock, and only for the attempt that is still the
+    // current one. Released before `vm.connect`.
+    let permit = apply_relay_permit(
         &prepared.relay_endpoint,
         prepared.started_stealth,
         guard_rebuild,
-    )
-    .await
-    .map_err(|e| {
+    );
+    vm.commit_step(ctx.epoch, permit).await?.map_err(|e| {
         tracing::error!("Not rebuilding: the kill switch is not ready for the new relay ({e})");
         IpcError::new(
             IpcErrorCode::KillswitchFailed,
@@ -1036,7 +1033,10 @@ async fn attempt(
         prepared.config,
         private_key,
         label.clone(),
-        &prepared.relay_endpoint,
+        RelayTarget {
+            endpoint: &prepared.relay_endpoint,
+            stealth: prepared.started_stealth,
+        },
         settings.local_network_sharing,
         DialFor::NewSession {
             epoch: ctx.epoch,
@@ -1201,15 +1201,16 @@ async fn fail_connect(
             // The relay permit may already have moved to the new server, just
             // before the rebuild (REVIEW-WIN2-001); a block held for the
             // session (lockdown) would then drop the kept session's own
-            // WireGuard traffic. Point it back. A move that failed (MR-2070)
+            // WireGuard traffic. Point it back, at the relay of the tunnel
+            // held now: that is the session kept, whichever attempts came and
+            // went since it came up. A move that failed (MR-2070)
             // left the old block in force, but the relay it records already
             // names the new server, for the next block that goes up. And not
             // only when it moved: a block that is up was built for the mode of
             // an attempt, and the kept session's own may permit its tunnel.
             // With no block up this only records the relay.
-            #[cfg(target_os = "windows")]
-            if let Some(relay) = ctx.old_relay {
-                if let Err(e) = killswitch::move_relay(relay, false).await {
+            if let Some(relay) = vm.held_relay().await {
+                if let Err(e) = permit_held_relay(relay).await {
                     tracing::warn!("Could not put the kept session's block back: {}", e);
                 }
             }
@@ -1605,36 +1606,52 @@ pub(crate) async fn apply_relay_permit(
                 }
             };
         }
-        // Linux twin: the relay is permitted by ADDRESS and the self-permit is
-        // scoped to tcp/443, so a connect onto a different server needs the
-        // live block re-armed or its handshake is dropped.
-        //
-        // Through the kill switch, like macOS below (review of #222): it reads
-        // the intent before and after the load, and lifts what an OFF no
-        // longer wants — a partial load included. iptables reads the relay
-        // from VPN_SERVER_IP, recorded above, under the chains' lock, where
-        // whether a block is up is decided too (MR-1998): asked lock-free
-        // here, an arm still in flight said no and kept the old relay.
-        #[cfg(target_os = "linux")]
-        {
-            let _ = ip;
-            killswitch::rearm_for_relay()
-                .await
-                .map_err(|e| format!("the iptables relay permit was not updated: {e}"))?;
-        }
-        // macOS twin: pf bakes the relay permit into the loaded ruleset, so an
-        // engaged block must be re-loaded with the NEW relay IP (block drop
-        // all wins).
-        #[cfg(target_os = "macos")]
-        {
-            let _ = ip;
-            if killswitch::pf_blocking_active() {
-                killswitch::activate_killswitch()
-                    .await
-                    .map_err(|e| format!("the pf relay permit was not updated: {e}"))?;
-            }
-        }
-        Ok(())
+        rebuild_for_recorded_relay().await
+    }
+}
+
+/// macOS/Linux: a block that is up, rebuilt around the relay just recorded
+/// (`killswitch::set_vpn_server_ip`). With none up it does nothing.
+#[cfg(not(target_os = "windows"))]
+async fn rebuild_for_recorded_relay() -> Result<(), String> {
+    // Linux twin: the relay is permitted by ADDRESS and the self-permit is
+    // scoped to tcp/443, so a connect onto a different server needs the
+    // live block re-armed or its handshake is dropped.
+    //
+    // Through the kill switch, like macOS below (review of #222): it reads
+    // the intent before and after the load, and lifts what an OFF no
+    // longer wants — a partial load included. iptables reads the relay
+    // from VPN_SERVER_IP, recorded before, under the chains' lock, where
+    // whether a block is up is decided too (MR-1998): asked lock-free
+    // here, an arm still in flight said no and kept the old relay.
+    #[cfg(target_os = "linux")]
+    killswitch::rearm_for_relay()
+        .await
+        .map_err(|e| format!("the iptables relay permit was not updated: {e}"))?;
+    // macOS twin: pf bakes the relay permit into the loaded ruleset, so an
+    // engaged block must be re-loaded with the NEW relay IP (block drop
+    // all wins).
+    #[cfg(target_os = "macos")]
+    if killswitch::pf_blocking_active() {
+        killswitch::activate_killswitch()
+            .await
+            .map_err(|e| format!("the pf relay permit was not updated: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The block's relay permit for a session a failed switch keeps: the relay of
+/// the tunnel it holds (`VpnManager::held_relay`). A block that is up is
+/// rebuilt with it, and one that goes up later names it; none is put up.
+pub(crate) async fn permit_held_relay(
+    relay: crate::vpn::manager::PermittedRelay,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    return killswitch::move_relay(relay.0, false).await;
+    #[cfg(not(target_os = "windows"))]
+    {
+        killswitch::set_vpn_server_ip(Some(relay.0)).await;
+        rebuild_for_recorded_relay().await
     }
 }
 
@@ -2347,8 +2364,6 @@ mod lifecycle_tests {
             live_at_start: false,
             block_engaged: false,
             old_stealth_mark: None,
-            #[cfg(target_os = "windows")]
-            old_relay: None,
             intent_seen: 0,
             stealth_mode: AppSettings::default().stealth_mode,
         };
@@ -2799,9 +2814,9 @@ mod lifecycle_tests {
         order(
             body("async fn attempt("),
             &[
-                "apply_relay_permit(",
+                "let permit = apply_relay_permit(",
                 "guard_rebuild,",
-                ".map_err(|e| {",
+                "vm.commit_step(ctx.epoch, permit).await?.map_err(|e| {",
                 "IpcErrorCode::KillswitchFailed,",
                 "})?;",
                 "vm.set_phase(ConnectPhase::Handshaking);",
@@ -2830,12 +2845,39 @@ mod lifecycle_tests {
                 "Err(format!(",
             ],
         );
+        assert!(permit.contains("rebuild_for_recorded_relay().await\n"));
+        let rebuild = body("async fn rebuild_for_recorded_relay(");
         for rebuilt in [
             "the iptables relay permit was not updated: {e}\"))?;",
             "the pf relay permit was not updated: {e}\"))?;",
         ] {
-            assert!(permit.contains(rebuilt), "{rebuilt}");
+            assert!(rebuild.contains(rebuilt), "{rebuilt}");
         }
+    }
+
+    /// The permit moves for the current attempt only, in both callers, and
+    /// the commit lock is free again before the dial: a connect that fails
+    /// takes it itself (`fail_connect`), and it is not re-entrant.
+    #[test]
+    fn the_permit_moves_under_the_commit_lock_and_the_dial_does_not_hold_it() {
+        let attempt = body("async fn attempt(");
+        let dial = attempt.find("vm.connect(").expect("the dial");
+        assert!(!attempt[..dial].contains("lock_commit"), "held at the dial");
+        assert_eq!(attempt.matches("apply_relay_permit(").count(), 1);
+
+        let re_dial = include_str!("../vpn/auto_reconnect.rs").replace('\r', "");
+        let re_dial = &re_dial[..re_dial.find("#[cfg(test)]\nmod ").expect("the tests")];
+        assert_eq!(re_dial.matches("apply_relay_permit(").count(), 1);
+        assert!(!re_dial.contains("lock_commit"));
+        order(
+            re_dial,
+            &[
+                "let permit = crate::commands::session::apply_relay_permit(",
+                "if let Err(e) = vm.commit_step(epoch, permit).await? {",
+                "vm.set_phase(ConnectPhase::Handshaking);",
+                "vm.connect(",
+            ],
+        );
     }
 
     /// AUD-DESK-08 (review of #446): a relay the kill switch could not permit
@@ -2874,8 +2916,6 @@ mod lifecycle_tests {
             live_at_start,
             block_engaged: true,
             old_stealth_mark: None,
-            #[cfg(target_os = "windows")]
-            old_relay: None,
             intent_seen: 0,
             stealth_mode: false,
         };
@@ -2947,7 +2987,7 @@ mod lifecycle_tests {
             &[
                 "FailureOutcome::KeepOldSession => {",
                 "killswitch::back_to_the_mode_of_the_session();",
-                "killswitch::move_relay(relay, false).await",
+                "permit_held_relay(relay).await",
                 "release_rebuild_block(ctx.block_engaged).await;",
             ],
         );
@@ -2955,6 +2995,31 @@ mod lifecycle_tests {
         let kept = &failed[failed.find("FailureOutcome::KeepOldSession => {").unwrap()..];
         let kept = &kept[..kept.find("release_rebuild_block(").unwrap()];
         assert!(!kept.contains("current_relay()"));
+        // The relay is the one of the tunnel held now, read under the commit
+        // lock, on every platform: not one the attempt noted when it began.
+        order(
+            failed,
+            &[
+                "let _commit = vm.lock_commit().await;",
+                "FailureOutcome::KeepOldSession => {",
+                "if let Some(relay) = vm.held_relay().await {",
+                "permit_held_relay(relay).await",
+            ],
+        );
+        order(
+            body("pub(crate) async fn permit_held_relay("),
+            &[
+                "killswitch::move_relay(relay.0, false).await",
+                "killswitch::set_vpn_server_ip(Some(relay.0)).await;",
+                "rebuild_for_recorded_relay().await",
+            ],
+        );
+        let before = &kept[..kept.find("vm.held_relay()").unwrap()];
+        assert_eq!(
+            before.matches("#[cfg(").count(),
+            1,
+            "only the mode step is Windows'"
+        );
         // Noted when its tunnel became the session, not when a later connect
         // starts: an older one may have set the saved mode before that and have
         // been superseded. With the epoch check, so a newer connect has not
@@ -3299,7 +3364,6 @@ mod lifecycle_tests {
             live_at_start: true,
             block_engaged: false,
             old_stealth_mark: Some(xray.ended_count()),
-            old_relay: None,
             intent_seen: 0,
             stealth_mode: true,
         };
@@ -4324,6 +4388,43 @@ mod release_deadline_tests {
             finished.load(Ordering::SeqCst),
             "the teardown was cancelled at the deadline"
         );
+    }
+}
+
+/// What the block permits after a switch that keeps the session, through the
+/// real steps: the relay of the tunnel held. No block is up here, so each step
+/// only records the relay, and no firewall is touched.
+/// Runs on Windows, Linux and macOS (tests.yml FILTER).
+#[cfg(test)]
+mod held_relay_tests {
+    use super::{apply_relay_permit, permit_held_relay};
+    use crate::vpn::manager::{PermittedRelay, RelayTarget};
+
+    fn permitted_now() -> Option<PermittedRelay> {
+        #[cfg(target_os = "windows")]
+        return crate::vpn::wfp::current_relay().map(PermittedRelay);
+        #[cfg(not(target_os = "windows"))]
+        crate::commands::killswitch::vpn_server_ip().map(PermittedRelay)
+    }
+
+    #[tokio::test]
+    async fn the_permit_goes_back_to_the_relay_of_the_tunnel_held() {
+        for stealth in [false, true] {
+            let held = RelayTarget {
+                endpoint: "192.0.2.10:51820",
+                stealth,
+            };
+            let kept = PermittedRelay::of(held).expect("an address");
+            // Two attempts in turn, neither of which replaced the tunnel.
+            for tried in ["192.0.2.11:51820", "192.0.2.12:51820"] {
+                apply_relay_permit(tried, !stealth, false)
+                    .await
+                    .expect("nothing to rebuild");
+                assert_ne!(permitted_now(), Some(kept));
+            }
+            permit_held_relay(kept).await.expect("nothing to rebuild");
+            assert_eq!(permitted_now(), Some(kept), "stealth {stealth}");
+        }
     }
 }
 

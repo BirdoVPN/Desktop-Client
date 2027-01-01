@@ -4495,7 +4495,7 @@ mod tests {
         // arm still in flight, built from the previous relay, said no, and
         // kept it until the next reconnect.
         let session = include_str!("session.rs").replace('\r', "");
-        let permit = fn_body(&session, "pub(crate) async fn apply_relay_permit(");
+        let permit = fn_body(&session, "async fn rebuild_for_recorded_relay(");
         let linux_permit = permit
             .find("#[cfg(target_os = \"linux\")]")
             .expect("a Linux re-arm");

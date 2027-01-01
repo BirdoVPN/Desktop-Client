@@ -6619,6 +6619,14 @@ mod netns_teardown_tests {
         }
     }
 
+    /// A relay our own socket reaches.
+    fn direct(endpoint: &str) -> crate::vpn::manager::RelayTarget<'_> {
+        crate::vpn::manager::RelayTarget {
+            endpoint,
+            stealth: false,
+        }
+    }
+
     fn user_dial(vm: &crate::vpn::manager::VpnManager) -> crate::vpn::manager::DialFor {
         crate::vpn::manager::DialFor::NewSession {
             epoch: vm.begin_attempt(),
@@ -6753,7 +6761,7 @@ mod netns_teardown_tests {
             a,
             key_a,
             label("netns-a"),
-            &relay_a.endpoint,
+            direct(&relay_a.endpoint),
             false,
             user_dial(&vm),
         )
@@ -6774,7 +6782,7 @@ mod netns_teardown_tests {
             b,
             key_b,
             label("netns-b"),
-            &relay_b.endpoint,
+            direct(&relay_b.endpoint),
             false,
             user_dial(&vm),
         )
@@ -6908,7 +6916,7 @@ mod netns_teardown_tests {
             a,
             key_a,
             label("netns-a"),
-            &relay_a.endpoint,
+            direct(&relay_a.endpoint),
             false,
             user_dial(&vm),
         )
@@ -6925,7 +6933,7 @@ mod netns_teardown_tests {
                 config(&silent),
                 WgPrivateKey::generate(),
                 label("netns-silent"),
-                &silent.endpoint,
+                direct(&silent.endpoint),
                 false,
                 user_dial(&vm),
             )
@@ -6953,7 +6961,7 @@ mod netns_teardown_tests {
             c,
             key_c,
             label("netns-c"),
-            &relay_c.endpoint,
+            direct(&relay_c.endpoint),
             false,
             user_dial(&vm),
         )
@@ -7204,7 +7212,7 @@ mod netns_teardown_tests {
             a,
             key_a,
             label("netns-a"),
-            &relay_a.endpoint,
+            direct(&relay_a.endpoint),
             false,
             user_dial(&vm),
         )
@@ -7228,7 +7236,10 @@ mod netns_teardown_tests {
                 b,
                 key_b,
                 label("netns-stealth"),
-                &upstream_endpoint,
+                crate::vpn::manager::RelayTarget {
+                    endpoint: &upstream_endpoint,
+                    stealth: true,
+                },
                 false,
                 user_dial(&vm),
             )
@@ -8052,6 +8063,78 @@ mod netns_teardown_tests {
             assert!(rules.is_empty(), "left in mangle, {when}: {rules:?}");
             assert!(open, "a guest's way out stayed shut, {when}");
         }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// Two relays beyond the uplink, on a machine of their own. Not on `lo`,
+    /// where [`RELAY`] is: every block lets `lo` through, so a relay there
+    /// cannot show which one it permits.
+    const RELAYS: [&str; 2] = ["10.97.0.2:51820", "10.97.0.3:51820"];
+
+    /// The [`RELAYS`] that answer this machine, each on a new socket.
+    fn relays_answering() -> Vec<&'static str> {
+        let answers = |relay: &str| {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("a socket");
+            socket.connect(relay).expect("a route to the relay");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("a read timeout");
+            let mut buf = [0u8; 64];
+            (0..3).any(|_| {
+                // A block may refuse the datagram here already.
+                let _ = socket.send(b"relay");
+                matches!(socket.recv(&mut buf), Ok(n) if buf[..n] == *b"relay")
+            })
+        };
+        RELAYS.into_iter().filter(|relay| answers(relay)).collect()
+    }
+
+    /// With the kill switch on, this machine reaches the relay the block was
+    /// last given and no other: the one a connect goes to, then the one a
+    /// server switch goes to, and after a switch that keeps the session, the
+    /// relay of the tunnel held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_block_lets_the_relay_it_was_last_given_through_and_no_other() {
+        use crate::commands::killswitch::{disarm, netns_kill_switch, set_vpn_server_ip};
+        use crate::commands::session::{apply_relay_permit, permit_held_relay};
+        use crate::vpn::manager::PermittedRelay;
+        assert_isolated();
+        let mut far = Machine::start(
+            "relays0",
+            &["10.97.0.1/24"],
+            "relays1",
+            &["10.97.0.2/24", "10.97.0.3/24"],
+            &[],
+        );
+        for relay in RELAYS {
+            far.serve(relay);
+        }
+        assert_eq!(relays_answering(), RELAYS, "with nothing blocked");
+
+        let [held, tried] = RELAYS;
+        let first = apply_relay_permit(held, false, false).await;
+        let armed = netns_kill_switch::arm().await;
+        let connected = relays_answering();
+        let moved = apply_relay_permit(tried, false, false).await;
+        let switching = relays_answering();
+        let back = permit_held_relay(PermittedRelay::of(direct(held)).expect("an address")).await;
+        let kept = relays_answering();
+        let lifted = disarm().await;
+        drop(armed);
+        set_vpn_server_ip(None).await;
+        let after = relays_answering();
+        drop(far);
+
+        assert_eq!(
+            (first, moved, back, lifted),
+            (Ok(()), Ok(()), Ok(()), Ok(()))
+        );
+        assert_eq!(connected, [held], "the relay of the connect");
+        assert_eq!(switching, [tried], "the relay of the switch");
+        assert_eq!(kept, [held], "the relay of the tunnel held");
+        assert_eq!(after, RELAYS, "with the block lifted");
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
     }

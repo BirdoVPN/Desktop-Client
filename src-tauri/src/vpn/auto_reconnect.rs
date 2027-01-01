@@ -32,7 +32,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use super::manager::{
-    ConnectPhase, ConnectionState, DialFor, GaveUp, MultiHopStatus, SessionLabel, VpnManager,
+    ConnectPhase, ConnectionState, DialFor, GaveUp, MultiHopStatus, RelayTarget, SessionLabel,
+    VpnManager,
 };
 use super::network_events::{self, PhysicalRoute};
 use super::reconnect_policy::{
@@ -1704,13 +1705,14 @@ impl ReconnectLoop {
         // relay of the session that died). Only a block in force is rebuilt
         // here, and one that could not be stays in force (MR-2070): nothing
         // leaves in the clear, and a handshake it drops fails the attempt.
-        if let Err(e) = crate::commands::session::apply_relay_permit(
+        // Under the commit lock, and only for a re-dial that is still the
+        // current attempt: one that is not ends here, as `cancelled`.
+        let permit = crate::commands::session::apply_relay_permit(
             &prepared.relay_endpoint,
             prepared.started_stealth,
             false,
-        )
-        .await
-        {
+        );
+        if let Err(e) = vm.commit_step(epoch, permit).await? {
             tracing::warn!("The re-dial's relay permit was not rebuilt: {}", e);
         }
 
@@ -1722,7 +1724,10 @@ impl ReconnectLoop {
                 stealth_not_in_plan: prepared.stealth_not_in_plan,
                 ..info.label()
             },
-            &prepared.relay_endpoint,
+            RelayTarget {
+                endpoint: &prepared.relay_endpoint,
+                stealth: prepared.started_stealth,
+            },
             info.local_network_sharing,
             DialFor::SessionOnRecord { epoch },
         )
