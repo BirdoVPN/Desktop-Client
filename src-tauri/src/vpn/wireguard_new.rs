@@ -1851,6 +1851,8 @@ mod send_health_tests {
 #[cfg(test)]
 pub(crate) mod handshake_tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    use crate::vpn::data_plane::{Counters, DataPlane};
     use boringtun::noise::rate_limiter::RateLimiter;
     use std::sync::atomic::AtomicUsize;
 
@@ -2319,6 +2321,80 @@ pub(crate) mod handshake_tests {
             session.adapter_lost(),
             "a rebuilt socket forgot the lost adapter"
         );
+    }
+
+    /// A running packet path on an adapter of its own: the real Wintun driver
+    /// below it, a WireGuard responder on 127.0.0.1 above it. No route, address
+    /// or DNS server is set, so no traffic of the machine goes through it.
+    #[cfg(target_os = "windows")]
+    async fn plane_on(name: &str) -> (DataPlane, Arc<WireGuardSession>, Responder) {
+        let dll = std::env::var("BIRDO_TEST_WINTUN_DLL")
+            .expect("BIRDO_TEST_WINTUN_DLL: the full path of the pinned wintun.dll");
+        // SAFETY: the caller names a wintun.dll whose archive it checked
+        // against the pin (tests.yml's step does).
+        let wintun = unsafe { wintun::load_from_path(&dll) }.expect("load wintun.dll");
+        let adapter = wintun::Adapter::create(&wintun, name, "BirdoTest", None)
+            .expect("create a Wintun adapter (needs an administrator)");
+        let ring = adapter
+            .start_session(wintun::MAX_RING_CAPACITY)
+            .expect("start a Wintun session");
+        let relay = responder(false, 0).await;
+        let session = Arc::new(connect(&relay).await.expect("handshake"));
+        let counters = Counters {
+            bytes_sent: Arc::default(),
+            bytes_received: Arc::default(),
+            packets_sent: Arc::default(),
+            packets_received: Arc::default(),
+        };
+        let plane = DataPlane::start(Arc::new(ring), Arc::clone(&session), counters)
+            .expect("start the data plane");
+        (plane, session, relay)
+    }
+
+    /// MR-3225 on the real driver: an adapter that is disabled under a running
+    /// packet path is reported, and the reconnect loop is woken, within seconds
+    /// and without one received packet.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an administrator and the Wintun driver: run by tests.yml's adapter step"]
+    async fn real_adapter_disabled_is_reported() {
+        const NAME: &str = "BirdoTest loss";
+        let (plane, session, _relay) = plane_on(NAME).await;
+        let mut wakes = crate::vpn::network_events::subscribe();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!session.adapter_lost(), "lost before it was disabled");
+        let before = *wakes.borrow_and_update();
+
+        // By its name: ours and no other.
+        let out = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("Disable-NetAdapter -Name '{NAME}' -Confirm:$false"))
+            .output()
+            .await
+            .expect("run Disable-NetAdapter");
+        assert!(out.status.success(), "Disable-NetAdapter failed: {out:?}");
+
+        let disabled = Instant::now();
+        while !session.adapter_lost() && disabled.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (lost, after) = (session.adapter_lost(), disabled.elapsed());
+        let now = *wakes.borrow_and_update();
+        plane.stop().await;
+        assert!(lost, "the adapter is gone and nothing reported it");
+        assert_ne!(now, before, "the loss did not wake the reconnect loop");
+        println!("adapter loss reported {after:?} after the disable returned");
+    }
+
+    /// The control: our own stop on the same kind of adapter is not a loss.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an administrator and the Wintun driver: run by tests.yml's adapter step"]
+    async fn real_adapter_stopped_by_us_is_not_a_loss() {
+        let (plane, session, _relay) = plane_on("BirdoTest stop").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        plane.stop().await;
+        assert!(!session.adapter_lost(), "a clean stop read as a loss");
     }
 
     fn refused(code: i32) -> Result<(), SendError> {

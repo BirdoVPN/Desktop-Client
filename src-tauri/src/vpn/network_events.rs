@@ -439,6 +439,19 @@ mod tests {
         );
     }
 
+    /// MR-3225: the packet path's call wakes the reconnect loop. Without it a
+    /// lost adapter is seen only at the loop's next health tick, with the
+    /// tunnel's routes gone and nothing blocked until then.
+    #[tokio::test]
+    async fn a_wake_reaches_everyone_who_waits() {
+        let mut waiting = [subscribe(), subscribe()];
+        wake();
+        for one in &mut waiting {
+            let woken = tokio::time::timeout(std::time::Duration::from_secs(5), one.changed());
+            assert!(matches!(woken.await, Ok(Ok(()))), "still asleep");
+        }
+    }
+
     const TABLE: &str =
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
         birdo0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n\

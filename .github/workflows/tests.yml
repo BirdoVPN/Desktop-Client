@@ -340,6 +340,46 @@ jobs:
             exit 1
           }
 
+      # MR-3225: the packet path on the REAL Wintun driver. This runner is a
+      # throw-away Windows machine whose user is an administrator, so the
+      # tests can create an adapter of their own and disable it. No route,
+      # address or DNS server is set on it. The unit tests above have no
+      # adapter at all.
+      - name: Fetch wintun.dll at release.yml's pin
+        run: |
+          $rel = (Get-Content -Raw -LiteralPath .github/workflows/release.yml) -replace "`r", ''
+          function Pin([string]$pattern, [string]$what) {
+            $m = [regex]::Matches($rel, $pattern, 'Multiline')
+            if ($m.Count -ne 1) { throw "release.yml: expected one $what, found $($m.Count)" }
+            return $m[0].Groups[1].Value
+          }
+          $url = Pin '^\s*\$wintunUrl = "(https://[^"]+\.zip)"$' 'Wintun URL'
+          $sha = Pin '^\s*\$expectedSha = "([0-9a-f]{64})"$' 'Wintun SHA-256'
+          $zip = "$env:RUNNER_TEMP\wintun.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRetryCount 4 -RetryIntervalSec 10
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sha) { throw "SHA-256 mismatch for ${url}: expected $sha, got $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\wintun"
+          $dll = "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll"
+          if (-not (Test-Path -LiteralPath $dll)) { throw "no amd64 wintun.dll in the archive" }
+          "BIRDO_TEST_WINTUN_DLL=$dll" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # The test program that the unit test step just built, started directly:
+      # one more cargo call would compile the crate again (see above).
+      - name: Lose a real tunnel adapter (MR-3225)
+        working-directory: src-tauri
+        run: |
+          $exe = Get-ChildItem target/debug/deps/birdo_vpn_desktop_lib-*.exe |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+          if (-not $exe) { throw "the unit test program is not there" }
+          & $exe.FullName real_adapter_ --ignored --nocapture --test-threads=1 |
+            Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 0) { throw "the adapter tests exited $LASTEXITCODE" }
+          # Two tests, both required: a filter that matches nothing exits 0.
+          if (-not ($out -match 'test result: ok\. 2 passed')) {
+            throw "the two adapter tests did not both run"
+          }
+
   # Cross-platform compile guard. The Windows jobs above only compile the
   # Windows cfg branches, so Linux/macOS-only code (`#[cfg(target_os = ...)]`
   # blocks, and shared code that calls Windows-only modules like vpn::wfp) was

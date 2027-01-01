@@ -5339,6 +5339,32 @@ mod packet_path_rule_tests {
     const PEER_GONE: Option<Liveness> = Some(Liveness::Dead(DropCause::HandshakeStale));
     const PATH_GONE: Option<Liveness> = Some(Liveness::Dead(DropCause::PathChanged));
 
+    /// MR-3225: the adapter rule on the engine that the loop reads. The mark
+    /// that the packet path sets on its session comes through the tunnel and
+    /// the manager; every other test here has a stand-in for that way. If it
+    /// got lost there, the app would stay Protected with a disabled adapter and
+    /// nothing in the tunnel.
+    #[tokio::test]
+    async fn the_mark_of_a_lost_adapter_reaches_the_rule_through_the_manager() {
+        use crate::vpn::tunnel::WintunTunnel;
+        use crate::vpn::wireguard_new::handshake_tests::{connect, responder};
+
+        async fn look(manager: &VpnManager) -> Option<Liveness> {
+            let (mut session, now) = (SessionWatch::default(), Instant::now());
+            let online = LinkState::Online;
+            judge_packet_path(manager, &mut session, Some(ROUTE), online, false, now).await
+        }
+        let relay = responder(false, 0).await;
+        let wg = Arc::new(connect(&relay).await.expect("handshake"));
+        let manager = VpnManager::new();
+        let tunnel = WintunTunnel::over_session(Arc::clone(&wg)).await;
+        manager.hold_tunnel_for_test(tunnel).await;
+
+        assert_eq!(look(&manager).await, None, "the adapter is there");
+        assert!(wg.mark_adapter_lost());
+        assert_eq!(look(&manager).await, STALLED);
+    }
+
     /// The stall rule is judged before the fast rule: on the look that
     /// confirms a stall, a relay that ALSO reads unresponsive does not make
     /// it a stale handshake. The cause decides the recovery — a stall is

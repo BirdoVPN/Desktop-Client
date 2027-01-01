@@ -2580,6 +2580,18 @@ pub(crate) fn emergency_teardowns() -> super::emergency_teardown::InFlight {
     }
 }
 
+#[cfg(test)]
+impl WintunTunnel {
+    /// A tunnel over `wg` without an adapter, for tests of what the engine
+    /// reads off a live one. It owns no machine state, so its end touches none.
+    pub(crate) async fn over_session(wg: Arc<WireGuardSession>) -> Self {
+        let config = emergency_teardown_tests::config();
+        let tunnel = Self::create(config, false).await.expect("no system call");
+        *tunnel.wg_session.write().await = Some(wg);
+        tunnel
+    }
+}
+
 /// MR-823: `Drop` must hand the emergency cleanup off, not run it on the
 /// dropping thread; the cleanup must still run, bounded, asking for ownership
 /// before each step; and nothing may claim the machine state while one runs.
@@ -2606,7 +2618,7 @@ mod emergency_teardown_tests {
         FINISHED.lock().unwrap().contains(&gen)
     }
 
-    fn config() -> VpnConfig {
+    pub(super) fn config() -> VpnConfig {
         VpnConfig {
             server_id: "mr823".into(),
             key_id: "mr823".into(),

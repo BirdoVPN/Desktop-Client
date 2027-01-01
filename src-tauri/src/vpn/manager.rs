@@ -1991,6 +1991,12 @@ impl VpnManager {
         *self.tunnel.write().await = Some(tunnel);
         session
     }
+
+    /// Hold `tunnel` as a session's.
+    #[cfg(target_os = "windows")]
+    pub(crate) async fn hold_tunnel_for_test(&self, tunnel: PlatformTunnel) {
+        *self.tunnel.write().await = Some(tunnel);
+    }
 }
 
 #[cfg(test)]
