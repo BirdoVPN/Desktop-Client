@@ -433,23 +433,18 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     // request reads the gate as it is then.
     let dns_filtering = effective_dns_filtering(dns_filtering, custom_dns.as_deref());
 
-    // Mirror Local Network Sharing to the kill switch on every platform, so an
-    // engaged block still permits the LAN when the user asked for that. Lives
-    // here rather than at the connect sites so a settings CHANGE takes effect
-    // too, matching the Windows call directly below.
-    crate::commands::killswitch::set_lan_sharing(local_network_sharing);
+    // The mode of the session being dialled. A session that runs on keeps its
+    // own ([`reapply_kill_switch_settings`], `session::fail_connect`).
     #[cfg(target_os = "windows")]
-    {
-        crate::vpn::wfp::set_local_network_sharing(local_network_sharing);
-        crate::vpn::wfp::set_lockdown_mode(lockdown_mode);
-        if split_tunneling_enabled && !split_tunnel_apps.is_empty() {
-            crate::vpn::wfp::set_split_tunnel_apps(split_tunnel_apps).await;
-        } else {
-            crate::vpn::wfp::set_split_tunnel_apps(vec![]).await;
-        }
-    }
+    crate::vpn::wfp::set_lockdown_mode(lockdown_mode);
     #[cfg(not(target_os = "windows"))]
-    let _ = (split_tunneling_enabled, split_tunnel_apps, lockdown_mode);
+    let _ = lockdown_mode;
+    apply_exceptions(
+        local_network_sharing,
+        split_tunneling_enabled,
+        split_tunnel_apps,
+    )
+    .await;
 
     VpnSettings {
         custom_dns,
@@ -463,6 +458,31 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     }
 }
 
+/// The kill switch's exceptions, process-wide: the LAN and, on Windows, the
+/// excepted apps.
+async fn apply_exceptions(
+    local_network_sharing: bool,
+    split_tunneling_enabled: bool,
+    split_tunnel_apps: Vec<String>,
+) {
+    // Mirror Local Network Sharing to the kill switch on every platform, so an
+    // engaged block still permits the LAN when the user asked for that. Lives
+    // here rather than at the connect sites so a settings CHANGE takes effect
+    // too, matching the Windows call directly below.
+    crate::commands::killswitch::set_lan_sharing(local_network_sharing);
+    #[cfg(target_os = "windows")]
+    {
+        crate::vpn::wfp::set_local_network_sharing(local_network_sharing);
+        if split_tunneling_enabled && !split_tunnel_apps.is_empty() {
+            crate::vpn::wfp::set_split_tunnel_apps(split_tunnel_apps).await;
+        } else {
+            crate::vpn::wfp::set_split_tunnel_apps(vec![]).await;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (split_tunneling_enabled, split_tunnel_apps);
+}
+
 /// Bring the kill switch's process-wide settings back in line with the
 /// settings file, and rebuild a block in force with them (WIN3-005).
 ///
@@ -474,6 +494,11 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
 /// A block in force now (lockdown holds one for the whole session) is rebuilt
 /// at once; any later one reads the restored values.
 ///
+/// Not the lockdown mode itself: that belongs to the session. One that was
+/// kept has its own back already (`session::fail_connect`), which need not be
+/// the saved one: an OFF is saved for the next connection, and a change that
+/// is owed is not in force yet. Every dial sets its own.
+///
 /// The rebuild is the failed rebuild's own (REVIEW-WIN4-001): under the commit
 /// lock, and only while its `epoch` is current, the `fail_connect` pattern. A
 /// Disconnect that landed first moved the epoch, and the rebuild is skipped;
@@ -482,7 +507,14 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
 /// block-all in force with no session (macOS, Linux). The process-wide values
 /// are set either way: they only describe the file.
 async fn reapply_kill_switch_settings(app: &AppHandle, epoch: Option<u64>) {
-    apply_vpn_settings(app).await;
+    let live = app.state::<AutoReconnectService>().current_info().await;
+    let (saved, _) = settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref());
+    apply_exceptions(
+        saved.local_network_sharing,
+        saved.split_tunneling_enabled,
+        saved.split_tunnel_apps,
+    )
+    .await;
     rebuild_block_for(
         &app.state::<VpnManager>(),
         epoch,
@@ -844,6 +876,9 @@ pub struct VpnStatus {
     pub reconnect_attempt: Option<u32>,
     pub reconnect_max: Option<u32>,
     pub kill_switch_blocking: bool,
+    /// The mode the session has, not the saved switch: the block stays up while
+    /// connected (`PublishedStatus::kill_switch_always_on`).
+    pub kill_switch_always_on: bool,
     pub error: Option<IpcError>,
     pub server_id: Option<String>,
     /// MR-2569: who chose `server_id`, `"user"` or `"automatic"` (the word
@@ -926,6 +961,7 @@ pub(crate) async fn build_vpn_status(
         reconnect_attempt,
         reconnect_max: published.reconnect_max,
         kill_switch_blocking: published.kill_switch_blocking,
+        kill_switch_always_on: published.kill_switch_always_on,
         error,
         server_id: published.server_id,
         server_origin: published.server_origin.map(SelectionOrigin::as_str),
@@ -1854,6 +1890,98 @@ mod revert_tests {
         assert!(at("reapply_kill_switch_settings(&app,") < at("revert_failed_reapply("));
     }
 
+    /// The always-on mode is process-wide: the tests that set it take turns,
+    /// and leave it as they found it.
+    #[cfg(target_os = "windows")]
+    static ONE_MODE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[cfg(target_os = "windows")]
+    struct ModeBackToDefault;
+    #[cfg(target_os = "windows")]
+    impl Drop for ModeBackToDefault {
+        fn drop(&mut self) {
+            crate::vpn::wfp::set_lockdown_mode(false);
+            crate::commands::killswitch::session_came_up();
+        }
+    }
+
+    /// A rebuild for a change of the switch that a server switch overtakes, and
+    /// the switch then fails. Both had put the saved mode in force before they
+    /// dialled; the rebuild put nothing back, because the newer connect owns the
+    /// outcome. The session that is kept gets the mode it came up with, so its
+    /// status and its block agree. After a fallback that is the ordinary mode.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_session_kept_after_two_connects_gets_its_own_mode_back() {
+        use crate::commands::killswitch::{self, Fallback};
+        use crate::vpn::wfp;
+        let _one = ONE_MODE_AT_A_TIME.lock().await;
+        let _back = ModeBackToDefault;
+        for own in [false, true] {
+            wfp::set_lockdown_mode(own);
+            killswitch::session_came_up();
+            wfp::set_lockdown_mode(!own); // the rebuild, overtaken
+            wfp::set_lockdown_mode(!own); // the server switch, which fails
+            killswitch::back_to_the_mode_of_the_session();
+            assert_eq!(wfp::is_lockdown_mode(), own);
+        }
+        killswitch::fall_back_to_reactive(Fallback::Standard);
+        wfp::set_lockdown_mode(true);
+        killswitch::back_to_the_mode_of_the_session();
+        assert!(!wfp::is_lockdown_mode(), "it had fallen back");
+    }
+
+    /// Always-on turned OFF during a reconnect, then a rebuild that fails
+    /// before the old tunnel is touched, in the order it happens: `fail_connect`
+    /// keeps the session and puts its own mode back, the change stays saved and
+    /// owed, and the block in force is refreshed from the saved settings. The
+    /// refresh leaves the mode alone, so the block goes on permitting the
+    /// tunnel that carries the session.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn the_block_of_a_kept_session_goes_on_permitting_its_tunnel() {
+        use crate::vpn::wfp;
+        let _one = ONE_MODE_AT_A_TIME.lock().await;
+        let _back = ModeBackToDefault;
+        let code = |source: &str| source.replace('\r', "");
+        let saved = AppSettings {
+            lockdown_mode: false,
+            ..AppSettings::default()
+        };
+
+        // What `fail_connect` does for a kept session, before it returns.
+        let session = code(include_str!("session.rs"));
+        let kept = &session[session.find("FailureOutcome::KeepOldSession => {").unwrap()..];
+        let kept = &kept[..kept.find("return error;").unwrap()];
+        assert!(kept.contains("killswitch::back_to_the_mode_of_the_session();"));
+        wfp::set_lockdown_mode(true);
+
+        // The command's step after it, with the refresh's own settings half.
+        let outcome = keep_owed_change(ConnectionState::Connected, handshake_failed(), || {
+            apply_exceptions(
+                saved.local_network_sharing,
+                saved.split_tunneling_enabled,
+                saved.split_tunnel_apps.clone(),
+            )
+        })
+        .await;
+        assert_eq!(outcome.unwrap(), ReapplyOutcome::Owed);
+        assert!(wfp::is_lockdown_mode(), "the refresh took the saved mode");
+
+        // The refresh sets nothing else before it rebuilds the block, and the
+        // block's permit for the tunnel goes by that mode.
+        let vpn = code(include_str!("vpn.rs"));
+        let refresh = &vpn[vpn.find("async fn reapply_kill_switch_settings(").unwrap()..];
+        let refresh = &refresh[..refresh.find("\n}\n").unwrap()];
+        assert!(!refresh.contains("lockdown_mode") && !refresh.contains("apply_vpn_settings("));
+        assert!(
+            refresh.find("apply_exceptions(").unwrap()
+                < refresh.find("rebuild_block_for(").unwrap()
+        );
+        let block = code(include_str!("../vpn/wfp.rs"));
+        assert!(block.contains("let lockdown = LOCKDOWN_MODE.load(Ordering::SeqCst);"));
+        assert!(block.contains("tunnel_luid: tunnel_luid.filter(|_| lockdown),"));
+    }
+
     /// WIN3-005 / REVIEW-WIN4-001: the block in force is rebuilt with the
     /// restored settings only for the session it was asked for, and under the
     /// commit lock, so a Disconnect's teardown either lands first (and the
@@ -1987,8 +2115,11 @@ mod tests {
     /// WIN3-005: a reverted reapply puts the kill switch's side back too —
     /// the globals from the restored file, then the block in force rebuilt
     /// with them (`rebuild_block_for`, driven in `revert_tests`). This pins
-    /// the wiring: `apply_vpn_settings` needs an `AppHandle`, and the rebuild
-    /// the real WFP engine, which a unit test must not touch.
+    /// the wiring: it needs an `AppHandle`, and the rebuild the real WFP
+    /// engine, which a unit test must not touch.
+    ///
+    /// The lockdown mode is the one setting it leaves alone: the session that
+    /// runs on has its own, and the block is rebuilt by it.
     #[test]
     fn a_reverted_reapply_puts_the_kill_switch_settings_back() {
         let source = include_str!("vpn.rs");
@@ -1997,8 +2128,14 @@ mod tests {
             .unwrap()..];
         let body = &body[..body.find("\n}").unwrap()];
         let mut last = 0;
+        assert!(!body.contains("lockdown_mode"), "the session's own");
+        assert!(!body.contains("apply_vpn_settings("), "sets the saved mode");
         for needle in [
-            "apply_vpn_settings(app).await;",
+            "settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref())",
+            "apply_exceptions(",
+            "saved.local_network_sharing,",
+            "saved.split_tunneling_enabled,",
+            "saved.split_tunnel_apps,",
             "rebuild_block_for(",
             "epoch,",
             "crate::commands::killswitch::platform_is_blocking,",
@@ -2009,18 +2146,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
             last += at + needle.len();
         }
-        // What apply_vpn_settings sets is exactly the kill switch's side.
-        let apply = &source[source
-            .find("pub(super) async fn apply_vpn_settings(")
-            .unwrap()..];
-        let apply = &apply[..apply.find("\n}").unwrap()];
+        // With the mode, what a dial sets is exactly the kill switch's side.
+        let of = |signature: &str| {
+            let rest = &source[source.find(signature).unwrap()..];
+            &rest[..rest.find("\n}").unwrap()]
+        };
+        let exceptions = of("async fn apply_exceptions(");
         for global in [
             "killswitch::set_lan_sharing(local_network_sharing)",
             "wfp::set_local_network_sharing(local_network_sharing)",
-            "wfp::set_lockdown_mode(lockdown_mode)",
             "wfp::set_split_tunnel_apps(split_tunnel_apps)",
         ] {
-            assert!(apply.contains(global), "{global}");
+            assert!(exceptions.contains(global), "{global}");
+        }
+        let dial = of("pub(super) async fn apply_vpn_settings(");
+        for needle in ["wfp::set_lockdown_mode(lockdown_mode)", "apply_exceptions("] {
+            assert!(dial.contains(needle), "{needle}");
         }
     }
 
@@ -2229,6 +2370,33 @@ mod tests {
         .expect("the status waited on the engine");
         assert_eq!(status.state, "disconnected");
         assert!(!status.stealth_active);
+    }
+
+    /// The status carries the kill switch mode the session has, which the
+    /// screen compares with the saved switch, and a change of it alone is
+    /// published.
+    #[tokio::test]
+    async fn the_status_carries_the_mode_the_session_has() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLDS: AtomicBool = AtomicBool::new(true);
+        fn probe() -> crate::vpn::manager::BlockProbe {
+            crate::vpn::manager::BlockProbe {
+                blocking: false,
+                holds_block_while_connected: HOLDS.load(Ordering::SeqCst),
+                permits_tunnel: false,
+            }
+        }
+        let vm = VpnManager::with_block_probe(probe);
+        let xray = XrayManager::new();
+        vm.refresh_status();
+        let status = build_vpn_status(&vm, &xray).await;
+        assert!(status.kill_switch_always_on && !status.kill_switch_blocking);
+
+        HOLDS.store(false, Ordering::SeqCst);
+        vm.refresh_status();
+        let after = build_vpn_status(&vm, &xray).await;
+        assert!(!after.kill_switch_always_on);
+        assert_eq!(after.seq, status.seq + 1);
     }
 
     // ------------------------------------------------------------------
@@ -2488,6 +2656,7 @@ mod tests {
             reconnect_attempt: Some(2),
             reconnect_max: Some(10),
             kill_switch_blocking: true,
+            kill_switch_always_on: true,
             error: Some(IpcError::new(IpcErrorCode::ServerUnreachable, "x")),
             server_id: Some("exit-1".into()),
             server_origin: Some(SelectionOrigin::User.as_str()),
@@ -2526,6 +2695,7 @@ mod tests {
                 "dnsDegraded",
                 "error",
                 "gaveUp",
+                "killSwitchAlwaysOn",
                 "killSwitchBlocking",
                 "multiHop",
                 "phase",

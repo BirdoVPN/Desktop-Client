@@ -134,6 +134,126 @@ pub fn set_blocking_observer(observer: impl Fn() + Send + Sync + 'static) {
     let _ = BLOCKING_OBSERVER.set(Box::new(observer));
 }
 
+/// What protects a session that cannot hold the always-on block.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fallback {
+    /// The ordinary (reactive) kill switch.
+    Standard,
+    /// No block at all: the firewall engine did not open.
+    None,
+}
+
+#[cfg(target_os = "windows")]
+type FallbackObserver = Box<dyn Fn(Fallback) + Send + Sync>;
+
+#[cfg(target_os = "windows")]
+static FALLBACK_OBSERVER: std::sync::OnceLock<FallbackObserver> = std::sync::OnceLock::new();
+
+/// Register what tells the user that the always-on kill switch could not be
+/// held for this session ([`fall_back_to_reactive`]). Wired at start-up to the
+/// event the UI shows a notice for; the first registration wins.
+#[cfg(target_os = "windows")]
+pub fn set_fallback_observer(observer: impl Fn(Fallback) + Send + Sync + 'static) {
+    let _ = FALLBACK_OBSERVER.set(Box::new(observer));
+}
+
+/// The always-on block cannot be held for this session: run it on the
+/// ordinary (reactive) kill switch, and say so, with what is `left`. In memory
+/// only, so the saved preference stays: the next connect or rebuild tries it
+/// again, and a give-up goes by it ([`ALWAYS_ON_CHOSEN`]). The one place that
+/// drops the mode for a reason the user did not choose. The published status
+/// carries the mode, so it follows first.
+#[cfg(target_os = "windows")]
+pub(crate) fn fall_back_to_reactive(left: Fallback) {
+    fall_back(
+        wfp::is_lockdown_mode(),
+        || {
+            wfp::set_lockdown_mode(false);
+            SESSION_ALWAYS_ON.store(false, Ordering::SeqCst);
+            blocking_may_have_changed();
+        },
+        || {
+            if let Some(observer) = FALLBACK_OBSERVER.get() {
+                observer(left);
+            }
+        },
+    );
+}
+
+/// [`fall_back_to_reactive`] without the process-wide flag: `tell` only when
+/// the always-on mode `was_on`, so a user who runs the ordinary kill switch is
+/// told nothing, and a re-dial that fails the same way is not told again.
+#[cfg(any(target_os = "windows", test))]
+fn fall_back(was_on: bool, turn_off: impl FnOnce(), tell: impl FnOnce()) {
+    turn_off();
+    if was_on {
+        tell();
+    }
+}
+
+/// The always-on mode of the session that is up. The mode in force
+/// ([`is_lockdown_mode`]) is ahead of it while a connect runs: that puts the
+/// saved one in force before it dials, and leaves it there when a newer
+/// connect supersedes it.
+#[cfg(target_os = "windows")]
+static SESSION_ALWAYS_ON: AtomicBool = AtomicBool::new(false);
+
+/// A new tunnel is the session from here on, in the mode in force. Called by
+/// the one place that commits one (`VpnManager::connect`).
+pub(crate) fn session_came_up() {
+    #[cfg(target_os = "windows")]
+    SESSION_ALWAYS_ON.store(wfp::is_lockdown_mode(), Ordering::SeqCst);
+}
+
+/// A connect failed and the session that was up is kept: its own mode is the
+/// one in force again, whatever the connects since have set.
+#[cfg(target_os = "windows")]
+pub(crate) fn back_to_the_mode_of_the_session() {
+    wfp::set_lockdown_mode(SESSION_ALWAYS_ON.load(Ordering::SeqCst));
+}
+
+/// The always-on choice as it is saved. A session takes it up only with its
+/// next dial or rebuild, and one that could not hold the block runs without
+/// it; a give-up goes by this as well as by the mode in force
+/// ([`holds_after_give_up`]). Read nowhere else: the mode itself also decides
+/// the block's tunnel permit, which must not change under a tunnel that is up
+/// or being dialled.
+#[cfg(target_os = "windows")]
+static ALWAYS_ON_CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// The settings are saved with `always_on`. Called by the one function every
+/// save goes through (`settings::save_settings_inner`: the switch, a reset to
+/// the defaults and a revert alike), and by the one every load goes through
+/// (`settings::load_settings`), so it holds from the start of the app, and for
+/// the defaults that stand in for a file just set aside.
+pub(crate) fn always_on_chosen(always_on: bool) {
+    #[cfg(target_os = "windows")]
+    ALWAYS_ON_CHOSEN.store(always_on, Ordering::SeqCst);
+    #[cfg(not(target_os = "windows"))]
+    let _ = always_on;
+}
+
+/// Whether a session that ends on its own keeps its block: the always-on mode
+/// in force, or the saved choice. An OFF chosen since lifts nothing: the block
+/// the session held stays until Disconnect or Connect.
+/// Hard false off Windows, like [`is_lockdown_mode`].
+pub(crate) fn holds_after_give_up() -> bool {
+    #[cfg(target_os = "windows")]
+    let chosen = ALWAYS_ON_CHOSEN.load(Ordering::SeqCst);
+    #[cfg(not(target_os = "windows"))]
+    let chosen = false;
+    keeps_after_give_up(is_lockdown_mode(), chosen, is_enabled())
+}
+
+/// [`holds_after_give_up`] without the process-wide flags. A choice counts only
+/// with the kill switch on at the give-up, not at the save: a Kill Switch OFF
+/// made later in the same re-dial ends it.
+fn keeps_after_give_up(in_force: bool, chosen: bool, enabled: bool) -> bool {
+    in_force || (chosen && enabled)
+}
+
 fn blocking_may_have_changed() {
     if let Some(observer) = BLOCKING_OBSERVER.get() {
         observer();
@@ -579,11 +699,11 @@ pub fn is_enabled() -> bool {
     KILLSWITCH_ENABLED.load(Ordering::SeqCst)
 }
 
-/// Whether the kill switch is in lockdown (always-on) mode. Cross-platform
-/// accessor used by the auto-reconnect loop's GIVE-UP and offline-pause-cap
-/// branches: lockdown (ON by default on Windows, switchable in Settings) is
-/// the mode that keeps traffic blocked even when the session is over — for as
-/// long as the app keeps running. Hard false off-Windows — the Unix
+/// Whether the kill switch is in lockdown (always-on) mode. The auto-reconnect
+/// loop's GIVE-UP and offline-pause-cap branches read it through
+/// [`holds_after_give_up`]: lockdown (ON by default on Windows, switchable in
+/// Settings) is the mode that keeps traffic blocked even when the session is
+/// over — for as long as the app keeps running. Hard false off-Windows — the Unix
 /// steady-state block (see [`holds_block_while_connected`]) is NOT lockdown
 /// and must never inherit lockdown's keep-blocked-after-give-up semantics,
 /// or a Unix user would be stranded behind the firewall.
@@ -617,7 +737,7 @@ pub fn is_lockdown_mode() -> bool {
 ///
 /// This must NEVER gate the escape hatches — disconnect_vpn → disarm(),
 /// set_killswitch_live(false), the give-up branches and the offline-pause cap
-/// (those use [`is_lockdown_mode`]) — so it cannot strand anyone.
+/// (those use [`holds_after_give_up`]) — so it cannot strand anyone.
 pub fn holds_block_while_connected() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -754,8 +874,8 @@ async fn arm_with_preference(enabled: bool, seen: u64) -> Result<bool, String> {
     if let Err(e) = open_engine(wfp::initialize(), seen).await {
         // Lockdown's always-on block cannot go up without the engine either:
         // degrade to the reactive kill switch for this session, as when its
-        // activation fails below.
-        wfp::set_lockdown_mode(false);
+        // activation fails below. Nothing blocks then, and the user is told so.
+        fall_back_to_reactive(Fallback::None);
         return Err(e);
     }
 
@@ -780,13 +900,13 @@ async fn arm_with_preference(enabled: bool, seen: u64) -> Result<bool, String> {
             // entirely — that would leave a later drop fully unprotected, which is
             // worse than reactive. Degrade to the reactive kill switch (block-all
             // installed on drop; it does not need the tunnel LUID) for this
-            // session. KILLSWITCH_ENABLED stays true; set_lockdown_mode is an
-            // in-memory session flag, so the user's saved preference is untouched.
+            // session. KILLSWITCH_ENABLED stays true; the mode is an in-memory
+            // session flag, so the user's saved preference is untouched.
             tracing::warn!(
                 "Lockdown activation failed ({}); falling back to reactive kill switch for this session",
                 e
             );
-            wfp::set_lockdown_mode(false);
+            fall_back_to_reactive(Fallback::Standard);
             return Ok(false);
         }
         tracing::info!("Kill switch armed in LOCKDOWN (always-on) mode");
@@ -2952,6 +3072,166 @@ mod tests {
         assert_eq!(intent_seq(), seen);
     }
 
+    /// A session that could not hold the always-on block says so, once, and
+    /// only to a user who had it on. Every place that drops the mode for such
+    /// a reason goes through [`fall_back_to_reactive`] (the engine, the
+    /// activation, the tunnel's interface), and no code calls
+    /// `set_lockdown_mode(false)` on its own. Without the engine nothing can
+    /// block, and what is said is that, not that the ordinary kill switch does.
+    #[test]
+    fn a_session_that_falls_back_to_the_ordinary_kill_switch_says_so() {
+        let run = |was_on: bool| {
+            let events = std::cell::RefCell::new(Vec::new());
+            fall_back(
+                was_on,
+                || events.borrow_mut().push("off"),
+                || events.borrow_mut().push("tell"),
+            );
+            events.into_inner()
+        };
+        assert_eq!(run(true), vec!["off", "tell"]);
+        assert_eq!(run(false), vec!["off"], "nothing was lost, nothing is said");
+
+        let dropped = "set_lockdown_mode(false)";
+        let standard = "fall_back_to_reactive(Fallback::Standard);";
+        let code = |source: &str| source.replace('\r', "");
+        let own = code(include_str!("killswitch.rs"));
+        let own = &own[..own.find("mod tests {").unwrap()];
+        assert_eq!(own.matches(dropped).count(), 1, "only in the one function");
+        assert_eq!(own.matches(standard).count(), 1, "the activation");
+        assert_eq!(
+            own.matches("fall_back_to_reactive(Fallback::None);")
+                .count(),
+            1
+        );
+        let engine = &own[own.find("open_engine(wfp::initialize(), seen)").unwrap()..];
+        let engine = &engine[..engine.find("return Err(e);").unwrap()];
+        assert!(
+            engine.contains("fall_back_to_reactive(Fallback::None);"),
+            "the engine"
+        );
+        let tunnel = code(include_str!("../vpn/tunnel.rs"));
+        assert_eq!(tunnel.matches(dropped).count(), 0);
+        assert_eq!(tunnel.matches("fall_back_to_reactive(").count(), 1);
+        assert!(
+            tunnel.contains("killswitch::fall_back_to_reactive(Fallback::Standard);"),
+            "no tunnel interface"
+        );
+        // The status shows the mode the session has from here on, and the
+        // event comes after it.
+        let fell = &own[own.find("pub(crate) fn fall_back_to_reactive(").unwrap()..];
+        let fell = &fell[..fell.find("\n}\n").unwrap()];
+        let at = |needle: &str| fell.find(needle).expect(needle);
+        assert!(at("set_lockdown_mode(false);") < at("blocking_may_have_changed();"));
+        assert!(at("blocking_may_have_changed();") < at("observer(left);"));
+        for source in [include_str!("session.rs"), include_str!("vpn.rs")] {
+            let source = code(source);
+            let tests = source.find("#[cfg(test)]\nmod ").expect("the tests");
+            assert_eq!(source[..tests].matches(dropped).count(), 0);
+        }
+        let main = code(include_str!("../main.rs"));
+        let wired = main
+            .find("set_fallback_observer(move |left| {")
+            .expect("wired");
+        assert_eq!(
+            main[wired..].lines().nth(1).map(str::trim),
+            Some(r#"let _ = handle.emit("always-on-unavailable", left);"#)
+        );
+        #[cfg(target_os = "windows")]
+        for (left, word) in [(Fallback::Standard, "standard"), (Fallback::None, "none")] {
+            assert_eq!(serde_json::to_value(left).unwrap(), serde_json::json!(word));
+        }
+    }
+
+    /// Always-on chosen while its session cannot take it up yet (a re-dial, a
+    /// connect in progress, the wait after a reconnect) counts at a give-up, so
+    /// the block stays as the switch says. So it does for a session that could
+    /// not hold the block. It is the last saved choice that counts, and only
+    /// while the kill switch is on. An OFF lifts nothing: not from a session
+    /// that holds the block, and not after its give-up.
+    #[test]
+    fn always_on_chosen_before_the_session_has_it_counts_at_the_give_up() {
+        assert!(
+            keeps_after_give_up(false, true, true),
+            "chosen, not in force"
+        );
+        assert!(
+            keeps_after_give_up(true, false, true),
+            "OFF, still in force"
+        );
+        assert!(!keeps_after_give_up(false, false, true), "neither");
+
+        let code = |source: &str| source.replace('\r', "");
+        let of = |source: &str, signature: &str| {
+            let rest = &source[source.find(signature).expect(signature)..];
+            rest[..rest.find("\n}\n").unwrap()].to_string()
+        };
+        let own = code(include_str!("killswitch.rs"));
+        let holds = of(&own, "pub(crate) fn holds_after_give_up() -> bool {");
+        assert!(holds.contains("let chosen = ALWAYS_ON_CHOSEN.load(Ordering::SeqCst);"));
+        assert!(holds.ends_with("keeps_after_give_up(is_lockdown_mode(), chosen, is_enabled())"));
+        // Nothing of a choice reaches the filters of the session that runs.
+        let chosen = of(&own, "pub(crate) fn always_on_chosen(");
+        for touches in ["set_lockdown_mode", "activate_", "deactivate_"] {
+            assert!(!chosen.contains(touches), "a save must not {touches}");
+        }
+        // Noted by the one function every save goes through, once it saved.
+        let settings = code(include_str!("settings.rs"));
+        let save = of(&settings, "fn save_settings_inner(");
+        assert!(
+            save.find("write_signed(").unwrap()
+                < save
+                    .find("killswitch::always_on_chosen(settings.lockdown_mode);")
+                    .expect("noted")
+        );
+        // A session that could not hold the block drops the mode, not the
+        // choice: its give-up goes by what is saved.
+        let fell = of(&own, "pub(crate) fn fall_back_to_reactive(");
+        assert!(fell.contains("set_lockdown_mode(false);"));
+        assert!(!fell.contains("always_on_chosen(") && !fell.contains("ALWAYS_ON_CHOSEN"));
+        let ar = code(include_str!("../vpn/auto_reconnect.rs"));
+        assert!(
+            ar.contains("give_up_keeps_block(error.code, killswitch::holds_after_give_up())"),
+            "the give-up decides by the mode in force and the one chosen"
+        );
+    }
+
+    /// Always-on switched ON during a re-dial, then the Kill Switch itself
+    /// OFF, still in the same re-dial: the give-up keeps nothing for it. The
+    /// OFF saves the settings too, with always-on still ON in them, so the
+    /// give-up must ask for the kill switch itself.
+    #[test]
+    fn a_kill_switch_off_later_in_the_same_re_dial_ends_the_choice() {
+        assert!(keeps_after_give_up(false, true, true), "switched ON");
+        assert!(!keeps_after_give_up(false, true, false), "Kill Switch OFF");
+        assert!(keeps_after_give_up(false, true, true), "and back ON");
+
+        // Nothing chosen: the mode in force alone decides, as it always did.
+        for enabled in [true, false] {
+            assert!(!keeps_after_give_up(false, false, enabled));
+            assert!(keeps_after_give_up(true, false, enabled));
+        }
+    }
+
+    /// A settings reset during a re-dial saves the defaults, which have
+    /// always-on ON on Windows: the give-up keeps the block for it as for the
+    /// switch itself. Only a reset that went ahead counts.
+    #[test]
+    fn a_settings_reset_during_a_re_dial_counts_like_a_save() {
+        let default = crate::commands::settings::AppSettings::default().lockdown_mode;
+        assert_eq!(default, cfg!(target_os = "windows"));
+
+        let settings = include_str!("settings.rs").replace('\r', "");
+        let reset = &settings[settings.find("pub async fn reset_settings(").unwrap()..];
+        let reset = &reset[..reset.find("\n}\n").unwrap()];
+        assert!(reset.contains("let defaults = AppSettings::default();"));
+        let refused = reset.find("return Ok(false);").expect("a reset not needed");
+        let saved = reset
+            .find("save_settings_inner(&app, &defaults)")
+            .expect("through the one save, which notes the choice");
+        assert!(refused < saved, "noted only by a reset that went ahead");
+    }
+
     /// MR-2110: the arm opens its engine through [`open_engine`] (Windows),
     /// ahead of its own ON, and a failure there drops lockdown for the session,
     /// as a lockdown activation that fails does. (The arm's ON path needs an
@@ -2965,7 +3245,7 @@ mod tests {
             .find("if let Err(e) = open_engine(wfp::initialize(), seen).await {")
             .expect("the engine is opened through open_engine");
         let degrade = arm[open..]
-            .find("wfp::set_lockdown_mode(false);\n        return Err(e);")
+            .find("fall_back_to_reactive(Fallback::None);\n        return Err(e);")
             .expect("a failed open drops lockdown, then fails the arm");
         assert!(open + degrade < arm.find("if !intent_on_since(seen) {").unwrap());
         assert_eq!(arm.matches("wfp::initialize()").count(), 1);

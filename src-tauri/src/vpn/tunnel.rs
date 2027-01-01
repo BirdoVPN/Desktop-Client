@@ -1257,7 +1257,8 @@ impl WintunTunnel {
                     "Lockdown (always-on) unavailable this session — falling back to the \
                      reactive kill switch"
                 );
-                crate::vpn::wfp::set_lockdown_mode(false);
+                use crate::commands::killswitch::{self, Fallback};
+                killswitch::fall_back_to_reactive(Fallback::Standard);
             }
         }
 

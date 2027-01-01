@@ -68,6 +68,28 @@ let settleTimer: ReturnType<typeof setTimeout> | null = null;
  */
 let settledBySession = 0;
 
+/** The always-on switch is all that waits to be applied (`withdrawAlwaysOn`). */
+let onlyAlwaysOn = false;
+/** It was turned on during a dial, which may have read the file before that. */
+let alwaysOnLate = false;
+
+/** The always-on switch is on, and the session does not have the mode. */
+function alwaysOnMissing(): boolean {
+  const { settings, killSwitchAlwaysOn } = useAppStore.getState();
+  return settings.lockdownMode && killSwitchAlwaysOn !== true;
+}
+
+/**
+ * The always-on switch was turned off again: if it was all that waited, there
+ * is no reason left for a rebuild.
+ */
+function withdrawAlwaysOn(): void {
+  if (!onlyAlwaysOn || useAppStore.getState().settings.lockdownMode) return;
+  if (reapplyTimer) clearTimeout(reapplyTimer);
+  reapplyTimer = null;
+  useOwedChange.setState({ owed: false });
+}
+
 /** Owe the change just saved, with its tries whole. */
 function oweReapply(): void {
   useOwedChange.setState({ owed: true, tries: 0 });
@@ -139,10 +161,34 @@ const retryable = (s: AppStateSnapshot) =>
 export function useNotInForce(): string | null {
   const live = useAppStore(retryable);
   const copy = useOwedChange(({ owed, tries }) => (owed && tries > 0 ? owedCopy(tries) : null));
-  return live ? copy : null;
+  const fallback = useAppStore((s) =>
+    s.alwaysOnFallback &&
+    s.killSwitchAlwaysOn !== true &&
+    s.settings.killSwitchEnabled &&
+    s.settings.lockdownMode
+      ? ALWAYS_ON_FALLBACK_COPY[s.alwaysOnFallback]
+      : null,
+  );
+  return live ? (copy ?? fallback) : null;
+}
+
+/** Whether a saved change waits to be applied by itself, untried (`ApplyNote`). */
+export function useReapplyWaits(): boolean {
+  return useOwedChange(({ owed, tries }) => owed && tries === 0);
 }
 
 export const REAPPLY_REVERTED_COPY = "Couldn't apply that change — your previous setting was restored.";
+
+/**
+ * Rust's `always-on-unavailable`: the switch is on, and this session could not
+ * hold its block. What is left is the standard kill switch or, when Windows did
+ * not open its firewall engine, nothing.
+ */
+export const ALWAYS_ON_FALLBACK_COPY = {
+  standard:
+    "The always-on kill switch couldn't start for this connection. The standard Kill Switch is protecting it instead.",
+  none: "The kill switch couldn't start for this connection, so it can't block your traffic if the VPN drops.",
+} as const;
 
 /** The live reapply in flight, if any (see `persistSettings`). */
 let reapplyInFlight: Promise<void> | null = null;
@@ -278,13 +324,26 @@ export function retryOwed(): void {
  * changes costs one reconnect blip. While reconnecting, and until the tunnel
  * has settled after it, the change is owed instead. Otherwise a
  * no-op unless connected: the saved value applies at the next connect anyway.
+ *
+ * `alwaysOn`: the change is the always-on switch, turned on. It is owed during
+ * a dial too: the status then tells whether the new session has it.
  */
-export function scheduleReapply(): void {
+export function scheduleReapply(alwaysOn = false): void {
+  // Not while a rebuild for another change runs: that one may be owed after it.
+  onlyAlwaysOn =
+    alwaysOn &&
+    (onlyAlwaysOn || (reapplyTimer === null && reapplyInFlight === null && !owedChange().owed));
+  const { connectionState } = useAppStore.getState();
+  if (alwaysOn && (connectionState === 'connecting' || connectionState === 'switching')) {
+    alwaysOnLate = true;
+    oweReapply();
+    return;
+  }
   if (waitsForTheLine()) {
     oweReapply();
     return;
   }
-  if (useAppStore.getState().connectionState !== 'connected') return;
+  if (connectionState !== 'connected') return;
   // The rebuild for this change takes along what is still owed.
   if (owedChange().owed) oweReapply();
   if (reapplyTimer) clearTimeout(reapplyTimer);
@@ -326,19 +385,23 @@ export function watchOwedReapply(): () => void {
       return;
     }
     const dial = dialledFrom;
+    const late = alwaysOnLate;
     dialledFrom = null;
+    alwaysOnLate = false;
     if (sessionEnded(next)) {
       settledBySession++;
       useOwedChange.setState({ owed: false });
     } else if (next.connectionState === 'connected') {
       if (dial) {
-        if (next.connectedAt !== null && next.connectedAt !== dial.connectedAt) {
-          settledBySession++;
+        const renewed = next.connectedAt !== null && next.connectedAt !== dial.connectedAt;
+        if (renewed) settledBySession++;
+        if (renewed && !(late && alwaysOnMissing())) {
           useOwedChange.setState({ owed: false });
           return;
         }
-        // The old session. What was tried on it and failed waits for the next
-        // reconnect, or for Retry.
+        // The old session, or a new one that missed the always-on switch. What
+        // was tried on the old one and failed waits for the next reconnect, or
+        // for Retry.
         const { owed, tries } = owedChange();
         if (dial.settling || (owed && tries === 0)) waitOnTheOldSession();
       } else if (prev.connectionState === 'reconnecting') {
@@ -358,7 +421,24 @@ export function cancelScheduledReapply(): void {
   reapplyTimer = null;
   reapplyInFlight = null;
   stopSettling();
+  onlyAlwaysOn = false;
+  alwaysOnLate = false;
   useOwedChange.setState({ owed: false, tries: 0 });
+}
+
+/**
+ * The always-on switch (Windows). ON is applied to the session that runs, as
+ * every tunnel-shaping change is: by one rebuild through the normal connect
+ * path, behind the block. OFF never interrupts a connection: it is saved, the
+ * session keeps its mode, and the next connection goes without. So ON again
+ * needs nothing while the session still has the mode.
+ */
+export async function setAlwaysOn(on: boolean): Promise<void> {
+  const s = useAppStore.getState();
+  if (on && s.alwaysOnFallback) useAppStore.setState({ alwaysOnFallback: null });
+  const has = retryable(s) && s.killSwitchAlwaysOn === true;
+  const saved = await persistSettings({ lockdownMode: on }, { reapply: on && !has ? 'always-on' : false });
+  if (saved) withdrawAlwaysOn();
 }
 
 /**
@@ -377,14 +457,14 @@ export function cancelScheduledReapply(): void {
  */
 export async function persistSettings(
   patch: Partial<AppSettings>,
-  opts: { reapply?: boolean; quiet?: boolean } = {},
+  opts: { reapply?: boolean | 'always-on'; quiet?: boolean } = {},
 ): Promise<boolean> {
   const refused = await trySave(patch, opts);
   // A background mirror the user never touched must not raise a notice
   // about "that setting"; it rolls back the same way and retries next time.
   if (refused && !opts.quiet) {
     showSaveFailure(refused.error, SAVE_FAILED_COPY);
-  } else if (opts.reapply && !opts.quiet && waitsForTheLine()) {
+  } else if (opts.reapply && !opts.quiet && (waitsForTheLine() || (opts.reapply === 'always-on' && alwaysOnLate))) {
     useAppStore.getState().showNotice({ text: REAPPLY_WAITING_COPY, tone: 'info' });
   }
   return refused === null;
@@ -399,7 +479,7 @@ const SAVE_FAILED_COPY = "Couldn't save that setting. It has been put back — p
  */
 async function trySave(
   patch: Partial<AppSettings>,
-  opts: { reapply?: boolean },
+  opts: { reapply?: boolean | 'always-on' },
 ): Promise<{ error: unknown } | null> {
   const keys = Object.keys(patch) as (keyof AppSettings)[];
   let before = useAppStore.getState().settings;
@@ -445,7 +525,7 @@ async function trySave(
   // and what waits for that (the preferred-server mirror, the Custom DNS
   // gate, Auto-Connect) may go. It stayed false for the rest of the run.
   if (!useAppStore.getState().settingsHydrated) useAppStore.setState({ settingsHydrated: true });
-  if (opts.reapply) scheduleReapply();
+  if (opts.reapply) scheduleReapply(opts.reapply === 'always-on');
   return null;
 }
 

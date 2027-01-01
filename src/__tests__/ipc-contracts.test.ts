@@ -54,6 +54,7 @@ const V2_STATUS_SNAKE = {
   reconnect_attempt: 3,
   reconnect_max: 10,
   kill_switch_blocking: true,
+  kill_switch_always_on: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
   server_id: 'de-fra-1',
   server_origin: 'user',
@@ -77,6 +78,7 @@ const V2_STATUS_CAMEL = {
   reconnectAttempt: 3,
   reconnectMax: 10,
   killSwitchBlocking: true,
+  killSwitchAlwaysOn: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retryAfterSecs: null },
   serverId: 'de-fra-1',
   serverOrigin: 'user',
@@ -104,6 +106,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       reconnectAttempt: 3,
       reconnectMax: 10,
       killSwitchBlocking: true,
+      killSwitchAlwaysOn: true,
       error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
       serverId: 'de-fra-1',
       serverOrigin: 'user',
@@ -158,6 +161,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
     expect(st.error).toBeUndefined();
     expect(st.dnsDegraded).toBeUndefined();
     expect(st.killSwitchBlocking).toBe(false);
+    expect(st.killSwitchAlwaysOn).toBeNull();
   });
 
   it('rejects what is not a status instead of throwing or guessing', () => {

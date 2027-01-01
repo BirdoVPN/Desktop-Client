@@ -711,6 +711,16 @@ fn main() {
                 commands::killswitch::set_blocking_observer(move || vpn_manager.refresh_status());
             }
 
+            // A session that could not hold the always-on block runs on the
+            // ordinary kill switch; the UI says so and offers Retry.
+            #[cfg(target_os = "windows")]
+            {
+                let handle = app.handle().clone();
+                commands::killswitch::set_fallback_observer(move |left| {
+                    let _ = handle.emit("always-on-unavailable", left);
+                });
+            }
+
             // Contract §3.3: a refresh token the server rejects ends the
             // session everywhere — tunnel, tokens — and the UI is told.
             {

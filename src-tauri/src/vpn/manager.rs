@@ -242,6 +242,10 @@ pub struct PublishedStatus {
     pub phase: Option<ConnectPhase>,
     pub reconnect_max: Option<u32>,
     pub kill_switch_blocking: bool,
+    /// The block stays up while the session is connected
+    /// ([`BlockProbe::holds_block_while_connected`]): on Windows the always-on
+    /// mode as the session has it, which the saved switch may be ahead of.
+    pub kill_switch_always_on: bool,
     /// MR-2070: a failed connect kept its tunnel in place of the block the
     /// kill switch could not put up ([`VpnManager::keep_tunnel_in_error`]).
     /// Its routes hold the traffic as the block would, so the status reads
@@ -324,6 +328,7 @@ impl StatusBus {
                 phase: None,
                 reconnect_max: None,
                 kill_switch_blocking: false,
+                kill_switch_always_on: false,
                 tunnel_kept: false,
                 server_id: None,
                 server_origin: None,
@@ -361,6 +366,7 @@ impl StatusBus {
         }
         p.kill_switch_blocking =
             p.tunnel_kept || kill_switch_blocking(probe, &p.state, tunnel_present);
+        p.kill_switch_always_on = probe.holds_block_while_connected;
         p.seq = before.seq;
         if *p != before {
             p.seq = before.seq.wrapping_add(1);
@@ -1185,6 +1191,8 @@ impl VpnManager {
                     self.lift_ipv6_block_after_failed_connect().await;
                     return Err(IpcError::cancelled());
                 }
+                // Still current, so the mode in force is this connect's own.
+                crate::commands::killswitch::session_came_up();
                 tracing::info!("Tunnel started successfully");
 
                 // P1-dk-manager-tunnel-dropped-state-connected: store the tunnel

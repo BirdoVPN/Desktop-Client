@@ -223,6 +223,11 @@ export interface VpnStatus {
   reconnectMax: number | null;
   killSwitchBlocking: boolean;
   /**
+   * The block stays up while this session is connected: the always-on mode as
+   * the session has it, not as it is saved. `null` = not said.
+   */
+  killSwitchAlwaysOn: boolean | null;
+  /**
    * `undefined` = the field was ABSENT (a pre-v2 backend), which must not be
    * read as "no error": it would wipe the error a failed command just reported.
    */
@@ -309,6 +314,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
   const error = rawError === undefined ? undefined : rawError === null ? null : toIpcError(rawError);
 
   const blocking = pick(raw, 'killSwitchBlocking', 'kill_switch_blocking');
+  const alwaysOn = pick(raw, 'killSwitchAlwaysOn', 'kill_switch_always_on');
   const degraded = pick(raw, 'dnsDegraded', 'dns_degraded');
 
   return {
@@ -317,6 +323,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     reconnectAttempt: num(pick(raw, 'reconnectAttempt', 'reconnect_attempt')),
     reconnectMax: num(pick(raw, 'reconnectMax', 'reconnect_max')),
     killSwitchBlocking: bool(blocking, legacy?.blocking ?? false),
+    killSwitchAlwaysOn: typeof alwaysOn === 'boolean' ? alwaysOn : null,
     error,
     serverId: str(pick(raw, 'serverId', 'server_id')),
     serverOrigin: parseOrigin(pick(raw, 'serverOrigin', 'server_origin')),

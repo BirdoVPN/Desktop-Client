@@ -938,7 +938,23 @@ impl Loaded {
 fn load_settings(app: &AppHandle) -> Result<Loaded, LoadError> {
     let _write = SETTINGS_WRITE.lock();
     let path = get_settings_path(app).map_err(LoadError::Other)?;
-    load_at(&path, &OsKeys::new(&path))
+    let loaded = load_at(&path, &OsKeys::new(&path));
+    if let Some(always_on) = saved_always_on(&loaded) {
+        crate::commands::killswitch::always_on_chosen(always_on);
+    }
+    loaded
+}
+
+/// The always-on choice that is saved, for a give-up
+/// (`killswitch::holds_after_give_up`): the file's own, or that of the
+/// defaults that took the place of a file set aside. `None` for a file that
+/// is root's, or cannot be read or verified right now: nobody chose its
+/// stand-in defaults.
+fn saved_always_on(loaded: &Result<Loaded, LoadError>) -> Option<bool> {
+    match loaded {
+        Ok(Loaded::Saved(settings) | Loaded::Quarantined(settings)) => Some(settings.lockdown_mode),
+        Ok(Loaded::Unverified(_) | Loaded::AdminOwned(_)) | Err(_) => None,
+    }
 }
 
 /// The keys a load may verify settings.json with, and what they allow.
@@ -1677,8 +1693,12 @@ fn quarantine(
 
 /// Internal save function used by both save_settings command and migration
 fn save_settings_inner(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    // For the choice too: a load notes the one it read under the same lock.
+    let _write = SETTINGS_WRITE.lock();
     let path = get_settings_path(app)?;
-    write_signed(&path, settings, &OsKeys::new(&path))
+    write_signed(&path, settings, &OsKeys::new(&path))?;
+    crate::commands::killswitch::always_on_chosen(settings.lockdown_mode);
+    Ok(())
 }
 
 /// [`write_signed_settings`] signed with `keys`, recording the new MAC once
@@ -2098,6 +2118,18 @@ fn with_tunnel_settings_of(
             &good.split_tunnel_apps,
             &attempted.split_tunnel_apps,
         ),
+        // ON only: the rebuild could not bring the block, and the switch shows
+        // that. An OFF is saved for the next connection, whatever this rebuild
+        // was for, so it stays.
+        lockdown_mode: if attempted.lockdown_mode {
+            back(
+                current.lockdown_mode,
+                &good.lockdown_mode,
+                &attempted.lockdown_mode,
+            )
+        } else {
+            current.lockdown_mode
+        },
         ..current
     }
 }
@@ -2603,6 +2635,78 @@ mod tests {
         assert!(restored.notifications_enabled);
         assert_eq!(restored.preferred_server_id.as_deref(), Some("fra-1"));
         assert!(restored.auto_connect);
+    }
+
+    /// The always-on choice a give-up goes by is the one that is saved: noted
+    /// by every load, at the start of the app too, and by every save, each
+    /// under the settings lock, so an older read never lands on a newer save.
+    /// The stand-in defaults of a file that cannot be verified right now are
+    /// nobody's choice; the defaults that took the place of one set aside are
+    /// what is saved from then on.
+    #[test]
+    fn the_always_on_choice_is_the_one_that_is_saved() {
+        let with = |lockdown_mode: bool| AppSettings {
+            lockdown_mode,
+            ..AppSettings::default()
+        };
+        for on in [true, false] {
+            assert_eq!(saved_always_on(&Ok(Loaded::Saved(with(on)))), Some(on));
+            assert_eq!(
+                saved_always_on(&Ok(Loaded::Quarantined(with(on)))),
+                Some(on)
+            );
+            assert_eq!(saved_always_on(&Ok(Loaded::Unverified(with(on)))), None);
+            assert_eq!(saved_always_on(&Ok(Loaded::AdminOwned(with(on)))), None);
+        }
+        let unreadable = Err(LoadError::Other("x".into()));
+        assert_eq!(saved_always_on(&unreadable), None);
+
+        let source = include_str!("settings.rs").replace('\r', "");
+        for (signature, work, note) in [
+            (
+                "fn load_settings(app: &AppHandle) -> Result<Loaded, LoadError> {",
+                "load_at(&path, &OsKeys::new(&path))",
+                "killswitch::always_on_chosen(always_on);",
+            ),
+            (
+                "fn save_settings_inner(",
+                "write_signed(&path, settings, &OsKeys::new(&path))?;",
+                "killswitch::always_on_chosen(settings.lockdown_mode);",
+            ),
+        ] {
+            let body = &source[source.find(signature).expect(signature)..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let at = |needle: &str| body.find(needle).expect(needle);
+            assert!(at("let _write = SETTINGS_WRITE.lock();") < at(work));
+            assert!(at(work) < at(note), "{signature}");
+        }
+    }
+
+    /// The always-on kill switch is one of them when it was switched ON: a
+    /// rebuild that could not take it leaves the session without it, and the
+    /// switch must show that. An OFF waits for the next connection by design, so
+    /// a rebuild that failed, for whatever other change, does not undo it. A
+    /// choice made since stands.
+    #[test]
+    fn a_revert_puts_always_on_back_to_off_and_never_back_to_on() {
+        let with = |lockdown_mode: bool| AppSettings {
+            lockdown_mode,
+            ..AppSettings::default()
+        };
+        let revert = |current: bool, good: bool, attempted: bool| {
+            with_tunnel_settings_of(with(current), &with(good), &with(attempted)).lockdown_mode
+        };
+        assert!(!revert(true, false, true), "an ON that could not be taken");
+        assert!(
+            !revert(false, true, false),
+            "an OFF for the next connection"
+        );
+        // Switched since, or not part of it: what is saved stands.
+        assert!(!revert(false, false, true));
+        assert!(!revert(false, true, true));
+        assert!(revert(true, false, false));
+        assert!(revert(true, true, false));
+        assert!(revert(true, true, true));
     }
 
     /// WIN3-009 item 3: a revert puts back only what the failed change moved.

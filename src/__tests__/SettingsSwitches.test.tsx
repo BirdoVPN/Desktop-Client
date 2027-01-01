@@ -4,8 +4,8 @@
  * verified. (Until 1.4.57 in CrashReportsToggle.test.tsx; the crash-report
  * switch is gone, the app sends no such reports.)
  *
- * The lockdown ("always-on") toggle is Windows-only and persisted without a
- * live reapply.
+ * The lockdown ("always-on") toggle is Windows-only and never edits the kill
+ * switch in place.
  *
  * Run: npx vitest run src/__tests__/SettingsSwitches.test.tsx
  */
@@ -161,7 +161,10 @@ describe('Kill switch row and the always-on toggle', () => {
     expect(container.textContent ?? '').not.toMatch(/never leak|nothing leaves|tells you/i);
   });
 
-  it('offers the always-on toggle on Windows, persisted without a live reapply', async () => {
+  // It never edits a live session's firewall in place (`set_killswitch_live`).
+  // What it does to one: SettingsPersistence.test.tsx. Nothing is live here, so
+  // it only saves.
+  it('offers the always-on toggle on Windows, which never edits the kill switch in place', async () => {
     setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36');
     render(<Settings />);
     const row = await screen.findByRole('switch', { name: /always-on kill switch/i });

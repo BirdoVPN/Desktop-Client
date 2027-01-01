@@ -1451,7 +1451,7 @@ impl ReconnectLoop {
                 // lockdown mode; ALWAYS on macOS/Linux, where the steady-state
                 // block is what closes the reactive detection window — the
                 // tunnel-interface permits carry the traffic). The give-up
-                // branch still gates on is_lockdown_mode() and DOES release
+                // branch gates on holds_after_give_up() and DOES release
                 // the block on Unix, so this cannot strand anyone once the
                 // session is over.
                 if !killswitch::holds_block_while_connected() {
@@ -2109,7 +2109,7 @@ impl ReconnectLoop {
         self.check_in(TEARDOWN_ALLOWANCE);
         let vm = Arc::clone(&self.vpn_manager);
         let keep_block =
-            reconnect_policy::give_up_keeps_block(error.code, killswitch::is_lockdown_mode());
+            reconnect_policy::give_up_keeps_block(error.code, killswitch::holds_after_give_up());
         if keep_block {
             tracing::error!(
                 "Auto-reconnect gave up ({:?}) with the always-on kill switch armed — traffic \

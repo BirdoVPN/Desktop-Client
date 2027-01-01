@@ -23,17 +23,17 @@
  */
 import { useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { EyeOff, Shield, Network, Router, SlidersHorizontal, Info } from 'lucide-react';
+import { EyeOff, Shield, Network, Router, SlidersHorizontal } from 'lucide-react';
 import { BirdoTopBar, BirdoTextField } from '@/components/birdo';
 import {
   SettingsCard,
   SettingsCheckRow,
-  SettingsNote,
   SettingsSectionHeader,
   SettingsToggle,
   SettingsValueRow,
 } from '@/components/settings/SettingsRows';
 import { AdminOwnedSettingsNote } from '@/components/settings/AdminOwnedSettingsNote';
+import { ApplyNote } from '@/components/settings/ApplyNote';
 import { useAppStore } from '@/store/app-store';
 import { isValidMtu } from '@/utils/helpers';
 import { white, status, brand } from '@/lib/birdo-theme';
@@ -49,20 +49,16 @@ export const LOCAL_NETWORK_SHARING_WARNING = 'While on, devices on your local ne
 export const STEALTH_NO_EFFECT_COPY = "Stealth Mode isn't included in your plan, so this setting has no effect.";
 
 export function VpnSettings() {
-  const { settings, popRoute, pushRoute, plan, planGates, connectionState, dnsFilteringAvailable, reapplying } =
-    useAppStore(
+  const { settings, popRoute, pushRoute, plan, planGates, dnsFilteringAvailable } = useAppStore(
     useShallow((s) => ({
       settings: s.settings,
       popRoute: s.popRoute,
       pushRoute: s.pushRoute,
       plan: s.account.plan,
       planGates: s.planGates,
-      connectionState: s.connectionState,
       dnsFilteringAvailable: s.dnsFilteringAvailable,
-      reapplying: s.reapplying,
     })),
   );
-  const connected = connectionState === 'connected';
   const save = (patch: Parameters<typeof persistSettings>[0]) => void persistSettings(patch, { reapply: true });
 
   // Stealth Mode is OPERATIVE+ (enforced server-side too). `null` = the plan is
@@ -252,15 +248,7 @@ export function VpnSettings() {
 
           {/* ── Info note ─────────────────────────────────────────────── */}
           <div className="h-2" />
-          <SettingsNote icon={Info} live>
-            {reapplying
-              ? 'Applying settings — reconnecting…'
-              : connected
-                ? 'Changes apply to your current connection automatically (brief reconnect).'
-                : connectionState === 'reconnecting'
-                  ? 'Changes apply once you have been connected again for 30 seconds (brief reconnect).'
-                  : 'Changes take effect on the next connection.'}
-          </SettingsNote>
+          <ApplyNote />
         </div>
       </div>
     </div>

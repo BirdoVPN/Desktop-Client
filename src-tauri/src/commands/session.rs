@@ -1175,18 +1175,26 @@ async fn fail_connect(
         FailureOutcome::Cancelled => return IpcError::cancelled(),
         FailureOutcome::KeepOldSession => {
             tracing::error!("Switch failed; keeping the current session: {}", error);
+            // The kept session runs on in its own mode, not in the saved one
+            // that this attempt, or one it superseded, put in force. First,
+            // because the two steps below go by it: the relay move rebuilds a
+            // held block with its tunnel permit, and the release leaves a
+            // block the session holds.
+            #[cfg(target_os = "windows")]
+            killswitch::back_to_the_mode_of_the_session();
             // The relay permit may already have moved to the new server, just
             // before the rebuild (REVIEW-WIN2-001); a block held for the
             // session (lockdown) would then drop the kept session's own
             // WireGuard traffic. Point it back. A move that failed (MR-2070)
             // left the old block in force, but the relay it records already
-            // names the new server, for the next block that goes up.
+            // names the new server, for the next block that goes up. And not
+            // only when it moved: a block that is up was built for the mode of
+            // an attempt, and the kept session's own may permit its tunnel.
+            // With no block up this only records the relay.
             #[cfg(target_os = "windows")]
             if let Some(relay) = ctx.old_relay {
-                if crate::vpn::wfp::current_relay() != Some(relay) {
-                    if let Err(e) = killswitch::move_relay(relay, false).await {
-                        tracing::warn!("Could not put the kept session's relay permit back: {}", e);
-                    }
+                if let Err(e) = killswitch::move_relay(relay, false).await {
+                    tracing::warn!("Could not put the kept session's block back: {}", e);
                 }
             }
             // A Stealth helper that runs beside a kept DIRECT session was
@@ -2906,6 +2914,64 @@ mod lifecycle_tests {
                 "ar.start().await",
                 "return error;",
                 "ConnectionState::Error(error.clone())",
+            ],
+        );
+    }
+
+    /// Every rebuild reads the saved settings, and the always-on mode they ask
+    /// for is in force from that moment. When the rebuild fails before the old
+    /// tunnel is touched, the session is kept, and so is its mode: put back
+    /// BEFORE the relay step rebuilds the block and before the release asks
+    /// whether the block is held, since both go by it.
+    #[test]
+    fn a_kept_session_keeps_its_own_always_on_mode() {
+        let failed = body("async fn fail_connect(");
+        order(
+            failed,
+            &[
+                "FailureOutcome::KeepOldSession => {",
+                "killswitch::back_to_the_mode_of_the_session();",
+                "killswitch::move_relay(relay, false).await",
+                "release_rebuild_block(ctx.block_engaged).await;",
+            ],
+        );
+        // Whether the relay had moved or not: the block goes by the mode too.
+        let kept = &failed[failed.find("FailureOutcome::KeepOldSession => {").unwrap()..];
+        let kept = &kept[..kept.find("release_rebuild_block(").unwrap()];
+        assert!(!kept.contains("current_relay()"));
+        // Noted when its tunnel became the session, not when a later connect
+        // starts: an older one may have set the saved mode before that and have
+        // been superseded. With the epoch check, so a newer connect has not
+        // set its own mode by then; and once, for every way a tunnel comes up.
+        let manager = include_str!("../vpn/manager.rs").replace('\r', "");
+        let manager = &manager[..manager.find("#[cfg(test)]\nmod ").expect("the tests")];
+        let noted = "crate::commands::killswitch::session_came_up();";
+        assert_eq!(manager.matches(noted).count(), 1);
+        let connect = &manager[manager.find("    pub async fn connect(").unwrap()..];
+        let up = &connect[connect.find("Some(Ok(Ok(tunnel))) => {").unwrap()..];
+        order(
+            up,
+            &[
+                "if !self.is_current(epoch) {",
+                "return Err(IpcError::cancelled());",
+                noted,
+                "*guard = Some(tunnel)",
+                "self.set_tunnel_present(true);",
+                "ConnectionState::Connected",
+            ],
+        );
+        // And the rebuild itself: the block goes up (or stays) with the new
+        // relay before the old tunnel goes, and the new session's own mode
+        // decides whether it is released once the new tunnel is up.
+        order(
+            body("async fn attempt("),
+            &[
+                "apply_vpn_settings(app).await",
+                "apply_relay_permit(",
+                "guard_rebuild,",
+                "vm.connect(",
+                "killswitch::arm_since(app, ctx.intent_seen).await",
+                "release_rebuild_block(ctx.block_engaged).await;",
             ],
         );
     }

@@ -170,9 +170,10 @@ export interface AppSettings {
   dnsFiltering: boolean;
   // LOCKDOWN (always-on kill switch, Windows WFP). ON by default on Windows
   // (Rust `AppSettings::default()`, desktop #34); switchable in Settings ›
-  // Privacy & Security › "Always-on Kill Switch" (Windows only, applies from
-  // the next connection). Carried in the store so settings saves round-trip it
-  // instead of silently resetting the persisted flag to the Rust serde default.
+  // Privacy & Security › "Always-on Kill Switch" (Windows only, `setAlwaysOn`).
+  // What the session has is `killSwitchAlwaysOn`. Carried in the store so
+  // settings saves round-trip it instead of silently resetting the persisted
+  // flag to the Rust serde default.
   lockdownMode: boolean;
   // The diagnostic log kept on this device (birdo.log + crash files, MR-808).
   // ON by default (Rust `AppSettings::file_logging_enabled`); Settings ›
@@ -251,6 +252,18 @@ export interface AppState {
   reconnectAttempt: number | null;
   reconnectMax: number | null;
   killSwitchBlocking: boolean;
+  /**
+   * Whether this session has the always-on mode (`VpnStatus.killSwitchAlwaysOn`).
+   * `settings.lockdownMode` is the switch, which may be ahead of it. `null` =
+   * not said.
+   */
+  killSwitchAlwaysOn: boolean | null;
+  /**
+   * What protects a session that could not hold the always-on block, as Rust's
+   * `always-on-unavailable` said: the standard kill switch, or nothing at all.
+   * It stands until the switch is turned on anew, or the session ends.
+   */
+  alwaysOnFallback: 'standard' | 'none' | null;
   /** The error Rust attached to the status (contract §1: non-null iff `error`). */
   vpnError: IpcError | null;
   /**
@@ -565,6 +578,8 @@ const idleConnection = {
   reconnectAttempt: null,
   reconnectMax: null,
   killSwitchBlocking: false,
+  killSwitchAlwaysOn: null as boolean | null,
+  alwaysOnFallback: null as 'standard' | 'none' | null,
   vpnError: null,
   commandError: null,
   giveUp: null,
@@ -667,6 +682,8 @@ export const useAppStore = create<AppState>()(
         if (st.reconnectAttempt !== s.reconnectAttempt) patch.reconnectAttempt = st.reconnectAttempt;
         if (st.reconnectMax !== s.reconnectMax) patch.reconnectMax = st.reconnectMax;
         if (st.killSwitchBlocking !== s.killSwitchBlocking) patch.killSwitchBlocking = st.killSwitchBlocking;
+        if (st.killSwitchAlwaysOn !== s.killSwitchAlwaysOn) patch.killSwitchAlwaysOn = st.killSwitchAlwaysOn;
+        if (st.state === 'disconnected' && s.alwaysOnFallback) patch.alwaysOnFallback = null;
         if (st.serverId !== s.liveServerId) patch.liveServerId = st.serverId;
         if (st.serverOrigin !== s.liveServerOrigin) patch.liveServerOrigin = st.serverOrigin;
         if (st.serverName !== s.liveServerName) patch.liveServerName = st.serverName;

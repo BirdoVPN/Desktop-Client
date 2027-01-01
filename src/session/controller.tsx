@@ -40,9 +40,11 @@ import {
   UPDATE_NOT_INSTALLED_COPY,
 } from '@/session/vpn-actions';
 import {
+  ALWAYS_ON_FALLBACK_COPY,
   forgetKillSwitchChoices,
   persistSettings,
   reloadSettings,
+  retryOwed,
   watchKillSwitchAcrossDials,
   watchOwedReapply,
 } from '@/session/settings-persist';
@@ -620,6 +622,32 @@ function useKillSwitchAcrossDials(): void {
   useEffect(() => watchKillSwitchAcrossDials(), []);
 }
 
+/**
+ * The always-on kill switch is on, but this session could not hold its block
+ * (Rust's `fall_back_to_reactive`): it runs on the standard kill switch
+ * (`standard`), or on none (`none`). The switch still shows the saved choice,
+ * so this says what is in force, and a line stays for as long as that is so
+ * (`useNotInForce`). Retry rebuilds the tunnel, which tries it again.
+ */
+function useAlwaysOnUnavailableNotice(): void {
+  useEffect(
+    () =>
+      unlistenLater(
+        listen('always-on-unavailable', (e) => {
+          const left = e.payload === 'none' ? 'none' : 'standard';
+          useAppStore.setState({ alwaysOnFallback: left });
+          useAppStore.getState().showNotice({
+            text: ALWAYS_ON_FALLBACK_COPY[left],
+            tone: 'danger',
+            actionLabel: 'Retry',
+            onAction: retryOwed,
+          });
+        }),
+      ),
+    [],
+  );
+}
+
 /** A setting changed during a reconnect, applied once it is up (`watchOwedReapply`). */
 function useOwedReapply(): void {
   useEffect(() => watchOwedReapply(), []);
@@ -645,5 +673,6 @@ export function VpnSessionController(): null {
   useDeviceNotice();
   useKillSwitchAcrossDials();
   useOwedReapply();
+  useAlwaysOnUnavailableNotice();
   return null;
 }

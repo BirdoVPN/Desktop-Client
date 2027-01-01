@@ -1215,6 +1215,49 @@ mod tests {
         every_permit_to_names_an_app(&s, NEXT_RELAY);
     }
 
+    /// A live session rebuilt with the always-on kill switch switched on, or off
+    /// (an OFF waits for a connect, a server switch or another change): the
+    /// rebuild's one commit leaves a block in force either way, so nothing is
+    /// open between the two tunnels. ON starts from a session that holds none.
+    /// OFF starts from one that does, and drops only its permit for the tunnel
+    /// interface: the old tunnel is about to go.
+    #[test]
+    fn switching_always_on_or_off_leaves_a_block_up_for_the_rebuild() {
+        let next_relay = || {
+            block(Some(relay_to(
+                NEXT_RELAY,
+                51820,
+                RelayTransport::WireGuardUdp,
+            )))
+        };
+        let reactive = Policy {
+            block_all: None,
+            ..lockdown()
+        };
+        let turned_off = BlockAll {
+            tunnel_luid: None,
+            ..next_relay()
+        };
+        for (what, installed, block_all) in [
+            ("ON", reactive, next_relay()),
+            ("OFF", lockdown(), turned_off),
+        ] {
+            let next = after_relay_move(&installed, block_all, true).expect(what);
+            assert!(next.block_all.is_some(), "{what}: no block for the rebuild");
+            let s = specs(&next);
+            assert_eq!(
+                decide(&s, &out4(CHROME, [1, 1, 1, 1], 443, TCP, WIFI)),
+                Some(Action::Block),
+                "{what}: traffic gets out during the rebuild"
+            );
+            assert_eq!(
+                decide(&s, &out4(SELF, NEXT_RELAY.octets(), 51820, UDP, WIFI)),
+                Some(Action::Permit),
+                "{what}: the new tunnel cannot dial"
+            );
+        }
+    }
+
     /// Lockdown again, with no engage: the block is already in force (held
     /// for the session, or by a give-up). A port or transport change, a
     /// re-dial onto another relay, or a connect to another server from the

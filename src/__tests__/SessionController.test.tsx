@@ -27,6 +27,7 @@ import { useAppStore, defaultSettings, type Server } from '@/store/app-store';
 import { resetSessionData } from '@/session/session-data';
 import { signOut } from '@/session/session';
 import {
+  ALWAYS_ON_FALLBACK_COPY,
   forgetKillSwitchChoices,
   KILL_SWITCH_OFF_THIS_CONNECTION_COPY,
   persistSettings,
@@ -1400,6 +1401,39 @@ describe('the device notice', () => {
     emit('device-notice', { message: '  ' });
     emit('device-notice', null);
     expect(useAppStore.getState().notice?.text).toBe('previous');
+  });
+});
+
+/** Rust's `always-on-unavailable`, with what is left to protect the session. */
+describe('a session that could not hold the always-on block', () => {
+  it.each(['standard', 'none'] as const)('says what is left (%s), once, and Retry tries again at once', async (left) => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    const connected = (seq: number) =>
+      emit('vpn-status-changed', {
+        state: 'connected',
+        seq,
+        kill_switch_blocking: false,
+        kill_switch_always_on: false,
+        error: null,
+      });
+    connected(2);
+    expect(useAppStore.getState().notice).toBeNull();
+
+    emit('always-on-unavailable', left);
+    const notice = useAppStore.getState().notice;
+    expect(notice?.text).toBe(ALWAYS_ON_FALLBACK_COPY[left]);
+    expect(notice?.actionLabel).toBe('Retry');
+    expect(useAppStore.getState().alwaysOnFallback).toBe(left);
+    expect(useAppStore.getState().killSwitchAlwaysOn).toBe(false);
+    connected(3);
+    expect(useAppStore.getState().notice?.id).toBe(notice?.id);
+
+    act(() => notice?.onAction?.());
+    expect(callsTo('reapply_vpn_settings')).toHaveLength(1);
+
+    emit('vpn-status-changed', { state: 'disconnected', seq: 4, kill_switch_blocking: false, error: null });
+    expect(useAppStore.getState().alwaysOnFallback).toBeNull();
   });
 });
 
