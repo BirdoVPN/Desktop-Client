@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::oneshot;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroize;
 
@@ -1758,12 +1759,13 @@ pub enum EndReason {
 const RELEASE_DEADLINE: Duration = Duration::from_secs(40);
 
 /// End the session from ANY state (contract §3.1): cancel an in-flight
-/// connect or re-dial, stop auto-reconnect, stop the stealth transport,
-/// release the server-side peer, tear the tunnel down and release the WFP
-/// block — an explicit end ALWAYS releases, always-on included — ending at
-/// `disconnected` with `kill_switch_blocking=false`.
+/// connect or re-dial, stop auto-reconnect, tear the tunnel down, stop the
+/// stealth transport and release the WFP block — an explicit end ALWAYS
+/// releases, always-on included — ending at `disconnected` with
+/// `kill_switch_blocking=false`. Then the server hears that the key is free
+/// ([`release_key`]).
 ///
-/// The block is released last: at the end of the teardown, under its commit
+/// The block is released once the tunnel is down, under the teardown's commit
 /// lock — or at [`RELEASE_DEADLINE`], whichever comes first: a wedged engine
 /// must never hold the block with Disconnect pressed (WIN-FIX-3). A teardown
 /// past the deadline carries on behind the release; it cannot re-engage the
@@ -1779,7 +1781,8 @@ pub async fn end_session(app: &AppHandle, reason: EndReason) {
     if reason != EndReason::Update {
         crate::commands::update_resume::discard();
     }
-    let teardown = tauri::async_runtime::spawn(tear_down(app.clone(), reason));
+    let (over, teardown) = oneshot::channel();
+    tauri::async_runtime::spawn(tear_down(app.clone(), reason, over));
     release_unless_torn_down(teardown, async {
         // The 3e6f1e2 escape hatch, whenever the teardown did not get there:
         // ending the session is the user releasing the block, and
@@ -1806,8 +1809,8 @@ pub async fn end_session(app: &AppHandle, reason: EndReason) {
 /// the block and wrote Disconnected itself, under its commit lock.
 ///
 /// A teardown still running at the deadline is not cancelled, only no longer
-/// waited for: `end_session` passes a spawned task's handle, and dropping a
-/// handle leaves its task running.
+/// waited for: `end_session` passes the word of a task of its own, which runs
+/// on without it. A task that dies gives no word: the teardown failed.
 async fn release_unless_torn_down<E: std::fmt::Display>(
     teardown: impl std::future::Future<Output = Result<(), E>>,
     release: impl std::future::Future<Output = ()>,
@@ -1826,9 +1829,12 @@ async fn release_unless_torn_down<E: std::fmt::Display>(
     release.await;
 }
 
-/// Everything [`end_session`] does before it releases the block, in order.
-async fn tear_down(app: AppHandle, reason: EndReason) {
+/// The whole teardown of [`end_session`], in order. `over` tells it when.
+async fn tear_down(app: AppHandle, reason: EndReason, over: oneshot::Sender<()>) {
     let vm = app.state::<VpnManager>();
+    let api = app.state::<BirdoApi>();
+    // Whose session ends here ([`release_key`]).
+    let sign_ins = api.sign_ins();
 
     // Cancel FIRST: an in-flight connect or re-dial stops at its next await,
     // including mid-build, so nothing below races a tunnel coming up. And
@@ -1839,7 +1845,7 @@ async fn tear_down(app: AppHandle, reason: EndReason) {
     // operation-lock timeout (`vpn::manager` docs, REVIEW-WIN-013).
     let _commit = vm.lock_commit_for_teardown().await;
 
-    end_the_tunnel(&app, reason).await;
+    let key_id = end_the_tunnel(&app, reason).await;
 
     // Release the block and end Disconnected while the commit lock is still
     // held (round 7 of the review of #222, N1). A connect queued on the lock
@@ -1856,6 +1862,70 @@ async fn tear_down(app: AppHandle, reason: EndReason) {
         let _ = killswitch::disarm().await;
     }
     let _ = vm.set_state(ConnectionState::Disconnected).await;
+
+    // Still under the lock: a connect queued on it finds the device's slot
+    // free.
+    finish(reason, over, release_key(&api, reason, key_id, sign_ins)).await;
+}
+
+/// The `last` step of a teardown, and the word that the session is `over`. A
+/// Disconnect has it before the step (MR-3629). The end of the app would cut
+/// the step off, and a Sign Out goes on to end the sign-in it is sent with, so
+/// the others have it after.
+async fn finish(reason: EndReason, over: oneshot::Sender<()>, last: impl Future<Output = ()>) {
+    if reason == EndReason::UserDisconnect {
+        let _ = over.send(());
+        last.await;
+    } else {
+        last.await;
+        let _ = over.send(());
+    }
+}
+
+/// Tells the server that the key of the session that has ended is free, and
+/// with it the device's slot. A courtesy call: tightly capped, never fatal. A
+/// key it does not hear about is freed by its sweep some minutes later.
+///
+/// MR-3629: the tunnel is down by now. The server takes the key's peer away
+/// BEFORE it answers, so the answer to a release that rode the tunnel died
+/// with it, and every end of a session waited the cap out. Now the request
+/// leaves over the physical network, on a new connection
+/// (`api::connections`), as a connect's does.
+///
+/// Nothing is sent when the server has refused the sign-in or the account is
+/// gone: it would only be refused again. Nor when somebody else has signed in
+/// since the teardown began (`sign_ins`): the key is not theirs.
+async fn release_key(api: &BirdoApi, reason: EndReason, key_id: Option<String>, sign_ins: u64) {
+    let Some(key_id) = key_id else {
+        return;
+    };
+    let sign_in_gone = matches!(
+        reason,
+        EndReason::SessionExpired | EndReason::AccountDeleted
+    );
+    if sign_in_gone || api.sign_ins() != sign_ins {
+        return;
+    }
+    // MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): a Sign
+    // Out releases the peer ONCE with the access token on file, and not at all
+    // when it is unusable (the server's sweep frees the slot). `disconnect_vpn`
+    // refreshes on a 401, and the refresh runs detached past this cap
+    // (WIN3-004).
+    let release = async {
+        if reason == EndReason::SignOut {
+            api.release_peer_for_sign_out(&key_id).await
+        } else {
+            api.disconnect_vpn(&key_id).await
+        }
+    };
+    match timeout(Duration::from_secs(3), release).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::info!(
+            "Backend disconnect notify failed: {}",
+            heartbeat_failure(&e)
+        ),
+        Err(_) => tracing::info!("Backend disconnect notify timed out"),
+    }
 }
 
 /// MR-3329: whether this end leaves the block up that a start put back after a
@@ -1880,47 +1950,14 @@ fn keeps_held_block(reason: EndReason, held_over: bool) -> bool {
 }
 
 /// The steps of [`tear_down`], under its commit lock, before it releases the
-/// block.
-async fn end_the_tunnel(app: &AppHandle, reason: EndReason) {
+/// block. Answers the key of the tunnel that is gone.
+async fn end_the_tunnel(app: &AppHandle, reason: EndReason) -> Option<String> {
     let vm = app.state::<VpnManager>();
     let ar = app.state::<AutoReconnectService>();
     ar.stop().await;
     ar.clear_last_config().await;
-
-    // PERF-DISCONNECT: free the server-side peer (and device slot) while the
-    // tunnel is still up. A courtesy call: tightly capped, never fatal. The
-    // stealth transport stays up until after it: this call rides the tunnel,
-    // and stopping xray first (as the old disconnect did) sent it into a dead
-    // tunnel — a 3 s stall on every stealth disconnect, and the peer was
-    // never released.
-    if !matches!(
-        reason,
-        EndReason::SessionExpired | EndReason::AccountDeleted
-    ) {
-        if let Some(key_id) = vm.get_key_id().await {
-            let api = app.state::<BirdoApi>();
-            // MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"):
-            // a Sign Out releases the peer ONCE with the access token on file,
-            // and not at all when it is unusable (the server's sweep frees the
-            // slot). `disconnect_vpn` refreshes on a 401, and the refresh runs
-            // detached past this cap (WIN3-004).
-            let release = async {
-                if reason == EndReason::SignOut {
-                    api.release_peer_for_sign_out(&key_id).await
-                } else {
-                    api.disconnect_vpn(&key_id).await
-                }
-            };
-            match timeout(Duration::from_secs(3), release).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::info!(
-                    "Backend disconnect notify failed: {}",
-                    heartbeat_failure(&e)
-                ),
-                Err(_) => tracing::info!("Backend disconnect notify timed out"),
-            }
-        }
-    }
+    // Read now: the manager forgets it with the tunnel.
+    let key_id = vm.get_key_id().await;
 
     // Routes, DNS restore, the session IPv6 block. Exits are capped so a hung
     // stop can never starve the disarm below: that is the piece whose absence
@@ -1948,6 +1985,8 @@ async fn end_the_tunnel(app: &AppHandle, reason: EndReason) {
     // retries a lift that did not take.)
     #[cfg(target_os = "linux")]
     crate::vpn::tunnel_linux::remove_dns_hold();
+
+    key_id
 }
 
 static EXPIRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -2175,9 +2214,9 @@ mod lifecycle_tests {
 
     /// W1-009 / W1-021 / contract §3.1: cancel before anything else, stop the
     /// loop before touching the tunnel, disarm last, end Disconnected.
-    /// WIN-FIX-3: "last" is at the end of the teardown or at the release
+    /// WIN-FIX-3: "last" is once the tunnel is down or at the release
     /// deadline, whichever comes first. Round 7 of the review of #222 (N1):
-    /// the end of the teardown, under its commit lock, so a connect queued on
+    /// in the teardown, under its commit lock, so a connect queued on
     /// that lock reads the intent's sequence after the disarm (its arm stood
     /// aside before) and its Connecting is not overwritten by Disconnected.
     /// end_session disarms and writes Disconnected only when the teardown did
@@ -2199,7 +2238,6 @@ mod lifecycle_tests {
             &[
                 "ar.stop()",
                 "ar.clear_last_config()",
-                "api.disconnect_vpn(&key_id)",
                 "vm.disconnect()",
                 "XrayManager>().stop()",
             ],
@@ -2221,12 +2259,45 @@ mod lifecycle_tests {
         order(
             body("pub async fn end_session("),
             &[
-                "let teardown = tauri::async_runtime::spawn(tear_down(app.clone(), reason));",
+                "let (over, teardown) = oneshot::channel();",
+                "tauri::async_runtime::spawn(tear_down(app.clone(), reason, over));",
                 "release_unless_torn_down(teardown, async {",
                 "killswitch::disarm()",
                 "ConnectionState::Disconnected",
             ],
         );
+    }
+
+    /// MR-3629: the server is asked for nothing while the tunnel is up, and the
+    /// key it hears of is the one of that tunnel. Under the commit lock, so
+    /// that no connect comes between. What it hears, and who waits for that, is
+    /// driven in `release_key_tests`.
+    #[test]
+    fn the_key_goes_back_once_the_tunnel_is_gone() {
+        let teardown = body("async fn tear_down(");
+        order(
+            teardown,
+            &[
+                "let sign_ins = api.sign_ins();",
+                "let _commit = vm.lock_commit_for_teardown().await;",
+                "let key_id = end_the_tunnel(&app, reason).await;",
+                "killswitch::disarm()",
+                "vm.set_state(ConnectionState::Disconnected).await;",
+                "finish(reason, over, release_key(&api, reason, key_id, sign_ins)).await;",
+            ],
+        );
+        assert_eq!(teardown.matches("release_key(").count(), 1);
+        let steps = body("async fn end_the_tunnel(");
+        order(
+            steps,
+            &[
+                "ar.stop().await;",
+                "let key_id = vm.get_key_id().await;",
+                "vm.disconnect()",
+                "\n    key_id",
+            ],
+        );
+        assert!(!steps.contains("BirdoApi"), "a request before that");
     }
 
     /// MR-3329: a sign-in that turns out to be over leaves the block a start
@@ -2723,7 +2794,7 @@ mod lifecycle_tests {
                 "The old tunnel's key was not given back: {}",
             ),
             (
-                "async fn end_the_tunnel(",
+                "async fn release_key(",
                 "Backend disconnect notify failed: {}",
             ),
         ] {
@@ -4779,6 +4850,100 @@ mod release_deadline_tests {
             finished.load(Ordering::SeqCst),
             "the teardown was cancelled at the deadline"
         );
+    }
+}
+
+/// MR-3629: what the server hears at the end of a session, and who waits for
+/// that. The server is one on this machine.
+#[cfg(test)]
+mod release_key_tests {
+    use super::{finish, release_key, EndReason};
+    use crate::api::client::scripted::{test_jwt, unix_now, Server, EXPIRED};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{oneshot, Semaphore};
+
+    const RELEASE: &str = "DELETE /vpn/connections/key-1";
+    const FREED: (u16, &str) = (200, "{}");
+    /// The answer to a refresh here: nothing renews a session in a test.
+    const BUSY: (u16, &str) = (503, "");
+
+    /// What the server is sent when a session ends for `reason`, as
+    /// `METHOD /path`, and whether somebody else signs in meanwhile.
+    async fn sent(
+        answers: &'static [(u16, &'static str)],
+        reason: EndReason,
+        next_signs_in: bool,
+    ) -> Vec<String> {
+        // A Sign Out sends no token that has run out.
+        let access = test_jwt(Some(unix_now() + 3600));
+        let server = Server::start(answers).await;
+        server.is_signed_in_to(&access).await;
+        let sign_ins = server.api.sign_ins();
+        if next_signs_in {
+            server.is_signed_in_to(&access).await;
+        }
+        release_key(&server.api, reason, Some("key-1".into()), sign_ins).await;
+        server.sent().into_iter().map(|(line, _)| line).collect()
+    }
+
+    #[tokio::test]
+    async fn the_server_hears_once_that_the_key_is_free() {
+        use EndReason::*;
+        for reason in [UserDisconnect, SignOut, AppExit, Update] {
+            assert_eq!(sent(&[FREED], reason, false).await, [RELEASE], "{reason:?}");
+        }
+    }
+
+    /// The server would only refuse again, or has nothing left to free.
+    #[tokio::test]
+    async fn a_sign_in_that_is_gone_releases_nothing() {
+        for reason in [EndReason::SessionExpired, EndReason::AccountDeleted] {
+            assert!(sent(&[FREED], reason, false).await.is_empty(), "{reason:?}");
+        }
+    }
+
+    /// Whoever signs in while the tunnel comes down has another key.
+    #[tokio::test]
+    async fn the_next_sign_in_does_not_release_the_last_ones_key() {
+        for reason in [EndReason::UserDisconnect, EndReason::SignOut] {
+            assert!(sent(&[FREED], reason, true).await.is_empty(), "{reason:?}");
+        }
+    }
+
+    /// MR-2532: an access token that has run out is renewed for a Disconnect,
+    /// never for a Sign Out.
+    #[tokio::test]
+    async fn a_sign_out_does_not_renew_the_session_it_ends() {
+        let answers = &[EXPIRED, BUSY];
+        assert_eq!(
+            sent(answers, EndReason::UserDisconnect, false).await,
+            [RELEASE, "POST /auth/refresh"]
+        );
+        assert_eq!(sent(answers, EndReason::SignOut, false).await, [RELEASE]);
+    }
+
+    /// The word that a session is over comes while the server is still silent
+    /// after a Disconnect, and only once it has answered after any other end.
+    #[tokio::test]
+    async fn only_a_disconnect_is_over_before_the_server_has_answered() {
+        use EndReason::*;
+        for reason in [UserDisconnect, SignOut, AppExit, Update] {
+            let (over, mut heard) = oneshot::channel();
+            let (answer, answered) = (Semaphore::new(0), AtomicBool::new(false));
+            let release = async {
+                let _ = answer.acquire().await;
+                answered.store(true, Ordering::SeqCst);
+            };
+            let word = async {
+                tokio::task::yield_now().await;
+                let early = heard.try_recv().is_ok();
+                assert_eq!(early, reason == UserDisconnect, "{reason:?}");
+                answer.add_permits(1);
+                early || heard.await.is_ok()
+            };
+            let ((), over) = tokio::join!(finish(reason, over, release), word);
+            assert!(over && answered.load(Ordering::SeqCst), "{reason:?}");
+        }
     }
 }
 

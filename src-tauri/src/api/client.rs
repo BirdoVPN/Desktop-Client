@@ -7296,6 +7296,7 @@ mod send_deletion_tests {
 pub(crate) mod scripted {
     use super::*;
     use crate::api::connections::{counting::plain, NetworkPath};
+    pub(crate) use crate::api::sign_out::{test_jwt, unix_now};
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -7353,6 +7354,12 @@ pub(crate) mod scripted {
             .unwrap_or_else(|_| panic!("{:?}, not {wanted}", self.sent()));
         }
 
+        /// Somebody signs in, and `access` is their token.
+        pub(crate) async fn is_signed_in_to(&self, access: &str) {
+            let refresh = format!("{access}-refresh");
+            self.api.put_tokens(access.into(), refresh, true).await;
+        }
+
         /// What comes of `asked`, a request of the session `first`, when
         /// `next` signs in before the app has acted on the answer to it.
         pub(crate) async fn while_next_signs_in<T>(
@@ -7365,8 +7372,7 @@ pub(crate) mod scripted {
             let renewing = api.refresh_lock.lock().await;
             let next = async {
                 self.is_asked(1).await;
-                api.put_tokens("next".into(), "next-refresh".into(), true)
-                    .await;
+                self.is_signed_in_to("next").await;
                 drop(renewing);
             };
             tokio::join!(asked, next).0

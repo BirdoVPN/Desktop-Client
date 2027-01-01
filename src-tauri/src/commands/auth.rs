@@ -1808,10 +1808,10 @@ mod sign_out_flow_tests {
         );
 
         // 3. A Sign Out's peer release is the one that never refreshes.
-        let tunnel = between(SESSION, "async fn end_the_tunnel(", "\n}");
+        let release = between(SESSION, "async fn release_key(", "\n}");
         assert!(
             has(
-                tunnel,
+                release,
                 "if reason == EndReason::SignOut { api.release_peer_for_sign_out(&key_id).await } \
                  else { api.disconnect_vpn(&key_id).await }"
             ),
