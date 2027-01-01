@@ -25,8 +25,8 @@ export function LiveAnnouncer() {
       if (err && err.code !== 'cancelled') parts.push(vpnErrorCopy(err, s.killSwitchBlocking).message);
     }
     if (selectStealthNotInPlan(s)) parts.push(STEALTH_NOT_IN_PLAN_COPY);
-    // Some of them end in a full stop of their own.
-    return parts.join('. ').replace(/\.\. /g, '. ');
+    // Some parts end with a full stop of their own.
+    return parts.reduce((said, part) => `${said}${/[.!?…]$/.test(said) ? '' : '.'} ${part}`);
   });
   return (
     <div
