@@ -463,6 +463,9 @@ pub struct BirdoApi {
     /// How many sign-ins there have been (`begin_session`). What must not
     /// carry over to the next one notes it and compares.
     sign_ins: Arc<AtomicU64>,
+    /// Where a test's own server listens ([`scripted`]).
+    #[cfg(test)]
+    test_server: Option<String>,
 }
 
 /// The ONE builder every control-plane client starts from, so a second client
@@ -635,7 +638,18 @@ impl BirdoApi {
             deletion_unconfirmed: Arc::default(),
             signing_out: Arc::default(),
             sign_ins: Arc::default(),
+            #[cfg(test)]
+            test_server: None,
         }
+    }
+
+    /// The address of one API route.
+    fn api_url(&self, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(server) = &self.test_server {
+            return format!("{server}{path}");
+        }
+        format!("{API_BASE_URL}{path}")
     }
 
     /// This API on a client that keeps no idle connection, so every request
@@ -666,6 +680,8 @@ impl BirdoApi {
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
             signing_out: Arc::clone(&self.signing_out),
             sign_ins: Arc::clone(&self.sign_ins),
+            #[cfg(test)]
+            test_server: self.test_server.clone(),
         })
     }
 
@@ -1861,7 +1877,7 @@ impl BirdoApi {
             .ok_or(ApiError::NotAuthenticated)?;
         let response = self
             .http_client()?
-            .post(format!("{}{}", API_BASE_URL, path))
+            .post(self.api_url(path))
             .header("X-Desktop-Client", DESKTOP_CLIENT_HEADER)
             .bearer_auth(token.as_str())
             .json(body)
@@ -2483,7 +2499,7 @@ impl BirdoApi {
         body: Option<&(dyn erased_serde::Serialize + Sync)>,
         auth: bool,
     ) -> Result<T, ApiError> {
-        let url = format!("{}{}", API_BASE_URL, path);
+        let url = self.api_url(path);
         // MR-1808: a request the server asked to hold is answered here
         // (`ApiError::Held`, nothing sent), with the wait that is left, until
         // that wait is over. Never logged: a heartbeat's path carries the
@@ -3331,6 +3347,8 @@ impl Clone for BirdoApi {
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
             signing_out: Arc::clone(&self.signing_out),
             sign_ins: Arc::clone(&self.sign_ins),
+            #[cfg(test)]
+            test_server: self.test_server.clone(),
         }
     }
 }
@@ -6773,5 +6791,228 @@ mod send_deletion_tests {
             .expect("a sign-in counts itself");
         let on_file = begin.find("self.set_tokens(").expect("its tokens");
         assert!(counted < on_file);
+    }
+}
+
+/// The client against a server on 127.0.0.1 that answers from a script and
+/// writes down what it was sent. Nothing here reaches beyond this machine, and
+/// no answer of a script renews a session, so nothing reaches the keystore.
+#[cfg(test)]
+pub(crate) mod scripted {
+    use super::*;
+    use crate::api::connections::{counting::plain, NetworkPath};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// `METHOD /path` of one request, and the bearer token it carried.
+    pub(crate) type Sent = (String, Option<String>);
+
+    pub(crate) struct Server {
+        pub(crate) api: BirdoApi,
+        sent: Arc<Mutex<Vec<Sent>>>,
+    }
+
+    impl Server {
+        /// Answers the first request with the first of `answers`, a status and
+        /// a body, and so on. One more than there are answers gets a 500.
+        pub(crate) async fn start(answers: &'static [(u16, &'static str)]) -> Self {
+            static PATH: NetworkPath = NetworkPath::new();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut api = BirdoApi::new();
+            api.client = HttpClient::Shared(PathClient::on(&PATH, plain));
+            api.test_server = Some(format!("http://{}", listener.local_addr().unwrap()));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&sent);
+            tokio::spawn(async move {
+                let mut answers = answers.iter();
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let Some(request) = read(&mut socket).await else {
+                        continue;
+                    };
+                    log.lock().unwrap().push(request);
+                    let (status, body) = answers.next().unwrap_or(&(500, ""));
+                    let answer = format!(
+                        "HTTP/1.1 {status} x\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            });
+            Self { api, sent }
+        }
+
+        pub(crate) fn sent(&self) -> Vec<Sent> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        /// Waits until `wanted` requests have arrived.
+        pub(crate) async fn is_asked(&self, wanted: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.sent().len() < wanted {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{:?}, not {wanted}", self.sent()));
+        }
+    }
+
+    /// One whole request, its body included.
+    async fn read(socket: &mut TcpStream) -> Option<Sent> {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = socket.read(&mut chunk).await.ok().filter(|n| *n > 0)?;
+            request.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&request);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let header = |name: &str| {
+                head.lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.to_owned())
+            };
+            let length = header("content-length").map_or(0, |n| n.parse().unwrap());
+            if body.len() < length {
+                continue;
+            }
+            let line = head.lines().next()?.trim_end_matches(" HTTP/1.1");
+            let bearer = header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer ").map(str::to_owned));
+            return Some((line.to_owned(), bearer));
+        }
+    }
+
+    fn sent(line: &str, bearer: Option<&str>) -> Sent {
+        (line.to_owned(), bearer.map(str::to_owned))
+    }
+
+    /// The JWT guard's own answer to an access token that has run out.
+    const EXPIRED: (u16, &str) = (401, r#"{"statusCode":401,"message":"Unauthorized"}"#);
+
+    const WRONG_PASSWORD: (u16, &str) = (
+        401,
+        r#"{"statusCode":401,"message":"Invalid email or password"}"#,
+    );
+
+    /// An access token lasts an hour. The 401 after it asks for a new one with
+    /// the refresh token; only the server's refusal of THAT ends the session.
+    /// Here the refresh is answered with a 503: the session survives it.
+    #[tokio::test]
+    async fn a_401_asks_for_a_new_access_token() {
+        let server = Server::start(&[EXPIRED, (503, "")]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let failed = api.disconnect_vpn("key-1").await.unwrap_err();
+        assert!(!matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("DELETE /vpn/connections/key-1", Some("access")),
+                sent("POST /auth/refresh", None),
+            ]
+        );
+        assert!(api.refresh_token.read().await.is_some());
+    }
+
+    /// Without a refresh token the 401 is the answer, and nothing more is sent.
+    #[tokio::test]
+    async fn a_401_with_nothing_to_renew_it_with_is_the_answer() {
+        let server = Server::start(&[EXPIRED]).await;
+        let api = &server.api;
+        *api.access_token.write().await = Some(Zeroizing::new("access".into()));
+        let failed = api.disconnect_vpn("key-1").await.unwrap_err();
+        assert!(matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(server.sent().len(), 1);
+    }
+
+    /// The server takes a refresh token used twice for a stolen one and ends
+    /// every session of the account. So a request that waited while another
+    /// one renewed the session goes again with the new access token, and does
+    /// not renew it a second time.
+    #[tokio::test]
+    async fn a_renewal_that_another_request_made_is_not_made_again() {
+        let server = Server::start(&[EXPIRED, (200, "done")]).await;
+        let api = server.api.clone();
+        api.set_tokens("old".into(), "old-refresh".into()).await;
+        let renewing = api.refresh_lock.lock().await;
+        let asked = tokio::spawn({
+            let api = api.clone();
+            async move {
+                api.post_proof_checked("/proof", &serde_json::json!({}))
+                    .await
+            }
+        });
+        server.is_asked(1).await;
+        api.set_tokens("new".into(), "new-refresh".into()).await;
+        drop(renewing);
+        assert_eq!(asked.await.unwrap().unwrap(), "done");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /proof", Some("old")),
+                sent("POST /proof", Some("new")),
+            ]
+        );
+    }
+
+    /// What belongs to an account is asked for with its token. A release that
+    /// went without one left the device's slot taken.
+    #[tokio::test]
+    async fn what_belongs_to_the_account_carries_its_token() {
+        let server = Server::start(&[(200, "{}"), (200, "{}")]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        api.disconnect_vpn("key-1").await.unwrap();
+        api.delete_port_forward("forward-1").await.unwrap();
+        assert_eq!(
+            server.sent(),
+            [
+                sent("DELETE /vpn/connections/key-1", Some("access")),
+                sent("DELETE /vpn/port-forwards/forward-1", Some("access")),
+            ]
+        );
+    }
+
+    /// A sign-in has no token yet: it is sent without one, once.
+    #[tokio::test]
+    async fn a_sign_in_needs_no_token() {
+        let server = Server::start(&[WRONG_PASSWORD, WRONG_PASSWORD]).await;
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let quiet = || Arc::new(|_: u32, _: u64| {});
+        let failed = server
+            .api
+            .login("u@example.com", "wrong", cancel(), quiet())
+            .await
+            .unwrap_err();
+        assert!(matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        server
+            .api
+            .login_anonymous("0", None, "device", cancel(), quiet())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /auth/login/desktop", None),
+                sent("POST /auth/login/anonymous", None),
+            ]
+        );
+    }
+
+    /// MR-2613 (D-6): the session a refresh renewed after its Sign Out is
+    /// ended on the server, by a task nobody waits for.
+    #[tokio::test]
+    async fn a_session_renewed_after_its_sign_out_is_ended() {
+        let server = Server::start(&[(200, "{}")]).await;
+        server
+            .api
+            .revoke_late_rotation(Zeroizing::new("late".to_owned()));
+        server.is_asked(1).await;
+        assert_eq!(server.sent(), [sent("POST /auth/logout", None)]);
     }
 }

@@ -1844,6 +1844,11 @@ impl VpnManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_key_id_for_test(&self, key_id: &str) {
+        self.stats.write().await.key_id = Some(key_id.to_owned());
+    }
+
     /// Get the current key_id for API disconnect call
     pub async fn get_key_id(&self) -> Option<String> {
         match timeout(STATE_LOCK_TIMEOUT, self.stats.read()).await {

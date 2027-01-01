@@ -2614,6 +2614,34 @@ mod tests {
         assert_eq!(svc.live_loops(), 0);
     }
 
+    /// A loop that does not end when it is told to is aborted after the grace:
+    /// it must not go on beside the next one, or after a Disconnect.
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_that_does_not_stop_is_aborted() {
+        struct Runs(Arc<AtomicBool>);
+        impl Drop for Runs {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let runs = Arc::new(AtomicBool::new(true));
+        let hangs = Runs(Arc::clone(&runs));
+        let handle = tokio::spawn(async move {
+            let _runs = hangs;
+            std::future::pending::<()>().await;
+        });
+        let svc = service();
+        *svc.task.lock().await = Some(LoopTask {
+            shutdown: watch::channel(false).0,
+            handle,
+            generation: 1,
+        });
+        svc.stop().await;
+        // The abort takes effect when the runtime next looks at the task.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!runs.load(Ordering::SeqCst), "it still runs");
+    }
+
     async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
@@ -3616,6 +3644,38 @@ mod tests {
             generation: 0,
             step_allowance: Duration::from_secs(1),
         }
+    }
+
+    /// FIX-2-13: the server ends a session it has not heard from for five
+    /// minutes. A connected session checks in at once and then every interval,
+    /// not in between; one that is not connected does not.
+    #[tokio::test]
+    async fn a_session_checks_in_when_it_is_due() {
+        const OK: (u16, &str) = (200, r#"{"valid":true,"serverOnline":true,"reason":"ok"}"#);
+        let server = crate::api::client::scripted::Server::start(&[OK, OK]).await;
+        server
+            .api
+            .set_tokens("access".into(), "refresh".into())
+            .await;
+        let (_tx, shutdown) = watch::channel(false);
+        let mut lp = released_loop(None, shutdown, QuietRebuildCap::default(), || 0.5).await;
+        lp.api = Arc::new(server.api.clone());
+        lp.vpn_manager.set_key_id_for_test("key-1").await;
+        let up = Instant::now();
+        let sent = || server.sent().len();
+
+        assert!(matches!(lp.heartbeat(up).await, Flow::Continue));
+        assert_eq!(sent(), 0, "not connected");
+        lp.session.connected_since = Some(up);
+        for (after, asked) in [
+            (Duration::ZERO, 1),
+            (Duration::from_secs(1), 1),
+            (HEARTBEAT_INTERVAL, 2),
+        ] {
+            assert!(matches!(lp.heartbeat(up + after).await, Flow::Continue));
+            assert_eq!(sent(), asked, "{after:?}");
+        }
+        assert_eq!(server.sent()[0].0, "POST /vpn/heartbeat/key-1");
     }
 
     fn connected_tick(now: Instant, liveness: Liveness) -> Tick {

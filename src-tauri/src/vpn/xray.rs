@@ -1796,6 +1796,33 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 
+    /// One that takes no notice of SIGTERM gets the SIGKILL. The answer says
+    /// whether there was one on record at all.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_xray_that_ignores_the_first_signal_is_killed() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+
+        assert!(!kill_recorded_xray(&PidRecord::new(None)), "nothing there");
+
+        // What a shell ignores, the program it becomes ignores too.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn a child that ignores SIGTERM");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+
+        let record = PidRecord::new(Some(RecordedXray::of(&child)));
+        assert!(kill_recorded_xray(&record));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
     /// MR-849 on Windows: dropped while the slot is held, xray used to run on
     /// until the app exited (the kill-on-close job ended it then). It is
     /// terminated through the record's own handle now, at once, with the exit

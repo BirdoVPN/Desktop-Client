@@ -29,6 +29,21 @@ pub async fn check_biometric_available() -> Result<BiometricStatus, String> {
     biometric_status().await.map_err(for_ipc)
 }
 
+/// How the keystore holds the user's answer to the biometric lock.
+fn stored_as(enabled: bool) -> &'static str {
+    if enabled {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Whether what the keystore holds is a yes. Nothing stored is none.
+#[cfg(any(windows, target_os = "macos", test))]
+fn is_on(stored: &str) -> bool {
+    stored == stored_as(true)
+}
+
 async fn biometric_status() -> Result<BiometricStatus, String> {
     // P1-dk-blocking-io-on-async-runtime: the availability probe (subprocess /
     // WinRT bridge) and the keystore read both block; run them on the blocking
@@ -41,8 +56,7 @@ async fn biometric_status() -> Result<BiometricStatus, String> {
             let enabled = keyring::Entry::new("BirdoVPN", "biometric_lock_enabled")
                 .ok()
                 .and_then(|e| e.get_password().ok())
-                .unwrap_or_default()
-                == "true";
+                .is_some_and(|stored| is_on(&stored));
 
             BiometricStatus {
                 available,
@@ -64,8 +78,7 @@ async fn biometric_status() -> Result<BiometricStatus, String> {
             let enabled = keyring::Entry::new("BirdoVPN", "biometric_lock_enabled")
                 .ok()
                 .and_then(|e| e.get_password().ok())
-                .unwrap_or_default()
-                == "true";
+                .is_some_and(|stored| is_on(&stored));
 
             BiometricStatus {
                 available,
@@ -102,7 +115,7 @@ async fn store_biometric_enabled(enabled: bool) -> Result<(), String> {
         let entry = keyring::Entry::new("BirdoVPN", "biometric_lock_enabled")
             .map_err(|e| format!("Failed to create keyring entry: {e}"))?;
         entry
-            .set_password(if enabled { "true" } else { "false" })
+            .set_password(stored_as(enabled))
             .map_err(|e| format!("Failed to store biometric setting: {e}"))
     })
     .await
@@ -344,5 +357,21 @@ fn is_touch_id_available() -> bool {
             warn!("Touch ID availability check failed to run osascript: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lock the user switched on is on after the next start, and the one
+    /// they switched off is off. The words are those of every version so far.
+    #[test]
+    fn the_answer_that_is_stored_is_the_one_that_is_read() {
+        for (enabled, stored) in [(true, "true"), (false, "false")] {
+            assert_eq!(stored_as(enabled), stored);
+            assert_eq!(is_on(stored), enabled);
+        }
+        assert!(!is_on(""), "never asked");
     }
 }
