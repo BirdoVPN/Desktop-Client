@@ -7,6 +7,7 @@
 // shell steps (the guard, and the asset check on a made-up release folder).
 // MR-3178: and each of these DMGs holds an app whose signature is complete. build-macos checks that on
 // the finished packages of both processors, and nothing touches them between the check and the upload.
+// MR-3280: and a re-run of the release job keeps a draft's edited notes and never touches a published release.
 // RELEASE_YML and TAURI_CONF name other copies of the files (to show these tests failing on older ones).
 
 import assert from "node:assert/strict";
@@ -230,6 +231,57 @@ test("the GitHub Release uploads both macOS folders", () => {
   const step = stepNamed(release, /^Create GitHub Release$/);
   for (const label of ["arm64", "x64"]) {
     assert.ok(step.includes(`            release-files/macos-${label}/**/*`), `macos-${label} is not uploaded`);
+  }
+});
+
+test("a re-run keeps a draft's notes and never touches a published release", () => {
+  const names = steps(release).map((s) => key(s, "name", 8));
+  const at = names.indexOf("Is there already a release for this tag (a re-run)?");
+  assert.ok(at > 0, "the release job does not look for an existing release");
+  assert.equal(names[at + 1], "Create GitHub Release", "the look is not right before the release is written");
+  const [look, create] = steps(release).slice(at, at + 2);
+  assert.equal(key(look, "id", 8), "existing");
+  assert.equal(key(look, "if", 8), key(create, "if", 8), "the look runs for other refs than the release");
+  assert.equal(key(look, "continue-on-error", 8), null, "the look has continue-on-error");
+  assert.equal(key(create, "generate_release_notes", 10), "${{ steps.existing.outputs.generate == 'true' }}");
+  const script = key(look, "run", 8);
+  assert.ok(script.includes(`--jq '.[] | "\\(.tag_name) draft=\\(.draft)"'`), "the list is read in another form");
+
+  let n = 0;
+  /** The step's own shell; `gh` prints `list` (after `failures` failed tries), nobody waits. */
+  const run = (list, failures = 0) => {
+    const output = join(tmp, `existing-${n++}`);
+    writeFileSync(output, "");
+    const fake = `sleep() { :; }
+gh() {
+  echo x >>"$GITHUB_OUTPUT.tries"
+  [ "$(grep -c x "$GITHUB_OUTPUT.tries")" -gt ${failures} ] || return 1
+  printf '%s\\n' "$LIST"
+}
+`;
+    const env = { GITHUB_OUTPUT: output.replace(/\\/g, "/"), GITHUB_REPOSITORY: "o/r", TAG: "v9.9.9", LIST: list.join("\n") };
+    return { ...bash(fake + script, tmp, env), output: readFileSync(output, "utf8") };
+  };
+  for (const [list, generate] of [
+    [[], "true"],
+    [["v9.9.8 draft=false", "v9.9.99 draft=false", "v9.9.9-rc1 draft=true", "v9x9.9 draft=false", "old-v9.9.9 draft=false"], "true"],
+    [["v9.9.8 draft=false", "v9.9.9 draft=true"], "false"],
+  ]) {
+    for (const failures of [0, 2]) {
+      const { code, out, output } = run(list, failures);
+      assert.equal(code, 0, out);
+      assert.equal(output, `generate=${generate}\n`, `${list.join(", ")}: ${out}`);
+    }
+  }
+  for (const [list, failures, error] of [
+    [["v9.9.9 draft=false"], 0, "::error::v9.9.9 is already published"],
+    [["v9.9.9 draft=true", "v9.9.9 draft=false"], 0, "::error::v9.9.9 is already published"],
+    [["v9.9.8 draft=false"], 3, "::error::could not list the releases"],
+  ]) {
+    const { code, out, output } = run(list, failures);
+    assert.notEqual(code, 0, `${list.join(", ")}: it went on`);
+    assert.ok(out.includes(error), out);
+    assert.equal(output, "");
   }
 });
 

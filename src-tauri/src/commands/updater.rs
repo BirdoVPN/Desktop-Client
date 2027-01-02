@@ -36,6 +36,10 @@
 //! MR-1824: that GitHub download is also why a kill-switch block holds it on
 //! macOS and Linux — see [`download_route`].
 //!
+//! Both requests look their hosts up through [`UpdaterDns`]: over HTTPS, as
+//! the API client does, while a kill-switch block is up and no tunnel carries
+//! traffic, and through the system's resolver the rest of the time.
+//!
 //! MR-1722: on Windows the plugin verifies the signature on the downloaded
 //! bytes in memory, then writes the installer to a temporary directory and
 //! launches it — elevated, since this app is. That directory was the user's
@@ -103,6 +107,7 @@ struct DownloadProgress {
 /// never swallowed.
 fn pinned_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     let exit_app = app.clone();
+    let dns_app = app.clone();
     app.updater_builder()
         // W1-004 backstop. On Windows `install()` runs this hook and then
         // `std::process::exit(0)`, so no exit teardown can follow it.
@@ -132,17 +137,56 @@ fn pinned_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Stri
         // Bound the request so a black-holing middlebox cannot park the UI in
         // "checking" forever; the frontend also races its own timeout.
         .timeout(Duration::from_secs(30))
-        .configure_client(|builder| {
-            builder
+        .configure_client(move |builder| {
+            let app = dns_app.clone();
+            let builder = builder
+                .dns_resolver(UpdaterDns(move || blocked_without_tunnel(app.clone())))
                 // Plaintext HTTP would bypass the pin entirely; refuse it even
                 // if a future config ever names an http:// endpoint.
-                .https_only(true)
-                .use_preconfigured_tls(
-                    crate::api::cert_pin::rustls_config_pinning_birdo_hosts_only(),
-                )
+                .https_only(true);
+            crate::api::key_exchange::updater_with_tls(
+                builder,
+                crate::api::cert_pin::rustls_config_pinning_birdo_hosts_only(),
+            )
         })
         .build()
         .map_err(|e| format!("Updater unavailable: {e}"))
+}
+
+/// How the updater's client finds a host. `.0` says, at each lookup, whether a
+/// block is up with no tunnel behind it: port-53 DNS does not leave the
+/// machine then, on any platform, and the app's own HTTPS does. So the lookup
+/// goes the API client's way (`api::doh_resolver`). Otherwise the system
+/// answers, as it would for a client without a resolver of its own.
+struct UpdaterDns<B>(B);
+
+impl<B, F> reqwest_updater::dns::Resolve for UpdaterDns<B>
+where
+    B: Fn() -> F + Send + Sync,
+    F: std::future::Future<Output = bool> + Send + 'static,
+{
+    fn resolve(&self, name: reqwest_updater::dns::Name) -> reqwest_updater::dns::Resolving {
+        let blocked = (self.0)();
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs: Vec<std::net::SocketAddr> = if blocked.await {
+                crate::api::doh_resolver::resolve_host(host).await?
+            } else {
+                // Port 0: the client puts the URL's port in.
+                tokio::net::lookup_host((host, 0)).await?.collect()
+            };
+            Ok(Box::new(addrs.into_iter()) as reqwest_updater::dns::Addrs)
+        })
+    }
+}
+
+/// A kill-switch block is up and no tunnel carries traffic through it.
+async fn blocked_without_tunnel(app: AppHandle) -> bool {
+    if !crate::commands::killswitch::platform_is_blocking() {
+        return false;
+    }
+    let state = app.state::<crate::vpn::VpnManager>().get_state().await;
+    !state.is_tunnel_active()
 }
 
 /// Check the pinned update endpoint. `Ok(None)` means "already up to date".
@@ -383,7 +427,8 @@ pub async fn install_update(app: AppHandle) -> Result<bool, UpdateFailure> {
                     },
                 );
             },
-            || tracing::info!("Update downloaded and verified — ending the session to install"),
+            // The plugin checks the signature after this call.
+            || tracing::info!("Update downloaded; checking its signature"),
         )
         .await
         .map_err(|e| {
@@ -416,6 +461,7 @@ pub async fn install_update(app: AppHandle) -> Result<bool, UpdateFailure> {
             ));
         }
     };
+    tracing::info!("Update downloaded and verified — ending the session to install");
 
     // MR-1861 / L6: record the session to resume only once the install is
     // actually going ahead (the installer folder is ready), so an earlier
@@ -496,12 +542,115 @@ async fn end_session_then_install<G, T, E, F>(
     install: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E>
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future,
 {
     record();
     end().await;
     let _prepared = prepare();
     install()
+}
+
+/// The restart into an installed update: the click on "Restart" in Settings, or
+/// on "Restart to finish" on the "Update required" screen, and nothing else.
+/// What is up ends first ([`end_session_to_restart`]), and the new version
+/// starts only once that is gone. Answers `false` when this version stays
+/// instead: the teardown did not run to its end, or something is left
+/// ([`left_in_the_system`]). The window then says so.
+///
+/// macOS only, today: the window offers the restart after an install inside the
+/// app, and Linux has no such install. Before Linux gets one, decide anew
+/// whether a restart may lift the kill switch's block there.
+#[tauri::command]
+pub async fn restart_into_update(app: AppHandle) -> bool {
+    restart_once_ended(end_session_to_restart(&app), left_in_the_system, || {
+        app.request_restart()
+    })
+    .await
+}
+
+/// [`restart_into_update`]'s order, apart from the app so a test can drive it:
+/// the `end` of the session, a look at what is `left` of it, then `restart`.
+async fn restart_once_ended(
+    end: impl std::future::Future<Output = bool>,
+    left: impl FnOnce() -> bool,
+    restart: impl FnOnce(),
+) -> bool {
+    if !end.await {
+        tracing::error!("Not restarted into the update: the teardown did not run to its end");
+        return false;
+    }
+    if left() {
+        tracing::error!(
+            "Not restarted into the update: the session's block or its name servers are still there"
+        );
+        return false;
+    }
+    restart();
+    true
+}
+
+/// What a session can leave behind that takes this version's rights to remove:
+/// the kill switch's block, and name servers that were not put back.
+///
+/// On macOS a block that is loaded counts even while pf is off, because it
+/// blocks again as soon as pf is switched on. An IPv6 leak block that stayed is
+/// not seen here; the teardown logs it.
+fn left_in_the_system() -> bool {
+    #[cfg(target_os = "macos")]
+    let block = crate::commands::killswitch::pf_blocking_active();
+    #[cfg(not(target_os = "macos"))]
+    let block = crate::commands::killswitch::platform_is_blocking();
+    block || !crate::vpn::dns_journal::degradation_report().is_empty()
+}
+
+/// MR-3350 / MR-3170: the end of a session at the restart into an installed
+/// update. [`restart_into_update`] runs it before it asks for the restart, and
+/// `main.rs` once more at the end of the run, for what came up in between.
+///
+/// `install_update` ended the session of its time, but the old version runs on
+/// until the restart and can connect again. That session gets the same
+/// teardown, so that no name server, IPv6 block or kill switch block of it
+/// outlives the process.
+///
+/// It is the update that ends this session too, not the user, so the new
+/// version puts it back (MR-1861): it goes on record, in place of the one
+/// `install_update` put there, and ends with [`EndReason::Update`], the one end
+/// that keeps the record. With no session up, the record stays as it is.
+///
+/// The kill switch's block goes as well. macOS starts the new version, through
+/// `open`, and it may not have the rights to lift a block: one left up would
+/// keep the Mac offline. The text beside both buttons says so before a click
+/// (`RESTART_WORDS` in `session/updater.ts`).
+///
+/// Answers what [`end_session`] does: whether the teardown ran to its end.
+pub async fn end_session_to_restart(app: &AppHandle) -> bool {
+    let up = app
+        .state::<AutoReconnectService>()
+        .current_info()
+        .await
+        .map(|info| ConnectTarget::of(&info));
+    record_then_end(up, crate::commands::update_resume::record, || {
+        end_session(app, EndReason::Update)
+    })
+    .await
+}
+
+/// [`end_session_to_restart`], apart from the app so a test can drive it:
+/// `record` the session that is `up`, if one is, then `end` it. The end runs
+/// either way: a connection attempt or a block without a tunnel is no session
+/// on record, and must not outlive the app either. Answers what the end does.
+async fn record_then_end<S, F>(
+    up: Option<S>,
+    record: impl FnOnce(&S),
+    end: impl FnOnce() -> F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    if let Some(session) = &up {
+        record(session);
+    }
+    end().await
 }
 
 /// MR-1722: this process's temporary directory, pointed at a fresh
@@ -560,6 +709,56 @@ impl Drop for AdminOnlyTemp {
 
 #[cfg(test)]
 mod tests {
+    /// Behind a block with no tunnel a host is found the API client's way,
+    /// otherwise by the system. The choice is made at each lookup, so one
+    /// client follows a block that comes up or goes away.
+    #[tokio::test]
+    async fn the_updater_finds_its_hosts_behind_a_block_too() {
+        use reqwest_updater::dns::Resolve;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Only the API client's cache knows this name and this address.
+        let host = "updater-lookup.test.invalid";
+        let cached: std::net::SocketAddr = "203.0.113.25:443".parse().unwrap();
+        crate::api::doh_resolver::remember_for_test(host, vec![cached]);
+
+        let blocked = Arc::new(AtomicBool::new(false));
+        let dns = super::UpdaterDns({
+            let blocked = Arc::clone(&blocked);
+            move || std::future::ready(blocked.load(Ordering::SeqCst))
+        });
+        let look_up = |host: &str| {
+            let found = dns.resolve(host.parse().unwrap());
+            async move { found.await.map(Iterator::collect::<Vec<_>>) }
+        };
+
+        assert!(!look_up(host).await.is_ok_and(|found| found == [cached]));
+        let system = look_up("localhost").await.expect("the system's answer");
+        assert!(!system.is_empty() && system.iter().all(|a| a.ip().is_loopback() && a.port() == 0));
+        blocked.store(true, Ordering::SeqCst);
+        assert_eq!(look_up(host).await.expect("the cached answer"), [cached]);
+        blocked.store(false, Ordering::SeqCst);
+        assert!(!look_up(host).await.is_ok_and(|found| found == [cached]));
+    }
+
+    /// The updater's client really gets that lookup, and what decides it is
+    /// the platform's block and the tunnel.
+    #[test]
+    fn the_updaters_client_takes_the_lookup_that_follows_the_block() {
+        let source = include_str!("updater.rs");
+        let body = |signature: &str| {
+            let body = &source[source.find(signature).expect(signature)..];
+            &body[..body.find("\n}").unwrap()]
+        };
+        let updater = body("fn pinned_updater(");
+        let client = &updater[updater.find(".configure_client(").unwrap()..];
+        assert!(client.contains(".dns_resolver(UpdaterDns(move || blocked_without_tunnel("));
+        let decides = body("async fn blocked_without_tunnel(");
+        assert!(decides.contains("platform_is_blocking()"));
+        assert!(decides.contains("!state.is_tunnel_active()"));
+    }
+
     /// W1-004 / MR-1861 / L1 (MA-DESK-013): after the verified download, the
     /// session to resume is recorded, the session is ended, the install is
     /// prepared (TMP/TEMP redirect, clipboard clear) and only then installed,
@@ -650,6 +849,14 @@ mod tests {
             .find("end_session_then_install(")
             .expect("the install sequence");
         assert!(download < folder && folder < sequence);
+        // MR-659: the log says "verified" once the download has returned, which
+        // is after the plugin's signature check, and not in its callback; and
+        // "ending the session" once nothing can stop the install any more.
+        let returned = download + body[download..].find(".await").expect("its end");
+        let verified = body
+            .find("Update downloaded and verified")
+            .expect("the log line");
+        assert!(returned < verified && folder < verified && verified < sequence);
         let sequence = &body[sequence..];
         for wired in [
             "update_resume::record(target)",
@@ -661,6 +868,113 @@ mod tests {
             assert!(sequence.contains(wired), "`{wired}` is not in the sequence");
         }
         assert!(!body.contains(&["download", "_and_install"].concat()));
+    }
+
+    /// MR-3350 / MR-3170: at the restart into an installed update the session
+    /// that is up goes on record and is then ended. With none up nothing is
+    /// recorded, so the session `install_update` put on record stays, and the
+    /// teardown runs all the same. Driven with fakes through the function
+    /// `end_session_to_restart` calls.
+    #[tokio::test]
+    async fn a_restart_records_the_session_that_is_up_and_then_ends_it() {
+        for (up, wanted) in [
+            (Some("node-7"), vec!["record node-7", "end"]),
+            (None, vec!["end"]),
+        ] {
+            let log = std::sync::Mutex::new(Vec::<String>::new());
+            super::record_then_end(
+                up,
+                |session| log.lock().unwrap().push(format!("record {session}")),
+                || async {
+                    tokio::task::yield_now().await;
+                    log.lock().unwrap().push("end".into());
+                },
+            )
+            .await;
+            assert_eq!(*log.lock().unwrap(), wanted);
+        }
+    }
+
+    /// What the test above cannot see: which session, which record and which
+    /// end `end_session_to_restart` hands that function. Only an update's end
+    /// keeps the record (`update_resume`, `session::end_session`).
+    #[test]
+    fn a_restart_ends_the_session_as_the_update_does() {
+        let source = include_str!("updater.rs");
+        let body = &source[source.find("pub async fn end_session_to_restart(").unwrap()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        for wired in [
+            ".current_info()",
+            "record_then_end(up, crate::commands::update_resume::record,",
+            "end_session(app, EndReason::Update)",
+        ] {
+            assert!(body.contains(wired), "`{wired}` is not wired");
+        }
+    }
+
+    /// The new version starts only once the old session has ended and nothing
+    /// of it is left, and only after both. Otherwise this version stays, and
+    /// the window hears that. Driven with fakes through the function
+    /// `restart_into_update` calls.
+    #[tokio::test]
+    async fn the_new_version_starts_only_once_the_old_session_is_gone() {
+        for (ended, left, wanted) in [
+            (true, false, vec!["end", "look", "restart"]),
+            (true, true, vec!["end", "look"]),
+            (false, false, vec!["end"]),
+            (false, true, vec!["end"]),
+        ] {
+            let log = std::sync::Mutex::new(Vec::new());
+            let step = |name| log.lock().unwrap().push(name);
+            let restarted = super::restart_once_ended(
+                async {
+                    tokio::task::yield_now().await;
+                    step("end");
+                    ended
+                },
+                || {
+                    step("look");
+                    left
+                },
+                || step("restart"),
+            )
+            .await;
+            assert_eq!(*log.lock().unwrap(), wanted, "ended {ended}, left {left}");
+            assert_eq!(restarted, wanted.contains(&"restart"));
+        }
+    }
+
+    /// What the test above cannot see: what `restart_into_update` hands that
+    /// function, and that neither this file nor `main.rs` restarts the app in
+    /// another place. (The window cannot either: `ipc-contracts.test.ts`.)
+    #[test]
+    fn the_app_restarts_in_one_place_and_after_the_real_teardown() {
+        let source = include_str!("updater.rs");
+        let body = |head: &str| {
+            let (_, body) = source.split_once(head).expect(head);
+            &body[..body.find("\n}").unwrap()]
+        };
+        let command = body("\npub async fn restart_into_update(");
+        for wired in [
+            "restart_once_ended(end_session_to_restart(&app), left_in_the_system, || {",
+            "app.request_restart()",
+        ] {
+            assert!(command.contains(wired), "`{wired}` is not wired");
+        }
+        let left = body("\nfn left_in_the_system(");
+        for asked in [
+            // macOS: loaded, not only in force.
+            "killswitch::pf_blocking_active()",
+            "killswitch::platform_is_blocking()",
+            "dns_journal::degradation_report()",
+        ] {
+            assert!(left.contains(asked), "`{asked}` is not asked");
+        }
+        let (code, _) = source.split_once("\n#[cfg(test)]").unwrap();
+        for (call, times) in [(".request_restart()", 1), (".restart()", 0)] {
+            assert_eq!(code.matches(call).count(), times, "{call}");
+            assert!(!include_str!("../main.rs").contains(call), "{call}");
+        }
     }
 
     /// L4 (MA-DESK-013): a second concurrent install is refused while the

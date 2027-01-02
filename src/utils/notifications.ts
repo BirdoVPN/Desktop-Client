@@ -28,9 +28,11 @@ import { useAppStore, type ConnectionState } from '@/store/app-store';
  */
 export const NOTIFICATION_TITLES = {
   protected: 'Protected',
+  withoutStealth: 'Connected without Stealth Mode',
   notConnected: 'Not connected',
   reconnecting: 'Reconnecting…',
   connectionError: 'Connection error',
+  serverNotChanged: 'Server not changed',
   quotaGrace: 'Free data allowance used',
   killSwitch: 'Kill Switch — all traffic blocked',
 } as const;
@@ -94,7 +96,30 @@ export function notifyReconnected(serverName: string, details?: ConnectionDetail
   notify(NOTIFICATION_TITLES.protected, connectionBody('Reconnected via', serverName, details));
 }
 
+/**
+ * In place of "Protected", for a connection without the Stealth Mode that is
+ * switched on: the plan does not include it (MR-3542). Home says so too, but a
+ * reconnect, Auto-Connect or the tray's connect often has nobody looking.
+ */
+export function notifyWithoutStealth(message: string): void {
+  notify(NOTIFICATION_TITLES.withoutStealth, message);
+}
+
+/** "Not connected" has been said, and no connection has begun since. */
+let endTold = false;
+
+/** Each state the UI is told: anything but `disconnected` is a new connection to tell the end of. */
+export function connectionSeen(state: ConnectionState): void {
+  if (state !== 'disconnected') endTold = false;
+}
+
+/**
+ * Once for each end: an end by the server is told by the change of state, when
+ * that shows it, and by `session-expired`, which always comes.
+ */
 export function notifyDisconnected(): void {
+  if (endTold) return;
+  endTold = true;
   notify(NOTIFICATION_TITLES.notConnected, 'Your connection is no longer protected.');
 }
 
@@ -106,14 +131,22 @@ export function notifyConnectionError(message: string): void {
   notify(NOTIFICATION_TITLES.connectionError, message);
 }
 
+/** A change of server that failed and kept the old connection: no "Connection error", it still runs (MR-3616). */
+export function notifyServerNotChanged(message: string): void {
+  notify(NOTIFICATION_TITLES.serverNotChanged, message);
+}
+
 export function notifyQuotaGrace(message: string): void {
   notify(NOTIFICATION_TITLES.quotaGrace, message);
 }
 
-export function notifyKillSwitchActive(): void {
+/** `ended`: the session is over, so nothing reconnects (MR-3622). */
+export function notifyKillSwitchActive(ended: boolean): void {
   notify(
     NOTIFICATION_TITLES.killSwitch,
-    'Traffic is held until the VPN reconnects. Open BirdoVPN to disconnect.',
+    ended
+      ? 'The VPN is off, but traffic is still blocked. Open BirdoVPN and click Disconnect.'
+      : 'Traffic is held until the VPN reconnects. Open BirdoVPN to disconnect.',
   );
 }
 
@@ -129,12 +162,35 @@ export type ConnectionNotification =
   | { kind: 'error' }
   | { kind: 'blocking' };
 
+/** One status. `ending`, `lifted`: `VpnStatus.killSwitchEnding` and `killSwitchLifted`. */
+interface Told {
+  state: ConnectionState;
+  blocking: boolean;
+  ending?: boolean;
+  lifted?: boolean;
+}
+
 export function connectionNotification(
-  prev: { state: ConnectionState; blocking: boolean },
-  next: { state: ConnectionState; blocking: boolean },
+  prev: Told,
+  /** `saysWhatHolds`: the error itself says that traffic is held, and what ends that. */
+  next: Told & { saysWhatHolds?: boolean },
   userInitiated: boolean,
 ): ConnectionNotification | null {
-  if (next.blocking && !prev.blocking) return { kind: 'blocking' };
+  // MR-3622: the session has ended, and its block is being lifted. The end is
+  // told once, when it is known what became of the block: it is gone, or the
+  // lift is over and it stayed.
+  if (next.ending) return null;
+  if (next.lifted && !prev.lifted) return { kind: 'error' };
+  const stayed = prev.ending === true && next.state === 'error';
+  // Not while a session is being taken down: its block stays until the tunnel
+  // is gone, and goes with the session. "Traffic is held until the VPN
+  // reconnects" came at every Disconnect under the always-on kill switch.
+  if (next.blocking && (!prev.blocking || stayed) && next.state !== 'disconnecting') {
+    // MR-3622: nothing reconnects a session that is over, so its error is not
+    // told as "held until the VPN reconnects".
+    if (next.state === 'error' && next.saysWhatHolds) return { kind: 'error' };
+    return { kind: 'blocking' };
+  }
   if (prev.state === next.state) return null;
   if (next.state === 'connected') {
     return { kind: 'protected', reconnected: prev.state === 'reconnecting' };

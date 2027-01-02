@@ -25,7 +25,7 @@
 //!      never sooner than a retryable refusal's own `retryAfterSeconds`.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::api::types::HeartbeatResponse;
 use crate::commands::ipc_error::{IpcError, IpcErrorCode};
@@ -65,6 +65,13 @@ pub const BREAKER_DROPS: usize = 4;
 /// and counts toward the breaker like any other drop.
 pub const RECURRING_STALLS: usize = 3;
 
+/// Lost routes inside [`BREAKER_WINDOW`] that end the session: what
+/// took a route from three tunnels takes it from the next one too. On Linux
+/// and macOS the end of a session also lifts the kill switch's block
+/// (`killswitch::holds_after_give_up`), so there it comes with the sixth and
+/// no earlier. Three is for them too once that end keeps the block.
+pub const LOST_ROUTES: usize = if cfg!(target_os = "windows") { 3 } else { 6 };
+
 /// What the OS says about getting off this machine. Read from the routing
 /// table, never from a probe: see `network_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +106,14 @@ pub enum DropCause {
     /// a one-off is re-dialled without backoff and never counts toward the
     /// breaker, like a moved path — but see [`RECURRING_STALLS`].
     PacketPathStalled,
+    /// A route into the tunnel is gone from the kernel's table (Linux
+    /// and macOS): another program took it, or the device was set down or
+    /// deleted. The node is not at fault, so it is no drop
+    /// of the breaker's, and the re-dial, which puts the route back, goes out
+    /// at once, from the third on ([`RECURRING_STALLS`]) after the backoff —
+    /// until [`LOST_ROUTES`] of them end the session.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    RouteLost,
     /// MR-2369: a LIVE check-in said server housekeeping released this
     /// session's key (`reaped`), and the episode's cap allowed a quiet
     /// rebuild ([`QuietRebuilds`]); its random wait ([`release_wait`]) has
@@ -116,6 +131,7 @@ impl DropCause {
             DropCause::PathChanged
                 | DropCause::NetworkLost
                 | DropCause::PacketPathStalled
+                | DropCause::RouteLost
                 | DropCause::ServerReleased
         )
     }
@@ -124,7 +140,10 @@ impl DropCause {
     fn redials_at_once(self) -> bool {
         matches!(
             self,
-            DropCause::PathChanged | DropCause::PacketPathStalled | DropCause::ServerReleased
+            DropCause::PathChanged
+                | DropCause::PacketPathStalled
+                | DropCause::RouteLost
+                | DropCause::ServerReleased
         )
     }
 }
@@ -222,6 +241,20 @@ pub fn judged_age(handshake_age: Duration, proof_age: Duration, verifying: bool)
     } else {
         handshake_age
     }
+}
+
+/// Since when a kept tunnel owes a handshake, now that a switch has asked the
+/// server through it and got no answer: since the window that is already
+/// `open`, or from `now` on when there is none or the relay has answered in
+/// the meantime (`proof_age`). A switch that fails while a window is open does
+/// not start it over, however often the user picks.
+pub fn proof_owed_since(
+    open: Option<Instant>,
+    proof_age: Option<Duration>,
+    now: Instant,
+) -> Instant {
+    open.filter(|since| proof_age.is_none_or(|age| age >= now.duration_since(*since)))
+        .unwrap_or(now)
 }
 
 /// Heartbeats that failed on the network in a row (no answer, or no
@@ -324,6 +357,10 @@ pub fn needs_rebind<R: PartialEq>(pinned: Option<&R>, now: Option<&R>) -> bool {
 /// connections for up to 24 hours). No reconnect can bring any of them back,
 /// and holding the lockdown block over one would keep the machine offline
 /// behind its own firewall until the pause ends.
+///
+/// Only an ending the server STATES. A session it merely has no record of, or
+/// whose key its housekeeping released again (`session_lost`), is not
+/// one: nobody is known to have ended it, so always-on keeps its block.
 pub fn server_ended(code: IpcErrorCode) -> bool {
     matches!(
         code,
@@ -335,8 +372,8 @@ pub fn server_ended(code: IpcErrorCode) -> bool {
 }
 
 /// Whether a give-up keeps the block-all engaged. Always-on (lockdown) keeps
-/// blocking — the user asked for exactly that — EXCEPT when the server ended
-/// the session: blocking would only hold the machine offline.
+/// blocking — the user asked for exactly that — EXCEPT when the server says it
+/// ended the session: blocking would only hold the machine offline.
 pub fn give_up_keeps_block(code: IpcErrorCode, lockdown: bool) -> bool {
     lockdown && !server_ended(code)
 }
@@ -346,9 +383,10 @@ pub fn give_up_keeps_block(code: IpcErrorCode, lockdown: bool) -> bool {
 /// its own code whichever path brought it. A used-up allowance reaches a
 /// Windows client as the RE-DIAL's refusal, not as the heartbeat's answer
 /// (REVIEW-WIN2-002); marked, the UI showed "stopped reconnecting: the
-/// connection keeps dropping" instead of the allowance and View plans.
+/// connection keeps dropping" instead of the allowance and View plans. Nor is
+/// a session that is simply gone (`session_lost`).
 pub fn marks_give_up(code: IpcErrorCode) -> bool {
-    !server_ended(code)
+    !server_ended(code) && code != IpcErrorCode::SessionLost
 }
 
 /// What a heartbeat answer means for the session.
@@ -363,13 +401,14 @@ pub enum HeartbeatVerdict {
         seconds_remaining: Option<u64>,
     },
     /// The server ended the session: tear down, release the block, no retry.
+    /// Always-on keeps the block unless the ending is a stated one
+    /// ([`server_ended`]).
     End(IpcError),
     /// MR-2369: server housekeeping released this session's key (`reaped`;
     /// the contract: "one quiet rebuild is safe"). Tear down and re-dial with
     /// a new key, at most [`QUIET_REBUILDS_PER_EPISODE`] times per episode
     /// ([`QuietRebuilds`]). `ending` is how the session ends once that is
-    /// spent: for a reap, the ending this answer had before MR-2369, a
-    /// revocation in the server's words.
+    /// spent: for a reap, [`session_lost_error`].
     ///
     /// MR-2390: `moves` when the server left the pool (`server_offline`
     /// with `valid:false`: drained or deleted). The contract says "connect to
@@ -387,9 +426,10 @@ pub enum HeartbeatVerdict {
 /// quota mark it is `quota_exceeded`, with `reason: "evicted"` it is
 /// `evicted` (another device took the slot, MR-2333), with `reaped` it is a
 /// quiet rebuild (MR-2369, capped), with `server_offline` a quiet rebuild on
-/// another server (MR-2390, the same cap), otherwise a revocation.
+/// another server (MR-2390, the same cap), with `revoked` a revocation, and
+/// with no reason this build knows (`not_found` included) `session_lost`.
 /// `valid:true` with the quota mark is the grace window. An older server
-/// sends neither mark nor reason, and everything behaves as before.
+/// sends neither mark nor reason.
 pub fn heartbeat_verdict(resp: &HeartbeatResponse) -> HeartbeatVerdict {
     let quota = resp.quota_exceeded || resp.reason.as_deref() == Some("quota_exceeded");
     if !resp.valid {
@@ -400,7 +440,7 @@ pub fn heartbeat_verdict(resp: &HeartbeatResponse) -> HeartbeatVerdict {
             Some("evicted") => HeartbeatVerdict::End(evicted_error()),
             // MR-2369: housekeeping's release only (see `Rebuild`).
             Some("reaped") => HeartbeatVerdict::Rebuild {
-                ending: revoked_error(resp.message.as_deref()),
+                ending: session_lost_error(),
                 moves: false,
             },
             // MR-2390: drained or deleted: rebuilt on a DIFFERENT server.
@@ -408,7 +448,8 @@ pub fn heartbeat_verdict(resp: &HeartbeatResponse) -> HeartbeatVerdict {
                 ending: server_left_error(),
                 moves: true,
             },
-            _ => HeartbeatVerdict::End(revoked_error(resp.message.as_deref())),
+            Some("revoked") => HeartbeatVerdict::End(revoked_error(resp.message.as_deref())),
+            _ => HeartbeatVerdict::End(session_lost_error()),
         };
     }
     if quota {
@@ -608,12 +649,41 @@ impl QuietRebuilds {
 /// silence (WEB-HB), so a key gone sooner was taken, not reaped.
 pub const ALIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
+/// One reading of this machine's clocks and its resume count.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    pub at: Instant,
+    pub wall: SystemTime,
+    pub resumes: u64,
+}
+
+impl Moment {
+    /// The time from this moment to `later` that the wall clock counted and
+    /// `Instant` did not: `Instant` can stand still while the machine sleeps
+    /// or is suspended. Zero if the wall clock was set back.
+    fn uncounted(&self, later: &Moment) -> Duration {
+        later
+            .wall
+            .duration_since(self.wall)
+            .unwrap_or_default()
+            .saturating_sub(later.at.saturating_duration_since(self.at))
+    }
+}
+
 /// Whether a key the server says it no longer has was taken away from this
-/// device rather than reaped: the session was confirmed alive (connected, or
-/// a heartbeat answered) within [`ALIVE_WINDOW`], with no resume since — a
-/// machine that slept can have been reaped whatever the clock says.
-pub fn recently_alive(alive_at: Option<Instant>, now: Instant, resumed_since: bool) -> bool {
-    !resumed_since && alive_at.is_some_and(|at| now.duration_since(at) < ALIVE_WINDOW)
+/// device rather than reaped: the session was confirmed `alive` (connected, or
+/// a heartbeat answered) within [`ALIVE_WINDOW`] of `now`, with no resume
+/// since — a machine that slept can have been reaped whatever the clock says.
+///
+/// `read`: the clocks and the resume count as they are now. Both clocks count:
+/// the silence is what `Instant` measured plus what only the wall clock did.
+pub fn recently_alive(alive: Option<Moment>, now: Instant, read: Moment) -> bool {
+    alive.is_some_and(|alive| {
+        let silent = now
+            .saturating_duration_since(alive.at)
+            .saturating_add(alive.uncounted(&read));
+        alive.resumes == read.resumes && silent < ALIVE_WINDOW
+    })
 }
 
 /// Whether a death is the kind a server-side removal causes — the relay
@@ -651,7 +721,7 @@ pub fn asks_the_old_key(cause: DropCause) -> bool {
 /// | `revoked` | end: `revoked` |
 /// | `reaped` | re-dial |
 /// | `server_offline`, `valid` either way (drained, deleted, not ONLINE) | re-dial, on ANOTHER server ([`server_left`], MR-2390) |
-/// | `not_found`, no `reason` (a server before WEB-HB), anything newer | end as `revoked` if recently alive, else re-dial (WEB-HB's client table) |
+/// | `not_found`, no `reason` (a server before WEB-HB), anything newer | end as `session_lost` if recently alive, else re-dial (WEB-HB's client table) |
 pub fn after_teardown(
     answer: Option<&HeartbeatResponse>,
     recently_alive: bool,
@@ -667,7 +737,7 @@ pub fn after_teardown(
         Some("evicted") => Some(evicted_error()),
         Some("revoked") => Some(revoked_error(resp.message.as_deref())),
         Some("reaped" | "server_offline") => None,
-        _ => recently_alive.then(|| revoked_error(resp.message.as_deref())),
+        _ => recently_alive.then(session_lost_error),
     }
 }
 
@@ -723,8 +793,24 @@ pub fn evicted_error() -> IpcError {
     IpcError::new(IpcErrorCode::Evicted, EVICTED_MESSAGE)
 }
 
-/// The error for a heartbeat `valid:false`. The server's own sentence wins
-/// when it sent one (canonical vocabulary: "prefer the server's message").
+/// The canonical sentence for a session the server has no record of; the UI
+/// words it by code.
+pub const SESSION_LOST_MESSAGE: &str =
+    "This connection is no longer active. Connect again to start a new one.";
+
+/// The error for a heartbeat `valid:false` that gives no reason this build
+/// knows: `not_found` (the contract: "no record of why; handle as a reply
+/// without reason"), no `reason` at all, or a newer one. Also for a key
+/// `reaped` with no quiet rebuild left. The session is over and is not
+/// re-dialled from here, like a revocation, but it is not [`server_ended`]:
+/// always-on keeps its block until the user connects again or disconnects.
+pub fn session_lost_error() -> IpcError {
+    IpcError::new(IpcErrorCode::SessionLost, SESSION_LOST_MESSAGE)
+}
+
+/// The error for a heartbeat that says the session was revoked. The server's
+/// own sentence wins when it sent one (canonical vocabulary: "prefer the
+/// server's message").
 pub fn revoked_error(server_message: Option<&str>) -> IpcError {
     let message = server_message
         .map(str::trim)
@@ -881,6 +967,8 @@ pub struct ReconnectPolicy {
     drops: VecDeque<Instant>,
     /// Packet-path stalls inside the breaker's window (WIN3-007).
     stalls: VecDeque<Instant>,
+    /// Lost routes inside the breaker's window.
+    lost_routes: VecDeque<Instant>,
     tripped: bool,
     /// The cause of the teardown decided last, until a look finds the tunnel
     /// gone. A teardown the kill switch could not cover keeps the tunnel, and
@@ -907,6 +995,7 @@ impl ReconnectPolicy {
             last_error: None,
             drops: VecDeque::new(),
             stalls: VecDeque::new(),
+            lost_routes: VecDeque::new(),
             tripped: false,
             pending_teardown: None,
             rng,
@@ -958,18 +1047,34 @@ impl ReconnectPolicy {
         // its cause pins a runtime worker, one more worker per cycle.
         let recurring = cause == DropCause::PacketPathStalled
             && record_in_window(&mut self.stalls, now) >= RECURRING_STALLS;
-        self.immediate = cause.redials_at_once() && !recurring;
+        let lost = match cause {
+            DropCause::RouteLost => record_in_window(&mut self.lost_routes, now),
+            _ => 0,
+        };
+        self.immediate = cause.redials_at_once() && !recurring && lost < RECURRING_STALLS;
         if (cause.counts_toward_breaker() || recurring)
             && record_in_window(&mut self.drops, now) >= BREAKER_DROPS
         {
+            self.tripped = true;
+        }
+        if lost >= LOST_ROUTES {
             self.tripped = true;
         }
     }
 
     fn give_up_error(&self) -> IpcError {
         if self.tripped {
+            // The server was reached each time a route was lost here: not
+            // the code the window words as "never reached this server". This
+            // one names no cause, so the window says that the connection
+            // keeps dropping, as the message below does.
+            let code = if self.lost_routes.len() >= LOST_ROUTES {
+                IpcErrorCode::Unknown
+            } else {
+                IpcErrorCode::ServerUnreachable
+            };
             return IpcError::new(
-                IpcErrorCode::ServerUnreachable,
+                code,
                 "BirdoVPN stopped reconnecting: the connection to this server keeps \
                  dropping. Connect again to retry, or choose another location.",
             );
@@ -980,13 +1085,18 @@ impl ReconnectPolicy {
             "attempts"
         };
         match &self.last_error {
-            Some(last) => IpcError::new(
-                last.code,
-                format!(
-                    "BirdoVPN stopped reconnecting after {} {plural}. {}",
-                    self.attempts, last.message
-                ),
-            ),
+            Some(last) => {
+                let mut error = IpcError::new(
+                    last.code,
+                    format!(
+                        "BirdoVPN stopped reconnecting after {} {plural}. {}",
+                        self.attempts, last.message
+                    ),
+                );
+                // MR-3654: the window puts its own words in front of it.
+                error.server_sentence = last.server_sentence.clone();
+                error
+            }
             None => IpcError::new(
                 IpcErrorCode::ServerUnreachable,
                 format!(
@@ -1123,6 +1233,36 @@ impl ReconnectPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A switch that got no answer starts the wait for the tunnel's proof, and
+    /// the next one does not start it over: a dead tunnel is dead ten seconds
+    /// after the FIRST, inside what the grace of a new loop would cover. An
+    /// answer in between has kept the tunnel, and the wait starts anew.
+    #[test]
+    fn a_switch_without_an_answer_does_not_restart_the_wait_for_proof() {
+        let s = Duration::from_secs;
+        let t0 = Instant::now() + s(1000);
+        // However long ago the relay last answered, or with no reading at all.
+        assert_eq!(proof_owed_since(None, Some(s(90)), t0), t0);
+        assert_eq!(proof_owed_since(None, None, t0), t0);
+
+        // The relay answered last at t0 - 90 s; the user picks on.
+        for at in [0, 4, 8, 16, 40] {
+            let owed = proof_owed_since(Some(t0), Some(s(90 + at)), t0 + s(at));
+            assert_eq!(owed, t0, "the pick at {at} s started it over");
+        }
+        assert_eq!(proof_owed_since(Some(t0), None, t0 + s(8)), t0);
+        let look = |at: u64| liveness(Duration::ZERO, s(90 + at), Some(s(at)));
+        assert_eq!(look(8), Liveness::Nudge);
+        assert_eq!(look(10), Liveness::Dead(DropCause::PathChanged));
+        // Without the window the same look finds nothing for a minute.
+        assert_eq!(liveness(Duration::ZERO, s(100), None), Liveness::Healthy);
+
+        // It answered at 3 s: at 8 s that is 5 s ago.
+        let again = t0 + s(8);
+        assert_eq!(proof_owed_since(Some(t0), Some(s(5)), again), again);
+        assert_eq!(liveness(s(8), s(5), Some(s(8))), Liveness::Healthy);
+    }
 
     fn budget() -> Budget {
         Budget {
@@ -1377,6 +1517,8 @@ mod tests {
         for code in [
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
+            IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::MultiHopSameCountry,
             IpcErrorCode::SessionExpired,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,
@@ -1395,8 +1537,8 @@ mod tests {
 
     /// MR-3169: a 403 the API did not write (the network in front of it) is
     /// tried again like any other connection problem, and the spent budget is
-    /// a failed recovery. It used to end auto-reconnect on the first one, as
-    /// a plan refusal; the API's own 403 still does.
+    /// a failed recovery. The API's own 403 ends auto-reconnect on the first
+    /// one, as a plan refusal.
     #[test]
     fn a_403_that_is_not_the_apis_is_redialled_and_the_apis_own_is_not() {
         use crate::api::BirdoApi;
@@ -1536,6 +1678,44 @@ mod tests {
         assert_eq!(bare.retry_wait(), None);
         let refused = IpcError::new(IpcErrorCode::DeviceLimit, "x").with_retry_after(30);
         assert_eq!(refused.retry_wait(), None);
+    }
+
+    /// MR-3654: a re-dial that meets a connect limit is made again on the
+    /// plain backoff, as before. It names no wait, and the server's window is
+    /// a minute. The give-up keeps the server's sentence apart, so the window
+    /// can say it once, behind its own words.
+    #[test]
+    fn a_redial_over_a_connect_limit_backs_off_and_the_give_up_keeps_its_sentence() {
+        use crate::api::BirdoApi;
+        const SENTENCE: &str =
+            "This server is busy. Please try again shortly or pick another location.";
+        let mut p = ReconnectPolicy::new(budget());
+        let now = Instant::now();
+        let mut delays = Vec::new();
+        for _ in 0..3 {
+            match p.decide(&not_connected(now)) {
+                Action::Dial { delay, .. } => delays.push(delay.as_secs()),
+                other => panic!("{other:?}"),
+            }
+            p.on_dial_failed(IpcError::from_api(&BirdoApi::classify_connect_error_after(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                &format!(r#"{{"statusCode":429,"message":"{SENTENCE}"}}"#),
+                None,
+            )));
+        }
+        assert_eq!(delays, vec![1, 2, 4]);
+        match p.decide(&not_connected(now)) {
+            Action::GiveUp(err) => {
+                assert_eq!(err.code, IpcErrorCode::RateLimited);
+                assert_eq!(err.server_sentence.as_deref(), Some(SENTENCE));
+                assert_eq!(
+                    err.message,
+                    format!("BirdoVPN stopped reconnecting after 3 attempts. {SENTENCE}")
+                );
+                assert!(marks_give_up(err.code));
+            }
+            other => panic!("expected the give-up, got {other:?}"),
+        }
     }
 
     /// MR-1808: a re-dial answered 429, or a busy 5xx, with `Retry-After` is
@@ -1768,6 +1948,63 @@ mod tests {
             assert_eq!(p.decide(&tick(now, Observed::Connected)), Action::Recovered);
         }
         assert!(!asks_the_old_key(DropCause::PacketPathStalled));
+    }
+
+    /// Two lost routes are re-dialled at once, the next ones after the
+    /// backoff, and the last of [`LOST_ROUTES`] inside the window ends the
+    /// session, by a code that names no cause. Lost routes further apart never
+    /// add up, nor do they with other drops.
+    #[test]
+    fn the_last_lost_route_of_the_window_ends_the_session() {
+        type Next = Result<Duration, IpcErrorCode>;
+        const AT_ONCE: Next = Ok(Duration::ZERO);
+        // A drop, and what comes of it: the dial's delay, or how it ended.
+        fn after(p: &mut ReconnectPolicy, now: Instant, cause: DropCause) -> Next {
+            let mut t = tick(now, Observed::Connected);
+            t.liveness = Liveness::Dead(cause);
+            assert_eq!(p.decide(&t), Action::TearDown { cause });
+            match p.decide(&not_connected(now)) {
+                Action::Dial { delay, .. } => {
+                    let up = p.decide(&tick(now, Observed::Connected));
+                    assert_eq!(up, Action::Recovered);
+                    Ok(delay)
+                }
+                Action::GiveUp(error) => Err(error.code),
+                other => panic!("{other:?}"),
+            }
+        }
+        let (lost, stale) = (DropCause::RouteLost, DropCause::HandshakeStale);
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+
+        // Written out, not taken from the constant: off Windows an end at the
+        // third loss would lift the kill switch's block with it.
+        let wait: Next = Ok(budget().initial_delay);
+        let mut all = vec![AT_ONCE; 2];
+        if !cfg!(target_os = "windows") {
+            all.extend([wait; 3]);
+        }
+        all.push(Err(IpcErrorCode::Unknown));
+        let mut p = ReconnectPolicy::new(budget());
+        for (n, next) in (0..).zip(all) {
+            assert_eq!(after(&mut p, at(20 * n), lost), next, "after loss {n}");
+        }
+
+        // Six of them, never three inside ten minutes.
+        let mut p = ReconnectPolicy::new(budget());
+        for n in 0..6 {
+            assert_eq!(after(&mut p, at(301 * n), lost), AT_ONCE, "loss {n}");
+        }
+
+        // Two of them beside three other drops; the fourth of those ends it.
+        let mut p = ReconnectPolicy::new(budget());
+        for cause in [lost, stale, lost, stale, stale] {
+            assert!(after(&mut p, start, cause).is_ok(), "{cause:?}");
+        }
+        let ended = Err(IpcErrorCode::ServerUnreachable);
+        assert_eq!(after(&mut p, start, stale), ended);
+
+        assert!(!asks_the_old_key(lost));
     }
 
     /// WIN3-007: a stall that recurs — the third inside the breaker's window —
@@ -2010,9 +2247,9 @@ mod tests {
             heartbeat_verdict(&heartbeat(r#"{"valid":true,"serverOnline":false}"#)),
             HeartbeatVerdict::ServerGoingOffline
         );
-        // An old server's revocation: unchanged.
+        // No reason given (an old server): over, with no stated cause.
         match heartbeat_verdict(&heartbeat(r#"{"valid":false,"message":"Session ended"}"#)) {
-            HeartbeatVerdict::End(e) => assert_eq!(e.code, IpcErrorCode::Revoked),
+            HeartbeatVerdict::End(e) => assert_eq!(e, session_lost_error()),
             other => panic!("{other:?}"),
         }
         // MR-2333: another device took the slot. Its own code and sentence
@@ -2032,13 +2269,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // MR-2369: housekeeping's `reaped` is rebuilt quietly (the probe
-        // re-dials it too); once the cap is spent it ends as it did before: a
-        // revocation in the server's words.
+        // re-dials it too); once the cap is spent it ends as `session_lost`.
         let reaped = heartbeat(REAPED_REPLY);
         assert_eq!(
             heartbeat_verdict(&reaped),
             HeartbeatVerdict::Rebuild {
-                ending: revoked_error(Some("Connection not found. Please reconnect.")),
+                ending: session_lost_error(),
                 moves: false,
             }
         );
@@ -2182,7 +2418,7 @@ mod tests {
         ] {
             assert_eq!(
                 ends(unknown, true).map(|e| e.code),
-                Some(IpcErrorCode::Revoked),
+                Some(IpcErrorCode::SessionLost),
                 "{unknown}"
             );
             assert_eq!(ends(unknown, false), None, "{unknown}");
@@ -2205,14 +2441,18 @@ mod tests {
             panic!("expected a teardown");
         };
         assert!(asks_the_old_key(cause));
-        let alive = recently_alive(Some(now - Duration::from_secs(25)), now, false);
+        let alive = recently_alive(
+            Some(moment(now - Duration::from_secs(25), wall(), 0)),
+            now,
+            moment(now, wall() + Duration::from_secs(25), 0),
+        );
         let verdict = after_teardown(
             Some(&heartbeat(
                 r#"{"valid":false,"serverOnline":false,"message":"Connection not found. Please reconnect."}"#,
             )),
             alive,
         );
-        assert_eq!(verdict.map(|e| e.code), Some(IpcErrorCode::Revoked));
+        assert_eq!(verdict.map(|e| e.code), Some(IpcErrorCode::SessionLost));
         // Only a dead peer is worth the question.
         for other in [
             DropCause::PathChanged,
@@ -2224,17 +2464,93 @@ mod tests {
         }
     }
 
+    /// Any wall-clock time: 2033-05-18T03:33:20Z.
+    fn wall() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    fn moment(at: Instant, wall: SystemTime, resumes: u64) -> Moment {
+        Moment { at, wall, resumes }
+    }
+
     #[test]
     fn alive_means_confirmed_within_the_reap_window_and_no_sleep_since() {
         // An hour ahead: "N s ago" must not reach before boot (a Windows Instant counts
         // from boot, and a fresh CI runner has been up for less than the 5-minute window).
         let now = Instant::now() + Duration::from_secs(3600);
-        let ago = |s| Some(now - Duration::from_secs(s));
-        assert!(recently_alive(ago(30), now, false));
-        assert!(recently_alive(ago(299), now, false));
-        assert!(!recently_alive(ago(300), now, false));
-        assert!(!recently_alive(ago(30), now, true), "a resume since");
-        assert!(!recently_alive(None, now, false));
+        let s = Duration::from_secs;
+        let ago = |n| Some(moment(now - s(n), wall() - s(n), 4));
+        let read = moment(now, wall(), 4);
+        assert!(recently_alive(ago(30), now, read));
+        assert!(recently_alive(ago(299), now, read));
+        assert!(!recently_alive(ago(300), now, read));
+        assert!(
+            !recently_alive(ago(30), now, moment(now, wall(), 5)),
+            "a resume since"
+        );
+        assert!(!recently_alive(None, now, read));
+    }
+
+    /// Both clocks count: 30 s by `Instant` and half an hour by the wall clock
+    /// is half an hour of silence. Together they add up to the window, a wall
+    /// clock set back changes nothing, and what passed between the look
+    /// (`now`) and the reading is not counted twice.
+    #[test]
+    fn time_only_the_wall_clock_counted_is_silence_too() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        let s = Duration::from_secs;
+        let alive = Some(moment(now - s(30), wall(), 0));
+        let after = |n| recently_alive(alive, now, moment(now, wall() + s(n), 0));
+        assert!(after(30), "both clocks agree");
+        assert!(after(299), "just inside the window");
+        assert!(!after(300), "30 s counted, 270 s not");
+        assert!(!after(30 * 60), "half an hour");
+        assert!(
+            recently_alive(alive, now, moment(now, wall() - s(3600), 0)),
+            "set back an hour"
+        );
+        // A slow teardown: both clocks ran for another 280 s.
+        assert!(recently_alive(
+            alive,
+            now,
+            moment(now + s(280), wall() + s(310), 0)
+        ));
+    }
+
+    /// Always-on releases its block only for an ending the server
+    /// states. A reply that gives no reason (`not_found`, none at all, or one
+    /// this build does not know) is none, on either path that reads it: the
+    /// session ends with no re-dial and the block stays up. Without always-on
+    /// it is released, as for every session that is over.
+    #[test]
+    fn always_on_keeps_its_block_unless_the_server_states_the_ending() {
+        for reply in [
+            r#"{"valid":false,"serverOnline":false,"message":"Connection not found. Please reconnect.","reason":"not_found"}"#,
+            r#"{"valid":false,"serverOnline":false,"message":"Connection not found. Please reconnect."}"#,
+            r#"{"valid":false,"serverOnline":false,"reason":"something_newer"}"#,
+        ] {
+            let answer = heartbeat(reply);
+            let probe = after_teardown(Some(&answer), true)
+                .unwrap_or_else(|| panic!("the probe re-dialled: {reply}"));
+            let HeartbeatVerdict::End(live) = heartbeat_verdict(&answer) else {
+                panic!("the check-in did not end it: {reply}");
+            };
+            for ending in [probe, live] {
+                assert!(give_up_keeps_block(ending.code, true), "{reply}");
+                assert!(!give_up_keeps_block(ending.code, false), "{reply}");
+                assert!(ending.code.is_hard_refusal(), "{reply}");
+                assert!(!ending.retryable, "{reply}");
+            }
+        }
+        for stated in [
+            r#"{"valid":false,"serverOnline":false,"reason":"revoked"}"#,
+            r#"{"valid":false,"serverOnline":false,"reason":"evicted"}"#,
+            r#"{"valid":false,"serverOnline":false,"quotaExceeded":true,"reason":"quota_exceeded"}"#,
+        ] {
+            let answer = heartbeat(stated);
+            let probe = after_teardown(Some(&answer), true).expect(stated);
+            assert!(!give_up_keeps_block(probe.code, true), "{stated}");
+        }
     }
 
     #[test]
@@ -2351,8 +2667,8 @@ mod tests {
     /// MR-2369, the cap: a server that reaps every new key, a few minutes
     /// after each re-dial, gets exactly [`QUIET_REBUILDS_PER_EPISODE`] quiet
     /// rebuild — the contract's "one quiet rebuild is safe". The next reap
-    /// ends the session with the release's own ending (a revocation in the
-    /// server's words: the block released, not a give-up), and so does every
+    /// ends the session with the release's own ending (`session_lost`:
+    /// always-on keeps its block, not a give-up), and so does every
     /// later one: re-dials that succeed and check in valid do not reopen the
     /// cap. Never a loop.
     #[test]
@@ -2399,11 +2715,9 @@ mod tests {
         assert_eq!(rebuilt, QUIET_REBUILDS_PER_EPISODE);
         assert_eq!(ended, 20 - QUIET_REBUILDS_PER_EPISODE);
         assert_eq!(cap.spent(), QUIET_REBUILDS_PER_EPISODE);
-        assert_eq!(
-            ending,
-            revoked_error(Some("Connection not found. Please reconnect."))
-        );
-        assert!(!give_up_keeps_block(ending.code, true));
+        assert_eq!(ending, session_lost_error());
+        assert!(give_up_keeps_block(ending.code, true));
+        assert!(!give_up_keeps_block(ending.code, false));
         assert!(!marks_give_up(ending.code));
     }
 
@@ -2833,6 +3147,7 @@ mod tests {
             IpcErrorCode::QuotaExceeded,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,
+            IpcErrorCode::SessionLost,
             IpcErrorCode::AccountRestricted,
         ] {
             assert!(!marks_give_up(ended), "{ended:?}");
@@ -2842,8 +3157,24 @@ mod tests {
             IpcErrorCode::ServerUnavailable,
             IpcErrorCode::StealthFailed,
             IpcErrorCode::DeviceLimit,
+            IpcErrorCode::MultiHopNotInPlan,
         ] {
             assert!(marks_give_up(failed), "{failed:?}");
+        }
+    }
+
+    /// MR-3510: only the code differs for a route the plan no longer includes.
+    /// The server did not end the session, so always-on keeps its block, as for
+    /// any other plan refusal.
+    #[test]
+    fn a_multi_hop_route_outside_the_plan_keeps_the_always_on_block() {
+        for code in [
+            IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::SubscriptionRequired,
+        ] {
+            assert!(!server_ended(code), "{code:?}");
+            assert!(give_up_keeps_block(code, true), "{code:?}");
+            assert!(!give_up_keeps_block(code, false), "{code:?}");
         }
     }
 

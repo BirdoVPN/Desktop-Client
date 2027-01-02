@@ -40,14 +40,21 @@ static EXIT_TEARDOWN_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static EXIT_TEARDOWN_DONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// A restart was let through without the teardown (see
-/// `RunEvent::ExitRequested`): the end of the run must not run it either.
+/// This exit is a restart into an installed update (see
+/// `RunEvent::ExitRequested`): the teardown at the end of the run then ends the
+/// session as the update does, for the new version to put back.
 static EXIT_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Hard cap over the whole exit teardown: quitting must never hang. The steps
-/// inside `end_session` carry their own tighter budgets (auto-reconnect 3 s,
-/// the backend notify 3 s, the tunnel 6 s).
+/// Hard cap over the whole exit teardown: quitting must never hang. Most steps
+/// inside `end_session` carry their own tighter budgets (the backend notify
+/// 3 s, the tunnel 6 s), but the stop of the reconnect loop waits up to 35 s
+/// for a re-dial that missed the cancel: see [`exit_teardown`].
 const EXIT_TEARDOWN_CAP: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What a teardown that ran out of that time gets for its one step that must
+/// not be missing ([`exit_teardown`]). It ends before the exit fallback comes.
+const EXIT_LAST_STEP_CAP: std::time::Duration = std::time::Duration::from_secs(4);
+const _: () = assert!(EXIT_LAST_STEP_CAP.as_secs() < EXIT_FALLBACK_MARGIN.as_secs());
 
 /// How long past [`EXIT_TEARDOWN_CAP`] the exit fallback thread waits before
 /// it exits without the teardown (WIN-FIX-3, see `RunEvent::ExitRequested`).
@@ -57,13 +64,85 @@ const EXIT_FALLBACK_MARGIN: std::time::Duration = std::time::Duration::from_secs
 /// restore) before it exits regardless (WIN3-006).
 const EXIT_FALLBACK_CLEANUP: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Best-effort teardown run while an exit request is held open. It is the SAME
-/// teardown as a user Disconnect (`session::end_session`): quitting IS the user
-/// ending the session, so the kill switch is disarmed unconditionally — on
-/// macOS/Linux a gate there would leave the machine behind a kernel firewall
-/// with no running app to disarm it.
-async fn teardown_for_exit(app: &tauri::AppHandle) {
-    commands::session::end_session(app, commands::session::EndReason::AppExit).await;
+/// Best-effort teardown run while an exit request is held open, or at the end
+/// of a run that could not be held. It is the SAME teardown as a user
+/// Disconnect (`session::end_session`): quitting IS the user ending the
+/// session, so the kill switch is disarmed unconditionally — on macOS/Linux a
+/// gate there would leave the machine behind a kernel firewall with no running
+/// app to disarm it.
+///
+/// `restarting` (MR-3350 / MR-3170): the restart into an installed update. The
+/// same teardown, but the user did not end the session, so the new version
+/// puts it back.
+async fn teardown_for_exit(app: &tauri::AppHandle, restarting: bool) {
+    if restarting {
+        commands::updater::end_session_to_restart(app).await;
+    } else {
+        commands::session::end_session(app, commands::session::EndReason::AppExit).await;
+    }
+}
+
+/// [`teardown_for_exit`] within [`EXIT_TEARDOWN_CAP`].
+///
+/// A teardown that is cut off there never reached its end, and on macOS and
+/// Linux what a session puts into the system outlives the process: the kill
+/// switch's block, the IPv6 block, the tunnel's name servers. The machine had
+/// no internet after a Quit, and no app that said why. So all of it is taken
+/// out on its own then ([`last_exit_step`]). On Windows the block goes with the
+/// process; there the DNS an older build left parked gets another try.
+async fn exit_teardown(app: &tauri::AppHandle, restarting: bool) {
+    let last_step = async {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = app.state::<VpnManager>().restore_dns_blocking();
+        }
+        #[cfg(not(target_os = "windows"))]
+        last_exit_step().await;
+    };
+    utils::cut_short(
+        EXIT_TEARDOWN_CAP,
+        teardown_for_exit(app, restarting),
+        EXIT_LAST_STEP_CAP,
+        last_step,
+    )
+    .await;
+}
+
+/// What must not be missing from a teardown that was cut off (macOS, Linux).
+///
+/// The app's own lifts first, so that nothing in it puts a block up again
+/// while the rest runs: on macOS the IPv6 block, which also keeps every name
+/// lookup for a tunnel that is about to go, then the kill switch's. They wait
+/// for a lock that the teardown may have stopped with, so they get a part of
+/// the time only. Then all that a session leaves in the system, as after a
+/// crash.
+#[cfg(not(target_os = "windows"))]
+async fn last_exit_step() {
+    // MR-3329: this is a normal end too, so the next start does not put the
+    // block back and ask, even if the lift below never gets its lock.
+    #[cfg(target_os = "macos")]
+    vpn::block_record::set(false);
+    let lifts = async {
+        #[cfg(target_os = "macos")]
+        commands::killswitch::ipv6_block_deactivate().await;
+        commands::killswitch::disarm().await
+    };
+    let _ = tokio::time::timeout(EXIT_LAST_STEP_CAP / 4, lifts).await;
+    let _ = tokio::task::spawn_blocking(clean_up_the_system).await;
+}
+
+/// The same for the exit fallback, which gets nothing from the app's async
+/// runtime (WIN-FIX-3): on a small one of its own, which it does not wait for
+/// afterwards.
+#[cfg(not(target_os = "windows"))]
+fn last_exit_step_without_the_runtime() {
+    let own = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    if let Ok(own) = own {
+        own.block_on(last_exit_step());
+        own.shutdown_background();
+    }
 }
 
 /// A birdo:// URL captured from the launch argv at cold start, held until the
@@ -93,6 +172,14 @@ fn deliver_deep_link(app: &tauri::AppHandle, url: &str) {
     }
 }
 
+/// Linux: how long a start waits for a copy of the app that is just ending.
+#[cfg(target_os = "linux")]
+const ENDING_COPY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Linux: another copy of the app is running, so this start did nothing.
+#[cfg(target_os = "linux")]
+const ALREADY_RUNNING_EXIT: i32 = 4;
+
 /// The uninstaller's PREUNINSTALL hook (nsis-hooks.nsh) runs the exe with this
 /// flag: put back what a previous session left behind, then exit (W1-008).
 const RECONCILE_AND_EXIT: &str = "--reconcile-and-exit";
@@ -102,11 +189,15 @@ const RECONCILE_AND_EXIT: &str = "--reconcile-and-exit";
 /// parked, routes a crash stranded. The same journal-driven reconcile `setup()`
 /// runs at every start, with no window, tray or single-instance plugin.
 ///
-/// Only for a machine where BirdoVPN is NOT running: it deletes every route
-/// the journal names and rewrites the journal, and beside a live session
-/// those are that session's routes — its tunnel dies and its record is lost
-/// (REVIEW-WIN2-008). The uninstaller therefore stops the app first
-/// (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL).
+/// Only for a machine where BirdoVPN is NOT running (REVIEW-WIN2-008): beside
+/// a live session the journals name the routes and the DNS in use. On Windows
+/// it leaves the journal of a copy that is still alive alone, and so puts
+/// nothing back beside one: the uninstaller stops the app first
+/// (nsis-hooks.nsh, NSIS_HOOK_PREUNINSTALL). On macOS, where the user runs it
+/// in Terminal and it also lifts the kill switch's block (MR-3329), it refuses
+/// while another copy runs, or when that cannot be told
+/// ([`RECONCILE_REFUSED_EXIT`]). On Linux it also lifts what a session holds
+/// DNS with, and refuses while another copy runs.
 fn reconcile_and_exit() -> ! {
     // MR-808: this run never reaches setup(), so the on-device log is decided
     // here from settings.json: on when it says on, or there is none (the
@@ -117,9 +208,89 @@ fn reconcile_and_exit() -> ! {
         "{}: restoring what a previous session left behind",
         RECONCILE_AND_EXIT
     );
+    #[cfg(target_os = "linux")]
+    if let Err(why) = lift_last_runs_guard() {
+        eprintln!("{RECONCILE_AND_EXIT}: {why}");
+        std::process::exit(RECONCILE_REFUSED_EXIT);
+    }
+    // Held until the exit: no second clean-up runs beside this one.
+    #[cfg(target_os = "macos")]
+    let _alone = match lift_last_runs_block() {
+        Ok(alone) => alone,
+        Err(why) => {
+            eprintln!("{RECONCILE_AND_EXIT}: {why}");
+            std::process::exit(RECONCILE_REFUSED_EXIT);
+        }
+    };
     let restored = vpn::dns_journal::reconcile();
     info!("{} done (DNS restored: {})", RECONCILE_AND_EXIT, restored);
     std::process::exit(0)
+}
+
+/// On macOS, `--reconcile-and-exit` or `--remove-leftovers-and-exit
+/// --with-app-data` did nothing, could not lift the block, or cannot say that
+/// it is gone. No app data was removed then. On Linux, `--reconcile-and-exit`
+/// did nothing.
+#[cfg(not(target_os = "windows"))]
+const RECONCILE_REFUSED_EXIT: i32 = 3;
+
+/// Lift the hold and the guard on DNS that a killed run left, for the
+/// command a user runs in a terminal. The kill switch's block stays: the next
+/// start of the app removes it. `Err`: the line for the user; nothing was
+/// changed. The lock of the running copy is this process's from here on.
+#[cfg(target_os = "linux")]
+fn lift_last_runs_guard() -> Result<(), &'static str> {
+    if !crate::utils::elevation::is_elevated() {
+        return Err("run this command with sudo. Nothing was changed");
+    }
+    if !crate::utils::running_copy::is_the_only_copy(ENDING_COPY_PATIENCE) {
+        return Err(
+            "BirdoVPN is running. Quit it first. If it does not react, restart the computer. \
+             Nothing was changed",
+        );
+    }
+    vpn::tunnel_linux::remove_dns_hold();
+    vpn::tunnel_linux::remove_dns_guard();
+    Ok(())
+}
+
+/// MR-3329: lift the kill switch's block that a run which is over left, and
+/// delete its record, for the commands a user runs in Terminal. What it
+/// returns turns a second such command away for as long as the caller works.
+/// `Err`: the line for the user; nothing was changed, or a restart is left.
+#[cfg(target_os = "macos")]
+fn lift_last_runs_block() -> Result<std::fs::File, &'static str> {
+    use commands::killswitch::{settle_last_run, Settled};
+    if !crate::utils::elevation::is_elevated() {
+        return Err("run this command with sudo. Nothing was changed");
+    }
+    let alone = match crate::utils::running_copy::alone() {
+        Ok(Some(alone)) => alone,
+        Ok(None) => {
+            return Err(
+                "BirdoVPN is running. Quit it first. If it does not react, restart your Mac. \
+                 Nothing was changed",
+            )
+        }
+        Err(_) => {
+            return Err(
+                "could not check whether BirdoVPN is running. Nothing was changed. \
+                 Restart your Mac, then start BirdoVPN once",
+            )
+        }
+    };
+    // `false`: whatever the last run's record says, this lifts.
+    match settle_last_run(false) {
+        Settled::StillLoaded => Err(
+            "the kill switch's block could not be removed. Restart your Mac, then start \
+             BirdoVPN once",
+        ),
+        Settled::Unread => Err(
+            "could not check whether the kill switch's block is gone. Restart your Mac, then \
+             start BirdoVPN once",
+        ),
+        Settled::Clean | Settled::BlockHeld => Ok(alone),
+    }
 }
 
 /// The uninstaller's PREUNINSTALL hook (nsis-hooks.nsh) runs the exe with this
@@ -171,6 +342,18 @@ fn remove_leftovers_and_exit() -> ! {
     #[cfg(unix)]
     {
         if std::env::args().any(|arg| arg == WITH_APP_DATA) {
+            // MR-3329: and the block of a run that was killed, which would
+            // outlive the app until the next restart of the Mac. As in
+            // `reconcile_and_exit`: held until the exit, and refused beside a
+            // running copy.
+            #[cfg(target_os = "macos")]
+            let _alone = match lift_last_runs_block() {
+                Ok(alone) => alone,
+                Err(why) => {
+                    eprintln!("{REMOVE_LEFTOVERS_AND_EXIT}: {why}");
+                    std::process::exit(RECONCILE_REFUSED_EXIT);
+                }
+            };
             let done = crate::utils::app_data_removal::remove_app_data();
             eprintln!(
                 "{} {}: removed {} folder(s) and {} keystore entr(ies); {} failed",
@@ -211,8 +394,10 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         commands::auth::rotate_anonymous_number_confirm, // MR-1707
         commands::auth::cancel_signup_proof,
         commands::oauth::native_oauth_login, // native Google/GitHub SSO
+        commands::oauth::cancel_native_oauth,
         commands::auth::logout,
         commands::auth::get_auth_state,
+        commands::auth::is_sign_in_in_file,
         commands::auth::verify_2fa,     // FIX C-2: 2FA TOTP verification
         commands::auth::delete_account, // GDPR account deletion
         commands::auth::deletion_preflight, // what a deletion leaves billing
@@ -245,12 +430,14 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         // Kill switch
         commands::killswitch::get_killswitch_status,
         commands::killswitch::set_killswitch_live,
+        commands::killswitch::kill_switch_hold_shown,
         // Split Tunneling
         commands::split_tunnel::list_installed_apps,
         // Auto-updater (pinned client — see commands/updater.rs)
         commands::updater::get_app_version,
         commands::updater::check_for_updates,
         commands::updater::install_update,
+        commands::updater::restart_into_update,
         commands::updater::get_required_update,
         commands::update_resume::take_update_resume, // MR-1861: the session an update ended
         commands::update_resume::take_failed_update, // MR-3026: the last update did not go in
@@ -289,6 +476,13 @@ fn ipc_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
 }
 
 fn main() {
+    // Before everything else: what is loaded or started from here on reads the
+    // environment (`utils::environment`).
+    #[cfg(windows)]
+    crate::utils::environment::keep_only_known();
+    #[cfg(target_os = "linux")]
+    crate::utils::accessibility_bus::use_the_users_bus();
+
     // Set custom panic hook for crash recovery
     setup_panic_hook();
 
@@ -490,9 +684,9 @@ fn main() {
         }
     }
 
-    // Linux: TUN device creation requires root (or CAP_NET_ADMIN).
-    // In production, the .deb should be launched via pkexec or
-    // the binary should have CAP_NET_ADMIN capability set.
+    // Linux: every connect asks for root (`is_elevated`); CAP_NET_ADMIN on the
+    // program is not enough. `sudo` keeps DISPLAY and XAUTHORITY, so the window
+    // opens. `pkexec` drops both.
     #[cfg(target_os = "linux")]
     {
         use crate::utils::elevation::is_elevated;
@@ -500,8 +694,8 @@ fn main() {
             info!("Running with root privileges [OK]");
         } else {
             info!(
-                "Not running as root — TUN creation will require pkexec elevation. \
-                 For best experience, run with: sudo birdo-vpn, or set CAP_NET_ADMIN."
+                "Not running as root: BirdoVPN cannot connect. Start it with: \
+                 sudo birdo-vpn-desktop"
             );
         }
     }
@@ -534,6 +728,22 @@ fn main() {
         .manage(PendingDeepLink::default())
         .setup(|app| {
             info!("Setting up Birdo VPN application...");
+
+            // One copy of the app at a time runs on a machine, and only that
+            // copy cleans up below: it holds a lock from here until its
+            // process ends, however it ends (utils::running_copy). A start
+            // beside it says so and ends, before it changes anything.
+            #[cfg(target_os = "linux")]
+            if !crate::utils::running_copy::is_the_only_copy(ENDING_COPY_PATIENCE) {
+                crate::utils::file_log::decide_from_saved_choice();
+                info!("BirdoVPN is already running: this start ends here");
+                eprintln!(
+                    "BirdoVPN is already running. To see it, choose \"Show Window\" in the \
+                     menu of its tray icon. To start it again, choose \"Quit BirdoVPN\" there \
+                     first. Nothing was changed."
+                );
+                std::process::exit(ALREADY_RUNNING_EXIT);
+            }
 
             // Settings first: the on-device log's switch must be applied before
             // anything else in setup can fail, and `start_minimized` is read
@@ -628,8 +838,21 @@ fn main() {
             // exit, so a crash, a SIGKILL or a power loss mid-session would
             // otherwise leave this host firewalled off or without IPv6 forever.
             // No tunnel can be up this early, so anything we find is stale.
+            //
+            // MR-3329: but a block whose run did not end normally is put back
+            // up, not removed, and the window asks the user (macOS). A
+            // preference that cannot be read counts as ON, as when arming.
             #[cfg(target_os = "macos")]
-            crate::commands::killswitch::reconcile_stale_pf_state();
+            let block_held = {
+                use crate::commands::killswitch::{set_lan_sharing, settle_last_run, Settled};
+                crate::utils::running_copy::note_running();
+                let saved = startup_settings.as_ref();
+                set_lan_sharing(saved.is_some_and(|s| s.local_network_sharing));
+                let switch_on = saved.is_none_or(|s| s.killswitch_enabled);
+                settle_last_run(switch_on) == Settled::BlockHeld
+            };
+            #[cfg(not(target_os = "macos"))]
+            let block_held = false;
             #[cfg(target_os = "linux")]
             {
                 crate::vpn::tunnel_linux::remove_ipv6_leak_block();
@@ -637,6 +860,8 @@ fn main() {
                 // With the kill switch off it would leave the host unable to
                 // resolve anything, with nothing to say why.
                 crate::vpn::tunnel_linux::remove_dns_hold();
+                // And the DNS guard of a session that was killed.
+                crate::vpn::tunnel_linux::remove_dns_guard();
                 // The v6 chain was reconciled here but BIRDO_KILLSWITCH was not —
                 // and that is the one that blocks EVERYTHING. A SIGKILL or power
                 // loss with the kill switch armed left the host with a
@@ -658,7 +883,10 @@ fn main() {
             // can heal them. Safe unconditionally for the same reason as the
             // arms above: no tunnel can be up this early, so a journal on disk
             // means exactly one thing — the previous session did not restore
-            // DNS. Each platform still re-checks that the live state is the one
+            // DNS. Except on Windows: another user's copy can be connected, as
+            // the lock against a second one is per Windows session, so the
+            // journal of a copy that is still alive is left alone there.
+            // Each platform still re-checks that the live state is the one
             // it left before touching anything. MR-740: on Linux and macOS the
             // same call removes the routes a killed session left via the
             // physical gateway (vpn::route_journal), which Windows keeps in this
@@ -710,6 +938,25 @@ fn main() {
                 let vpn_manager = app.state::<VpnManager>().inner().clone();
                 commands::killswitch::set_blocking_observer(move || vpn_manager.refresh_status());
             }
+            // MR-3329: the block this start put back was up before there was
+            // anyone to tell. And it goes again if the window never says so.
+            #[cfg(target_os = "macos")]
+            if block_held {
+                app.state::<VpnManager>().refresh_status();
+                tauri::async_runtime::spawn(commands::killswitch::watch_held_block(
+                    app.handle().clone(),
+                ));
+            }
+
+            // A session that could not hold the always-on block runs on the
+            // ordinary kill switch; the UI says so and offers Retry.
+            #[cfg(target_os = "windows")]
+            {
+                let handle = app.handle().clone();
+                commands::killswitch::set_fallback_observer(move |left| {
+                    let _ = handle.emit("always-on-unavailable", left);
+                });
+            }
 
             // Contract §3.3: a refresh token the server rejects ends the
             // session everywhere — tunnel, tokens — and the UI is told.
@@ -719,8 +966,11 @@ fn main() {
                 // when it was reported, not when this task first runs.
                 crate::api::session_gate::set_handler(move |ended| {
                     let app = handle.clone();
+                    // Read now as well: the reconnect loop gets this
+                    // same refusal next, and lifts the block on its own.
+                    let had = commands::session::protection_now(&app);
                     tauri::async_runtime::spawn(async move {
-                        commands::session::handle_session_expired(&app, ended).await;
+                        commands::session::handle_session_expired(&app, ended, had).await;
                     });
                 });
             }
@@ -755,7 +1005,7 @@ fn main() {
             let tray_icon =
                 commands::tray::load_tray_image(include_bytes!("../icons/tray-disconnected.png"))
                     .expect("embedded tray-disconnected.png is a valid image");
-            let _tray = TrayIconBuilder::with_id("main")
+            let tray = TrayIconBuilder::with_id("main")
                 .icon(tray_icon)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -785,9 +1035,10 @@ fn main() {
                                     .await;
                             if let Err(e) = result {
                                 // The tray has no room for why (sign-in needed, no
-                                // servers, …): show the window, which does.
+                                // servers, …): show the window, and give it the error.
                                 if e.code != commands::ipc_error::IpcErrorCode::Cancelled {
                                     restore_and_focus(&app);
+                                    let _ = app.emit("quick-connect-refused", &e);
                                 }
                             }
                         });
@@ -815,18 +1066,31 @@ fn main() {
                     {
                         restore_and_focus(tray.app_handle());
                     }
-                })
-                .build(app)?;
+                });
+            #[cfg(not(target_os = "linux"))]
+            tray.build(app)?;
+            // On Linux the icon is a file, in a folder of our own. Without an
+            // icon the app still has its window.
+            #[cfg(target_os = "linux")]
+            if let Err(e) = commands::tray::icon_folder()
+                .map_err(tauri::Error::from)
+                .and_then(|folder| tray.temp_dir_path(folder).build(app))
+            {
+                tracing::warn!("No tray icon, the window stays in reach instead: {}", e);
+            }
+            let has_tray = app.tray_by_id("main").is_some();
 
             // Contract §1: push every state change to the UI and the tray from
             // the ONE choke point (`VpnManager`'s published status). The watch
             // channel coalesces bursts, and one consumer keeps them in order;
             // the `seq` in each status lets the UI drop anything stale. Needs
             // no window: emitting with none open is a no-op, and the tray
-            // update is Rust's own.
+            // update is Rust's own. What the name watch sees goes the same way.
             {
                 let handle = app.handle().clone();
                 let mut changes = app.state::<VpnManager>().subscribe_status();
+                let mut names = vpn::name_watch::subscribe();
+                tauri::async_runtime::spawn(vpn::name_watch::run(handle.clone()));
                 tauri::async_runtime::spawn(async move {
                     loop {
                         let status = commands::vpn::build_vpn_status(
@@ -836,7 +1100,11 @@ fn main() {
                         .await;
                         let _ = handle.emit("vpn-status-changed", &status);
                         commands::tray::apply_tray_status(&handle, &status);
-                        if changes.changed().await.is_err() {
+                        let open = tokio::select! {
+                            changed = changes.changed() => changed.is_ok(),
+                            changed = names.changed() => changed.is_ok(),
+                        };
+                        if !open {
                             break;
                         }
                     }
@@ -848,13 +1116,16 @@ fn main() {
             // not movable by the user — we anchor it here once at startup.
             // Honor the "Start Minimized" setting: when enabled the app stays
             // in the tray (the tray click / "Show Window" item restores it).
+            // Not while the kill switch's block is up from the last run: the
+            // window has to say why there is no internet (MR-3329). Not without
+            // a tray icon either: nothing could bring the window up.
             let start_minimized = startup_settings
                 .as_ref()
                 .map(|s| s.start_minimized)
                 .unwrap_or(false);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_position(LogicalPosition::new(0.0, 0.0));
-                if start_minimized {
+                if start_minimized && !block_held && has_tray {
                     info!("start_minimized enabled — staying in tray");
                 } else {
                     let _ = window.show();
@@ -901,6 +1172,23 @@ fn main() {
         .on_window_event(|window, event| {
             // Minimize to tray instead of closing
             if let WindowEvent::CloseRequested { api, .. } = event {
+                // Without a tray icon nothing brings a hidden window
+                // back and nothing else quits the app. So the button quits it,
+                // or minimises the window while a session or a block is up.
+                #[cfg(target_os = "linux")]
+                {
+                    let app = window.app_handle();
+                    if app.tray_by_id("main").is_none() {
+                        api.prevent_close();
+                        if commands::tray::close_quits(&app.state::<VpnManager>().published()) {
+                            info!("Window closed, and there is no tray icon: quitting");
+                            app.exit(0);
+                        } else {
+                            let _ = window.minimize();
+                        }
+                        return;
+                    }
+                }
                 // FIX: Use non-panicking hide — window may already be destroyed
                 let _ = window.hide();
                 // Re-arm the biometric app-lock: closing to tray must not leave the
@@ -949,15 +1237,26 @@ fn main() {
                 // Windows, where this path is Restart Manager's installer
                 // shutdown, whose live session the next version resumes
                 // (MR-1861), and the WFP block goes with the process anyway.
-                // Not after a restart was let through (no teardown, by design).
                 //
-                // The order (record, teardown, clear) and the three
-                // conditions are `utils::end_of_run`, driven in
+                // MR-3350 / MR-3170: a restart is torn down here too, because
+                // its request cannot be held open (below). The next start is
+                // not trusted to clean up: without administrator rights it can
+                // undo neither the name servers nor the blocks of a session
+                // that was up.
+                //
+                // A Quit's teardown that this exit overtook is waited for here:
+                // EXIT_TEARDOWN_DONE says when it is over.
+                //
+                // The order (record, teardown, clear) and its conditions are
+                // `utils::end_of_run`, driven in
                 // `utils::tests::the_end_of_the_run_records_then_tears_down_then_clears`.
                 let app = app_handle.clone();
                 let ran = utils::end_of_run(
-                    &EXIT_TEARDOWN_STARTED,
-                    &EXIT_RESTARTING,
+                    utils::ExitFlags {
+                        started: &EXIT_TEARDOWN_STARTED,
+                        done: &EXIT_TEARDOWN_DONE,
+                        restarting: &EXIT_RESTARTING,
+                    },
                     cfg!(not(target_os = "windows")),
                     EXIT_TEARDOWN_CAP + EXIT_FALLBACK_MARGIN,
                     |started| {
@@ -965,15 +1264,8 @@ fn main() {
                             app_handle, started,
                         )
                     },
-                    move || {
-                        tauri::async_runtime::block_on(async move {
-                            if tokio::time::timeout(EXIT_TEARDOWN_CAP, teardown_for_exit(&app))
-                                .await
-                                .is_err()
-                            {
-                                error!("Exit teardown timed out — exiting anyway");
-                            }
-                        });
+                    move |restarting| {
+                        tauri::async_runtime::block_on(exit_teardown(&app, restarting));
                     },
                     // MR-2013: a copied account number whose one-minute clear
                     // has not run yet would outlive the process on the
@@ -982,25 +1274,29 @@ fn main() {
                 );
                 if let Some(finished) = ran {
                     info!(
-                        "Exit with no exit request — the teardown ran first (finished: {})",
+                        "Exit that was not held open — the teardown ran first (finished: {})",
                         finished
                     );
                 }
             }
             if let RunEvent::ExitRequested { code, api, .. } = &event {
-                // A restart (`plugin-process` relaunch: the frontend's
-                // relaunch() after an install on macOS/Linux) cannot be held
+                // A restart (`updater::restart_into_update`, after an install
+                // on macOS, once the session has ended) cannot be held
                 // open — prevent_exit() is a documented no-op for
                 // RESTART_EXIT_CODE — and must not be turned into a plain exit.
-                // Let it through; the startup reconcile (setup(), F-001/F-032)
-                // clears any stale kernel firewall state in the relaunched
-                // instance. (W1-004: the Windows updater never comes through
-                // here — its install calls std::process::exit(0) — which is why
-                // install_update ends the session before installing.)
+                // Let it through: off Windows the teardown runs at the end of
+                // the run (`RunEvent::Exit`, above), and tauri starts the new
+                // program after that. (W1-004: the Windows updater never comes
+                // through here — its install calls std::process::exit(0) — which
+                // is why install_update ends the session before installing.)
                 if *code == Some(tauri::RESTART_EXIT_CODE) {
-                    // MR-1934: nor at the end of the run that follows.
                     EXIT_RESTARTING.store(true, std::sync::atomic::Ordering::SeqCst);
-                    // The full teardown cannot run here. Nothing this build
+                    // MR-3329: the user asked for this restart, so it is a
+                    // normal end. If the teardown does not get to the block,
+                    // the next start removes it, as before, and does not ask.
+                    #[cfg(target_os = "macos")]
+                    vpn::block_record::set(false);
+                    // Windows: the full teardown cannot run. Nothing this build
                     // does to DNS outlives the process (the DNS guard is a
                     // dynamic WFP filter, and routes are journaled), but an
                     // adapter an OLDER build parked and this process adopted
@@ -1017,7 +1313,7 @@ fn main() {
                         );
                     }
                     #[cfg(not(target_os = "windows"))]
-                    info!("Restart requested — skipping exit teardown");
+                    info!("Restart requested — the teardown runs at the end of the run");
                     return;
                 }
                 if !EXIT_TEARDOWN_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1048,6 +1344,10 @@ fn main() {
                                 &EXIT_TEARDOWN_DONE,
                                 EXIT_FALLBACK_CLEANUP,
                                 || {
+                                    // Before the log line: the log can be what
+                                    // the teardown is stuck in.
+                                    #[cfg(not(target_os = "windows"))]
+                                    last_exit_step_without_the_runtime();
                                     error!(
                                         "Exit teardown never ran to its end — exiting without it"
                                     );
@@ -1063,19 +1363,7 @@ fn main() {
                         });
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        // Hard cap over the whole teardown: quitting must never
-                        // hang. The inner steps carry their own tighter budgets.
-                        if tokio::time::timeout(EXIT_TEARDOWN_CAP, teardown_for_exit(&app))
-                            .await
-                            .is_err()
-                        {
-                            error!("Exit teardown timed out — exiting anyway");
-                            // Retry any DNS an older build left parked.
-                            #[cfg(target_os = "windows")]
-                            {
-                                let _ = app.state::<VpnManager>().restore_dns_blocking();
-                            }
-                        }
+                        exit_teardown(&app, false).await;
                         EXIT_TEARDOWN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
                         app.exit(0);
                     });
@@ -1168,6 +1456,36 @@ fn cleanup_on_crash() {
         );
     }
 
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Beside another copy of the app, what is there now is that copy's.
+        #[cfg(target_os = "linux")]
+        if !crate::utils::running_copy::is_the_only_copy(std::time::Duration::ZERO) {
+            error!("Emergency cleanup left out: another BirdoVPN is running");
+            return;
+        }
+
+        // MR-3329: if the kill switch's block was up, the next start puts it
+        // back and asks. Here it goes down: with no app running, nothing on
+        // the screen could say why the Mac is offline, or end it.
+        #[cfg(target_os = "macos")]
+        vpn::block_record::note_crash();
+
+        let dns_restored = clean_up_the_system();
+        error!(
+            "Emergency cleanup completed (firewall rules flushed, DNS restored: {})",
+            dns_restored
+        );
+    }
+}
+
+/// Take out what a session put into the system, where no teardown does it: the
+/// rules of pf or iptables, then the routes and the name servers. After a
+/// crash, and when the teardown at exit was cut off ([`last_exit_step`]).
+/// Synchronous, and it waits for no lock of the app's. Returns whether name
+/// servers were put back.
+#[cfg(not(target_os = "windows"))]
+fn clean_up_the_system() -> bool {
     #[cfg(target_os = "macos")]
     {
         // F-032: restore pf's MAIN RULESET, not a named anchor.
@@ -1217,11 +1535,7 @@ fn cleanup_on_crash() {
         let _ = std::process::Command::new("dscacheutil")
             .args(["-flushcache"])
             .output();
-
-        error!(
-            "Emergency cleanup completed (pf rules flushed, DNS restored: {})",
-            dns_restored
-        );
+        dns_restored
     }
 
     #[cfg(target_os = "linux")]
@@ -1237,6 +1551,8 @@ fn cleanup_on_crash() {
 
         // MR-2135: and a DNS hold, should the app exit mid-switch.
         vpn::tunnel_linux::remove_dns_hold();
+        // And the session's DNS guard.
+        vpn::tunnel_linux::remove_dns_guard();
 
         // Restore DNS. `resolvectl revert` is only half of it, despite the old
         // comment's "or": configure_dns OVERWRITES /etc/resolv.conf on every
@@ -1250,12 +1566,7 @@ fn cleanup_on_crash() {
         let _ = std::process::Command::new("resolvectl")
             .args(["revert", "birdo0"])
             .output();
-        let dns_restored = vpn::dns_journal::reconcile();
-
-        error!(
-            "Emergency cleanup completed (iptables rules flushed, DNS restored: {})",
-            dns_restored
-        );
+        vpn::dns_journal::reconcile()
     }
 }
 

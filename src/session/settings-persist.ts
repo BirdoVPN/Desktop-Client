@@ -28,10 +28,167 @@ import { toIpcError } from '@/lib/ipc';
 const REAPPLY_DEBOUNCE_MS = 900;
 let reapplyTimer: ReturnType<typeof setTimeout> | null = null;
 
+/**
+ * How long the tunnel must have been up after a reconnect before it
+ * is rebuilt for a setting. A line that has just dropped is at its weakest
+ * right after it comes back, and a rebuild is one more interruption. Every
+ * change made from the drop until then shares ONE rebuild (`watchOwedReapply`).
+ */
+export const SETTLE_MS = 30_000;
+
+/**
+ * How often an owed change is tried without the user. Each try that fails may
+ * cost a reconnect of its own, so a setting that cannot work here must not
+ * cut the connection again and again. After these it is applied by the user's
+ * next connect, by the next change, or by Retry, and the app says so for as
+ * long as it is owed (`useNotInForce`).
+ */
+export const MAX_OWED_TRIES = 2;
+
+/**
+ * A tunnel-shaping change was saved while the auto-reconnect was
+ * re-dialling, or before its tunnel had settled. The re-dial runs on the
+ * session's own settings and does not read the file, so the change is applied
+ * later. It is never reverted: Rust keeps what was chosen (`owed`), however
+ * the rebuild ends.
+ */
+interface OwedChange {
+  owed: boolean;
+  /** Tries it has had (`MAX_OWED_TRIES`). */
+  tries: number;
+}
+const useOwedChange = create<OwedChange>(() => ({ owed: false, tries: 0 }));
+const owedChange = useOwedChange.getState;
+/** Runs while the tunnel settles after a reconnect. */
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
+/**
+ * Counts the sessions that ended and the tunnels the user's own dials brought
+ * up (`watchOwedReapply`). Each settles what was saved before it: there is
+ * nothing left to apply, or the dial read the file.
+ */
+let settledBySession = 0;
+
+/** The always-on switch is all that waits to be applied (`withdrawAlwaysOn`). */
+let onlyAlwaysOn = false;
+/** It was turned on during a dial, which may have read the file before that. */
+let alwaysOnLate = false;
+
+/** The always-on switch is on, and the session does not have the mode. */
+function alwaysOnMissing(): boolean {
+  const { settings, killSwitchAlwaysOn } = useAppStore.getState();
+  return settings.lockdownMode && killSwitchAlwaysOn !== true;
+}
+
+/**
+ * The always-on switch was turned off again: if it was all that waited, there
+ * is no reason left for a rebuild.
+ */
+function withdrawAlwaysOn(): void {
+  if (!onlyAlwaysOn || useAppStore.getState().settings.lockdownMode) return;
+  if (reapplyTimer) clearTimeout(reapplyTimer);
+  reapplyTimer = null;
+  useOwedChange.setState({ owed: false });
+}
+
+/** Owe the change just saved, with its tries whole. */
+function oweReapply(): void {
+  useOwedChange.setState({ owed: true, tries: 0 });
+}
+
+/**
+ * Whether a change saved now waits: the app is reconnecting, or the
+ * tunnel it brought back has not settled yet.
+ */
+function waitsForTheLine(): boolean {
+  const { connectionState } = useAppStore.getState();
+  return connectionState === 'reconnecting' || (connectionState === 'connected' && settleTimer !== null);
+}
+
+function stopSettling(): void {
+  if (settleTimer) clearTimeout(settleTimer);
+  settleTimer = null;
+}
+
+/** Try what is owed once the tunnel has been up for `SETTLE_MS` from now. */
+function startSettling(): void {
+  stopSettling();
+  settleTimer = setTimeout(() => {
+    settleTimer = null;
+    const { owed, tries } = owedChange();
+    if (owed && tries < MAX_OWED_TRIES) void runReapply();
+  }, SETTLE_MS);
+}
+
+/**
+ * A dial failed and the old session goes on: the wait starts from here, and
+ * the app says so. The change may have been made on a stable connection, where
+ * nothing had told the user yet that it waits.
+ */
+function waitOnTheOldSession(): void {
+  startSettling();
+  const { owed, tries } = owedChange();
+  if (owed && tries === 0) useAppStore.getState().showNotice({ text: REAPPLY_WAITING_COPY, tone: 'info' });
+}
+
 /** What `reapply_vpn_settings` came to (contract §3, WIN-FIX-3). */
-export type ReapplyOutcome = 'not_connected' | 'applied' | 'reverted';
+export type ReapplyOutcome = 'not_connected' | 'applied' | 'reverted' | 'owed';
+
+/** A change that has to wait for the connection says so: the screen already shows it. */
+export const REAPPLY_WAITING_COPY =
+  'Saved. It takes effect once your connection has been stable for 30 seconds.';
+
+/** Rust's `owed`: not applied, and nothing was put back. */
+export const REAPPLY_KEPT_COPY =
+  "Your change is saved, but it couldn't be applied yet. At the latest, it takes effect the next time you connect.";
+
+/** The same after the last try (`MAX_OWED_TRIES`): from here on it is the user's move. */
+export const REAPPLY_GAVE_UP_COPY =
+  "Your change is saved, but it couldn't be applied, and the app won't try again by itself. Retry now, or it takes effect the next time you connect.";
+
+/** What to say about a change that was tried and is still owed. */
+const owedCopy = (tries: number) => (tries < MAX_OWED_TRIES ? REAPPLY_KEPT_COPY : REAPPLY_GAVE_UP_COPY);
+
+/** Whether Retry has a session to work on: connected, or reconnecting it. */
+const retryable = (s: AppStateSnapshot) =>
+  s.connectionState === 'connected' || s.connectionState === 'reconnecting';
+
+/**
+ * What is saved and not in force on this connection, as one line, for as long
+ * as that is so (`NotInForceBanner`). `null` while there is nothing to say: a
+ * change that only waits for the line was never tried, and a try in progress
+ * shows as a reconnect.
+ */
+export function useNotInForce(): string | null {
+  const live = useAppStore(retryable);
+  const copy = useOwedChange(({ owed, tries }) => (owed && tries > 0 ? owedCopy(tries) : null));
+  const fallback = useAppStore((s) =>
+    s.alwaysOnFallback &&
+    s.killSwitchAlwaysOn !== true &&
+    s.settings.killSwitchEnabled &&
+    s.settings.lockdownMode
+      ? ALWAYS_ON_FALLBACK_COPY[s.alwaysOnFallback]
+      : null,
+  );
+  return live ? (copy ?? fallback) : null;
+}
+
+/** Whether a saved change waits to be applied by itself, untried (`ApplyNote`). */
+export function useReapplyWaits(): boolean {
+  return useOwedChange(({ owed, tries }) => owed && tries === 0);
+}
 
 export const REAPPLY_REVERTED_COPY = "Couldn't apply that change — your previous setting was restored.";
+
+/**
+ * Rust's `always-on-unavailable`: the switch is on, and this session could not
+ * hold its block. What is left is the standard kill switch or, when Windows did
+ * not open its firewall engine, nothing.
+ */
+export const ALWAYS_ON_FALLBACK_COPY = {
+  standard:
+    "The always-on kill switch couldn't start for this connection. The standard Kill Switch is protecting it instead.",
+  none: "The kill switch couldn't start for this connection, so it can't block your traffic if the VPN drops.",
+} as const;
 
 /** The live reapply in flight, if any (see `persistSettings`). */
 let reapplyInFlight: Promise<void> | null = null;
@@ -73,11 +230,41 @@ function runReapply(): Promise<void> {
 
 async function reapply(): Promise<void> {
   const s = useAppStore.getState();
-  if (s.connectionState !== 'connected') return;
+  if (s.connectionState !== 'connected') {
+    // Retry on a change that is saved, pressed while reconnecting.
+    if (s.connectionState === 'reconnecting') {
+      oweReapply();
+      s.showNotice({ text: REAPPLY_WAITING_COPY, tone: 'info' });
+    }
+    return;
+  }
+  stopSettling();
+  // One rebuild applies the whole file, so it pays what is owed too. Then
+  // Rust must not revert any of it.
+  const { owed, tries: had } = owedChange();
+  const before = owed ? had : 0;
+  const tries = owed ? before + 1 : 0;
+  const startedAt = settledBySession;
+  useOwedChange.setState({ owed: false, tries });
   s.setReapplying(true);
   try {
-    const outcome = await invoke<ReapplyOutcome>('reapply_vpn_settings');
-    if (outcome === 'reverted') {
+    const outcome = await (owed
+      ? invoke<ReapplyOutcome>('reapply_vpn_settings', { owed: true })
+      : invoke<ReapplyOutcome>('reapply_vpn_settings'));
+    if (outcome === 'not_connected') {
+      // Rust saw the tunnel go down before this store did. Not a try.
+      useOwedChange.setState({ owed: true, tries: before });
+    } else if (outcome === 'owed') {
+      // Saved, and not in force: the session runs on as it was, or Rust is
+      // reconnecting it. `watchOwedReapply` tries again after a reconnect.
+      useOwedChange.setState({ owed: true });
+      useAppStore.getState().showNotice({
+        text: owedCopy(tries),
+        tone: 'danger',
+        actionLabel: 'Retry',
+        onAction: retryOwed,
+      });
+    } else if (outcome === 'reverted') {
       // Rust could not apply the change, saved the previous settings back
       // and reconnected on them: show what is really in force, and say so.
       await reloadSettings();
@@ -89,10 +276,25 @@ async function reapply(): Promise<void> {
     // saved, or the next save writes the failed value back. Only then: a
     // restore Rust refused saved nothing, and re-reading an unverifiable file
     // hydrates the defaults the next save would write over it (REVIEW-WIN4-004).
-    if (settingsRestored(e)) await reloadSettings();
+    const restored = settingsRestored(e);
+    if (restored) await reloadSettings();
+    const superseded = isSilentError(toIpcError(e));
+    // Still saved, so still owed, unless the session ended with it: the next
+    // connect reads the file, and pays it. Superseded, it was no try, and it
+    // is owed from here on even if it was not before: the newer dial may fail
+    // and keep this session. One that has brought up its tunnel already has
+    // read the file too.
+    const open = superseded ? !restored && settledBySession === startedAt : owed;
+    const now = useAppStore.getState();
+    if (open && !sessionEnded(now)) {
+      useOwedChange.setState({ owed: true, tries: superseded ? before : tries });
+      // The newer dial failed before this answer came: `watchOwedReapply` saw
+      // the session come back with nothing owed, so the wait starts here.
+      if (superseded && before === 0 && now.connectionState === 'connected') waitOnTheOldSession();
+    }
     // The user's own Disconnect (or a newer connect) superseded the rebuild:
     // nothing went wrong that they did not ask for (WIN3-002).
-    if (isSilentError(toIpcError(e))) return;
+    if (superseded) return;
     // The rebuild is fail-closed: Rust keeps traffic blocked rather than
     // leaving the old settings silently in force, and the status (blocking
     // banner, Disconnect) shows that. This says why it happened.
@@ -108,24 +310,135 @@ async function reapply(): Promise<void> {
 }
 
 /**
- * Rebuild the live tunnel with the saved settings, debounced so a burst of
- * changes costs one reconnect blip. No-op unless connected: the saved value
- * applies at the next connect anyway.
+ * Retry on an owed change: the user asks now, so it does not wait for the line
+ * to settle. Not during a dial, which reads the file itself.
  */
-export function scheduleReapply(): void {
-  if (useAppStore.getState().connectionState !== 'connected') return;
+export function retryOwed(): void {
+  if (!retryable(useAppStore.getState())) return;
+  oweReapply();
+  void runReapply();
+}
+
+/**
+ * Rebuild the live tunnel with the saved settings, debounced so a burst of
+ * changes costs one reconnect blip. While reconnecting, and until the tunnel
+ * has settled after it, the change is owed instead. Otherwise a
+ * no-op unless connected: the saved value applies at the next connect anyway.
+ *
+ * `alwaysOn`: the change is the always-on switch, turned on. It is owed during
+ * a dial too: the status then tells whether the new session has it.
+ */
+export function scheduleReapply(alwaysOn = false): void {
+  // Not while a rebuild for another change runs: that one may be owed after it.
+  onlyAlwaysOn =
+    alwaysOn &&
+    (onlyAlwaysOn || (reapplyTimer === null && reapplyInFlight === null && !owedChange().owed));
+  const { connectionState } = useAppStore.getState();
+  if (alwaysOn && (connectionState === 'connecting' || connectionState === 'switching')) {
+    alwaysOnLate = true;
+    oweReapply();
+    return;
+  }
+  if (waitsForTheLine()) {
+    oweReapply();
+    return;
+  }
+  if (connectionState !== 'connected') return;
+  // The rebuild for this change takes along what is still owed.
+  if (owedChange().owed) oweReapply();
   if (reapplyTimer) clearTimeout(reapplyTimer);
   reapplyTimer = setTimeout(() => {
     reapplyTimer = null;
-    void runReapply();
+    // The tunnel may have dropped inside the debounce, and be back already, or
+    // the user may have started a dial.
+    const s = useAppStore.getState();
+    if (sessionEnded(s)) return;
+    if (s.connectionState === 'connected' && !waitsForTheLine()) void runReapply();
+    else oweReapply();
   }, REAPPLY_DEBOUNCE_MS);
 }
 
-/** For tests: drop a pending debounced reapply, and forget one in flight. */
+/** The session is over, or ending: the next connect reads the file. */
+const sessionEnded = (s: AppStateSnapshot) =>
+  s.connectionState === 'disconnecting' || s.connectionState === 'disconnected' || s.connectionState === 'error';
+
+/**
+ * Apply what was saved during a reconnect once the tunnel is back and has been
+ * up for `SETTLE_MS`, as one rebuild however many changes there
+ * were. The session controller runs it.
+ *
+ * The end of the session drops what is owed: the next connect reads the file.
+ * So does a dial the user makes in between (another server), but only once it
+ * has brought up a new tunnel. One that failed and kept the old session
+ * applied nothing, so the change is still owed, and waits from the start
+ * again. `connectedAt` tells the two apart: Rust sets it with each new tunnel.
+ */
+export function watchOwedReapply(): () => void {
+  /** The session a dial started from, and whether its tunnel was settling. */
+  let dialledFrom: { connectedAt: string | null; settling: boolean } | null = null;
+  const stopWatching = useAppStore.subscribe((next, prev) => {
+    if (next.connectionState === prev.connectionState) return;
+    const settling = settleTimer !== null;
+    stopSettling();
+    if (next.connectionState === 'connecting' || next.connectionState === 'switching') {
+      dialledFrom ??= { connectedAt: prev.connectedAt, settling };
+      return;
+    }
+    const dial = dialledFrom;
+    const late = alwaysOnLate;
+    dialledFrom = null;
+    alwaysOnLate = false;
+    if (sessionEnded(next)) {
+      settledBySession++;
+      useOwedChange.setState({ owed: false });
+    } else if (next.connectionState === 'connected') {
+      if (dial) {
+        const renewed = next.connectedAt !== null && next.connectedAt !== dial.connectedAt;
+        if (renewed) settledBySession++;
+        if (renewed && !(late && alwaysOnMissing())) {
+          useOwedChange.setState({ owed: false });
+          return;
+        }
+        // The old session, or a new one that missed the always-on switch. What
+        // was tried on the old one and failed waits for the next reconnect, or
+        // for Retry.
+        const { owed, tries } = owedChange();
+        if (dial.settling || (owed && tries === 0)) waitOnTheOldSession();
+      } else if (prev.connectionState === 'reconnecting') {
+        startSettling();
+      }
+    }
+  });
+  return () => {
+    stopWatching();
+    stopSettling();
+  };
+}
+
+/** For tests: drop a pending debounced reapply, and forget one in flight or owed. */
 export function cancelScheduledReapply(): void {
   if (reapplyTimer) clearTimeout(reapplyTimer);
   reapplyTimer = null;
   reapplyInFlight = null;
+  stopSettling();
+  onlyAlwaysOn = false;
+  alwaysOnLate = false;
+  useOwedChange.setState({ owed: false, tries: 0 });
+}
+
+/**
+ * The always-on switch (Windows). ON is applied to the session that runs, as
+ * every tunnel-shaping change is: by one rebuild through the normal connect
+ * path, behind the block. OFF never interrupts a connection: it is saved, the
+ * session keeps its mode, and the next connection goes without. So ON again
+ * needs nothing while the session still has the mode.
+ */
+export async function setAlwaysOn(on: boolean): Promise<void> {
+  const s = useAppStore.getState();
+  if (on && s.alwaysOnFallback) useAppStore.setState({ alwaysOnFallback: null });
+  const has = retryable(s) && s.killSwitchAlwaysOn === true;
+  const saved = await persistSettings({ lockdownMode: on }, { reapply: on && !has ? 'always-on' : false });
+  if (saved) withdrawAlwaysOn();
 }
 
 /**
@@ -144,13 +457,15 @@ export function cancelScheduledReapply(): void {
  */
 export async function persistSettings(
   patch: Partial<AppSettings>,
-  opts: { reapply?: boolean; quiet?: boolean } = {},
+  opts: { reapply?: boolean | 'always-on'; quiet?: boolean } = {},
 ): Promise<boolean> {
   const refused = await trySave(patch, opts);
   // A background mirror the user never touched must not raise a notice
   // about "that setting"; it rolls back the same way and retries next time.
   if (refused && !opts.quiet) {
     showSaveFailure(refused.error, SAVE_FAILED_COPY);
+  } else if (opts.reapply && !opts.quiet && (waitsForTheLine() || (opts.reapply === 'always-on' && alwaysOnLate))) {
+    useAppStore.getState().showNotice({ text: REAPPLY_WAITING_COPY, tone: 'info' });
   }
   return refused === null;
 }
@@ -164,7 +479,7 @@ const SAVE_FAILED_COPY = "Couldn't save that setting. It has been put back — p
  */
 async function trySave(
   patch: Partial<AppSettings>,
-  opts: { reapply?: boolean },
+  opts: { reapply?: boolean | 'always-on' },
 ): Promise<{ error: unknown } | null> {
   const keys = Object.keys(patch) as (keyof AppSettings)[];
   let before = useAppStore.getState().settings;
@@ -210,7 +525,7 @@ async function trySave(
   // and what waits for that (the preferred-server mirror, the Custom DNS
   // gate, Auto-Connect) may go. It stayed false for the rest of the run.
   if (!useAppStore.getState().settingsHydrated) useAppStore.setState({ settingsHydrated: true });
-  if (opts.reapply) scheduleReapply();
+  if (opts.reapply) scheduleReapply(opts.reapply === 'always-on');
   return null;
 }
 
@@ -238,6 +553,8 @@ export function showSaveFailure(e: unknown, fallback: string): void {
 }
 
 const RESET_DONE_COPY = 'Your settings were reset to their defaults.';
+export const RESET_WAITING_COPY =
+  'Your settings were reset to their defaults. They take effect once your connection has been stable for 30 seconds.';
 
 /** Whether the reset confirmation is open (`ResetSettingsDialog`). */
 export const useResetPrompt = create<{ open: boolean }>(() => ({ open: false }));
@@ -297,7 +614,7 @@ export async function resetSettings(): Promise<void> {
   }
   scheduleReapply();
   useAppStore.getState().showNotice({
-    text: RESET_DONE_COPY,
+    text: waitsForTheLine() ? RESET_WAITING_COPY : RESET_DONE_COPY,
     tone: 'info',
   });
   if (!chosen) await armTheResetDefaults(since);
@@ -306,10 +623,10 @@ export async function resetSettings(): Promise<void> {
 /**
  * After a reset, a live session gets the defaults' kill switch now (round 8
  * of the review of #222, E2): connected, reconnecting or in error. The
- * reapply that rebuilds on the defaults runs only while connected, and the
- * auto-reconnect never arms, so a kill switch turned off for this connection
- * stayed off under a toggle reading ON until the user's next dial. A push
- * that fails says so.
+ * reapply that rebuilds on the defaults waits until a reconnect is over and
+ * its tunnel has settled, and the auto-reconnect never arms, so a
+ * kill switch turned off for this connection would stay off meanwhile, under
+ * a toggle reading ON. A push that fails says so.
  *
  * Only an intent that is OFF is pushed (follow-up 1 to the review of #222).
  * The push re-arms, and an intent already ON loses by it: while reconnecting

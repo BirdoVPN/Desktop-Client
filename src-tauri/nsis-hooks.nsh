@@ -96,6 +96,11 @@ Var BirdoOldApp
 ; can be closed (BirdoExeHolders). Else empty.
 Var BirdoExeOpenIn
 
+; MR-3479: what BirdoMoveAside did with the old files, a letter for each, the
+; last file's first. m: it has a second name. w: it is written over. n: there was
+; none. Empty: there is nothing to put back.
+Var BirdoAside
+
 ; REVIEW-WIN2-014: a FAILED install — not a cancel — must forget the adopted
 ; record too: the template's "BirdoVPN is running" abort after
 ; NSIS_HOOK_PREINSTALL, a WebView2 abort, a file error. .onUserAbort covers
@@ -107,12 +112,20 @@ Var BirdoExeOpenIn
 ; MR-3027: and, before that, say who had the exe at the last look, if it was a
 ; program that can be closed. The template's check then closes it or stops the
 ; install, and in a silent install it does not say which program it was.
+;
+; MR-3479: and put the old files back, if they have stepped aside: an install that
+; stops while it copies leaves the old version whole, and says which file it was.
+; Only a file that had to be written over cannot come back (BirdoPutBack).
 Function .onInstFailed
   Call BirdoForgetAdoptedRecord
   ${If} $BirdoExeOpenIn != ""
     Push "at the last check: open in $BirdoExeOpenIn"
     Call BirdoLogInstallWait
     StrCpy $BirdoExeOpenIn ""
+  ${EndIf}
+  ${If} $BirdoAside != ""
+    Call BirdoNameFailedCopy
+    Call BirdoPutBack
   ${EndIf}
   ${If} $BirdoUpdateFailed != ""
     Call $BirdoUpdateFailed
@@ -138,8 +151,9 @@ FunctionEnd
 
 ; REVIEW-WIN2-008: stop a running BirdoVPN with the template's OWN macro,
 ; called EXACTLY as the template calls it, on this one line only. Both hooks
-; that need a stopped app use this macro (NSIS_HOOK_PREUNINSTALL always;
-; NSIS_HOOK_PREINSTALL only before it uninstalls an MSI-era install).
+; that need a stopped app use this macro (NSIS_HOOK_PREUNINSTALL; and
+; NSIS_HOOK_PREINSTALL before it uninstalls an MSI-era install, and before the old
+; files step aside: MR-3664, MR-3479).
 ;
 ; tauri-bundler 2.10.0 (CLI 2.12) changed the macro's first parameter from an
 ; executable NAME to an executable PATH that it hands to Restart Manager
@@ -549,6 +563,8 @@ FunctionEnd
 
 Var BirdoPriorChecked
 Var BirdoLegacyUpgrade
+; MR-3479: the version that the entry names, from before this install. Empty: none.
+Var BirdoPriorVersion
 
 ; D6c HIGH: the user's "Delete the application data" choice, saved in
 ; NSIS_HOOK_PREUNINSTALL before that hook zeroes $DeleteAppDataCheckboxState to
@@ -572,6 +588,7 @@ Function BirdoNotePriorInstall
     StrCpy $BirdoLegacyUpgrade 1
   ${EndIf}
   ReadRegStr $0 HKLM "${BIRDO_UNINSTALL_ROOT}\BirdoVPN" "DisplayVersion"
+  StrCpy $BirdoPriorVersion $0
   ${If} $0 != ""
     ; 0: the same version, 2: older. 1: newer than the last pre-#287 one.
     ${VersionCompare} $0 "${BIRDO_LAST_PRE_TRUST_VERSION}" $1
@@ -1005,6 +1022,873 @@ Function BirdoAppStamp
   Exch $0
 FunctionEnd
 
+; MR-3664: end our own xray.exe (the program that carries Stealth) if it outlived
+; the app. BirdoVPN 1.4.45 and older do not take it along when they end; from
+; 1.4.46 on Windows ends it with the app (a job object). It keeps its file open. An
+; install could not replace that, and the new version ran the old one; now the old
+; file steps aside (MR-3479), and the old program would run on beside the new one.
+;
+; Ours is the program whose file is $INSTDIR\resources\xray.exe, by the full path
+; that Windows gives for the running process. The name alone never counts: other
+; VPN programs bring an xray.exe of their own. The path is read and the program
+; ended through handles that are open together, so its process id cannot pass to
+; another program in between.
+;
+; Called only once BirdoVPN itself is closed (BIRDO_STOP_APP_IF_RUNNING stops the
+; install if it is not). It waits for each program that it ends, and then for the
+; file, 5 s at most each time. Whatever comes of it, the install goes on.
+!define BIRDO_XRAY_WAIT_MS 5000
+; Room for 4096 process ids of 4 bytes.
+!define BIRDO_PROCESS_IDS_SIZE 16384
+
+Function BirdoEndOurXray
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  ${If} ${FileExists} "$INSTDIR\resources\xray.exe"
+    ; $1: our file. $2: the process ids. $3: their size in bytes. $4: how far we
+    ; are. $7: how many were ended.
+    Push "$INSTDIR\resources\xray.exe"
+    Call BirdoLongPath
+    Pop $1
+    StrCpy $3 0
+    StrCpy $4 0
+    StrCpy $7 0
+    System::Alloc ${BIRDO_PROCESS_IDS_SIZE}
+    Pop $2
+    ${If} $2 P<> 0
+      System::Call 'kernel32::K32EnumProcesses(p r2, i ${BIRDO_PROCESS_IDS_SIZE}, *i .r3) i .r0'
+      ${If} $0 = 0
+        StrCpy $3 0
+      ${EndIf}
+    ${EndIf}
+    ${DoWhile} $4 < $3
+      IntPtrOp $5 $2 + $4
+      System::Call '*$5(i .r5)'
+      IntOp $4 $4 + 4
+      ; 0x00101000: SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION.
+      System::Call 'kernel32::OpenProcess(i 0x00101000, i 0, i r5) p .r6'
+      ${If} $6 P<> 0
+        System::Call 'kernel32::QueryFullProcessImageNameW(p r6, i 0, w .r0, *i ${NSIS_MAX_STRLEN}) i .r8'
+        ${If} $8 = 0
+          StrCpy $0 ""
+        ${EndIf}
+        Push $0
+        Call BirdoLongPath
+        Pop $0
+        ${If} $0 == $1
+          ; 1: PROCESS_TERMINATE.
+          System::Call 'kernel32::OpenProcess(i 1, i 0, i r5) p .r5'
+          ${If} $5 P<> 0
+            System::Call 'kernel32::TerminateProcess(p r5, i 1) i .r8'
+            System::Call 'kernel32::CloseHandle(p r5)'
+            ${If} $8 <> 0
+              System::Call 'kernel32::WaitForSingleObject(p r6, i ${BIRDO_XRAY_WAIT_MS})'
+              IntOp $7 $7 + 1
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+        System::Call 'kernel32::CloseHandle(p r6)'
+      ${EndIf}
+    ${Loop}
+    ${If} $2 P<> 0
+      System::Free $2
+    ${EndIf}
+    ${If} $7 > 0
+      DetailPrint "Ended the xray.exe that an earlier BirdoVPN left running."
+      ; The file can stay in use for a moment after its program has ended.
+      StrCpy $4 0
+      ${Do}
+        ; 0x40000000: GENERIC_WRITE. Shared with nobody. 3: only if it exists.
+        System::Call 'kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r6'
+        ${If} $6 P<> -1
+          System::Call 'kernel32::CloseHandle(p r6)'
+          ${ExitDo}
+        ${EndIf}
+        ${If} $4 >= ${BIRDO_XRAY_WAIT_MS}
+          ${ExitDo}
+        ${EndIf}
+        IntOp $4 $4 + 250
+        Sleep 250
+      ${Loop}
+    ${EndIf}
+  ${EndIf}
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; ── MR-3479: the old files step aside ───────────────────────────────────────
+;
+; NSIS writes each new file over the old one. If Windows does not let it, NSIS
+; asks "Abort, Retry, Ignore?", and in a silent install it answers "Ignore"
+; itself: the old file stays, and the install still ends with 0. On 2026-12-24,
+; 14 of 4,308 upgrades on CI's machines ended like that, with the old exe, though
+; Restart Manager had just said that nobody had it open. What was in the way is
+; not known. A program that has closed the file but still has it mapped, as a
+; scanner may, fits: Windows then refuses to empty the file, and Restart Manager
+; does not name that program.
+;
+; Such a file can still be renamed. So can one that runs, one that is marked
+; read-only and one that nobody may write. So before the copy each old file gets
+; a second name in its own folder, "<name>.<tag>.birdo-old", and NSIS writes to
+; free paths. After the copy the second names are deleted. If the install stops
+; in between, every old file gets its own name back, and the old version is whole.
+; (Not a file that could only be written over: that one stays as the install left
+; it. See BirdoPutBack.)
+;
+; BirdoMakeRoom does it, as the last step of NSIS_HOOK_PREINSTALL:
+;   1. Windows keeps two lists of files that it deletes or renames at its next
+;      start. If one of ours is on them, the new file would be gone after that
+;      start, so the install stops and asks for the restart first. msiexec puts a
+;      file there that was in use when it removed an old MSI.
+;   2. Can each old file be renamed? If not, can it at least be written over, as
+;      every install did until now? (Many programs open a file so that others may
+;      write it, but not rename it.) If neither, look again every 250 ms, within
+;      the 30 s that this install's waits share (MR-3027).
+;   3. Rename them. One that can only be written over stays where it is.
+; If there is no room by then, the install stops with exit code 2, as it does
+; when the exe is held (MR-3027). Nothing has changed, and LastInstallWait says
+; which file it was, Windows' error, and who has it open, if Restart Manager
+; knows.
+;
+; Steps 1 and 2 also come before the removal of an old MSI (WIN2-012), because
+; after it there is no old version left to go back to. There writing over is not
+; enough: msiexec has to remove the files itself.
+;
+; NSIS_HOOK_POSTINSTALL looks whether the new files are there (BirdoLookAfterCopy)
+; before it takes the install for one that went in.
+
+; The files that this installer writes, below $INSTDIR: the exe first. Nothing
+; else in that folder is looked at or renamed. The build fails if the generated
+; script writes another file, or one of these no longer
+; (scripts/ci/check-generated-nsis.sh).
+!define BIRDO_OUR_FILES 5
+
+; Stack in: 1 to BIRDO_OUR_FILES. Stack out: that file's name below $INSTDIR.
+Function BirdoOurFile
+  Exch $0
+  ${If} $0 = 1
+    StrCpy $0 "${BIRDO_MAIN_EXE}"
+  ${ElseIf} $0 = 2
+    StrCpy $0 "uninstall.exe"
+  ${ElseIf} $0 = 3
+    StrCpy $0 "resources\xray.exe"
+  ${ElseIf} $0 = 4
+    StrCpy $0 "resources\wintun.dll"
+  ${Else}
+    StrCpy $0 "resources\THIRD-PARTY-NOTICES.txt"
+  ${EndIf}
+  Exch $0
+FunctionEnd
+
+Var BirdoAsideTag ; what makes this install's second names its own
+Var BirdoFileWhy ; why the last file that was looked at is in the way
+Var BirdoFileOpenIn ; the programs that have it open, if Restart Manager knows any
+Var BirdoOldUninstaller ; the old uninstall.exe's size and time, if it stayed
+
+; Stack in: a file. Stack out: 1 if it can be written over, else 0. It asks for
+; what NSIS asks for (GENERIC_WRITE, FILE_SHARE_READ), but with OPEN_EXISTING,
+; which changes nothing. (So it does not see a mapping; renaming comes first.)
+Function BirdoCanWrite
+  Exch $0
+  System::Call 'kernel32::CreateFileW(w r0, i 0x40000000, i 1, p 0, i 3, i 0, p 0) p .r0'
+  ${If} $0 P<> -1
+    System::Call 'kernel32::CloseHandle(p r0)'
+    StrCpy $0 1
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Exch $0
+FunctionEnd
+
+; Stack in: a file. Stack out: 0 if a new one can take its place: it can be
+; renamed, or it is not there. Else Windows' error, with a "w" before it if the
+; file can at least be written over.
+Function BirdoLookAtFile
+  Exch $0
+  Push $1
+  Push $2
+  ; 0x00010000: DELETE, which renaming needs. 7: others may go on using the file.
+  ; 3: OPEN_EXISTING. ?e: the last error.
+  System::Call 'kernel32::CreateFileW(w r0, i 0x00010000, i 7, p 0, i 3, i 0, p 0) p .r1 ?e'
+  Pop $2
+  ${If} $1 P<> -1
+    System::Call 'kernel32::CloseHandle(p r1)'
+    StrCpy $0 0
+  ${ElseIf} $2 = 2
+  ${OrIf} $2 = 3
+    StrCpy $0 0
+  ${Else}
+    Push $0
+    Call BirdoCanWrite
+    Pop $0
+    ${If} $0 = 1
+      StrCpy $0 "w$2"
+    ${Else}
+      StrCpy $0 $2
+    ${EndIf}
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: one of our files, which is in the way ($BirdoFileWhy, $BirdoFileOpenIn).
+; Stack out: the words for the window. It is "in use" only if somebody has it open:
+; a program that Restart Manager names, or Windows' error 32 (a sharing violation).
+; Any other error is a refusal, "access denied" (5) above all: by the file's rights,
+; or by a virus scanner that guards it. Then there is no program to close.
+Function BirdoInTheWayText
+  Exch $0
+  ${If} $BirdoFileOpenIn != ""
+    StrCpy $0 "$0 is still open in another program ($BirdoFileOpenIn)."
+  ${ElseIf} $BirdoFileWhy == "error 32"
+    StrCpy $0 "$0 is still in use."
+  ${Else}
+    StrCpy $0 "Windows does not allow $0 to be replaced ($BirdoFileWhy). A virus scanner may be blocking it."
+  ${EndIf}
+  Exch $0
+FunctionEnd
+
+; Stack in: 1 if each of our files must let itself be renamed or deleted, 0 if
+; writing over it is enough. Stack out: "" if they all do, else the first that
+; does not. Then $BirdoFileWhy and $BirdoFileOpenIn say more about it.
+Function BirdoFileInTheWay
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  ${For} $1 1 ${BIRDO_OUR_FILES}
+    Push $1
+    Call BirdoOurFile
+    Pop $2
+    Push "$INSTDIR\$2"
+    Call BirdoLookAtFile
+    Pop $3
+    StrCpy $4 $3 1
+    ${If} $4 == "w"
+      ${If} $0 = 1
+        StrCpy $3 $3 "" 1
+      ${Else}
+        StrCpy $3 0
+      ${EndIf}
+    ${EndIf}
+    ${If} $3 <> 0
+      ${ExitFor}
+    ${EndIf}
+    StrCpy $2 ""
+  ${Next}
+  ${If} $2 != ""
+    StrCpy $BirdoFileWhy "error $3"
+    ; Who has it: a program that this install may not close, or one that it may.
+    Push "$INSTDIR\$2"
+    Call BirdoExeHolders
+    Pop $BirdoFileOpenIn
+    ${If} $BirdoFileOpenIn == ""
+      StrCpy $BirdoFileOpenIn $BirdoExeOpenIn
+    ${EndIf}
+    ; .onInstFailed would take that for the exe's.
+    StrCpy $BirdoExeOpenIn ""
+    ${If} $BirdoFileOpenIn == "${BIRDO_RM_NO_NAME}"
+      StrCpy $BirdoFileOpenIn ""
+    ${ElseIf} $BirdoFileOpenIn != ""
+      StrCpy $BirdoFileWhy "$BirdoFileWhy, open in $BirdoFileOpenIn"
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $2
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: what the install does next, for the log; 1 or 0, as above. Stack out:
+; "" if no old file is in the way, else which one still is after the whole wait,
+; for the window. It waits and logs as BirdoWaitForExe does, within the same 30 s,
+; and looks at least once.
+Function BirdoWaitForFiles
+  Exch $1
+  Exch
+  Exch $0
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  StrCpy $5 ""
+  StrCpy $7 ""
+  ; $3: what this install has waited so far, counted as 250 ms a look. $6: the same
+  ; by the clock.
+  IntOp $3 $BirdoInstallWaitedMs + 0
+  System::Call 'kernel32::GetTickCount() i .r2'
+  IntOp $2 $2 - $3
+  ${Do}
+    Push $1
+    Call BirdoFileInTheWay
+    Pop $4
+    ${If} $4 != ""
+      ${If} $4 != $5
+        DetailPrint "Waiting for $4 to be released..."
+        StrCpy $5 $4
+        StrCpy $7 ""
+      ${EndIf}
+      ; A look that finds no program does not replace the name that an earlier one
+      ; had.
+      ${If} $7 == ""
+      ${OrIf} $BirdoFileOpenIn != ""
+        StrCpy $7 $BirdoFileWhy
+      ${EndIf}
+    ${EndIf}
+    System::Call 'kernel32::GetTickCount() i .r6'
+    IntOp $6 $6 - $2
+    ${If} $6 < $3
+      StrCpy $6 $3
+    ${EndIf}
+    ${If} $4 == ""
+    ${OrIf} $6 >= ${BIRDO_INSTALL_WAIT_MAX_MS}
+      ${ExitDo}
+    ${EndIf}
+    IntOp $3 $3 + 250
+    Sleep 250
+  ${Loop}
+  ; $4: what is in the way now. $5: what was, at the looks before. Both empty: there
+  ; was room at once, and there is nothing to log.
+  ${If} $5 != ""
+    IntOp $2 $6 - $BirdoInstallWaitedMs
+    StrCpy $BirdoInstallWaitedMs $6
+    ${If} $4 == ""
+      StrCpy $3 "released"
+    ${Else}
+      StrCpy $3 "still held"
+      ${If} $BirdoFileOpenIn == ""
+      ${AndIf} $BirdoFileWhy != "error 32"
+        StrCpy $3 "still refused"
+      ${EndIf}
+      Push $4
+      Call BirdoInTheWayText
+      Pop $4
+    ${EndIf}
+    Push "before $0: waited $2 ms for $5, $7 ($3)"
+    Call BirdoLogInstallWait
+  ${EndIf}
+  StrCpy $0 $4
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Exch
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: the name of one of Windows' lists. Stack out: the first of our files
+; that it names, else "".
+;
+; The list is a REG_MULTI_SZ: pairs of a file and its new name, "\??\" before each
+; path, and an empty new name for "delete". So it is read by its length, not up to
+; the first empty string, and a path of ours counts on either side: a file that
+; goes, and one that another file is put over. NSIS cannot read such a value itself.
+;
+; Before the "\??\" Windows puts marks of its own: "!" if the new name may replace a
+; file, and Windows Server 2025 also "*1" (seen in CI on 2026-12-24:
+; "*1\??\C:\Program Files\BirdoVPN\resources\xray.exe"). So whatever stands there is
+; passed over.
+Function BirdoListedForRestart
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  StrCpy $2 0
+  ; HKEY_LOCAL_MACHINE; KEY_READ and KEY_WOW64_64KEY.
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "SYSTEM\CurrentControlSet\Control\Session Manager", i 0, i 0x20119, *p .r1) i .r6'
+  ${If} $6 = 0
+    ; First its size, then the list itself. 234: it has grown in between.
+    ${Do}
+      System::Free $2
+      StrCpy $2 0
+      System::Call 'advapi32::RegQueryValueExW(p r1, w r0, p 0, p 0, p 0, *i .r3) i .r6'
+      ${If} $6 <> 0
+        ${ExitDo}
+      ${EndIf}
+      ; Four bytes more, zeros, end a string that has no end.
+      IntOp $4 $3 + 4
+      System::Alloc $4
+      Pop $2
+      System::Call 'advapi32::RegQueryValueExW(p r1, w r0, p 0, p 0, p r2, *i r3r3) i .r6'
+    ${LoopWhile} $6 = ${ERROR_MORE_DATA}
+    System::Call 'advapi32::RegCloseKey(p r1)'
+  ${EndIf}
+  ${If} $6 <> 0
+  ${AndIf} $6 <> 2
+    ; 2: there is no such list, the usual case. Anything else: go on, as every
+    ; install did until now.
+    Push "Windows' list $0 could not be read, error $6"
+    Call BirdoLogInstallWait
+  ${EndIf}
+  StrCpy $0 ""
+  ${If} $6 = 0
+  ${AndIf} $2 P<> 0
+    ; $7: our folder, with a "\" after it. $8: how long that is.
+    Push $INSTDIR
+    Call BirdoLongPath
+    Pop $7
+    StrCpy $7 "$7\"
+    StrLen $8 $7
+    ; $4: where the next string begins. $3: where the list ends.
+    StrCpy $4 $2
+    IntOp $3 $3 + $2
+    ${DoWhile} $4 P< $3
+      System::Call 'kernel32::lstrcpynW(w .r5, p r4, i ${NSIS_MAX_STRLEN})'
+      System::Call 'kernel32::lstrlenW(p r4) i .r6'
+      IntOp $6 $6 * 2
+      IntOp $4 $4 + $6
+      IntOp $4 $4 + 2
+      ; Where its path begins: after the first "\??\", which stands near the front.
+      ${For} $6 4 12
+        IntOp $1 $6 - 4
+        StrCpy $1 $5 4 $1
+        ${If} $1 == "\??\"
+          ${ExitFor}
+        ${EndIf}
+      ${Next}
+      ${If} $1 == "\??\"
+        ; Its long form, as ours: an MSI writes the short one. A file that is not
+        ; there any more has none, but its folder may.
+        StrCpy $5 $5 "" $6
+        Push $5
+        Call BirdoLongPath
+        Pop $5
+        ${IfNot} ${FileExists} $5
+          ${GetParent} $5 $6
+          ${GetFileName} $5 $5
+          Push $6
+          Call BirdoLongPath
+          Pop $6
+          StrCpy $5 "$6\$5"
+        ${EndIf}
+        StrCpy $6 $5 $8
+        ${If} $6 == $7
+          StrCpy $5 $5 "" $8
+          ${For} $6 1 ${BIRDO_OUR_FILES}
+            Push $6
+            Call BirdoOurFile
+            Pop $1
+            ${If} $1 == $5
+              StrCpy $0 $1
+            ${EndIf}
+          ${Next}
+          ${If} $0 != ""
+            ${ExitDo}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${Loop}
+  ${EndIf}
+  System::Free $2
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: what the install does next, for the log. Stack out: "" if neither list
+; names one of our files, else what to do, for the window.
+Function BirdoNeedsRestart
+  Exch $0
+  Push $1
+  Push "PendingFileRenameOperations"
+  Call BirdoListedForRestart
+  Pop $1
+  ${If} $1 == ""
+    Push "PendingFileRenameOperations2"
+    Call BirdoListedForRestart
+    Pop $1
+  ${EndIf}
+  ${If} $1 != ""
+    Push "before $0: Windows removes or replaces $1 at its next start"
+    Call BirdoLogInstallWait
+    StrCpy $1 "Windows will remove or replace its files at the next start. Restart Windows, then try again."
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Give each of our files that is there its second name. Stack out: "" if that went,
+; or if a file that did not let itself be renamed can be written over. Else the
+; file that lets neither happen ($BirdoFileWhy: Windows' error for the renaming).
+; Then the others have their own names back.
+Function BirdoMoveAside
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $0 ""
+  StrCpy $BirdoAside ""
+  StrCpy $BirdoOldUninstaller ""
+  ; A new tag each time, so nothing that an earlier install left is in the way.
+  System::Call 'kernel32::GetTickCount() i .r3'
+  IntFmt $BirdoAsideTag "%08X" $3
+  ${For} $1 1 ${BIRDO_OUR_FILES}
+    Push $1
+    Call BirdoOurFile
+    Pop $2
+    ${If} ${FileExists} "$INSTDIR\$2"
+      ; MoveFileEx, not Rename: it says why it failed. 0: never over another file.
+      System::Call 'kernel32::MoveFileExW(w "$INSTDIR\$2", w "$INSTDIR\$2.$BirdoAsideTag.birdo-old", i 0) i .r3 ?e'
+      Pop $4
+      ${If} $3 <> 0
+        StrCpy $BirdoAside "m$BirdoAside"
+      ${Else}
+        Push "$INSTDIR\$2"
+        Call BirdoCanWrite
+        Pop $3
+        ${If} $3 = 0
+          StrCpy $BirdoFileWhy "error $4"
+          StrCpy $BirdoFileOpenIn ""
+          StrCpy $0 $2
+          Call BirdoPutBack
+          ${ExitFor}
+        ${EndIf}
+        StrCpy $BirdoAside "w$BirdoAside"
+        ${If} $2 == "uninstall.exe"
+          ; The one file that NSIS says nothing about if it cannot write it.
+          Push "$INSTDIR\$2"
+          Call BirdoFileStamp
+          Pop $BirdoOldUninstaller
+        ${EndIf}
+      ${EndIf}
+    ${Else}
+      StrCpy $BirdoAside "n$BirdoAside"
+    ${EndIf}
+  ${Next}
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; The install stopped while the old files had their second names. The usual reason:
+; Windows did not let NSIS write one of the new ones (AllowSkipFiles, in
+; NSIS_HOOK_PREINSTALL). NSIS's own window names that file, but a silent install has
+; none, so this writes it down, with Windows' error: the first of our files that is
+; not there and cannot be made now either, or that was only to be written over and
+; does not let itself be. A virus scanner may forbid a file by its name, for good:
+; then every update ends like this, and nothing else says why.
+;
+; It asks as NSIS does (GENERIC_WRITE, FILE_SHARE_READ), but with 4, OPEN_ALWAYS,
+; which empties nothing. What it makes by that it deletes.
+Function BirdoNameFailedCopy
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $0 "stopped"
+  ${For} $1 1 ${BIRDO_OUR_FILES}
+    Push $1
+    Call BirdoOurFile
+    Pop $2
+    Push "$INSTDIR\$2"
+    Call BirdoFileStamp
+    Pop $3
+    ; "0:0 ": there, but empty.
+    StrCpy $4 $3 4
+    ${If} $4 == "0:0 "
+      StrCpy $4 ""
+    ${EndIf}
+    ${If} $4 != ""
+      ; There. The old one, if it could only be written over ("w").
+      StrCpy $4 $BirdoAside 1 -$1
+      ${If} $4 == "w"
+        StrCpy $4 ""
+      ${EndIf}
+    ${EndIf}
+    ${If} $4 == ""
+      System::Call 'kernel32::CreateFileW(w "$INSTDIR\$2", i 0x40000000, i 1, p 0, i 4, i 0, p 0) p .r4 ?e'
+      ${If} $4 P= -1
+        Pop $4
+        StrCpy $0 "could not write $2, error $4"
+        ${ExitFor}
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r4)'
+      Pop $4
+      ${If} $3 == ""
+        Delete "$INSTDIR\$2"
+      ${EndIf}
+    ${EndIf}
+  ${Next}
+  Push "while writing the files: $0"
+  Call BirdoLogInstallWait
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Undo BirdoMoveAside, if there is anything to undo: each old file gets its own
+; name back, and what this install has written there goes. Then the old version is
+; as it was, the times of its files included, and MR-3026 may start it again.
+;
+; Not so for a file that could only be written over ("w"): it has no second name and
+; stays as this install left it. If that is the exe, xray or wintun, and it has been
+; written, BirdoAppStamp differs, and MR-3026 does not start the old version.
+;
+; What this install has written can be in use already. So it is renamed too, not
+; just deleted. What fails is tried again, for 10 s in all. A file that is not back
+; by then is named in LastInstallWait; the next install repairs it.
+;
+; A file that was not there before goes as well, but only if there was an old
+; version: what a first install has written stays, as it always did.
+Function BirdoPutBack
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $0 ""
+  ; The tries that are left.
+  StrCpy $4 40
+  ; The exe's letter, the last one.
+  StrCpy $5 $BirdoAside 1 -1
+  ${DoWhile} $BirdoAside != ""
+    ; The last file first, the exe last: nobody can start half of a version.
+    StrLen $1 $BirdoAside
+    StrCpy $3 $BirdoAside 1
+    StrCpy $BirdoAside $BirdoAside "" 1
+    Push $1
+    Call BirdoOurFile
+    Pop $2
+    ${If} $3 == "n"
+    ${AndIf} $5 == "n"
+      StrCpy $3 "w"
+    ${EndIf}
+    ${If} $3 != "w"
+      ${Do}
+        ${If} $3 == "m"
+        ${AndIfNot} ${FileExists} "$INSTDIR\$2.$BirdoAsideTag.birdo-old"
+          ; Somebody has taken the old file away: what is there now stays.
+          StrCpy $3 "x"
+        ${Else}
+          ${If} ${FileExists} "$INSTDIR\$2"
+            Rename "$INSTDIR\$2" "$INSTDIR\$2.$BirdoAsideTag-new.birdo-old"
+          ${EndIf}
+          ${IfNot} ${FileExists} "$INSTDIR\$2"
+            ${If} $3 == "n"
+              ${ExitDo}
+            ${EndIf}
+            Rename "$INSTDIR\$2.$BirdoAsideTag.birdo-old" "$INSTDIR\$2"
+            ${If} ${FileExists} "$INSTDIR\$2"
+              ${ExitDo}
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+        ${If} $3 == "x"
+        ${OrIf} $4 = 0
+          ${If} $0 != ""
+            StrCpy $0 "$0, "
+          ${EndIf}
+          StrCpy $0 "$0$2"
+          ${ExitDo}
+        ${EndIf}
+        IntOp $4 $4 - 1
+        Sleep 250
+      ${Loop}
+      Delete "$INSTDIR\$2.$BirdoAsideTag-new.birdo-old"
+    ${EndIf}
+  ${Loop}
+  ${If} $0 != ""
+    Push "could not put back the old $0"
+    Call BirdoLogInstallWait
+  ${EndIf}
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Stack in: what the install does next, for the log; 1 before an old MSI is
+; removed, 0 before the copy. Stack out: "" if there is room, else why not, for the
+; window. With 0 the old files have stepped aside by then, with 1 it only looks.
+Function BirdoMakeRoom
+  Exch $1
+  Exch
+  Exch $0
+  Push $2
+  Push $0
+  Call BirdoNeedsRestart
+  Pop $2
+  ${If} $2 == ""
+    ${Do}
+      Push $0
+      Push $1
+      Call BirdoWaitForFiles
+      Pop $2
+      ${If} $2 != ""
+      ${OrIf} $1 = 1
+        ${ExitDo}
+      ${EndIf}
+      Call BirdoMoveAside
+      Pop $2
+      ${If} $2 == ""
+        ${ExitDo}
+      ${EndIf}
+      ; Somebody took that file since the look. Look again, while there is time.
+      ${If} $BirdoInstallWaitedMs >= ${BIRDO_INSTALL_WAIT_MAX_MS}
+        Push "before $0: could not rename $2, $BirdoFileWhy"
+        Call BirdoLogInstallWait
+        Push $2
+        Call BirdoInTheWayText
+        Pop $2
+        ${ExitDo}
+      ${EndIf}
+      Sleep 250
+      IntOp $BirdoInstallWaitedMs $BirdoInstallWaitedMs + 250
+    ${Loop}
+  ${EndIf}
+  StrCpy $0 $2
+  Pop $2
+  Exch
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; After the copy. Stack in: the last-write time of the exe that was packed, its
+; high and its low half. Stack out: "" if the new version is there, else what is
+; wrong, for the window.
+;
+; NSIS has stopped the install if it could not write the exe or a file in
+; resources (AllowSkipFiles, in NSIS_HOOK_PREINSTALL). Not so for uninstall.exe: it
+; says nothing then. And a file can be gone again, if a virus scanner takes it.
+; Without the exe, without uninstall.exe or without wintun.dll, which every
+; connection needs, the old version comes back. The other two are only noted: a
+; scanner that always takes xray.exe, which only stealth mode needs, must not keep
+; a PC from every later version.
+Function BirdoLookAfterCopy
+  Exch $1
+  Exch
+  Exch $0
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  StrCpy $7 ""
+  ${For} $2 1 ${BIRDO_OUR_FILES}
+    Push $2
+    Call BirdoOurFile
+    Pop $3
+    Push "$INSTDIR\$3"
+    Call BirdoFileStamp
+    Pop $4
+    StrCpy $5 ""
+    ; "0:0 ": it is there, but empty.
+    StrCpy $6 $4 4
+    ${If} $4 == ""
+    ${OrIf} $6 == "0:0 "
+      StrCpy $5 "$3 is missing after the copy. A virus scanner may have removed it."
+    ${ElseIf} $2 = 1
+      ; Still the old exe? It has the old size and time, and it is not the packed
+      ; one: an install of the same version again has them too. NSIS keeps a packed
+      ; file's time in steps of 2 s.
+      StrLen $6 $4
+      StrCpy $6 $BirdoOldApp $6
+      ${If} $6 == $4
+        GetFileTime "$INSTDIR\$3" $4 $6
+        System::Call '*(i r1, i r0, i r6, i r4) p .r4'
+        System::Call '*$4(l .r5, l .r6)'
+        System::Free $4
+        System::Int64Op $5 - $6
+        Pop $6
+        StrCpy $5 ""
+        ${If} $6 L> 20000000
+        ${OrIf} $6 L< -20000000
+          StrCpy $5 "$3 could not be replaced."
+        ${EndIf}
+      ${EndIf}
+    ${ElseIf} $3 == "uninstall.exe"
+    ${AndIf} $4 == $BirdoOldUninstaller
+      StrCpy $5 "$3 could not be replaced."
+    ${EndIf}
+    ${If} $5 != ""
+      Push "after writing the files: $5"
+      Call BirdoLogInstallWait
+      ${If} $3 != "resources\xray.exe"
+      ${AndIf} $3 != "resources\THIRD-PARTY-NOTICES.txt"
+        StrCpy $7 $5
+        ${ExitFor}
+      ${EndIf}
+    ${EndIf}
+  ${Next}
+  StrCpy $0 $7
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Exch
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; The new version is in, or BirdoVPN goes: the second names go too, also those that
+; an earlier install had to leave because the file was in use. One that still is
+; stays until the next time.
+!macro BIRDO_DELETE_ASIDE
+  Delete "$INSTDIR\*.birdo-old"
+  Delete "$INSTDIR\resources\*.birdo-old"
+!macroend
+
+; Stop this install, with ${why} in its window. An in-app update starts BirdoVPN
+; again first (MR-3026, as BIRDO_WAIT_FOR_EXE does): its window waits for a click.
+!macro BIRDO_STOP_INSTALL why
+  ${If} $UpdateMode = 1
+    Call :birdo_update_failed
+    Abort "BirdoVPN was not updated: ${why}"
+  ${EndIf}
+  Abort "BirdoVPN was not installed: ${why}"
+!macroend
+
+; An install that stops after the old MSI was removed, because somebody took one of
+; its files in that moment, leaves no BirdoVPN at all.
+!define BIRDO_OLD_VERSION_GONE_TEXT "The old version of BirdoVPN was removed, but Windows still has one of its files in use, so the new one could not be installed. Restart Windows, then run this setup again."
+
 ; MR-3026: the step before $INSTDIR changes, for NSIS_HOOK_PREINSTALL. Waits for
 ; the exe (MR-3027). If it is still held, the template's check would stop the
 ; install now, and its window would keep the user waiting: an in-app update has
@@ -1057,10 +1941,11 @@ FunctionEnd
   ;
   ; If BirdoVPN is running by now, it leaves no note and starts nothing. The user
   ; can open it while this waits, or before closing the installer's window. It
-  ; has then started without the note and dropped the session that the update
-  ; ended. A second start would only be turned away, and the note would wait for
-  ; a later start, which has nothing to do with this update. "Running" means
-  ; running in this Windows session: there BirdoVPN's single-instance plugin
+  ; has then started without the note, and has left the session that the update
+  ; ended for the start after an update (commands/update_resume.rs). A second
+  ; start would only be turned away, and the note would wait for a later start,
+  ; which has nothing to do with this update. "Running" means running in this
+  ; Windows session: there BirdoVPN's single-instance plugin
   ; holds a mutex named "<bundle id>-sim" (tauri-plugin-single-instance; its
   ; version is pinned in src-tauri/src/vpn/mod.rs). A program that only has the
   ; file open holds none, nor does a process that only has the exe's name, and
@@ -1152,6 +2037,16 @@ FunctionEnd
     ; here, with the MSI still in place.
     !insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI"
     !insertmacro BIRDO_STOP_APP_IF_RUNNING
+    Call BirdoEndOurXray
+    ; MR-3479 (above): and each of our files must let itself be removed, or this
+    ; stops the install here, with the MSI still in place.
+    Push "removing the old MSI"
+    Push 1
+    Call BirdoMakeRoom
+    Pop $0
+    ${If} $0 != ""
+      !insertmacro BIRDO_STOP_INSTALL $0
+    ${EndIf}
     ; MR-3026: from here on the old version may be incomplete, even where its exe
     ; is still there: do not start it again.
     StrCpy $BirdoOldApp ""
@@ -1169,11 +2064,55 @@ FunctionEnd
     ${EndIf}
   ${EndIf}
 
-  ; MR-3027 (above): last, because the template's check comes right after this.
+  ; MR-3027 (above): wait for the exe, then the template's check. The template
+  ; makes it right after this hook, but by then the exe has its second name, and a
+  ; BirdoVPN that runs could not be found by it any more (MR-3479). Its own check
+  ; then has nothing left to do. MR-3664: BirdoVPN has to be closed before its
+  ; xray.exe is looked for: 1.4.45 leaves it behind only when it ends.
   !insertmacro BIRDO_WAIT_FOR_EXE "copying the files"
+  !insertmacro BIRDO_STOP_APP_IF_RUNNING
+  Call BirdoEndOurXray
+
+  ; MR-3479 (above): last, room for the new files. The template writes them next.
+  Push "writing the files"
+  Push 0
+  Call BirdoMakeRoom
+  Pop $0
+  ${If} $0 != ""
+    ${If} $BirdoMsiEraRemoved = 1
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${BIRDO_OLD_VERSION_GONE_TEXT}" /SD IDOK
+    ${EndIf}
+    !insertmacro BIRDO_STOP_INSTALL $0
+  ${EndIf}
+  ; Still, if one of them cannot be written, the install stops: no "Ignore" any
+  ; more, and exit code 2 from a silent install. .onInstFailed says which one it
+  ; was, and puts the old files back. For the template's files only:
+  ; NSIS_HOOK_POSTINSTALL ends it.
+  AllowSkipFiles off
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  AllowSkipFiles on
+  ; MR-3479 (above): is the new version there? If not, the old one comes back, with
+  ; its number: the template has already written the new one into the entry.
+  GetFileTimeLocal "${MAINBINARYSRCPATH}" $0 $1
+  Push $0
+  Push $1
+  Call BirdoLookAfterCopy
+  Pop $0
+  ${If} $0 != ""
+    Call BirdoPutBack
+    Call BirdoAppStamp
+    Pop $1
+    ${If} $1 != ""
+    ${AndIf} $1 == $BirdoOldApp
+    ${AndIf} $BirdoPriorVersion != ""
+      WriteRegStr HKLM "${BIRDO_UNINSTALL_ROOT}\BirdoVPN" "DisplayVersion" $BirdoPriorVersion
+    ${EndIf}
+    !insertmacro BIRDO_STOP_INSTALL $0
+  ${EndIf}
+  StrCpy $BirdoAside ""
+  !insertmacro BIRDO_DELETE_ASIDE
   ; MR-3026: this install went in, so a note of an earlier one that did not is
   ; out of date, and nothing after this may leave one.
   StrCpy $BirdoUpdateFailed ""
@@ -1330,6 +2269,10 @@ FunctionEnd
   ; un.BirdoDeleteWhenFree), so delete it here, retrying while it is held.
   Push "$INSTDIR\${MAINBINARYNAME}.exe"
   Call un.BirdoDeleteWhenFree
+
+  ; MR-3479: second names that an install had to leave. The template deletes only
+  ; the files that it knows, and one of these would keep the folder.
+  !insertmacro BIRDO_DELETE_ASIDE
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

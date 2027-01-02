@@ -16,6 +16,11 @@
  * exit teardown (disconnect, release the kill switch) before it installs
  * (contract §3.5).
  *
+ * macOS and Linux do the same teardown and then stay open: `install_update`
+ * returns, and the old version runs on without the VPN until the person
+ * presses Restart (`ready`). So the words before an install say on every
+ * system what it ends (`installEnds`), and there also who restarts the app.
+ *
  * HELD BY THE KILL SWITCH (MR-1824). The installer is downloaded from GitHub.
  * On macOS and Linux a kill-switch block lets the app reach only the BirdoVPN
  * control plane, deliberately, so while a block is up and no tunnel carries
@@ -30,7 +35,7 @@ import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore, type AppStateSnapshot } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
+import { selectBlockedWithoutTunnel, selectDisplayState, selectTunnelActive } from '@/store/selectors';
 import { isWindowsPlatform } from '@/utils/helpers';
 
 /** Mirrors `commands::updater::UpdateInfo` (serde camelCase). */
@@ -59,9 +64,22 @@ interface UpdaterState {
   /**
    * The install failed after Rust ended the VPN session for it, and the
    * session can be put back with one click (REVIEW-WIN-002). Under always-on
-   * Rust reconnects by itself and this stays false.
+   * Rust reconnects by itself and this stays false. The "Update required" page
+   * has no button for it: the server refuses every new connection of this
+   * version.
    */
   reconnectOffered: boolean;
+  /**
+   * MR-3026: this run began after an update that was not installed
+   * (`takeFailedUpdate`), and none has been tried since. The "Update required"
+   * page says so; elsewhere the session controller's notice does.
+   */
+  notInstalled: boolean;
+  /**
+   * The restart into the installed update: `asked` for with a click, or `held`,
+   * when BirdoVPN stayed open because the old session did not end completely.
+   */
+  restart: 'none' | 'asked' | 'held';
   appVersion: string | null;
 }
 
@@ -71,6 +89,8 @@ export const useUpdater = create<UpdaterState>(() => ({
   progress: 0,
   error: null,
   reconnectOffered: false,
+  notInstalled: false,
+  restart: 'none',
   appVersion: null,
 }));
 
@@ -82,6 +102,30 @@ const UPDATE_INSTALL_FAILED_RECONNECTING_COPY =
 /** MR-1824. Wording flagged for review in the PR. */
 export const UPDATE_WAITING_COPY =
   'The kill switch is blocking the download. You can download it once the VPN connects, or it starts by itself if you disconnect.';
+/**
+ * The same once that block is gone (`heldBlockIsGone`), in Settings. It names
+ * the two buttons of that card: after a session that ended in an error Home
+ * offers Connect, and there is no Disconnect in the window.
+ */
+export const UPDATE_WAITING_BLOCK_GONE_COPY =
+  'The Kill Switch stopped the download. To start it again, press Cancel and then Download.';
+
+export const UPDATE_CHECK_FAILED_COPY = 'Update check unavailable right now.';
+/**
+ * After a failed check or download behind a block: retrying is not the only way
+ * on. Shown for as long as that block is up (`updateErrorText`).
+ */
+export const UPDATE_BLOCKED_HINT =
+  ' The Kill Switch is blocking traffic. If it fails again, press Disconnect first and then retry.';
+const blockedHint = (): string =>
+  selectBlockedWithoutTunnel(useAppStore.getState()) ? UPDATE_BLOCKED_HINT : '';
+
+/**
+ * The text of a failed check or install, without the hint about a block that is
+ * gone: the error stays on the screen, and the session may end behind it.
+ */
+export const updateErrorText = (error: string | null, blocked: boolean): string =>
+  blocked ? error ?? '' : (error ?? '').replace(UPDATE_BLOCKED_HINT, '');
 
 /** `install_update`'s code for a download a kill-switch block holds back. */
 const HELD_BY_KILL_SWITCH = 'held_by_kill_switch';
@@ -110,6 +154,19 @@ export function heldUpdateStep(
   if (s.connectionState === 'connected') return 'ask';
   if (!selectTunnelActive(s)) return 'resume';
   return 'wait';
+}
+
+/**
+ * The block that held a waiting download back is gone, and only the session is
+ * left for a Disconnect to end (`wait` above). Rust holds a download only while
+ * a block is up, and in two states this window does not hear of that block:
+ *  - `disconnected`: it knows of no session (signed out);
+ *  - `switching`: the old tunnel still carries the traffic, so a block that is
+ *    up behind it does not count as blocking.
+ */
+export function heldBlockIsGone(s: Pick<AppStateSnapshot, 'connectionState' | 'killSwitchBlocking'>): boolean {
+  if (s.connectionState === 'disconnected' || s.connectionState === 'switching') return false;
+  return !s.killSwitchBlocking;
 }
 
 let stopWaiting: (() => void) | null = null;
@@ -160,7 +217,7 @@ function failureCopy(e: unknown): { error: string; reconnectOffered: boolean } {
   if (f.code !== 'install_failed') {
     // A pin failure lands here too: the pinned client refuses the handshake
     // rather than downloading over an unverified chain.
-    return { error: UPDATE_DOWNLOAD_FAILED_COPY, reconnectOffered: false };
+    return { error: UPDATE_DOWNLOAD_FAILED_COPY + blockedHint(), reconnectOffered: false };
   }
   return f.reconnect === 'automatic'
     ? { error: UPDATE_INSTALL_FAILED_RECONNECTING_COPY, reconnectOffered: false }
@@ -180,12 +237,69 @@ export function resetUpdater(): void {
     progress: 0,
     error: null,
     reconnectOffered: false,
+    notInstalled: false,
+    restart: 'none',
     appVersion: null,
   });
 }
 
 /** On Windows the installer exits the app, so there is no separate restart step. */
 export const installExitsApp = (): boolean => isWindowsPlatform();
+
+/** For macOS and Linux, where the app stays open after the install. */
+export const RESTART_YOURSELF_COPY =
+  'BirdoVPN does not restart by itself: press Restart when the update is installed.';
+
+/** What an install ends: the VPN (up, or on its way), only a block, or nothing. */
+export type InstallEnds = 'session' | 'block' | 'nothing';
+
+/**
+ * What an install started now would end, on every system alike. A connection
+ * error with no block is `nothing`: `selectTunnelActive` counts it, but there is
+ * no tunnel any more.
+ */
+export function installEnds(
+  s: Pick<AppStateSnapshot, 'connectionState' | 'pendingAction' | 'killSwitchBlocking'>,
+): InstallEnds {
+  if (selectBlockedWithoutTunnel(s)) return 'block';
+  const d = selectDisplayState(s);
+  return d === 'disconnected' || d === 'error' ? 'nothing' : 'session';
+}
+
+/**
+ * Beside the button that restarts into the installed update (macOS; Linux has
+ * no in-app update), by what that ends.
+ *
+ * Rust ends the session and lifts the kill switch's block before the new
+ * version starts (`updater::end_session_to_restart`): macOS starts that one,
+ * and it may not have the rights to lift a block. One left up would keep the
+ * Mac offline.
+ */
+export const RESTART_WORDS: Record<InstallEnds, string> = {
+  session:
+    'Restarting disconnects the VPN and lifts any Kill Switch block. Until BirdoVPN connects again, your internet ' +
+    'works without the VPN.',
+  block:
+    'Restarting lifts the Kill Switch block. Until BirdoVPN connects again, your internet works without the VPN.',
+  nothing: '',
+};
+
+/** Rust did not restart the app: the old session did not end completely. */
+export const RESTART_HELD_COPY =
+  'BirdoVPN has not restarted, because the VPN or the Kill Switch block could not be ended completely. Try again. ' +
+  'If that does not help, restart your Mac, then start BirdoVPN again as an administrator.';
+
+/**
+ * The click on "Restart" or "Restart to finish", and nothing else: Rust ends
+ * what is up and only then starts the new version (`restart_into_update`). The
+ * app is gone after that, so the one answer to deal with is that it stayed.
+ */
+export async function restartIntoUpdate(): Promise<void> {
+  if (useUpdater.getState().restart === 'asked') return;
+  useUpdater.setState({ restart: 'asked' });
+  const restarts = await invoke<boolean>('restart_into_update').catch(() => false);
+  if (!restarts) useUpdater.setState({ restart: 'held' });
+}
 
 export async function loadAppVersion(): Promise<void> {
   if (useUpdater.getState().appVersion) return;
@@ -218,7 +332,7 @@ export async function checkForUpdates(force = false): Promise<UpdateInfo | null>
   } catch {
     // Offline or the endpoint is down. Neutral: it says nothing about whether
     // this is the latest version.
-    useUpdater.setState({ phase: 'error', error: 'Update check unavailable right now.' });
+    useUpdater.setState({ phase: 'error', error: UPDATE_CHECK_FAILED_COPY + blockedHint() });
     return null;
   }
 }
@@ -230,7 +344,14 @@ export async function installUpdate(): Promise<void> {
 async function runInstall(retryNowIfHeld: boolean): Promise<void> {
   if (useUpdater.getState().phase === 'installing') return;
   stopWaitingForDownload();
-  useUpdater.setState({ phase: 'installing', progress: 0, error: null, reconnectOffered: false });
+  useUpdater.setState({
+    phase: 'installing',
+    progress: 0,
+    error: null,
+    reconnectOffered: false,
+    notInstalled: false,
+    restart: 'none',
+  });
   const unlisten = listen<{ downloaded: number; contentLength?: number | null }>(
     'updater-download-progress',
     (event) => {

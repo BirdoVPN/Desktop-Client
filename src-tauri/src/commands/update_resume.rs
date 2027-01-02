@@ -15,7 +15,9 @@
 //!
 //! - The in-app updater records it before it ends the session ([`record`]),
 //!   on every platform; the macOS/Linux restart into the installed update
-//!   finds that record.
+//!   finds that record. The old version runs on until that restart, and a
+//!   session begun meanwhile is recorded in its place as the restart ends it
+//!   (`updater::end_session_to_restart`, MR-3350 / MR-3170).
 //! - On WINDOWS ONLY, an exit that skips the teardown records the session
 //!   still on record ([`record_if_exit_kept_the_session`], from `main.rs`):
 //!   Restart Manager's WM_ENDSESSION, which tao turns straight into
@@ -34,9 +36,15 @@
 //!   session the user just ended. A user who chose to be disconnected is never
 //!   connected again by it. A sign-in typed in by hand discards it too: the
 //!   session belonged to whoever was signed in before.
+//! - A quit leaves a record on disk that this run could not read at its start
+//!   ([`discard_at_exit`], MR-3661). An app that runs as root records its
+//!   session as root, and the restart into the installed update runs as the
+//!   user: it can neither read that record nor bring the session back, and
+//!   quitting it, to start BirdoVPN as root again, ends no session. The start
+//!   as root finds the record then, under the limits below.
 //!
-//! At start ([`load_at_start`]) the record is read and DELETED, whatever it
-//! says: it is used once, and one that cannot be deleted, or is larger than
+//! At start ([`load_at_start`]) the record is read and DELETED (one exception
+//! below): it is used once, and one that cannot be deleted, or is larger than
 //! [`MAX_RECORD_BYTES`], is not used. It is kept for the UI only when a
 //! DIFFERENT version wrote it — the app was updated in between; the version in
 //! the record is the "last run" version — and it is at most [`MAX_AGE_SECS`]
@@ -45,8 +53,17 @@
 //! downgrade resumes too. The uninstaller stops a running app the same way
 //! (PREUNINSTALL), so an uninstall while connected leaves a record as well:
 //! "Delete the application data" removes it, a reinstall of the same version
-//! or anything after the hour drops it, and a reinstall of another version
-//! within the hour resumes the session, as an update would.
+//! does not use it, anything after the hour drops it, and a reinstall of
+//! another version within the hour resumes the session, as an update would.
+//!
+//! One record is left on disk: this version's own, signed (below) and not an
+//! hour old yet. The start that reads it may have come BEFORE the update went
+//! in. The Windows installer waits for the exe, up to half a minute (MR-3027),
+//! and whoever opens BirdoVPN meanwhile starts the old version once more. That
+//! start uses nothing, and leaves the record for the start after the update.
+//! Nor does the record stay for ever: a new
+//! session, every end of one but an update's, and the first start after the
+//! hour remove it.
 //!
 //! MR-3026, Windows: an in-app update the installer could not finish ends the
 //! app all the same, and the installer then starts the OLD version again. It
@@ -72,7 +89,7 @@
 //!
 //! The record names the server (for Multi-Hop, the entry and the exit), as
 //! `preferred_server_id` in settings.json already does, and lives from one
-//! update to the next start.
+//! update to the next start, or to the one after a start that came too early.
 //!
 //! MR-1933: it is SIGNED, with the settings key (`settings::existing_signing_keys`,
 //! which on Windows lives where no unelevated process can read it, MR-1721),
@@ -196,11 +213,15 @@ fn verifies(signed: &SignedRecord, keys: &[Vec<u8>]) -> bool {
 
 impl Record {
     /// Whether a start of `version` at `now` may act on it: the app was
-    /// updated since, or the update failed (MR-3026), and not long ago. A
-    /// record from the future (the clock moved back) is not trusted either.
+    /// updated since, or the update failed (MR-3026), and not long ago.
     fn resumable(&self, version: &str, now: i64, update_failed: bool) -> bool {
-        (self.version != version || update_failed)
-            && (0..=MAX_AGE_SECS).contains(&now.saturating_sub(self.written_at))
+        (self.version != version || update_failed) && self.fresh(now)
+    }
+
+    /// Whether it is recent enough to act on. A record from the future (the
+    /// clock moved back) is not trusted either.
+    fn fresh(&self, now: i64) -> bool {
+        (0..=MAX_AGE_SECS).contains(&now.saturating_sub(self.written_at))
     }
 }
 
@@ -227,6 +248,13 @@ struct ResumeStore {
     update_failed: AtomicBool,
     /// The same, until the UI has told the user.
     failure_untold: AtomicBool,
+    /// This start was not the one after the update and left the record on disk
+    /// for it. A session of this run takes the record's place.
+    left: AtomicBool,
+    /// MR-3661: at its start this run was refused the record on disk (root's,
+    /// and this run is not root), and no session of its own is on record yet.
+    /// Never on Windows, where every run has the same rights.
+    unread: AtomicBool,
 }
 
 impl ResumeStore {
@@ -239,6 +267,8 @@ impl ResumeStore {
             ended_by_choice: AtomicBool::new(false),
             update_failed: AtomicBool::new(false),
             failure_untold: AtomicBool::new(false),
+            left: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
         }
     }
 
@@ -280,7 +310,13 @@ impl ResumeStore {
         if update_failed {
             tracing::warn!("The last in-app update was not installed (the installer's note)");
         }
-        let found = self.dir.as_ref().and_then(|dir| self.read_once(dir));
+        // Recent, but of this very version: the update may still be going in.
+        let for_a_later_start =
+            |record: &Record| record.fresh(now) && !record.resumable(version, now, update_failed);
+        let found = self
+            .dir
+            .as_ref()
+            .and_then(|dir| self.read_once(dir, for_a_later_start));
         // LOW 3 (#287 review): close the one-time unsigned-record window on the
         // FIRST start whether or not a 1.4.47 record was found (the genuine one
         // was already read just above). Otherwise the window would stay open
@@ -324,9 +360,22 @@ impl ResumeStore {
     }
 
     fn discard(&self) {
+        self.end(false);
+    }
+
+    /// MR-3661: a quit. A record this run could not read stays where it is.
+    fn discard_at_exit(&self) {
+        self.end(self.unread.load(Ordering::SeqCst));
+    }
+
+    fn end(&self, leave_the_file: bool) {
         let mut pending = self.pending();
         self.ended_by_choice.store(true, Ordering::SeqCst);
         *pending = None;
+        if leave_the_file {
+            tracing::info!("Left the VPN session record of another user's run where it is");
+            return;
+        }
         if let Some(dir) = &self.dir {
             if dir.remove_file(FILE_NAME).is_ok() {
                 tracing::info!(
@@ -338,6 +387,15 @@ impl ResumeStore {
 
     fn session_started(&self) {
         self.ended_by_choice.store(false, Ordering::SeqCst);
+        // The user has a session again, so the one the update ended is over.
+        // Only a record this start left: never one that this run wrote.
+        if self.left.swap(false, Ordering::SeqCst) {
+            if let Some(dir) = &self.dir {
+                let _ = crate::utils::in_place(|| dir.remove_file(FILE_NAME));
+            }
+        }
+        // From here on a quit ends this run's own session.
+        self.unread.store(false, Ordering::SeqCst);
     }
 }
 
@@ -365,35 +423,57 @@ fn write_record(dir: &OwnedDir, record: &SignedRecord) -> std::io::Result<()> {
     written
 }
 
-/// Read the record and delete it. `None` when there is none, when it cannot be
-/// deleted (it would be used again), when it is larger than
-/// [`MAX_RECORD_BYTES`], when it is unreadable, or when none of `keys`
-/// signed it (MR-1933).
 impl ResumeStore {
     /// Read the record and delete it. `None` when there is none, when it
     /// cannot be deleted (it would be used again), when it is larger than
     /// [`MAX_RECORD_BYTES`], when it is unreadable, or when it is neither
     /// signed with the settings key nor the one accepted unsigned record
-    /// (MR-1933).
-    fn read_once(&self, dir: &OwnedDir) -> Option<Record> {
+    /// (MR-1933). `None` too for one the settings key signed that is
+    /// `for_a_later_start`, and only that one stays on disk.
+    fn read_once(
+        &self,
+        dir: &OwnedDir,
+        for_a_later_start: impl Fn(&Record) -> bool,
+    ) -> Option<Record> {
         let mut bytes = Vec::new();
         // At most one byte past the cap is read, and the handle is closed
         // before the delete. Both through checked handles (MR-1945): a
         // junction planted on the folder neither feeds this a file from
         // elsewhere nor has the delete remove one.
-        dir.open_rw(FILE_NAME)
-            .ok()?
-            .take(MAX_RECORD_BYTES + 1)
+        let file = match dir.open_rw(FILE_NAME) {
+            Ok(file) => file,
+            Err(e) => {
+                let refused = e.kind() == std::io::ErrorKind::PermissionDenied;
+                self.unread.store(cfg!(unix) && refused, Ordering::SeqCst);
+                return None;
+            }
+        };
+        file.take(MAX_RECORD_BYTES + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        dir.remove_file(FILE_NAME).ok()?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
+        let oversized = bytes.len() as u64 > MAX_RECORD_BYTES;
+        let signed = if oversized {
+            None
+        } else {
+            serde_json::from_slice::<SignedRecord>(&bytes).ok()
+        };
+        let ours = signed
+            .as_ref()
+            .filter(|signed| verifies(signed, &(self.keys)()))
+            .map(|signed| &signed.record);
+        if ours.is_some_and(for_a_later_start) {
+            self.left.store(true, Ordering::SeqCst);
+            tracing::info!("Left this version's VPN session record for the start after the update");
             return None;
         }
-        if let Ok(signed) = serde_json::from_slice::<SignedRecord>(&bytes) {
-            if verifies(&signed, &(self.keys)()) {
-                return Some(signed.record);
-            }
+        dir.remove_file(FILE_NAME).ok()?;
+        if oversized {
+            return None;
+        }
+        if let Some(record) = ours {
+            return Some(record.clone());
+        }
+        if signed.is_some() {
             tracing::warn!("Dropped a VPN session record that is not signed with the settings key");
             return None;
         }
@@ -559,7 +639,7 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The in-app updater, before it ends the session to install.
+/// The in-app updater, before it ends the session to install or to restart.
 pub(crate) fn record(target: &ConnectTarget) {
     STORE.record(ResumeTarget::of(target), VERSION, now());
 }
@@ -619,8 +699,9 @@ fn os_session_ending() -> bool {
 static OLD_VERSION_UNTOLD: AtomicBool = AtomicBool::new(false);
 
 /// `main.rs`, in `setup()`: read (and delete) the record, keep it for the UI if
-/// it is from an update. Here too, for the same reason — past the
-/// single-instance check, once per run — the installer's note of a failed
+/// it is from an update. One of this version's own may be left on disk for the
+/// start after the update (module docs). Here too, for the same reason — past
+/// the single-instance check, once per run — the installer's note of a failed
 /// update is taken (MR-3026).
 pub fn load_at_start() {
     #[cfg(windows)]
@@ -644,8 +725,15 @@ pub fn discard() {
     crate::utils::in_place(|| STORE.discard());
 }
 
+/// The end of a session by quitting the app (`session::end_session`): as
+/// [`discard`], but a record this run could not read stays (MR-3661).
+pub fn discard_at_exit() {
+    crate::utils::in_place(|| STORE.discard_at_exit());
+}
+
 /// A new session is on record (`AutoReconnectService::store_last_config`):
-/// an update may record it again.
+/// an update may record it again, and the record this start left on disk for
+/// a later one goes.
 pub fn session_started() {
     STORE.session_started();
 }
@@ -761,15 +849,116 @@ mod tests {
     }
 
     /// The same version starting again is no update: a crash, a shutdown, a
-    /// reinstall of the same build. The record goes, unused.
+    /// reinstall of the same build. It uses nothing. But the user may also have
+    /// opened it while the installer still waited, so the record stays for the
+    /// start after the update, which resumes the session once.
     #[test]
-    fn a_start_of_the_same_version_drops_the_record() {
+    fn a_start_before_the_update_leaves_the_record_for_the_one_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        store(&dir).record(single("node-7"), "1.4.47", T);
+        for early in [T + 10, T + 20] {
+            let next = store(&dir);
+            next.load(None, "1.4.47", early);
+            assert!(path.exists(), "deleted by a start before the update");
+            assert_eq!(next.take("1.4.47", early + 1), None, "no update yet");
+        }
+
+        let updated = store(&dir);
+        updated.load(None, "1.4.48", T + 60);
+        assert!(!path.exists());
+        assert_eq!(updated.take("1.4.48", T + 61), Some(single("node-7")));
+        assert_eq!(updated.take("1.4.48", T + 62), None, "taken once");
+    }
+
+    /// The same for an update that did not go in in the end: the start that has
+    /// the installer's note (MR-3026) still finds the session.
+    #[test]
+    fn a_start_before_a_failed_update_leaves_the_record_for_the_one_with_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        store(&dir).record(single("node-7"), "1.4.57", T);
+        store(&dir).load(None, "1.4.57", T + 10);
+
+        let after = store(&dir);
+        after.load(Some("1.4.58"), "1.4.57", T + 40);
+        assert!(!dir.path().join(FILE_NAME).exists());
+        assert_eq!(after.take("1.4.57", T + 41), Some(single("node-7")));
+        assert!(after.failure_untold.load(Ordering::SeqCst));
+    }
+
+    /// A record that was left does not stay for ever. The first start after the
+    /// hour deletes it, whatever its version, and so do a start whose clock
+    /// moved back, a new session of the run that left it, and every end of a
+    /// session but an update's.
+    #[test]
+    fn a_record_that_was_left_does_not_stay_for_ever() {
+        let is_there = |dir: &tempfile::TempDir| dir.path().join(FILE_NAME).exists();
+        let left = || {
+            let dir = tempfile::tempdir().unwrap();
+            store(&dir).record(single("node-7"), "1.4.47", T);
+            let early = store(&dir);
+            early.load(None, "1.4.47", T + 10);
+            assert!(is_there(&dir), "deleted by a start before the update");
+            (dir, early)
+        };
+
+        let (dir, _) = left();
+        store(&dir).load(None, "1.4.47", T + MAX_AGE_SECS);
+        assert!(is_there(&dir), "the hour is not over");
+        store(&dir).load(None, "1.4.47", T + MAX_AGE_SECS + 1);
+        assert!(!is_there(&dir), "still there after the hour");
+
+        let (dir, _) = left();
+        store(&dir).load(None, "1.4.47", T - 1);
+        assert!(!is_there(&dir), "written in the future");
+
+        let (dir, early) = left();
+        early.session_started();
+        assert!(!is_there(&dir), "outlived a new session");
+
+        let (dir, early) = left();
+        early.discard();
+        assert!(!is_there(&dir), "outlived a Quit");
+    }
+
+    /// The session of the run that left a record takes its place, and a later
+    /// session of that run does not delete what the run recorded itself.
+    #[test]
+    fn a_session_of_the_run_that_left_a_record_takes_its_place() {
         let dir = tempfile::tempdir().unwrap();
         store(&dir).record(single("node-7"), "1.4.47", T);
-        let next = store(&dir);
-        next.load(None, "1.4.47", T + 10);
-        assert!(!dir.path().join(FILE_NAME).exists());
-        assert_eq!(next.take("1.4.47", T + 11), None);
+        let early = store(&dir);
+        early.load(None, "1.4.47", T + 10);
+        early.session_started();
+        early.record(single("node-8"), "1.4.47", T + 20);
+        early.session_started();
+
+        let updated = store(&dir);
+        updated.load(None, "1.4.48", T + 60);
+        assert_eq!(updated.take("1.4.48", T + 61), Some(single("node-8")));
+    }
+
+    /// Only a record the settings key signed is left: a start of the same
+    /// version deletes every other one, as any start does.
+    #[test]
+    fn a_start_before_the_update_leaves_only_a_signed_record() {
+        let own = || record_ver(single("node-7"), "1.4.57");
+        let mut oversized = signed_bytes(own(), *KEY);
+        oversized.resize(MAX_RECORD_BYTES as usize + 1, b' ');
+        for (what, bytes) in [
+            ("unsigned", unsigned_bytes(&own())),
+            ("another key", signed_bytes(own(), *OTHER)),
+            ("oversized", oversized),
+            ("unreadable", b"{\"record\":".to_vec()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE_NAME);
+            fs::write(&path, &bytes).unwrap();
+            let s = store(&dir);
+            s.load(None, "1.4.57", T + 5);
+            assert!(!path.exists(), "{what}: left on disk");
+            assert_eq!(s.take("1.4.57", T + 6), None, "{what}: resumed");
+        }
     }
 
     /// MR-3026: an in-app update that did not go in started the old version
@@ -786,7 +975,7 @@ mod tests {
         assert_eq!(next.take("1.4.57", T + 42), None, "taken once");
 
         // The note is gone by then: the next start of this version is a crash's
-        // or a shutdown's, and drops the record.
+        // or a shutdown's, and uses nothing.
         store(&dir).record(single("node-7"), "1.4.57", T + 100);
         let after = store(&dir);
         after.load(None, "1.4.57", T + 110);
@@ -931,13 +1120,14 @@ mod tests {
             };
             let session =
                 json!({ "kind": "singleHop", "serverId": "node-7", "updateFailed": true });
+            let back = json!([true, false, session, null]);
             let told = json!([true, false, null, null]);
             let nothing = json!([false, false, null, null]);
 
             // Connected when the update began: told once, and the session comes back.
             run("update");
             the_installer_fails();
-            assert_eq!(start(), json!([true, false, session, null]));
+            assert_eq!(start(), back);
             assert_eq!(note(), None, "the note is still there");
             assert_eq!(start(), nothing, "the second start");
 
@@ -946,12 +1136,14 @@ mod tests {
             assert_eq!(start(), told);
             assert_eq!(note(), None, "the note is still there");
 
-            // The app ended some other way, so there is no note: nothing comes
-            // back, and not after a later update that fails either.
+            // Somebody opened the app while the installer still waited, so there is
+            // no note yet: nothing comes back, and the record stays for the start
+            // that has the note. That one uses it up.
             run("update");
-            assert_eq!(start(), nothing, "no note");
+            assert_eq!(start(), nothing, "no note yet");
             the_installer_fails();
-            assert_eq!(start(), told);
+            assert_eq!(start(), back, "the start with the note");
+            assert_eq!(start(), nothing, "the start after it");
 
             fs::remove_file(&key_file).unwrap();
         }
@@ -1034,6 +1226,71 @@ mod tests {
         found.load(None, "1.4.48", T + 5);
         found.discard();
         assert_eq!(found.take("1.4.48", T + 6), None);
+
+        // A quit too: this run's own session, or a record it has read.
+        let quits = store(&dir);
+        quits.record(single("node-7"), "1.4.47", T);
+        quits.discard_at_exit();
+        assert!(!dir.path().join(FILE_NAME).exists());
+        quits.record(single("node-7"), "1.4.47", T);
+        assert!(
+            !dir.path().join(FILE_NAME).exists(),
+            "recorded after a quit"
+        );
+    }
+
+    /// A run that is refused the record on disk, as one without root is
+    /// refused root's: mode 0 keeps the file's own user out as well (not
+    /// root, which these tests do not run as).
+    #[cfg(unix)]
+    fn refused_the_record(dir: &tempfile::TempDir) -> ResumeStore {
+        store(dir).record(single("node-7"), "1.4.58", T);
+        open_to(dir, 0);
+        let run = store(dir);
+        run.load(None, "1.4.59", T + 30);
+        assert_eq!(run.take("1.4.59", T + 31), None);
+        assert!(dir.path().join(FILE_NAME).exists());
+        run
+    }
+
+    #[cfg(unix)]
+    fn open_to(dir: &tempfile::TempDir, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(dir.path().join(FILE_NAME), mode).unwrap();
+    }
+
+    /// MR-3661: the app updated itself as root, and the restart runs as the
+    /// user. Quitting that run, to start BirdoVPN as root again, leaves root's
+    /// record for the start that can read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_leaves_a_record_this_run_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        refused_the_record(&dir).discard_at_exit();
+        assert!(dir.path().join(FILE_NAME).exists());
+
+        open_to(&dir, 0o600);
+        let root = store(&dir);
+        root.load(None, "1.4.59", T + 120);
+        assert_eq!(root.take("1.4.59", T + 121), Some(single("node-7")));
+        assert!(!dir.path().join(FILE_NAME).exists(), "used once");
+    }
+
+    /// MR-3661: every other end of a session (a sign-out, a sign-in typed in
+    /// by hand) ends that record too, and so does a quit once this run has had
+    /// a session of its own.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_quit_without_a_session_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        refused_the_record(&dir).discard();
+        assert!(!dir.path().join(FILE_NAME).exists());
+
+        let run = refused_the_record(&dir);
+        run.session_started();
+        run.discard_at_exit();
+        assert!(!dir.path().join(FILE_NAME).exists());
     }
 
     /// Review of #276, L1: Disconnect discards first and clears the session on
@@ -1454,6 +1711,15 @@ mod tests {
             .expect("discard");
         let teardown = end.find("spawn(tear_down(").expect("teardown");
         assert!(guard < discard && discard < teardown);
+        // MR-3661: a quit, and nothing else, may leave a record on disk.
+        let quit = end
+            .find("if reason == EndReason::AppExit {")
+            .expect("the quit");
+        let leaves = end
+            .find("crate::commands::update_resume::discard_at_exit();")
+            .expect("its own discard");
+        assert!(quit < leaves && leaves < guard);
+        assert_eq!(end.matches("discard_at_exit").count(), 1);
     }
 
     /// main.rs loads the record at start, records at an exit that skipped the

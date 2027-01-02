@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { IpcError, LiveMultiHop, VpnPhase, VpnState, VpnStats, VpnStatus } from '@/lib/ipc';
+import { sessionEnded } from '@/lib/asking-session';
+import type { EndedWithSignIn, IpcError, LiveMultiHop, VpnPhase, VpnState, VpnStats, VpnStatus } from '@/lib/ipc';
 import { giveUpKind, type GiveUpKind } from '@/lib/errors';
 import type { PlanGates, PlanId, PlanPrice } from '@/lib/plan';
 import type { SelectionOrigin } from '@/lib/server-choice';
@@ -57,6 +58,8 @@ export interface AccountInfo {
    * through `lib/plan.ts`, whose rank is `null` for unknown.
    */
   plan: string | null;
+  /** When that plan was asked for (`Date.now()`), `null` while it is not known. */
+  planAskedAt: number | null;
   accountId: string | null;
   maxDevices: number;
   activeDevices: number;
@@ -82,6 +85,10 @@ export interface AccountInfo {
   /** Credit days kept for after the card subscription ends, and when access then ends. */
   creditDays: number | null;
   accessUntil: string | null;
+  /** MR-3307: a store could not take the last payment and is still trying. `null` from an older server. */
+  inGracePeriod: boolean | null;
+  /** Who takes the money for the plan (`WEB`, `APPLE_APP_STORE`, `GOOGLE_PLAY`): names the store of a failed payment. */
+  planSource: string | null;
   /**
    * Whether the account has a password. SSO accounts have none, so the UI must
    * not demand one from them. Defaults to `true` so an unknown identity keeps
@@ -170,9 +177,10 @@ export interface AppSettings {
   dnsFiltering: boolean;
   // LOCKDOWN (always-on kill switch, Windows WFP). ON by default on Windows
   // (Rust `AppSettings::default()`, desktop #34); switchable in Settings ›
-  // Privacy & Security › "Always-on Kill Switch" (Windows only, applies from
-  // the next connection). Carried in the store so settings saves round-trip it
-  // instead of silently resetting the persisted flag to the Rust serde default.
+  // Privacy & Security › "Always-on Kill Switch" (Windows only, `setAlwaysOn`).
+  // What the session has is `killSwitchAlwaysOn`. Carried in the store so
+  // settings saves round-trip it instead of silently resetting the persisted
+  // flag to the Rust serde default.
   lockdownMode: boolean;
   // The diagnostic log kept on this device (birdo.log + crash files, MR-808).
   // ON by default (Rust `AppSettings::file_logging_enabled`); Settings ›
@@ -218,10 +226,24 @@ export interface Notice {
   tone: 'info' | 'danger';
   actionLabel?: string;
   onAction?: () => void;
+  /**
+   * Does not leave by itself: only when it is closed or its action is used,
+   * when another notice comes, or at sign-out. For the one text that is too
+   * long to be read in the time a notice has.
+   */
+  stays?: true;
 }
 
-/** Why the last session ended, for Login's banner. */
-export type SessionEndedReason = 'expired' | 'revoked' | 'deleted';
+/**
+ * Why the last session ended, for Login's banner. MR-3300: the two
+ * `signed_out_*` are the server's own codes for a sign-in it ended itself.
+ */
+export type SessionEndedReason =
+  | 'expired'
+  | 'revoked'
+  | 'deleted'
+  | 'signed_out_session_limit'
+  | 'signed_out_device_conflict';
 
 export interface AppState {
   // Auth
@@ -233,6 +255,13 @@ export interface AppState {
    * `deleted`: a retried deletion found the account already gone (MR-2483).
    */
   sessionEndedReason: SessionEndedReason | null;
+  /** What was on and ended with that sign-in: Login says it too. */
+  vpnEndedWithSignIn: EndedWithSignIn | null;
+  /**
+   * The stores that go on billing an account that has just been deleted, until
+   * the user has read it (`StillBillingDialog`).
+   */
+  stillBilling: readonly string[] | null;
 
   // Consent
   /**
@@ -251,6 +280,23 @@ export interface AppState {
   reconnectAttempt: number | null;
   reconnectMax: number | null;
   killSwitchBlocking: boolean;
+  /** The session has ended, and its block is being lifted, or is gone (`VpnStatus`). */
+  killSwitchEnding: boolean;
+  killSwitchLifted: boolean;
+  /**
+   * Whether this session has the always-on mode (`VpnStatus.killSwitchAlwaysOn`).
+   * `settings.lockdownMode` is the switch, which may be ahead of it. `null` =
+   * not said.
+   */
+  killSwitchAlwaysOn: boolean | null;
+  /** Something other than BirdoVPN answers website names (`VpnStatus`). Home says so. */
+  namesElsewhere: boolean;
+  /**
+   * What protects a session that could not hold the always-on block, as Rust's
+   * `always-on-unavailable` said: the standard kill switch, or nothing at all.
+   * It stands until the switch is turned on anew, or the session ends.
+   */
+  alwaysOnFallback: 'standard' | 'none' | null;
   /** The error Rust attached to the status (contract §1: non-null iff `error`). */
   vpnError: IpcError | null;
   /**
@@ -329,6 +375,8 @@ export interface AppState {
   settingsHydrated: boolean;
   /** The saved settings are root's and this start is not root (`loadSettings`). */
   settingsAdminOwned: boolean;
+  /** Linux: the sign-in is in a file, the keyring does not answer (`loadSignInFile`). */
+  signInInFile: boolean;
   /** A live `reapply_vpn_settings` is in flight (VPN Settings says so). */
   reapplying: boolean;
 
@@ -470,6 +518,7 @@ export interface AppState {
 const defaultAccount: AccountInfo = {
   email: null,
   plan: null,
+  planAskedAt: null,
   accountId: null,
   maxDevices: 0,
   activeDevices: 0,
@@ -482,6 +531,8 @@ const defaultAccount: AccountInfo = {
   renews: null,
   creditDays: null,
   accessUntil: null,
+  inGracePeriod: null,
+  planSource: null,
   hasPassword: true,
   isAnonymous: null,
   accountNumber: null,
@@ -565,6 +616,11 @@ const idleConnection = {
   reconnectAttempt: null,
   reconnectMax: null,
   killSwitchBlocking: false,
+  killSwitchEnding: false,
+  killSwitchLifted: false,
+  killSwitchAlwaysOn: null as boolean | null,
+  namesElsewhere: false,
+  alwaysOnFallback: null as 'standard' | 'none' | null,
   vpnError: null,
   commandError: null,
   giveUp: null,
@@ -600,6 +656,8 @@ export const useAppStore = create<AppState>()(
       isLoading: false,
       userEmail: null,
       sessionEndedReason: null,
+      vpnEndedWithSignIn: null,
+      stillBilling: null,
       acceptedConsentVersion: 0,
       isOnline: true,
       account: { ...defaultAccount },
@@ -622,6 +680,7 @@ export const useAppStore = create<AppState>()(
       settings: { ...defaultSettings },
       settingsHydrated: false,
       settingsAdminOwned: false,
+      signInInFile: false,
       reapplying: false,
 
       // See the AppState doc comment: unknown until the server says (owner
@@ -647,7 +706,9 @@ export const useAppStore = create<AppState>()(
       setAuthenticated: (auth) => set({ isAuthenticated: auth }),
       setLoading: (loading) => set({ isLoading: loading }),
       setUserEmail: (email) => set({ userEmail: email }),
-      setSessionEndedReason: (sessionEndedReason) => set({ sessionEndedReason }),
+      // Null is the next sign-in, and what ended with the last one goes with it.
+      setSessionEndedReason: (sessionEndedReason) =>
+        set({ sessionEndedReason, ...(sessionEndedReason === null ? { vpnEndedWithSignIn: null } : {}) }),
       acceptConsent: () => set({ acceptedConsentVersion: CONSENT_VERSION }),
       setAccount: (partial) => set((state) => ({ account: { ...state.account, ...partial } })),
       setPlanStatus: (planStatus) => set({ planStatus }),
@@ -667,6 +728,11 @@ export const useAppStore = create<AppState>()(
         if (st.reconnectAttempt !== s.reconnectAttempt) patch.reconnectAttempt = st.reconnectAttempt;
         if (st.reconnectMax !== s.reconnectMax) patch.reconnectMax = st.reconnectMax;
         if (st.killSwitchBlocking !== s.killSwitchBlocking) patch.killSwitchBlocking = st.killSwitchBlocking;
+        if (st.killSwitchEnding !== s.killSwitchEnding) patch.killSwitchEnding = st.killSwitchEnding;
+        if (st.killSwitchLifted !== s.killSwitchLifted) patch.killSwitchLifted = st.killSwitchLifted;
+        if (st.killSwitchAlwaysOn !== s.killSwitchAlwaysOn) patch.killSwitchAlwaysOn = st.killSwitchAlwaysOn;
+        if (st.namesElsewhere !== s.namesElsewhere) patch.namesElsewhere = st.namesElsewhere;
+        if (st.state === 'disconnected' && s.alwaysOnFallback) patch.alwaysOnFallback = null;
         if (st.serverId !== s.liveServerId) patch.liveServerId = st.serverId;
         if (st.serverOrigin !== s.liveServerOrigin) patch.liveServerOrigin = st.serverOrigin;
         if (st.serverName !== s.liveServerName) patch.liveServerName = st.serverName;
@@ -701,7 +767,9 @@ export const useAppStore = create<AppState>()(
       setConnectionState: (connectionState) =>
         set({
           connectionState,
-          ...(connectionState !== 'error' ? { vpnError: null, commandError: null, giveUp: null } : {}),
+          ...(connectionState !== 'error'
+            ? { vpnError: null, commandError: null, giveUp: null, killSwitchEnding: false, killSwitchLifted: false }
+            : {}),
           ...(connectionState === 'disconnected' ? { killSwitchBlocking: false } : {}),
         }),
       setPendingAction: (pendingAction) => set({ pendingAction }),
@@ -766,7 +834,8 @@ export const useAppStore = create<AppState>()(
       pushRoute: (route) => set((state) => ({ navStack: [...state.navStack, route] })),
       popRoute: () => set((state) => ({ navStack: state.navStack.slice(0, -1) })),
 
-      logout: () =>
+      logout: () => {
+        sessionEnded();
         set((state) => ({
           isAuthenticated: false,
           userEmail: null,
@@ -805,7 +874,8 @@ export const useAppStore = create<AppState>()(
           // deep screen (settings/server list) on next login.
           tab: 'home' as TabId,
           navStack: [],
-        })),
+        }));
+      },
     }),
     {
       name: 'birdo-vpn-storage',

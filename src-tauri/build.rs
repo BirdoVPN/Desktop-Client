@@ -27,8 +27,10 @@ const APP_COMMANDS: &[&str] = &[
     "rotate_anonymous_number_confirm",
     "cancel_signup_proof",
     "native_oauth_login",
+    "cancel_native_oauth",
     "logout",
     "get_auth_state",
+    "is_sign_in_in_file",
     "verify_2fa",
     "delete_account",
     "deletion_preflight",
@@ -59,12 +61,14 @@ const APP_COMMANDS: &[&str] = &[
     // Kill switch
     "get_killswitch_status",
     "set_killswitch_live",
+    "kill_switch_hold_shown",
     // Split Tunneling
     "list_installed_apps",
     // Auto-updater
     "get_app_version",
     "check_for_updates",
     "install_update",
+    "restart_into_update",
     "get_required_update",
     "take_update_resume",
     "take_failed_update",

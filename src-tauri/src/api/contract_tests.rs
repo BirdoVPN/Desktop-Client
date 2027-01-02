@@ -29,6 +29,9 @@
 //! `refusalReason` has a decided error on both dial paths, and a reason this
 //! build does not know is handled as a refusal without one.
 //!
+//! And the connect answer itself (`$defs/ConnectResponse`): every property is
+//! either read or listed as deliberately unread, on both dial paths.
+//!
 //! Fixtures come from the REAL producers wherever one exists
 //! (`utils::get_device_id`, `birdo_pq::PqSession`,
 //! `commands::vpn::generate_wireguard_keypair`, `attestation::platform` /
@@ -67,10 +70,8 @@ const MULTI_HOP: &str = "MultiHopConnectRequest";
 /// unnoticed for a release.
 const CONNECT_KNOWN_UNSENT: &[&str] = &["integrityToken"];
 
-/// As above for `/vpn/multi-hop/connect`. Adaptive Transport's
-/// `fallbackReason` retry (commands/vpn.rs) only rebuilds single-hop sessions,
-/// so the multi-hop body never carries it.
-const MULTI_HOP_KNOWN_UNSENT: &[&str] = &["integrityToken", "fallbackReason"];
+/// As above for `/vpn/multi-hop/connect`.
+const MULTI_HOP_KNOWN_UNSENT: &[&str] = &["integrityToken"];
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -252,6 +253,7 @@ fn full_multi_hop_request() -> MultiHopConnectRequest {
         &crate::utils::get_device_name(),
         &real_wireguard_public_key(),
         true,
+        Some(crate::commands::vpn::FALLBACK_HANDSHAKE_TIMEOUT),
         true,
         Some(real_pq_public_key()),
         true,
@@ -361,7 +363,7 @@ fn a_rebuild_names_the_key_it_rides() {
                     .riding(riding),
             ),
             body(
-                &build_multi_hop_request("a", "b", "d", "k", false, false, None, false, None)
+                &build_multi_hop_request("a", "b", "d", "k", false, None, false, None, false, None)
                     .riding(riding),
             ),
         ]
@@ -377,7 +379,8 @@ fn a_rebuild_names_the_key_it_rides() {
 
 /// Every reason the server has for not rebuilding is known here. One is
 /// answered with an ordinary request (`commands::session::ask_server`); the
-/// others end the switch, and the old tunnel works on.
+/// others end the switch, and the old tunnel works on. One of those is about
+/// the route, and says what to do.
 #[test]
 fn every_rebuild_refusal_is_decided() {
     use super::types::{ConnectResponse, MultiHopConnectResponse, UNKNOWN_CURRENT_KEY};
@@ -398,6 +401,15 @@ fn every_rebuild_refusal_is_decided() {
     for reason in decided {
         let refused = json!({ "success": false, "message": "No.", "rebuildRefused": reason });
         assert_valid(CONNECT_RESPONSE, &refused);
+        let on_a_route = match reason {
+            "same-entry-exit-change" => IpcErrorCode::MultiHopExitChange,
+            _ => IpcErrorCode::ServerUnavailable,
+        };
+        assert_eq!(
+            connect_refusal_codes(&refused),
+            [IpcErrorCode::ServerUnavailable, on_a_route],
+            "{reason}"
+        );
         let single: ConnectResponse = serde_json::from_value(refused.clone()).unwrap();
         let multi: MultiHopConnectResponse = serde_json::from_value(refused).unwrap();
         for read in [single, multi.into()] {
@@ -439,6 +451,7 @@ fn minimal_dial_bodies_validate() {
         "Windows Desktop (abcdef)",
         &real_wireguard_public_key(),
         false,
+        None,
         false,
         None,
         false,
@@ -511,7 +524,7 @@ fn every_required_property_is_present_on_the_minimal_bodies() {
         );
     }
     let multi = body(&build_multi_hop_request(
-        "entry", "exit", "d", "k", false, false, None, false, None,
+        "entry", "exit", "d", "k", false, None, false, None, false, None,
     ));
     let required = def_required(MULTI_HOP);
     // The contract does require these two; if it ever stops, this test is no
@@ -559,7 +572,7 @@ fn device_id_is_sent_on_connect_and_multi_hop_and_matches_login() {
         (
             "multi-hop",
             body(&build_multi_hop_request(
-                "entry", "exit", "d", "k", false, false, None, false, None,
+                "entry", "exit", "d", "k", false, None, false, None, false, None,
             )),
         ),
     ] {
@@ -715,34 +728,46 @@ fn value_constraints_are_enforced_not_just_keys() {
 }
 
 /// The Adaptive Transport constants are the contract enum, spelled exactly;
-/// the underscore spelling — the natural Rust slip — is refused.
+/// the underscore spelling — the natural Rust slip — is refused. On both
+/// routes: the Multi-Hop retry sends them too (MR-3520).
 #[test]
 fn fallback_reason_constants_are_the_contract_enum() {
-    let allowed: BTreeSet<String> = def(CONNECT)["properties"]["fallbackReason"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
+    let sent = |reason: &str| {
+        let key = real_wireguard_public_key();
+        let why = Some(reason);
+        [
+            (
+                CONNECT,
+                body(&build_connect_request(
+                    "n", "d", None, None, why, None, None, false, None,
+                )),
+            ),
+            (
+                MULTI_HOP,
+                body(&build_multi_hop_request(
+                    "a", "b", "d", &key, false, why, false, None, false, None,
+                )),
+            ),
+        ]
+    };
     for reason in [
         crate::commands::vpn::FALLBACK_HANDSHAKE_TIMEOUT,
         crate::commands::vpn::FALLBACK_TRANSPORT_BLOCKED,
     ] {
-        assert!(
-            allowed.contains(reason),
-            "{reason} not in contract enum {allowed:?}"
-        );
-        let req =
-            build_connect_request("n", "d", None, None, Some(reason), None, None, false, None);
-        assert_valid(CONNECT, &Value::Object(body(&req)));
+        for (route, body) in sent(reason) {
+            assert_eq!(body.get("fallbackReason"), Some(&json!(reason)), "{route}");
+            assert_valid(route, &Value::Object(body));
+        }
     }
-    let kinds = error_kinds(CONNECT, &json!({ "fallbackReason": "handshake_timeout" }));
-    assert!(
-        kinds
-            .iter()
-            .any(|k| matches!(k, ValidationErrorKind::Enum { .. })),
-        "{kinds:?}"
-    );
+    for (route, body) in sent("handshake_timeout") {
+        let kinds = error_kinds(route, &Value::Object(body));
+        assert!(
+            kinds
+                .iter()
+                .any(|k| matches!(k, ValidationErrorKind::Enum { .. })),
+            "{route}: {kinds:?}"
+        );
+    }
 }
 
 /// The real ML-KEM-1024 public key encoding lands inside the contract's
@@ -824,6 +849,7 @@ fn dns_filtering_true_is_sent_on_both_dial_paths_when_enabled() {
         "d",
         &real_wireguard_public_key(),
         false,
+        None,
         false,
         None,
         true,
@@ -847,7 +873,7 @@ fn dns_filtering_is_absent_on_both_dial_paths_when_off() {
         "OFF must be absent, not false: {connect:?}"
     );
     let multi = body(&build_multi_hop_request(
-        "entry", "exit", "d", "k", false, false, None, false, None,
+        "entry", "exit", "d", "k", false, None, false, None, false, None,
     ));
     assert!(
         !multi.contains_key("dnsFiltering"),
@@ -1176,16 +1202,18 @@ fn connect_refusal_codes(body: &Value) -> [IpcErrorCode; 2] {
         .unwrap_or_else(|e| panic!("desktop's ConnectResponse refused {body}: {e}"));
     let multi: MultiHopConnectResponse = serde_json::from_str(&body.to_string())
         .unwrap_or_else(|e| panic!("desktop's MultiHopConnectResponse refused {body}: {e}"));
-    [single, ConnectResponse::from(multi)].map(|response| {
-        assert!(!response.success, "{body}");
+    let multi = ConnectResponse::from(multi);
+    assert!(!single.success && !multi.success, "{body}");
+    [
         IpcError::connect_refused_with(
-            response.message.as_deref().unwrap_or_default(),
-            response.quota_exceeded,
-            response.refusal_reason.as_deref(),
-            response.account_restriction.as_ref(),
+            single.message.as_deref().unwrap_or_default(),
+            single.quota_exceeded,
+            single.refusal_reason.as_deref(),
+            single.account_restriction.as_ref(),
         )
-        .code
-    })
+        .code,
+        IpcError::multi_hop_refused(&multi, "a", "b").code,
+    ]
 }
 
 /// A re-vendored contract with a refusal reason desktop has not decided on
@@ -1232,7 +1260,12 @@ fn each_connect_refusal_body_is_the_contracts_shape_and_maps_as_decided() {
             validator_for(CONNECT_REFUSAL).is_valid(&body["refusalReason"]),
             "{reason}"
         );
-        assert_eq!(connect_refusal_codes(&body), [code, code], "{reason}");
+        // On the Multi-Hop path "plan" is about the route (MR-3510).
+        let multi_hop = match code {
+            IpcErrorCode::SubscriptionRequired => IpcErrorCode::MultiHopNotInPlan,
+            same => same,
+        };
+        assert_eq!(connect_refusal_codes(&body), [code, multi_hop], "{reason}");
     }
 }
 
@@ -1420,6 +1453,138 @@ fn an_unknown_or_absent_connect_refusal_is_handled_as_before() {
     }
 }
 
+// ── what desktop does not read of a connect answer ──────────────────────────
+
+/// Properties of the connect answer that desktop does NOT read on either dial
+/// path, each with its reason. `a.b` is `b` inside the object `a`. When the
+/// backend adds a property, or a model stops reading one, the test below fails
+/// with its name and someone DECIDES (read it, or add it here with a reason).
+///
+/// "Read" means that the model decodes it, and clippy refuses a decoded field
+/// that nothing uses. Two are decoded and left unused on purpose, with the
+/// reason in place: `xrayFlow` (`commands::vpn`) and all of `serverNode` but
+/// its `name` (`types::ServerNodeInfo`).
+const CONNECT_ANSWER_UNREAD: &[(&str, &str)] = &[
+    (
+        "config",
+        "the same tunnel once more, as text: desktop builds its config from the single fields",
+    ),
+    (
+        "privateKey",
+        "desktop makes its key pair itself and never takes one from the server (C-24)",
+    ),
+    (
+        "deferredKeyId",
+        "the key a rebuild kept: desktop named it itself, in currentKeyId, and gives it back",
+    ),
+    (
+        "deviceNotice.code",
+        "it has one value: desktop goes by the notice being there and shows its message",
+    ),
+];
+
+/// As above, on Multi-Hop only.
+const MULTI_HOP_ANSWER_UNREAD: &[(&str, &str)] = &[(
+    "serverNode",
+    "the entry server alone: the multiHop block names both, and that is the one checked and shown",
+)];
+
+/// Values the contract accepts for a property: every enum value, both
+/// booleans, or one of its type; an object comes with all its properties.
+fn answer_samples(schema: &Value) -> Vec<Value> {
+    let schema = resolved(schema);
+    if let Some(values) = schema["enum"].as_array() {
+        return values.clone();
+    }
+    match schema["type"].as_str() {
+        Some("boolean") => vec![json!(true), json!(false)],
+        Some("number" | "integer") => vec![json!(1234)],
+        Some("string") => vec![json!("a value")],
+        Some("array") => vec![json!(["a value"])],
+        Some("object") => {
+            let properties = schema["properties"]
+                .as_object()
+                .expect("an object lists its properties");
+            let all: Map<String, Value> = properties
+                .iter()
+                .map(|(key, inner)| (key.clone(), answer_samples(inner).remove(0)))
+                .collect();
+            vec![Value::Object(all)]
+        }
+        other => panic!("no sample for a connect answer property of type {other:?}: add one"),
+    }
+}
+
+/// The properties of the connect answer that change nothing in what `decode`
+/// makes of a body, whatever value they have.
+fn answer_properties_unread(decode: impl Fn(&Value) -> String) -> BTreeSet<String> {
+    let base = json!({ "success": true });
+    let with = |key: &str, value: Value| {
+        let mut b = base.clone();
+        b[key] = value;
+        b
+    };
+    let mut unread = BTreeSet::new();
+    for key in def_properties(CONNECT_RESPONSE) {
+        let bodies: Vec<Value> = answer_samples(&def(CONNECT_RESPONSE)["properties"][&key])
+            .into_iter()
+            .map(|sample| with(&key, sample))
+            .collect();
+        for b in &bodies {
+            assert_valid(CONNECT_RESPONSE, b);
+        }
+        if bodies.iter().all(|b| decode(b) == decode(&base)) {
+            unread.insert(key);
+            continue;
+        }
+        for inner in bodies[0][&key].as_object().into_iter().flat_map(Map::keys) {
+            let mut other = bodies[0].clone();
+            other[&key][inner] = json!("another value");
+            if decode(&other) == decode(&bodies[0]) {
+                unread.insert(format!("{key}.{inner}"));
+            }
+        }
+    }
+    unread
+}
+
+/// What desktop leaves unread of a connect answer is EXACTLY the documented
+/// lists, on both dial paths: a new backend property, a model that stops
+/// reading one, and a listed one that is read by now all fail here by name.
+#[test]
+fn every_connect_answer_property_is_read_or_known_unread() {
+    use super::types::{ConnectResponse, MultiHopConnectResponse};
+    let names = |lists: &[&[(&str, &str)]]| -> BTreeSet<String> {
+        lists
+            .iter()
+            .flat_map(|list| list.iter())
+            .map(|(name, _)| name.to_string())
+            .collect()
+    };
+    let single = answer_properties_unread(|b| {
+        let read: ConnectResponse = serde_json::from_value(b.clone())
+            .unwrap_or_else(|e| panic!("single-hop refused {b}: {e}"));
+        format!("{read:?}")
+    });
+    assert_eq!(
+        single,
+        names(&[CONNECT_ANSWER_UNREAD]),
+        "what desktop does not read of a connect answer changed: decide, then update \
+         CONNECT_ANSWER_UNREAD"
+    );
+    let multi = answer_properties_unread(|b| {
+        let read: MultiHopConnectResponse = serde_json::from_value(b.clone())
+            .unwrap_or_else(|e| panic!("multi-hop refused {b}: {e}"));
+        format!("{:?}", ConnectResponse::from(read))
+    });
+    assert_eq!(
+        multi,
+        names(&[CONNECT_ANSWER_UNREAD, MULTI_HOP_ANSWER_UNREAD]),
+        "what desktop does not read of a Multi-Hop answer changed: decide, then update \
+         MULTI_HOP_ANSWER_UNREAD"
+    );
+}
+
 // ── heartbeat replies (MR-1638) ─────────────────────────────────────────────
 
 const HEARTBEAT: &str = "HeartbeatResponse";
@@ -1521,14 +1686,17 @@ fn in_grace(mut reply: Value, seconds: u64) -> Value {
 /// Every reason in `$defs/HeartbeatReason`, decided, in each shape the server
 /// sends it.
 fn heartbeat_cases() -> Vec<HeartbeatCase> {
-    use reconnect_policy::{evicted_error, quota_exceeded_error, revoked_error};
+    use reconnect_policy::{
+        evicted_error, quota_exceeded_error, revoked_error, session_lost_error,
+    };
     let revoked = Some(IpcErrorCode::Revoked);
     let evicted = Some(IpcErrorCode::Evicted);
     let quota = Some(IpcErrorCode::QuotaExceeded);
-    // On a live session a valid:false ends it, in the server's words, except
-    // reaped: MR-2369 rebuilds it quietly, QUIET_REBUILDS_PER_EPISODE (one)
-    // time per episode, then ends the session with that same revocation
-    // (`rebuilt`). MR-2390: a drained server's server_offline is rebuilt on
+    // On a live session a valid:false ends it (a revocation in the server's
+    // words, the others in this app's), except reaped: MR-2369 rebuilds it
+    // quietly, QUIET_REBUILDS_PER_EPISODE (one) time per episode, then ends
+    // the session as `session_lost`. MR-2390: a drained server's
+    // server_offline is rebuilt on
     // the same cap, on a DIFFERENT server, as the contract says
     // (`moves`), and past the cap ends as unavailable. The answer is rare
     // live: the server removes the node's peer BEFORE it answers and the
@@ -1536,10 +1704,6 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
     // That probe re-dials too, also on a different server
     // (`reconnect_policy::server_left`, checked below for every case).
     let ended = |message: &str| HeartbeatVerdict::End(revoked_error(Some(message)));
-    let rebuilt = |message: &str| HeartbeatVerdict::Rebuild {
-        ending: revoked_error(Some(message)),
-        moves: false,
-    };
     let ok = json!({ "valid": true, "serverOnline": true, "reason": "ok" });
     let offline = json!({
         "valid": true,
@@ -1652,7 +1816,10 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
         HeartbeatCase {
             reason: "reaped",
             body: key_gone("reaped"),
-            live: rebuilt(HB_NOT_FOUND),
+            live: HeartbeatVerdict::Rebuild {
+                ending: session_lost_error(),
+                moves: false,
+            },
             probe_alive: None,
             probe_not_alive: None,
         },
@@ -1682,13 +1849,14 @@ fn heartbeat_cases() -> Vec<HeartbeatCase> {
             probe_alive: quota,
             probe_not_alive: quota,
         },
-        // No record of why: a reply without a reason. Taken from a session
-        // that was just checking in, reaped from one that was not.
+        // No record of why: a reply without a reason. Over for a session
+        // that was just checking in (`session_lost`: no stated cause); reaped
+        // from one that was not.
         HeartbeatCase {
             reason: "not_found",
             body: key_gone("not_found"),
-            live: ended(HB_NOT_FOUND),
-            probe_alive: revoked,
+            live: HeartbeatVerdict::End(session_lost_error()),
+            probe_alive: Some(IpcErrorCode::SessionLost),
             probe_not_alive: None,
         },
     ]

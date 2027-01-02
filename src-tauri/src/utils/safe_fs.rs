@@ -714,8 +714,20 @@ pub(crate) mod tests {
                 io::ErrorKind::InvalidInput,
                 "{bad}"
             );
+            for (what, refused) in [
+                ("open_rw", dir.open_rw(bad).map(drop)),
+                ("create_new", dir.create_new(bad).map(drop)),
+                ("open_append", dir.open_append(bad).map(drop)),
+                ("rename from", dir.rename_within(bad, "y")),
+                ("rename to", dir.rename_within("x", bad)),
+                ("remove_dir_tree", dir.remove_dir_tree(bad)),
+            ] {
+                let kind = refused.unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::InvalidInput, "{what} {bad}");
+            }
         }
-        assert!(root.path().join("x").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "x");
     }
 
     #[test]
@@ -852,6 +864,80 @@ pub(crate) mod tests {
         assert!(direct.open_rw("birdo.log").is_err());
         assert!(direct.open_append("birdo.log").is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "not the app's");
+    }
+
+    /// A device with the file's name is refused as well.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_refused_on_unix() {
+        let devices = OwnedDir::new("/dev", &[]);
+        for (what, opened) in [
+            ("open_rw", devices.open_rw("null")),
+            ("open_append", devices.open_append("null")),
+        ] {
+            let refused = opened.map(drop).expect_err(what).to_string();
+            assert!(refused.contains("not a regular file"), "{what}: {refused}");
+        }
+    }
+
+    /// Every way in checks the folders above the file, not the file alone:
+    /// behind a symlinked folder nothing is opened, made, renamed or removed.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_happens_behind_a_symlinked_folder_on_unix() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere").join("logs");
+        std::fs::create_dir_all(elsewhere.join("old")).unwrap();
+        write(&elsewhere.join("birdo.log"), "not the app's");
+        write(&elsewhere.join("old").join("kept.txt"), "kept");
+        let link = root.path().join("BirdoVPN");
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), link).unwrap();
+        let logs = OwnedDir::new(root.path(), &["BirdoVPN", "logs"]);
+        assert!(logs.join("birdo.log").exists(), "the path does reach it");
+        for (what, refused) in [
+            ("open_rw", logs.open_rw("birdo.log").map(drop)),
+            ("create_new", logs.create_new("a.tmp").map(drop)),
+            ("open_append", logs.open_append("birdo.log").map(drop)),
+            ("open_append, new", logs.open_append("b.log").map(drop)),
+            ("rename", logs.rename_within("birdo.log", "birdo.log.1")),
+            ("remove_file", logs.remove_file("birdo.log")),
+            ("remove_dir_tree", logs.remove_dir_tree("old")),
+            ("hold_open", logs.hold_open().map(drop)),
+        ] {
+            let kind = refused.expect_err(what).kind();
+            assert_eq!(kind, io::ErrorKind::PermissionDenied, "{what}");
+        }
+        let left = std::fs::read_dir(&elsewhere).unwrap().count();
+        assert_eq!(left, 2, "something was made or removed behind the link");
+        let log = std::fs::read_to_string(elsewhere.join("birdo.log")).unwrap();
+        assert_eq!(log, "not the app's");
+        assert!(elsewhere.join("old").join("kept.txt").exists());
+    }
+
+    /// `remove_dir_tree` removes a real folder only: a link with the folder's
+    /// name stays, and so does what it points at.
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_tree_leaves_a_link_and_a_file_alone_on_unix() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = OwnedDir::new(root.path(), &[]);
+        let real = root.path().join("real");
+        std::fs::create_dir_all(real.join("inner")).unwrap();
+        write(&real.join("inner").join("kept.txt"), "kept");
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        write(&dir.join("file"), "file");
+        for name in ["link", "file"] {
+            let kind = dir.remove_dir_tree(name).expect_err(name).kind();
+            assert_eq!(kind, io::ErrorKind::PermissionDenied, "{name}");
+            assert!(std::fs::symlink_metadata(dir.join(name)).is_ok(), "{name}");
+        }
+        assert!(real.join("inner").join("kept.txt").exists());
+        dir.remove_dir_tree("real").unwrap();
+        assert!(!real.exists());
+        assert_eq!(
+            dir.remove_dir_tree("real").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     /// MR-2089 (review of #327): the app's own folders are made 0700, not
@@ -1182,6 +1268,17 @@ pub(crate) mod tests {
         assert_eq!(held[0].0, user_data.path());
     }
 
+    /// The held set has each folder once, however often a writer asks.
+    #[test]
+    fn a_folder_is_in_the_held_set_once() {
+        let root = tempfile::tempdir().unwrap();
+        let set: held::Set = std::sync::Mutex::new(Vec::new());
+        for (name, now) in [("a", 1), ("a", 1), ("b", 2), ("a", 2), ("b", 2)] {
+            held::ensure_in(&set, &OwnedDir::new(root.path(), &[name])).unwrap();
+            assert_eq!(set.lock().unwrap().len(), now, "{name}");
+        }
+    }
+
     /// `hold_open_if_present` never creates: not the leaf, not a parent.
     #[test]
     fn hold_open_if_present_creates_nothing() {
@@ -1190,6 +1287,8 @@ pub(crate) mod tests {
         assert!(logs.hold_open_if_present().unwrap().is_none());
         assert!(!logs.keep_held_if_present().unwrap());
         assert!(!root.path().join("BirdoVPN").exists());
+        std::fs::create_dir_all(logs.path()).unwrap();
+        assert!(logs.keep_held_if_present().unwrap(), "it is there now");
     }
 
     /// R2: `remove_dir_tree` empties and removes a real subdirectory, and

@@ -757,6 +757,85 @@ mod gdpr_request_tests {
         }
     }
 
+    /// MR-3300: the refresh's 401 that names why the server ended the session
+    /// is that refusal with its reason: the session ends and the stored one is
+    /// discarded as for any refresh 401, a caller is told `Unauthorized`, and
+    /// it is not read as "the account is gone". Read by the `error` code only,
+    /// in the API's own shape only.
+    #[test]
+    fn a_refresh_401_that_names_its_reason_keeps_it() {
+        use super::super::error::SignedOutReason;
+        use super::super::session_gate;
+        let refused = |body: &str| {
+            BirdoApi::classify_refresh_error_after(StatusCode::UNAUTHORIZED, body, None)
+        };
+        for (code, reason) in [
+            ("signed_out_session_limit", SignedOutReason::SessionLimit),
+            (
+                "signed_out_device_conflict",
+                SignedOutReason::DeviceConflict,
+            ),
+        ] {
+            let body =
+                format!(r#"{{"statusCode":401,"message":"Any sentence.","error":"{code}"}}"#);
+            let answer = refused(&body);
+            assert!(
+                matches!(answer, ApiError::SignedOut(r) if r == reason),
+                "{answer:?}"
+            );
+            assert_eq!(reason.code(), code);
+            assert!(session_gate::refresh_rejected(&answer), "{code}");
+            assert_eq!(
+                session_gate::stored_session_after(&answer),
+                session_gate::StoredSession::Discard,
+                "{code}"
+            );
+            assert!(!BirdoApi::refresh_says_gone(&answer), "{code}");
+            assert_eq!(
+                super::super::refresh_policy::after_failure(&answer, 1, 0.5),
+                super::super::refresh_policy::Next::SignOut,
+                "{code}"
+            );
+            assert!(
+                matches!(
+                    session_gate::error_after_failed_refresh(answer),
+                    ApiError::Unauthorized
+                ),
+                "{code}"
+            );
+            // No other route reads it.
+            assert!(
+                matches!(
+                    BirdoApi::classify_error_response(StatusCode::UNAUTHORIZED, &body),
+                    ApiError::Unauthorized
+                ),
+                "{code}"
+            );
+            // Not the API's own shape: a bare 401, which names nothing.
+            assert!(
+                matches!(
+                    refused(&format!(r#"{{"error":"{code}"}}"#)),
+                    ApiError::Unauthorized
+                ),
+                "{code}"
+            );
+        }
+        // A sentence that sounds like it, a code this build does not know, and
+        // no code: the ordinary refusal.
+        for body in [
+            r#"{"statusCode":401,"message":"signed_out_session_limit","error":"Unauthorized"}"#,
+            r#"{"statusCode":401,"message":"x","error":"signed_out_something_new"}"#,
+            r#"{"statusCode":401,"message":"x","error":"SIGNED_OUT_SESSION_LIMIT"}"#,
+            r#"{"statusCode":401,"message":"x"}"#,
+            r#"{"statusCode":401,"message":"x","error":401}"#,
+        ] {
+            assert!(
+                matches!(refused(body), ApiError::Rejected { status: 401, .. }),
+                "{body}"
+            );
+        }
+    }
+
     /// MR-2483, by behaviour: a signed-in client whose deletion got an
     /// unreadable 2xx keeps its session and remembers it; the retry's 404
     /// (the API's own) then signs it out, as a confirmed deletion does, and
@@ -994,12 +1073,14 @@ mod gdpr_request_tests {
         assert!(body.contains("self.conclude_gdpr_delete(unconfirmed_before,outcome)"));
     }
 
-    /// MR-2533, the wiring: the token refresh's answer, and only it, is read
-    /// by `classify_refresh_error_after` (which keeps whether its 401 is the
-    /// API's own); every other route, and the web origin's config, by the
+    /// The wiring: the token refresh's answer, and only it, is read by
+    /// `classify_refresh_error_after` (MR-2533; it keeps whether its 401 is the
+    /// API's own), and the two connects', and only theirs, by
+    /// `classify_connect_error_after` (MR-3654; it keeps the sentence of their
+    /// own limits). Every other route, and the web origin's config, by the
     /// classifier they always had.
     #[test]
-    fn only_the_refresh_is_read_by_its_own_classifier() {
+    fn only_the_refresh_and_the_connects_are_read_by_their_own_classifiers() {
         const SOURCE: &str = include_str!("client.rs");
         let fn_body = |signature: &str| {
             let start = SOURCE.find(signature).expect(signature);
@@ -1008,16 +1089,26 @@ mod gdpr_request_tests {
         };
         let squashed: String = fn_body("async fn do_request<").split_whitespace().collect();
         assert!(squashed.contains(
-            "letclassify:Classify=ifpath==endpoints::auth::REFRESH{Self::classify_refresh_error_after}else{Self::classify_error_response_after};"
+            "letclassify:Classify=ifpath==endpoints::auth::REFRESH{Self::classify_refresh_error_after}elseifpath==endpoints::vpn::CONNECT||path==endpoints::vpn::MULTI_HOP_CONNECT{Self::classify_connect_error_after}else{Self::classify_error_response_after};"
         ));
         assert!(squashed.contains("Origin::ControlPlane,classify,)"));
         let code = &SOURCE[..SOURCE.find("mod control_plane_hosts_tests").unwrap()];
-        let uses = code
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .filter(|l| l.contains("Self::classify_refresh_error_after"))
-            .count();
-        assert_eq!(uses, 1, "another route read as the refresh");
+        let uses = |classifier: &str| {
+            code.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(classifier))
+                .count()
+        };
+        assert_eq!(
+            uses("Self::classify_refresh_error_after"),
+            1,
+            "another route read as the refresh"
+        );
+        assert_eq!(
+            uses("Self::classify_connect_error_after"),
+            1,
+            "another route read as a connect"
+        );
     }
 
     /// The password check's 401 is the ANSWER and must reach the user
@@ -2120,6 +2211,7 @@ mod types_serialization_tests {
             device_name: None,
             client_public_key: None,
             stealth_mode: None,
+            fallback_reason: None,
             quantum_protection: None,
             pq_client_public_key: None,
             pq_client_can_decapsulate: None,
@@ -2176,6 +2268,7 @@ mod types_serialization_tests {
             device_name: None,
             client_public_key: None,
             stealth_mode: None,
+            fallback_reason: None,
             quantum_protection: pq.as_ref().map(|_| true),
             pq_client_public_key: pq,
             pq_client_can_decapsulate: can,
@@ -2274,6 +2367,9 @@ mod types_serialization_tests {
         assert_eq!(status.renews, None);
         assert_eq!(status.credit_days, None);
         assert_eq!(status.access_until, None);
+        // MR-3307: nor whether a store's payment failed.
+        assert_eq!(status.in_grace_period, None);
+        assert_eq!(status.source, None);
     }
 
     /// MR-2396: `/auth/me`'s billing dates (web #1185, `renews` from #1220)
@@ -2316,7 +2412,8 @@ mod types_serialization_tests {
         let json = r#"{
             "plan": "operative", "status": "active", "expiresAt": null,
             "nextBillingDate": 17, "cancelAtPeriodEnd": "no", "renews": null,
-            "creditDays": -3, "accessUntil": {"at": "later"}
+            "creditDays": -3, "accessUntil": {"at": "later"},
+            "inGracePeriod": "yes", "source": ["GOOGLE_PLAY"]
         }"#;
         let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
         assert_eq!(status.plan, "operative");
@@ -2325,6 +2422,24 @@ mod types_serialization_tests {
         assert_eq!(status.renews, None);
         assert_eq!(status.credit_days, None);
         assert_eq!(status.access_until, None);
+        assert_eq!(status.in_grace_period, None);
+        assert_eq!(status.source, None);
+    }
+
+    /// MR-3307: a store payment that failed reaches the page under the names
+    /// that `/vpn/stats` gives the phone apps.
+    #[test]
+    fn subscription_status_carries_a_failed_store_payment() {
+        let json = r#"{
+            "plan": "operative", "status": "active",
+            "nextBillingDate": "2030-02-10T12:00:00.000Z",
+            "cancelAtPeriodEnd": false, "renews": false,
+            "inGracePeriod": true, "source": "GOOGLE_PLAY"
+        }"#;
+        let status: SubscriptionStatus = serde_json::from_str(json).unwrap();
+        let out = serde_json::to_value(&status).unwrap();
+        assert_eq!(out["inGracePeriod"], true);
+        assert_eq!(out["source"], "GOOGLE_PLAY");
     }
 
     /// `GET /api/client-config` → `dnsFilteringAvailable` (the BirdoShield
@@ -3024,8 +3139,8 @@ mod error_classification_tests {
 
     /// MR-3169: only a 403 in the API's own shape is the API's answer, and only
     /// that one can be about the plan. Every other 403 is the network in front
-    /// of it: `request_blocked`, worth another try. They all used to read as
-    /// "Your plan doesn't include this ... Upgrade to unlock".
+    /// of it: `request_blocked`, worth another try, and no word about an
+    /// upgrade.
     #[test]
     fn a_403_the_api_did_not_write_is_not_a_plan_refusal() {
         use crate::commands::ipc_error::{IpcError, IpcErrorCode};

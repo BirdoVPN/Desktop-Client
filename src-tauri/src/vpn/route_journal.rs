@@ -30,10 +30,12 @@
 //!
 //! WHEN. An entry is written as soon as its route is in, and dropped once a
 //! teardown proved the route gone. `reconcile` runs where no tunnel of this
-//! process can be up (at start-up, from the panic hook and for
-//! `--reconcile-and-exit`, all through `dns_journal::reconcile`): it deletes
-//! every route a previous process left, each with the exact qualifiers it was
-//! added with, and keeps on record any delete it could not prove.
+//! process can be up, or where the process ends with it (at start-up, from the
+//! panic hook, at an exit whose teardown was cut off and for
+//! `--reconcile-and-exit`, all through `dns_journal::reconcile`, and in a new
+//! tunnel's `start` before its handshake): it deletes every route on record,
+//! each with the exact qualifiers it was added with, and keeps on record any
+//! delete it could not prove.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -50,9 +52,9 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 /// The record directory: root-only, on storage the OS clears at boot.
 #[cfg(target_os = "linux")]
-const RECORD_DIR: &str = "/run/birdovpn";
+pub(crate) const RECORD_DIR: &str = "/run/birdovpn";
 #[cfg(target_os = "macos")]
-const RECORD_DIR: &str = "/var/run/birdovpn";
+pub(crate) const RECORD_DIR: &str = "/var/run/birdovpn";
 
 /// Linux deletes a route by `dst via gw dev if`, so an entry without its
 /// interface cannot be deleted exactly and is refused. macOS names none.
@@ -517,7 +519,7 @@ fn current_boot() -> Option<String> {
 
 /// The boot this process runs in.
 #[cfg(target_os = "macos")]
-fn current_boot() -> Option<String> {
+pub(crate) fn current_boot() -> Option<String> {
     let out = crate::utils::hidden_cmd("sysctl")
         .args(["-n", "kern.bootsessionuuid"])
         .output()
@@ -550,41 +552,11 @@ pub(crate) fn forget(route: &GatewayRoute) {
     }
 }
 
-/// The address whose host route keeps a session's own packets out of its
-/// tunnel. Without Stealth that is the WireGuard endpoint, the relay.
-/// With Stealth the endpoint is Xray's port on this computer, and the packets
-/// that must stay out are Xray's, to the relay it dials (`relay_endpoint`,
-/// `host:port`). Both Unix tunnels pinned 127.0.0.1 there and left the relay
-/// without a route of its own. On Linux Xray's packets then followed the
-/// tunnel's routes after the handshake, back into the tunnel they were
-/// carrying, and the app said Connected over a session that carried nothing.
-/// macOS keeps a TCP connection that is up on the interface of its source
-/// address (read in its kernel, not measured), so there the next connection
-/// that Xray opens to the relay would have gone into the tunnel.
-///
-/// `Err` when Xray's relay is no IPv4 address. There is no route to pin then,
-/// so the tunnel must not come up (`prepare_tunnel` refuses such a relay
-/// before anything starts for it).
-pub(crate) fn address_outside_the_tunnel(
-    endpoint: std::net::IpAddr,
-    relay_endpoint: &str,
-) -> Result<std::net::IpAddr, String> {
-    if !endpoint.is_loopback() {
-        return Ok(endpoint);
-    }
-    match relay_endpoint.parse::<std::net::SocketAddrV4>() {
-        Ok(relay) if !relay.ip().is_loopback() => Ok((*relay.ip()).into()),
-        _ => Err(
-            "The relay of this Stealth session has no address to keep outside the tunnel"
-                .to_string(),
-        ),
-    }
-}
-
 /// Delete the routes a previous process left behind (see the module docs),
 /// and keep on record any delete that did not prove its route gone. Only
-/// where no tunnel of this process can be up: beside a live session these
-/// are that session's routes. Returns how many routes it removed.
+/// where no tunnel of this process can be up, or where the process ends:
+/// beside a session that goes on these are that session's routes. Returns how
+/// many routes it removed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn reconcile() -> usize {
     #[cfg(target_os = "linux")]
@@ -665,6 +637,34 @@ mod tests {
         );
         // A second start finds nothing to do.
         assert_eq!(recover(&dir, BOOT, |_| RouteDelete::Removed), (0, vec![]));
+    }
+
+    /// A connect goes through the record before its handshake, on both
+    /// systems. A host route to the relay that an earlier session could not
+    /// delete takes the handshake with it, to a gateway that may be gone, and
+    /// the routes come only after the handshake. On Linux a dropped tunnel's
+    /// cleanup comes first: until it is over, the record names its routes.
+    #[test]
+    fn a_start_goes_through_the_record_before_its_handshake() {
+        for (file, source) in [
+            ("tunnel_linux.rs", include_str!("tunnel_linux.rs")),
+            ("tunnel_macos.rs", include_str!("tunnel_macos.rs")),
+        ] {
+            let source = source.replace('\r', "");
+            let start = source.find("    pub async fn start(").expect("start()");
+            let body = &source[start..];
+            let body = &body[..body.find("\n    }\n").expect("its end")];
+            let at = |step: &str| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("{file}: no `{step}` in start()"))
+            };
+            let cleared = at("\n        route_journal::reconcile();\n");
+            assert!(cleared < at("capture_network_snapshot("), "{file}");
+            assert!(cleared < at("WireGuardSession::new("), "{file}");
+            if file == "tunnel_linux.rs" {
+                assert!(at("emergency_teardown::settled(") < cleared, "{file}");
+            }
+        }
     }
 
     /// The snapshot round-trips: what is recorded is read back field for
@@ -938,28 +938,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    /// The route to pin is the relay's, whoever dials it.
-    #[test]
-    fn the_address_outside_the_tunnel_is_the_relays() {
-        let pin = |endpoint: &str, relay: &str| {
-            address_outside_the_tunnel(endpoint.parse().unwrap(), relay).map(|ip| ip.to_string())
-        };
-        // Without Stealth the WireGuard endpoint is the relay.
-        assert_eq!(
-            pin("203.0.113.7", "203.0.113.7:51820").as_deref(),
-            Ok("203.0.113.7")
-        );
-        // With Stealth it is Xray's local port, and Xray dials the relay.
-        assert_eq!(
-            pin("127.0.0.1", "203.0.113.7:443").as_deref(),
-            Ok("203.0.113.7")
-        );
-        // No address to pin: the start fails, it does not go on unpinned.
-        for relay in ["relay.example.com:443", "127.0.0.1:443", "203.0.113.7", ""] {
-            assert!(pin("127.0.0.1", relay).is_err(), "{relay:?}");
-        }
     }
 
     /// The record and its directory are the effective user's alone (root's,

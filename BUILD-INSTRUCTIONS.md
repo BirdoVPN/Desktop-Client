@@ -476,6 +476,9 @@ mismatch and build twice. This was one machine and one OS; it says nothing about
 - Containers (`.deb`, NSIS, DMG) are not claimed reproducible; payloads are.
 - The recorded rebuild of the reference build ([v1.4.57](#the-reference-build-of-v1457))
   is our own, on another machine. Nobody outside has reported one yet.
+  If you rebuild a release, please tell us the result, whether your files match or not:
+  [open an issue](https://github.com/BirdoVPN/Desktop-Client/issues/new) with the release, your
+  SHA-256 lines and the system you built on. Issues are public.
 - C code built through the `cc` crate (ring, the vendored libdbus) is not path-remapped.
   It made no difference in that rebuild, but nothing enforces it
   ([Known non-determinism](#known-non-determinism)).

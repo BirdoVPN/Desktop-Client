@@ -112,8 +112,8 @@ fn ipv4_interface_metric(if_index: u32) -> Option<u32> {
 /// and failing BOTH is fatal.
 ///
 /// Extracted from `configure_routes` so it can be exercised on a Windows CI
-/// runner, which has no Wintun adapter and so cannot run `configure_routes`
-/// itself. F-008 records that nothing from the five-platform parity audit had
+/// runner, which has no Wintun adapter (`configure_routes` itself runs there
+/// on a stand-in). F-008 records that nothing from the five-platform parity audit had
 /// ever been run, and the risk it names is precisely this function's error
 /// path: without the host route, WireGuard's own outer UDP re-enters the
 /// tunnel, and the client reaches **Connected while carrying zero traffic**.
@@ -260,7 +260,7 @@ fn set_adapter_ipv6_native(if_index: u32, ip: Ipv6Addr, prefix: u8) -> Result<()
     use windows::Win32::NetworkManagement::IpHelper::{
         CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
     };
-    use windows::Win32::Networking::WinSock::AF_INET6;
+    use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET6};
 
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     // SAFETY: fills the row with valid defaults.
@@ -270,6 +270,8 @@ fn set_adapter_ipv6_native(if_index: u32, ip: Ipv6Addr, prefix: u8) -> Result<()
     // Writes to the SOCKADDR_INET / IN6_ADDR union fields are safe in Rust.
     row.Address.Ipv6.sin6_family = AF_INET6;
     row.Address.Ipv6.sin6_addr.u.Byte = ip.octets();
+    // MR-3227: usable at once, as in `set_adapter_ip_mtu_native`.
+    row.DadState = IpDadStatePreferred;
     // SAFETY: `row` is fully initialised; InterfaceIndex identifies the adapter.
     let e = unsafe { CreateUnicastIpAddressEntry(&row) };
     if e.0 != 0 && e.0 != 5010 {
@@ -357,7 +359,7 @@ fn set_adapter_ip_mtu_native(if_index: u32, ip: &str, prefix: u8, mtu: u32) -> R
     use windows::Win32::NetworkManagement::IpHelper::{
         CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
     };
-    use windows::Win32::Networking::WinSock::AF_INET;
+    use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET};
 
     let addr: Ipv4Addr = ip
         .parse()
@@ -373,6 +375,13 @@ fn set_adapter_ip_mtu_native(if_index: u32, ip: &str, prefix: u8, mtu: u32) -> R
     // are safe in Rust). Octets stored in network byte order via from_ne_bytes.
     row.Address.Ipv4.sin_family = AF_INET;
     row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.octets());
+    // MR-3227: Windows looks for a duplicate of a new address before it lets a
+    // program send from it (about three seconds for IPv4, one for IPv6). The app
+    // said "Connected" while every connection failed with "host unreachable". We
+    // assign the address and nobody else is on this link, so it is usable at
+    // once (honoured since Windows 10). `set_interface_mtu_native` switches the
+    // check itself off, as WireGuard for Windows does.
+    row.DadState = IpDadStatePreferred;
     // SAFETY: `row` is fully initialised; InterfaceIndex identifies the adapter.
     let e = unsafe { CreateUnicastIpAddressEntry(&row) };
     // 0 = OK; 5010 = ERROR_OBJECT_ALREADY_EXISTS (same IP from a prior connect).
@@ -384,8 +393,9 @@ fn set_adapter_ip_mtu_native(if_index: u32, ip: &str, prefix: u8, mtu: u32) -> R
     set_interface_mtu_native(if_index, AF_INET, mtu)
 }
 
-/// Set NlMtu on ONE address family's interface row (read-modify-write of
-/// MIB_IPINTERFACE_ROW). Windows keeps a separate row — and a separate MTU —
+/// Set NlMtu on ONE address family's interface row, and switch off its check
+/// for duplicate addresses (MR-3227): a read-modify-write of
+/// MIB_IPINTERFACE_ROW. Windows keeps a separate row — and a separate MTU —
 /// per family, so the IPv4 write above never touched IPv6 (OPEN-WORK W11):
 /// every dual-stack Windows session ran IPv6 at the adapter's 1500 default
 /// inside a 1420-byte WireGuard path, so large v6 flows fragmented the outer
@@ -415,12 +425,14 @@ fn set_interface_mtu_native(
         ));
     }
     irow.NlMtu = mtu;
+    irow.DadTransmits = 0;
     // Required for IPv4: SitePrefixLength must be 0 or SetIpInterfaceEntry
     // rejects it. For IPv6 the value GetIpInterfaceEntry returned is kept.
     if family == AF_INET {
         irow.SitePrefixLength = 0;
     }
-    // SAFETY: `irow` was populated by GetIpInterfaceEntry; we only adjusted NlMtu.
+    // SAFETY: `irow` was populated by GetIpInterfaceEntry; we only adjusted
+    // NlMtu, DadTransmits and SitePrefixLength.
     let s = unsafe { SetIpInterfaceEntry(&mut irow) };
     if s.0 != 0 {
         return Err(format!(
@@ -670,10 +682,17 @@ pub(super) struct AdapterDnsSnapshot {
     /// resolvers (usually a link-local from RA/RDNSS) are neither disabled during
     /// the session nor restored afterwards.
     pub(super) dns_servers_v6: Vec<String>,
+    /// MR-3371: a restore of this entry began and could not be verified, so a
+    /// part of the list on the adapter can be ours. Always false in a reading.
+    #[serde(default)]
+    pub(super) restore_begun: bool,
 }
 
 pub struct WintunTunnel {
     config: VpnConfig,
+    /// The relay this session reaches, `host:port`: `config.endpoint`, except
+    /// with Stealth ([`with_relay`](Self::with_relay)).
+    relay_endpoint: String,
     /// Lock-free running flag for high-throughput packet loop
     running: Arc<AtomicBool>,
     /// Lock-free byte counters for statistics without blocking
@@ -713,6 +732,10 @@ pub struct WintunTunnel {
     /// What `Drop`'s emergency cleanup and `start()`'s wait for one depend on
     /// (MR-823). Always [`TeardownHooks::system`] outside tests.
     teardown: TeardownHooks,
+    /// The interface that plays the adapter in a test: the CI runner has no
+    /// wintun.dll.
+    #[cfg(test)]
+    stand_in: Option<u32>,
 }
 
 /// Everything a tunnel's emergency cleanup reaches outside itself (MR-823):
@@ -752,6 +775,7 @@ impl WintunTunnel {
         tracing::debug!("Creating Wintun tunnel for {}", redact_ip(&config.endpoint));
 
         Ok(Self {
+            relay_endpoint: config.endpoint.clone(),
             config,
             running: Arc::new(AtomicBool::new(false)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -766,7 +790,17 @@ impl WintunTunnel {
             local_network_sharing,
             state_gen: crate::vpn::win_machine_state::next_generation(),
             teardown: TeardownHooks::system(),
+            #[cfg(test)]
+            stand_in: None,
         })
+    }
+
+    /// The relay this session reaches when `config.endpoint` is not it. With
+    /// Stealth that endpoint is Xray's port on 127.0.0.1, and this is the
+    /// relay Xray dials. start() sets the host route of this one.
+    pub fn with_relay(mut self, relay_endpoint: &str) -> Self {
+        self.relay_endpoint = relay_endpoint.to_string();
+        self
     }
 
     /// Start the tunnel.
@@ -1055,7 +1089,7 @@ impl WintunTunnel {
         self.guard_dns().await?;
 
         // Configure routing (pass the actual endpoint IP to avoid double-resolution)
-        self.configure_routes(&endpoint_ip.to_string()).await?;
+        self.route_session(endpoint_ip).await?;
 
         // Configure local network sharing routes (RFC1918 via real gateway)
         if self.local_network_sharing {
@@ -1098,6 +1132,12 @@ impl WintunTunnel {
         *self.wg_session.write().await = Some(wg_session);
         *self.data_plane.lock().await = Some(data_plane);
         self.running.store(true, Ordering::SeqCst);
+
+        // I10: what this tunnel took over from the session before and does not
+        // use itself goes now that nothing can fail any more.
+        tokio::task::block_in_place(|| {
+            crate::vpn::win_machine_state::drop_adopted_routes(self.state_gen)
+        });
 
         tracing::info!("Tunnel started successfully");
         Ok(())
@@ -1257,7 +1297,8 @@ impl WintunTunnel {
                     "Lockdown (always-on) unavailable this session — falling back to the \
                      reactive kill switch"
                 );
-                crate::vpn::wfp::set_lockdown_mode(false);
+                use crate::commands::killswitch::{self, Fallback};
+                killswitch::fall_back_to_reactive(Fallback::Standard);
             }
         }
 
@@ -1341,6 +1382,13 @@ impl WintunTunnel {
     //   configure_local_network_routes (the scope's route lists: win_routes.rs)
     // ===================================================================
 
+    /// This session's routes. The host route is the relay's, also when
+    /// `endpoint_ip` is Xray's port on this computer.
+    async fn route_session(&self, endpoint_ip: std::net::IpAddr) -> Result<(), String> {
+        let relay_ip = super::xray::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
+        self.configure_routes(&relay_ip.to_string()).await
+    }
+
     /// Configure routes to send traffic through the VPN
     /// FIX-ROUTE-2: Accept the endpoint IP from the WireGuard session to avoid
     /// double-resolution.  The WG socket connects to IP_A (resolved at socket
@@ -1396,6 +1444,17 @@ impl WintunTunnel {
         // completion — `block_in_place` rather than a cancellable subprocess —
         // but off the worker the rest of the runtime needs (W1-017).
         let phys_idx = default_route_native().map(|(_, idx)| idx);
+        if let (Ok(ep), Ok(gw)) = (
+            endpoint_ip.parse::<Ipv4Addr>(),
+            default_gateway.parse::<Ipv4Addr>(),
+        ) {
+            crate::vpn::win_machine_state::keep_adopted_route(
+                self.state_gen,
+                (ep, 32),
+                gw,
+                phys_idx,
+            );
+        }
         tokio::task::block_in_place(|| {
             add_endpoint_host_route(endpoint_ip, &default_gateway, phys_idx)
         })?;
@@ -1505,7 +1564,7 @@ impl WintunTunnel {
                     ])
                     .output()
             }) {
-                Ok(output) if output.status.success() => {
+                Ok(output) if super::win_routes::route_exe_added(&output) => {
                     tracing::debug!("Route added successfully: {} mask {}", network, mask);
                     record_tunnel_route(network, mask);
                     installed += 1;
@@ -1619,6 +1678,22 @@ impl WintunTunnel {
             }
         };
 
+        // The same route of the session before stays, whatever its add says.
+        let keep_lan_route = |network: &str, mask: &str| {
+            if let (Ok(net), Ok(m), Ok(gw)) = (
+                network.parse::<Ipv4Addr>(),
+                mask.parse::<Ipv4Addr>(),
+                default_gateway.parse::<Ipv4Addr>(),
+            ) {
+                crate::vpn::win_machine_state::keep_adopted_route(
+                    state_gen,
+                    (net, u32::from(m).count_ones() as u8),
+                    gw,
+                    gateway_if_index,
+                );
+            }
+        };
+
         // RFC1918 private address ranges
         let local_routes: [(&str, &str); 3] = [
             ("10.0.0.0", "255.0.0.0"),      // 10.0.0.0/8
@@ -1628,6 +1703,7 @@ impl WintunTunnel {
 
         let mut added = 0u32;
         for (network, mask) in &local_routes {
+            keep_lan_route(network, mask);
             // block_in_place: an added route must be recorded (I10, W1-017).
             match tokio::task::block_in_place(|| {
                 cmd("route")
@@ -1679,6 +1755,7 @@ impl WintunTunnel {
         // status check and the attribution. Same treatment as its three
         // neighbours now, so only a route that actually went in is recorded and
         // only a recorded route is deleted.
+        keep_lan_route("169.254.0.0", "255.255.0.0");
         match tokio::task::block_in_place(|| {
             cmd("route")
                 .args([
@@ -2018,6 +2095,10 @@ impl WintunTunnel {
     /// parsing it (with a PowerShell fallback). Instant, no subprocess, and not
     /// fooled by duplicate/locale-dependent adapter rows.
     async fn get_adapter_index(&self) -> Result<u32, String> {
+        #[cfg(test)]
+        if let Some(index) = self.stand_in {
+            return Ok(index);
+        }
         let guard = self.adapter.read().await;
         let adapter = guard.as_ref().ok_or("Wintun adapter not created yet")?;
         adapter
@@ -2154,6 +2235,11 @@ impl WintunTunnel {
         }
     }
 
+    /// The name servers this tunnel was built with.
+    pub fn name_servers(&self) -> &[String] {
+        &self.config.dns
+    }
+
     /// Time since the last completed WireGuard handshake (W1-002). `None` once
     /// the WireGuard session is gone (the tunnel is being stopped).
     pub async fn handshake_age(&self) -> Option<Duration> {
@@ -2181,7 +2267,9 @@ impl WintunTunnel {
     ///
     /// `Err` means "re-dial instead" — the caller falls back to the fast full
     /// reconnect. That includes a stealth session: its relay connection
-    /// belongs to xray, which is restarted by the re-dial.
+    /// belongs to xray, which is restarted by the re-dial. Its routes move
+    /// first: the re-dial keeps them, and the new xray dials the relay before
+    /// the new tunnel sets its host route.
     pub async fn roam(&self, from: (Ipv4Addr, u32), to: (Ipv4Addr, u32)) -> Result<(), String> {
         let wg = self
             .wg_session
@@ -2189,13 +2277,13 @@ impl WintunTunnel {
             .await
             .clone()
             .ok_or("the tunnel has no WireGuard session")?;
-        if wg.endpoint_ip().is_loopback() {
-            return Err("a stealth session is re-dialled instead".to_string());
-        }
         let state_gen = self.state_gen;
         let moved = tokio::task::block_in_place(|| {
             crate::vpn::win_machine_state::move_gateway_routes(state_gen, from, to)
         })?;
+        if wg.endpoint_ip().is_loopback() {
+            return Err("a stealth session is re-dialled instead".to_string());
+        }
         if moved == 0 {
             return Err("no endpoint route of ours on the old path".to_string());
         }
@@ -2218,10 +2306,10 @@ impl WintunTunnel {
     /// The session, the key, the tunnel address and the kill switch's block
     /// are all left as they are.
     ///
-    /// `Ok(false)`: a stealth session. Its gateway routes (the LAN-sharing
-    /// ones) are put back too, but its relay connection is xray's and its own
-    /// socket is on loopback — there is no socket of ours to rebuild. `Err`
-    /// means "re-dial instead".
+    /// `Ok(false)`: a stealth session. Its gateway routes (its relay's and
+    /// the LAN-sharing ones) are put back too, but its relay connection is
+    /// xray's and its own socket is on loopback — there is no socket of ours
+    /// to rebuild. `Err` means "re-dial instead".
     pub(crate) async fn repath(&self, path: (Ipv4Addr, u32)) -> Result<bool, String> {
         let wg = self
             .wg_session
@@ -2492,6 +2580,18 @@ pub(crate) fn emergency_teardowns() -> super::emergency_teardown::InFlight {
     }
 }
 
+#[cfg(test)]
+impl WintunTunnel {
+    /// A tunnel over `wg` without an adapter, for tests of what the engine
+    /// reads off a live one. It owns no machine state, so its end touches none.
+    pub(crate) async fn over_session(wg: Arc<WireGuardSession>) -> Self {
+        let config = emergency_teardown_tests::config();
+        let tunnel = Self::create(config, false).await.expect("no system call");
+        *tunnel.wg_session.write().await = Some(wg);
+        tunnel
+    }
+}
+
 /// MR-823: `Drop` must hand the emergency cleanup off, not run it on the
 /// dropping thread; the cleanup must still run, bounded, asking for ownership
 /// before each step; and nothing may claim the machine state while one runs.
@@ -2518,7 +2618,7 @@ mod emergency_teardown_tests {
         FINISHED.lock().unwrap().contains(&gen)
     }
 
-    fn config() -> VpnConfig {
+    pub(super) fn config() -> VpnConfig {
         VpnConfig {
             server_id: "mr823".into(),
             key_id: "mr823".into(),
@@ -2703,6 +2803,17 @@ mod emergency_teardown_tests {
 /// would send into the tunnel. Then, and only then, the socket.
 #[cfg(test)]
 mod repath_tests {
+    /// roam() moves a stealth session's routes, then asks for the re-dial.
+    #[test]
+    fn a_stealth_sessions_routes_move_before_it_is_re_dialled() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        let body = &source[source.find("pub async fn roam(&self").expect("roam")..];
+        let body = &body[..body.find("\n    }\n").expect("end of fn")];
+        let moved = body.find("move_gateway_routes(state_gen, from, to)");
+        let refused = body.find("if wg.endpoint_ip().is_loopback() {");
+        assert!(moved.expect("the move") < refused.expect("the refusal"));
+    }
+
     #[test]
     fn routes_first_then_the_stealth_check_then_the_socket() {
         let source = include_str!("tunnel.rs").replace('\r', "");
@@ -2764,9 +2875,11 @@ mod interface_identity_tests {
                 "Adapter::open(&wintun, ADAPTER_NAME)",
                 "*self.adapter.write().await = Some(adapter.clone());",
                 "self.configure_adapter().await?;",
-                "self.configure_routes(",
+                "self.route_session(",
             ],
         );
+        let routes = body(&source, "async fn route_session(&self");
+        assert!(routes.contains("self.configure_routes("), "{routes}");
         let index = body(&source, "async fn get_adapter_index(&self)");
         assert!(index.contains("self.adapter.read().await"), "{index}");
         in_order(
@@ -2800,6 +2913,104 @@ mod interface_identity_tests {
                 ".start(private_key)",
             ],
         );
+    }
+}
+
+/// I10: a tunnel gives up the gateway routes it took over and does not use
+/// once it is up, and not before: a start that fails deletes nothing. And it
+/// says which ones it uses before it adds them, so one that is there already
+/// stays, whatever the add says.
+#[cfg(test)]
+mod adopted_route_tests {
+    fn body<'a>(source: &'a str, head: &str) -> &'a str {
+        let rest = &source[source.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+        &rest[..rest.find("\n    }\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn a_tunnel_gives_routes_up_when_nothing_can_fail_any_more() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        let start = body(
+            &source,
+            "async fn start_inner(&self, private_key: WgPrivateKey)",
+        );
+        let up = start
+            .find("self.running.store(true, Ordering::SeqCst);")
+            .expect("the tunnel is up");
+        let (before, after) = start.split_at(up);
+        assert!(!before.contains("drop_adopted_routes("), "{before}");
+        assert_eq!(after.matches("drop_adopted_routes(").count(), 1);
+        assert!(!after.contains('?'), "a step that can fail: {after}");
+
+        // The app says that it is connected only once this function is over.
+        let manager = include_str!("manager.rs").replace('\r', "");
+        let connect = body(&manager, "pub async fn connect(");
+        let at = |step: &str| connect.find(step).unwrap_or_else(|| panic!("`{step}`"));
+        assert!(at(".start(private_key)") < at("ConnectionState::Connected,"));
+    }
+
+    #[test]
+    fn every_gateway_route_is_asked_for_before_it_is_added() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        let relay = body(
+            &source,
+            "async fn configure_routes(&self, endpoint_ip: &str)",
+        );
+        let lan = body(&source, "async fn configure_local_network_routes(&self)");
+        for (steps, asked, added) in [
+            (relay, "(ep, 32),", "add_endpoint_host_route("),
+            (lan, "keep_lan_route(network, mask);", "cmd(\"route\")"),
+            (
+                lan,
+                "keep_lan_route(\"169.254.0.0\", \"255.255.0.0\");",
+                "                    \"169.254.0.0\",",
+            ),
+        ] {
+            let asked = steps.find(asked).unwrap_or_else(|| panic!("`{asked}`"));
+            let added = steps.find(added).unwrap_or_else(|| panic!("`{added}`"));
+            assert!(asked < added);
+        }
+        assert_eq!(lan.matches("cmd(\"route\")").count(), 2, "a third add");
+    }
+}
+
+/// MR-3227: the tunnel's addresses are usable at once. Both are added as
+/// "preferred", and the interface row of each family stops looking for
+/// duplicates. Read from the source: the calls need Windows and an adapter.
+#[cfg(test)]
+mod address_usable_at_once_tests {
+    fn function<'a>(source: &'a str, head: &str) -> &'a str {
+        let rest = &source[source.find(head).unwrap_or_else(|| panic!("`{head}`"))..];
+        &rest[..rest.find("\n}\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn no_address_waits_for_the_duplicate_check() {
+        let source = include_str!("tunnel.rs").replace('\r', "");
+        for head in [
+            "fn set_adapter_ip_mtu_native(",
+            "fn set_adapter_ipv6_native(",
+        ] {
+            let body = function(&source, head);
+            let preferred = body
+                .find("\n    row.DadState = IpDadStatePreferred;\n")
+                .unwrap_or_else(|| panic!("{head}: the address starts as tentative"));
+            let create = body.find("{ CreateUnicastIpAddressEntry(&row) }").unwrap();
+            assert!(preferred < create, "{head}: set after the call");
+            let blank = body
+                .find("InitializeUnicastIpAddressEntry(&mut row)")
+                .unwrap();
+            assert!(
+                blank < preferred,
+                "{head}: set back by Windows' own default"
+            );
+        }
+        let row = function(&source, "fn set_interface_mtu_native(");
+        let off = row
+            .find("\n    irow.DadTransmits = 0;\n")
+            .expect("the interface still looks for duplicates");
+        assert!(off > row.find("GetIpInterfaceEntry(&mut irow)").unwrap());
+        assert!(off < row.find("SetIpInterfaceEntry(&mut irow)").unwrap());
     }
 }
 
@@ -2850,7 +3061,7 @@ mod dns_guard_wiring_tests {
         };
         let adapter = at("self.configure_adapter().await?;");
         let guard = at("self.guard_dns().await?;");
-        let routes = at("self.configure_routes(");
+        let routes = at("self.route_session(");
         let dns = at("self.configure_dns().await?;");
         assert!(adapter < guard, "the guard needs the adapter's LUID");
         assert!(guard < routes, "a route before the guard lets DNS out");
@@ -3013,5 +3224,137 @@ mod endpoint_route_tests {
         // off-link gateway is version-dependent. What IS asserted is that we
         // reached route.exe at all rather than returning Ok from the native
         // branch, which the two tests above pin down.
+    }
+
+    // ── The routes of a session, on an interface that plays the adapter ──
+
+    const RELAY: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9); // RFC 5737 TEST-NET-2
+
+    /// The way Windows would send a new connection to `dest`: the interface,
+    /// and the prefix length of the route that leads there.
+    fn way_to(dest: Ipv4Addr) -> (u32, u8) {
+        use windows::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
+        use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
+        let mut to = SOCKADDR_INET::default();
+        // Writes to SOCKADDR_INET union fields are safe; octets in network order.
+        to.Ipv4.sin_family = AF_INET;
+        to.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(dest.octets());
+        let mut route = MIB_IPFORWARD_ROW2::default();
+        let mut from = SOCKADDR_INET::default();
+        // SAFETY: every pointer is to a local that outlives the call.
+        let e = unsafe { GetBestRoute2(None, 0, None, &to, 0, &mut route, &mut from) };
+        assert_eq!(e.0, 0, "GetBestRoute2");
+        (route.InterfaceIndex, route.DestinationPrefix.PrefixLength)
+    }
+
+    /// A Stealth session's tunnel: its WireGuard endpoint is Xray's local
+    /// port, and Xray dials RELAY. The interface `adapter` plays its adapter.
+    /// Dropping it touches nothing.
+    async fn stealth_tunnel(adapter: u32) -> WintunTunnel {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let config = VpnConfig {
+            server_id: "stealth".into(),
+            key_id: "stealth".into(),
+            public_key: String::new(),
+            server_public_key: String::new(),
+            preshared_key: None,
+            endpoint: "127.0.0.1:51820".into(),
+            allowed_ips: vec!["0.0.0.0/0".into()],
+            dns: vec![],
+            custom_dns: false,
+            client_ip: "10.0.0.2".into(),
+            client_ipv6: None,
+            allowed_ips_v6: vec![],
+            mtu: 1420,
+            persistent_keepalive: 25,
+        };
+        let tunnel = WintunTunnel::create(config, false).await.unwrap();
+        let mut tunnel = tunnel.with_relay(&format!("{RELAY}:443"));
+        tunnel.stand_in = Some(adapter);
+        tunnel.teardown = TeardownHooks {
+            owns: |_| false,
+            cleanup: |_| {},
+            in_flight: &IN_FLIGHT,
+            start_wait: Duration::ZERO,
+        };
+        tunnel
+    }
+
+    /// `tunnel` owns the machine state, as start() makes it, until this is
+    /// dropped. That deletes the routes on its record, as stop() does.
+    struct Owned(crate::vpn::win_machine_state::Gen);
+
+    impl Owned {
+        fn by(tunnel: &WintunTunnel) -> Self {
+            crate::vpn::win_machine_state::take_ownership(tunnel.state_gen);
+            Self(tunnel.state_gen)
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            crate::vpn::win_machine_state::release_routes(self.0);
+        }
+    }
+
+    /// The routes with 127.0.0.1 as the address of the host route: RELAY
+    /// follows a half of the default route. Then a session with Stealth and
+    /// one without: RELAY has its own host route, the address beside it
+    /// follows a half, and no route is left behind.
+    ///
+    /// Needs an administrator: for a moment each time, the loopback interface
+    /// gets all new IPv4 connections of this machine.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "mutates host routing; run as administrator via --ignored (CI does)"]
+    async fn a_session_sets_the_host_route_of_its_relay() {
+        let neighbour = Ipv4Addr::new(198, 51, 100, 10);
+        let adapter = way_to(Ipv4Addr::LOCALHOST).0;
+        let before = way_to(RELAY);
+        assert_eq!(before.1, 0, "precondition: the default route leads there");
+        let tunnel = stealth_tunnel(adapter).await;
+
+        let first = {
+            let _owned = Owned::by(&tunnel);
+            let routed = tunnel.configure_routes("127.0.0.1").await;
+            routed.expect("the routes went in");
+            way_to(RELAY)
+        };
+        assert_eq!(
+            first,
+            (adapter, 1),
+            "precondition: without a host route RELAY follows its half"
+        );
+
+        for endpoint_ip in [Ipv4Addr::LOCALHOST, RELAY] {
+            let (relay, beside_it) = {
+                let _owned = Owned::by(&tunnel);
+                let routed = tunnel.route_session(endpoint_ip.into()).await;
+                routed.expect("the session's routes went in");
+                (way_to(RELAY), way_to(neighbour))
+            };
+            assert_eq!(beside_it, (adapter, 1), "precondition: the rest: its half");
+            assert_eq!(
+                relay,
+                (before.0, 32),
+                "{endpoint_ip}: RELAY has its own host route on the default interface"
+            );
+            assert_eq!(way_to(RELAY), before, "{endpoint_ip}: a route was left");
+        }
+    }
+
+    /// The start stops when a route was not set. No interface has this index,
+    /// so neither the native call nor `route.exe` can set the two halves of
+    /// the default route.
+    ///
+    /// Needs an administrator: it pins one host of TEST-NET-2.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "mutates host routing; run as administrator via --ignored (CI does)"]
+    async fn a_route_that_was_not_set_stops_the_start() {
+        let tunnel = stealth_tunnel(0x00FF_FFF0).await;
+        let _owned = Owned::by(&tunnel);
+        let routed = tunnel.route_session(Ipv4Addr::LOCALHOST.into()).await;
+        let err = routed.expect_err("the start went on without its routes");
+        let halves = "(0.0.0.0 mask 128.0.0.0, 128.0.0.0 mask 128.0.0.0)";
+        assert!(err.contains(halves), "{err}");
     }
 }

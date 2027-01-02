@@ -101,9 +101,9 @@ jobs:
     # The schedule runs in this repository only, not in forks.
     if: github.event_name != 'schedule' || github.repository == 'BirdoVPN/Desktop-Client'
     runs-on: windows-2025
-    # The NSIS part's slowest run was 12m27s (#253). The MSI-era build and
-    # upgrade add a few minutes on top of that.
-    timeout-minutes: 40
+    # The NSIS part's slowest run was 12m27s (#253). The MSI-era build and the
+    # upgrades add about 20 minutes on top of that.
+    timeout-minutes: 60
     permissions:
       contents: read
     defaults:
@@ -327,9 +327,11 @@ jobs:
       # (the script says why); refuses to run anywhere else. Phases E and F
       # hold the installed exe open (MR-3027, MR-3050, MR-3026), about 6 min in
       # all; G and H keep Windows Installer busy or lose the old MSI (MR-3065),
-      # about 2 min more.
+      # about 2 min more; I puts something in the way of one file of the old
+      # version, and compiles five changed copies of the installer (MR-3479),
+      # about 9 min more.
       - name: Upgrade over an MSI-era install leaves one entry and no MSI (WIN2-012)
-        timeout-minutes: 15
+        timeout-minutes: 30
         run: |
           $nsis = @(Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe")
           if ($nsis.Count -ne 1) { throw "expected one NSIS installer, found $($nsis.Count)" }

@@ -41,6 +41,20 @@ export interface ServerChoice {
 
 const normalized = (s: string): string => s.trim().toLowerCase();
 
+/** Why the server does not take two servers as a Multi-Hop route. */
+export type PairFault = 'same-server' | 'same-country';
+
+/**
+ * What is wrong with a Multi-Hop pair, or null. The server's own
+ * rule: two servers, in two countries. One whose country the list does not say
+ * is in the same country as none.
+ */
+export function pairFault(entry: Server, exit: Server): PairFault | null {
+  if (entry.id === exit.id) return 'same-server';
+  const country = normalized(entry.countryCode);
+  return country !== '' && country === normalized(exit.countryCode) ? 'same-country' : null;
+}
+
 /**
  * The server to use instead of `failedId`, or null. The first rule that
  * applies wins:

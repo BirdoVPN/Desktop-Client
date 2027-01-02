@@ -141,7 +141,10 @@ pub struct XrayConfig {
     pub sni: String,
     /// Flow control (e.g., "xtls-rprx-vision")
     pub flow: String,
-    /// Original WireGuard endpoint port (typically 51820)
+    /// The host of the server's WireGuard endpoint, which the Stealth server is
+    /// asked to reach (MR-826). An address, never a name (MR-2135).
+    pub wg_host: std::net::Ipv4Addr,
+    /// The port of the server's WireGuard endpoint (typically 51820)
     pub wg_port: u16,
 }
 
@@ -426,6 +429,7 @@ impl XrayManager {
             local_port,
             &server_host,
             server_port,
+            config.wg_host,
             config.wg_port,
             &config.uuid,
             &config.public_key,
@@ -468,11 +472,7 @@ impl XrayManager {
         );
 
         // Start Xray process — pipe config via stdin to avoid writing secrets to disk
-        let mut cmd = Command::new(&xray_binary);
-        cmd.args(["run", "-c", "stdin:"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = helper_command(&xray_binary, &["run", "-c", "stdin:"]);
 
         // CREATE_NO_WINDOW on Windows to hide console
         #[cfg(target_os = "windows")]
@@ -1032,6 +1032,7 @@ fn build_xray_config(
     local_port: u16,
     server_host: &str,
     server_port: u16,
+    wg_host: std::net::Ipv4Addr,
     wg_port: u16,
     uuid: &str,
     public_key: &str,
@@ -1049,7 +1050,7 @@ fn build_xray_config(
             "port": local_port,
             "protocol": "dokodemo-door",
             "settings": {
-                "address": server_host,
+                "address": wg_host,
                 "port": wg_port,
                 "network": "udp"
             },
@@ -1085,6 +1086,29 @@ fn build_xray_config(
     })
 }
 
+/// The address that a session's host route is for. Without Stealth that is
+/// the WireGuard endpoint, the relay. With Stealth the endpoint is Xray's port
+/// on this computer, and the address is the one of the relay that Xray dials
+/// (`relay_endpoint`, `host:port`).
+///
+/// `Err` when Xray's relay is no IPv4 address: there is no host route to set
+/// then (`prepare_tunnel` refuses such a relay before anything starts for it).
+pub(crate) fn address_outside_the_tunnel(
+    endpoint: std::net::IpAddr,
+    relay_endpoint: &str,
+) -> Result<std::net::IpAddr, String> {
+    if !endpoint.is_loopback() {
+        return Ok(endpoint);
+    }
+    match relay_endpoint.parse::<std::net::SocketAddrV4>() {
+        Ok(relay) if !relay.ip().is_loopback() => Ok((*relay.ip()).into()),
+        _ => Err(
+            "The relay of this Stealth session has no address to keep outside the tunnel"
+                .to_string(),
+        ),
+    }
+}
+
 /// True when something already holds 127.0.0.1:{port}/udp — the Xray
 /// dokodemo-door inbound, in the only place this is called. A bind that
 /// SUCCEEDS proves nobody is listening (the probe socket is dropped at once);
@@ -1101,6 +1125,18 @@ fn udp_port_held(port: u16) -> bool {
             }
         }
     }
+}
+
+/// The helper's command line. Its configuration goes over stdin and nowhere
+/// else, so it gets no environment.
+fn helper_command(program: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::utils::environment::without_environment(&mut cmd);
+    cmd
 }
 
 /// Find the bundled xray binary: next to the app executable, in its
@@ -1250,6 +1286,31 @@ mod stderr_tests {
 mod tests {
     use super::*;
 
+    /// The WireGuard endpoint's host, in these tests.
+    const WG_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::new(203, 0, 113, 1);
+
+    /// The route to pin is the relay's, whoever dials it.
+    #[test]
+    fn the_address_outside_the_tunnel_is_the_relays() {
+        let pin = |endpoint: &str, relay: &str| {
+            address_outside_the_tunnel(endpoint.parse().unwrap(), relay).map(|ip| ip.to_string())
+        };
+        // Without Stealth the WireGuard endpoint is the relay.
+        assert_eq!(
+            pin("203.0.113.7", "203.0.113.7:51820").as_deref(),
+            Ok("203.0.113.7")
+        );
+        // With Stealth it is Xray's local port, and Xray dials the relay.
+        assert_eq!(
+            pin("127.0.0.1", "203.0.113.7:443").as_deref(),
+            Ok("203.0.113.7")
+        );
+        // No address, no host route: the start stops.
+        for relay in ["relay.example.com:443", "127.0.0.1:443", "203.0.113.7", ""] {
+            assert!(pin("127.0.0.1", relay).is_err(), "{relay:?}");
+        }
+    }
+
     fn never_resolved(host: String) -> Result<std::net::Ipv4Addr, String> {
         panic!("{host} was resolved")
     }
@@ -1279,7 +1340,7 @@ mod tests {
         .expect("resolved");
         assert_eq!(got, "203.0.113.9");
 
-        let config = build_xray_config(10808, &got, 8443, 51820, "u", "k", "s", "sni", "");
+        let config = build_xray_config(10808, &got, 8443, WG_HOST, 51820, "u", "k", "s", "sni", "");
         let json = config.to_string();
         assert!(
             !json.contains("relay.example.net"),
@@ -1289,7 +1350,30 @@ mod tests {
             config["outbounds"][0]["settings"]["vnext"][0]["address"],
             "203.0.113.9"
         );
-        assert_eq!(config["inbounds"][0]["settings"]["address"], "203.0.113.9");
+    }
+
+    /// MR-826: xray connects to the Stealth server (outbound) and asks it for
+    /// the WireGuard host and port (inbound), not for itself.
+    #[test]
+    fn the_target_is_the_wireguard_host() {
+        let config = build_xray_config(
+            10808,
+            "203.0.113.9",
+            8443,
+            WG_HOST,
+            41820,
+            "u",
+            "k",
+            "s",
+            "sni",
+            "",
+        );
+        let target = &config["inbounds"][0]["settings"];
+        assert_eq!(target["address"], "203.0.113.1");
+        assert_eq!(target["port"], 41820);
+        let server = &config["outbounds"][0]["settings"]["vnext"][0];
+        assert_eq!(server["address"], "203.0.113.9");
+        assert_eq!(server["port"], 8443);
     }
 
     #[tokio::test]
@@ -1351,6 +1435,40 @@ mod tests {
             resolved < built,
             "xray's config is built before the relay is resolved"
         );
+    }
+
+    /// The helper is started with no environment. The program in its place
+    /// here prints the one it got.
+    #[test]
+    fn the_helper_gets_no_environment() {
+        assert!(std::env::vars_os().next().is_some(), "nothing to hold back");
+        #[cfg(unix)]
+        let mut cmd = helper_command(std::path::Path::new("/usr/bin/env"), &[]);
+        #[cfg(windows)]
+        let mut cmd = helper_command(
+            &crate::utils::environment::windows_program("cmd.exe"),
+            &["/d", "/c", "set"],
+        );
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        // What it printed stays out of the message: it would be the
+        // environment of whoever runs the tests.
+        #[cfg(unix)]
+        assert!(out.stdout.is_empty(), "{} bytes", out.stdout.len());
+        // cmd.exe adds a few variables of its own.
+        #[cfg(windows)]
+        {
+            let said = String::from_utf8_lossy(&out.stdout).to_uppercase();
+            assert!(said.contains("SYSTEMROOT="), "without %SystemRoot%");
+            assert!(!said.contains("USERPROFILE="), "with the user's variables");
+        }
+
+        let source = include_str!("xray.rs").replace('\r', "");
+        let start = &source[source.find("    pub async fn start(").expect("start()")..];
+        let start = &start[..start.find("\n    }\n").expect("its end")];
+        let started = "let mut cmd = helper_command(&xray_binary, &[\"run\", \"-c\", \"stdin:\"]);";
+        assert!(start.contains(started));
+        assert!(!start.contains("Command::new(") && !start.contains(".env"));
     }
 
     /// MR-1724: the lookup never consults PATH. It used to fall back to
@@ -1557,6 +1675,7 @@ mod tests {
             51821,
             "1.2.3.4",
             8443,
+            WG_HOST,
             51820,
             "test-uuid",
             "test-pubkey",
@@ -1585,6 +1704,7 @@ mod tests {
             51821,
             "1.2.3.4",
             8443,
+            WG_HOST,
             51820,
             "test-uuid",
             "test-pubkey",
@@ -1796,6 +1916,33 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 
+    /// One that takes no notice of SIGTERM gets the SIGKILL. The answer says
+    /// whether there was one on record at all.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_xray_that_ignores_the_first_signal_is_killed() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+
+        assert!(!kill_recorded_xray(&PidRecord::new(None)), "nothing there");
+
+        // What a shell ignores, the program it becomes ignores too.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn a child that ignores SIGTERM");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+
+        let record = PidRecord::new(Some(RecordedXray::of(&child)));
+        assert!(kill_recorded_xray(&record));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
     /// MR-849 on Windows: dropped while the slot is held, xray used to run on
     /// until the app exited (the kill-on-close job ended it then). It is
     /// terminated through the record's own handle now, at once, with the exit
@@ -1861,5 +2008,159 @@ mod tests {
 
         xray.stop().await;
         assert_eq!(kill_recorded_xray(&xray.recorded_pid), None);
+    }
+
+    /// One that is over and reaped, so that the first look finds it dead.
+    fn dead_child() -> Child {
+        let mut child = long_running_child();
+        child.kill().expect("kill the child");
+        child.wait().expect("reap the child");
+        child
+    }
+
+    /// W1-005: an xray that dies under the session is reported once, to the
+    /// loop that waits for it and in the count a connect compares, and leaves
+    /// the slot. Unreported, the app reads Connected with a dead transport.
+    #[tokio::test(start_paused = true)]
+    async fn an_xray_that_dies_under_the_session_is_reported_once() {
+        let xray = XrayManager::new();
+        xray.adopt_for_test(dead_child()).await;
+        let exits = xray.exits.subscribe();
+        xray.start_health_monitor(0).await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 4).await;
+        assert_eq!(*exits.borrow(), 1);
+        assert_eq!(xray.ended_count(), 1);
+        assert_eq!(recorded(&xray.recorded_pid), None);
+        assert!(xray.process.lock().await.is_none(), "still in the slot");
+    }
+
+    /// REVIEW-WIN-004, driven: a stop, or a new monitor, that comes while the
+    /// old one waits for the slot has cancelled it. It says nothing: read as a
+    /// crash, a stop on purpose would tear down the next session.
+    #[tokio::test(start_paused = true)]
+    async fn a_monitor_cancelled_during_its_check_reports_nothing() {
+        let xray = XrayManager::new();
+        xray.adopt_for_test(dead_child()).await;
+        let exits = xray.exits.subscribe();
+        xray.start_health_monitor(0).await;
+
+        let slot = Arc::clone(&xray.process);
+        let held = slot.lock().await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 2).await;
+        // The second monitor's own check comes an interval later.
+        xray.start_health_monitor(0).await;
+        drop(held);
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL / 2).await;
+        assert_eq!(*exits.borrow(), 0, "replaced");
+
+        let held = slot.lock().await;
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 2).await;
+        tokio::join!(xray.stop(), async { drop(held) });
+        tokio::time::sleep(HEALTH_CHECK_INTERVAL * 2).await;
+        assert_eq!(*exits.borrow(), 0, "stopped");
+        assert_eq!(xray.ended_count(), 1, "by the stop alone");
+    }
+
+    /// A status read that finds the slot taken gives the last look's answer,
+    /// and a look at a running xray leaves its PID on record for `Drop`.
+    #[tokio::test]
+    async fn the_last_look_answers_while_the_slot_is_held() {
+        let xray = XrayManager::new();
+        assert!(!xray.is_running().await, "none was started");
+
+        let child = long_running_child();
+        let pid = child.id();
+        xray.adopt_for_test(child).await;
+        assert!(xray.is_running().await);
+        assert_eq!(recorded(&xray.recorded_pid), Some(pid));
+        let held = xray.hold_slot_for_test().await;
+        assert!(xray.is_running_now());
+        drop(held);
+
+        xray.stop().await;
+        assert_eq!(xray.ended_count(), 1);
+        assert!(!xray.is_running_now());
+        let _held = xray.hold_slot_for_test().await;
+        assert!(!xray.is_running_now());
+    }
+
+    /// An xray found dead by a status read has ended once, however many reads
+    /// follow.
+    #[tokio::test]
+    async fn an_xray_found_dead_by_a_look_has_ended_once() {
+        let xray = XrayManager::new();
+        xray.adopt_for_test(dead_child()).await;
+        for _ in 0..2 {
+            assert!(!xray.is_running().await);
+            assert_eq!(xray.ended_count(), 1);
+        }
+    }
+
+    /// The port given to xray is free for TCP and for UDP. One that something
+    /// holds for either is passed over: xray would fail on it, and with it
+    /// every connect with Stealth Mode.
+    #[test]
+    fn a_port_held_for_either_protocol_is_passed_over() {
+        let local = ("127.0.0.1", 0u16);
+        // The next free port can be someone else's by the time it is tried,
+        // so one good answer in twenty is enough; the held port is never one.
+        let passed_over = |held: u16| {
+            let port = find_available_port(held);
+            assert_ne!(port, Some(held));
+            port.is_some_and(|port| {
+                TcpListener::bind(("127.0.0.1", port)).is_ok()
+                    && UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            })
+        };
+        assert!((0..20).any(|_| {
+            let udp = UdpSocket::bind(local).unwrap();
+            passed_over(udp.local_addr().unwrap().port())
+        }));
+        assert!((0..20).any(|_| {
+            let tcp = TcpListener::bind(local).unwrap();
+            passed_over(tcp.local_addr().unwrap().port())
+        }));
+    }
+
+    /// The relay's endpoint comes from the server. One without a host is an
+    /// error: a port alone used as if there were a host in front of it would
+    /// end the app (`panic = "abort"`).
+    #[test]
+    fn a_relay_endpoint_without_a_host_is_an_error() {
+        for endpoint in ["", "8443", "relay", "relay:", "relay:port", "relay:65536"] {
+            assert!(parse_endpoint(endpoint).is_err(), "{endpoint:?}");
+        }
+    }
+
+    /// Each word xray uses for its own end marks the line as a crash.
+    #[test]
+    fn every_word_for_a_crash_marks_the_line() {
+        for line in ["panic: a", "fatal error: b", "[FATAL] c"] {
+            assert!(xray_stderr_line(line).0, "{line}");
+        }
+    }
+
+    /// P1-dk-xray-orphan-on-early-return: xray is on record and in the slot
+    /// before anything can fail, and a start that fails then stops it. Left
+    /// running, it holds the port and a session with the relay, and no stop
+    /// finds it. (A start needs the real xray: a source check.)
+    #[test]
+    fn a_start_that_fails_leaves_no_xray_running() {
+        let source = include_str!("xray.rs").replace('\r', "");
+        let start = &source[source.find("    pub async fn start(").unwrap()..];
+        let mut rest = &start[..start.find("\n    }\n").unwrap()];
+        for step in [
+            "let recorded = RecordedXray::of(&child);",
+            "*lock_pid(&self.recorded_pid) = Some(recorded);",
+            "*slot = Some(child);",
+            "let setup_result: Result<(), String> =",
+            "if let Err(e) = setup_result {",
+            "self.stop().await;",
+            "return Err(e);",
+            "self.start_health_monitor(local_port).await;",
+        ] {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
     }
 }

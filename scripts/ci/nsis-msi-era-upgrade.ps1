@@ -55,6 +55,9 @@
 #   under another account in another session, or a process that only has its
 #   name, does not count. Phase F's runs as an administrator's
 #   silent install: no restart and no note.
+#   In E also, with this build installed: the clean-up that every start does
+#   leaves the record of routes alone while BirdoVPN under another account, which
+#   wrote it, still runs.
 # Phases G and H - MR-3065: an MSI-era install that msiexec cannot remove is
 #   said, never passed over as a success. G: another installation holds Windows
 #   Installer (a small MSI that waits, then fails and rolls back). Busy for longer
@@ -68,6 +71,20 @@
 #   its entry naming another folder, the entry stays and the install says so;
 #   naming ours, only the entry and its "Uninstall BirdoVPN.lnk" go, every file
 #   of ours stays, and the record is deleted.
+# Phase I - MR-3479: one file of the old version that NSIS cannot write over: no
+#   old file stays under the new version's number. It is mapped by a
+#   program that has closed it (Restart Manager names nobody), or open in one that
+#   lets it be renamed or be written: every file is the new one. Open so that
+#   neither works: for a few seconds, the upgrade waits; for longer than the 30 s,
+#   it stops with the old version as it was, over an old MSI before that is
+#   removed, and as an in-app update it starts it again. The same if Windows
+#   refuses it and nobody has it open, as when a virus scanner guards it: then
+#   LastInstallWait does not call it held. Changed copies of the installer stop in
+#   the middle of the copy, cannot make a new file, lose one after it, or do not
+#   look before the MSI goes: the old files come back, and there is no 0 with an
+#   old file. A file that Windows is to delete or replace at its next start stops
+#   the upgrade too. Other files in the folder do not count, and second names that
+#   an earlier install had to leave are deleted. It runs before phase H.
 # R1, in every phase: an upgrade of a pre-#287 install (1.4.47 or older, or
 #   MSI-era) leaves the legacy-upgrade marker HKLM\SOFTWARE\BirdoVPN
 #   LegacyUpgradePending = 1 for the app's first start (nsis-install-smoke.ps1
@@ -364,14 +381,15 @@ function Get-UpgradeDamage([string[]]$before) {
     if ($rc -ne 0) { "the old version exited $rc" }
 }
 
-# Runs this build's installer over what is installed. Returns its exit code,
-# how long it took, and what it left in LastInstallWait.
-function Start-Upgrade([string[]]$arguments) {
+# Runs this build's installer, or a changed copy of it (MR-3479, phase I), over
+# what is installed. Returns its exit code, how long it took, and what it left in
+# LastInstallWait.
+function Start-Upgrade([string[]]$arguments, [string]$setup = $Installer) {
     if (Test-Path -LiteralPath $hookLog) { Remove-Item -LiteralPath $hookLog -Force }
     Remove-ItemProperty -LiteralPath $stateKey -Name $waitValue -ErrorAction SilentlyContinue
-    Step "this build: $(Split-Path -Leaf $Installer) $($arguments -join ' ')"
+    Step "this build: $(Split-Path -Leaf $setup) $($arguments -join ' ')"
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    $rc = Invoke-Bounded $Installer $arguments 'the installer'
+    $rc = Invoke-Bounded $setup $arguments 'the installer'
     [pscustomobject]@{ ExitCode = $rc; Seconds = $clock.Elapsed.TotalSeconds; Wait = Get-InstallWait }
 }
 
@@ -798,10 +816,18 @@ function Stop-ExeHolder {
 Add-Type -Namespace BirdoCi -Name Desktop -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetShellWindow();'
 $mutexScript = Join-Path $work 'mr3026-mutex.ps1'
 Set-Content -LiteralPath $mutexScript -Encoding ascii -Value @'
-param([string]$Name, [int]$Seconds, [string]$Ready, [string]$Named, [string]$Stop)
+param([string]$Name, [int]$Seconds, [string]$Ready, [string]$Named, [string]$Stop, [switch]$Open)
 $ErrorActionPreference = 'Stop'
 $other = $null
 if ($Named) { $other = Start-Process -FilePath $Named -ArgumentList @('-n', "$Seconds", '127.0.0.1') -WindowStyle Hidden -PassThru }
+if ($Open) {
+    # An administrator may ask when it started (0x1000) and wait for its end (0x100000).
+    Add-Type -Namespace BirdoCi -Name Rights -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);'
+    $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new('D:(A;;0x1fffff;;;SY)(A;;0x101000;;;BA)')
+    $bytes = [byte[]]::new($sd.BinaryLength)
+    $sd.GetBinaryForm($bytes, 0)
+    if (-not [BirdoCi.Rights]::SetKernelObjectSecurity($other.Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+}
 $m = New-Object System.Threading.Mutex($true, $Name)
 $line = '{0} {1}' -f $PID, (Get-Process -Id $PID).SessionId
 if ($other) { $line += ' {0} {1}' -f $other.Id, (Get-Process -Id $other.Id).SessionId }
@@ -851,7 +877,9 @@ function Stop-AppStandIn {
 $systemTask = 'BirdoCi-RunningElsewhere'
 $systemStop = Join-Path $work 'mr3026-system-stop.txt'
 $script:systemPids = @()
-function Start-SystemStandIns([int]$seconds) {
+# With -open the ping lets administrators look at it, as a BirdoVPN does that
+# another user of this computer started. What a task runs as SYSTEM does not.
+function Start-SystemStandIns([int]$seconds, [switch]$open) {
     $ready = Join-Path $work 'mr3026-system.txt'
     Remove-Item -LiteralPath $ready, $systemStop -Force -ErrorAction SilentlyContinue
     if (Test-AppMutex) { Fail "the mutex $BundleId-sim is there before the stand-ins: this run would prove nothing" }
@@ -859,7 +887,7 @@ function Start-SystemStandIns([int]$seconds) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $named) | Out-Null
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $named -Force
     $action = New-ScheduledTaskAction -Execute (Get-Process -Id $PID).Path -Argument (
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$mutexScript`" -Name `"$BundleId-sim`" -Seconds $seconds -Ready `"$ready`" -Named `"$named`" -Stop `"$systemStop`"")
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$mutexScript`" -Name `"$BundleId-sim`" -Seconds $seconds -Ready `"$ready`" -Named `"$named`" -Stop `"$systemStop`"$(if ($open) { ' -Open' })")
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     Register-ScheduledTask -TaskName $systemTask -Action $action -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $systemTask
@@ -906,8 +934,8 @@ function Assert-InstallWait([string]$value, [string]$step, [string]$outcome, [in
     Write-Host "   $waitValue = $value"
 }
 # What a short hold has to leave: the line that says that the installer waited.
-# It was missing once, and nobody knows why (MR-3224). Then what the watcher saw
-# is printed first; the answer stays the same.
+# Without it, what the watcher saw is printed first (MR-3224); the answer stays
+# the same.
 function Assert-ShortHold([string]$value, [string]$step, [string[]]$seen) {
     if (-not $value) {
         Write-Host "   no $waitValue. What the watcher saw (MR-3224), UTC:"
@@ -929,13 +957,14 @@ function Test-AppStarted([int]$withinSec) {
     } while ([DateTime]::UtcNow -lt $deadline)
     return $false
 }
-# The second line that a failed in-app update adds to LastInstallWait, after the
-# wait's: what the installer did about the app. $value: both lines.
+# The last line that a failed in-app update adds to LastInstallWait, after those
+# about why it failed (one, the wait's, but for MR-3479): what the installer did
+# about the app. $value: all of them.
 $startedAgain = 'starting BirdoVPN gave 0 (0: started)'
-function Assert-AfterFailedUpdate([string]$value, [string]$want) {
+function Assert-AfterFailedUpdate([string]$value, [string]$want, [int]$linesBefore = 1) {
     $lines = @($value -split '; ')
-    if ($lines.Count -ne 2 -or $lines[1] -notmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC after the failed update: (.+)$') {
-        Fail "$waitValue is '$value', expected a second line that says what the installer did after the failed update"
+    if ($lines.Count -ne $linesBefore + 1 -or $lines[$linesBefore] -notmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC after the failed update: (.+)$') {
+        Fail "$waitValue is '$value', expected $linesBefore line(s), and then one that says what the installer did after the failed update"
     }
     $did = $Matches[1]
     Write-Host "   after the failed update: $did"
@@ -1120,6 +1149,42 @@ function Test-ClosableExe {
     }
 }
 
+# Another Windows user starts BirdoVPN beside a live one: the app's lock against a
+# second copy is per session. --reconcile-and-exit is the clean-up of that start,
+# without the window. A process with the app's name, in SYSTEM's session, is the
+# live copy. The planted record names one route between two documentation
+# addresses and no boot: cleaned up or not, only the record itself changes.
+$journal = Join-Path $env:ProgramData 'BirdoVPN\dns-restore.json' # vpn/mod.rs dns_journal::path
+function Assert-Reconcile([string]$what, $writer, [bool]$kept) {
+    $route = @{ dest = '203.0.113.7'; prefix_len = 32; next_hop = '192.0.2.1'; if_index = 1 }
+    $record = @{ os = 'windows'; routes = @($route); writer = $writer } | ConvertTo-Json -Depth 4 -Compress
+    [System.IO.File]::WriteAllText($journal, $record) # no BOM: the app refuses one
+    $rc = Invoke-Bounded $exe @('--reconcile-and-exit') 'this version (--reconcile-and-exit)'
+    if ($rc -ne 0) { Fail "this version exited $rc beside $what" }
+    $left = if (Test-Path -LiteralPath $journal) { [System.IO.File]::ReadAllText($journal) } else { $null }
+    if ($kept -and $left -cne $record) { Fail "$what was not left alone: '$left', expected '$record'" }
+    if (-not $kept -and $null -ne $left) { Fail "$what was not cleaned up: '$left'" }
+    Write-Host "   $what`: $(if ($kept) { 'left alone' } else { 'cleaned up' })"
+}
+function Test-ReconcileBesideAnotherUser {
+    try {
+        Step 'BirdoVPN runs under another account: a start leaves its record of routes alone'
+        Start-SystemStandIns $LongHoldSec -open
+        $id = $script:systemPids[1]
+        $started = (Get-Process -Id $id).StartTime
+        if ($null -eq $started) { Fail 'Windows does not say when the stand-in under SYSTEM started: this run proves nothing' }
+        $started = $started.ToFileTimeUtc()
+        Assert-Reconcile 'the record of the copy that runs' @{ pid = $id; started = $started } $true
+        Assert-Reconcile 'a record that names no writer' $null $true
+        Assert-Reconcile 'the record of an earlier process with the same id' @{ pid = $id; started = $started - 1 } $false
+        if (-not (Test-SystemStandIns)) { Fail 'the stand-ins under SYSTEM ended too early: this run proves nothing (raise -LongHoldSec)' }
+        Stop-SystemStandIns
+        Assert-Reconcile 'the record of the copy, once it has ended' @{ pid = $id; started = $started } $false
+    } finally {
+        Stop-SystemStandIns -Cleanup
+    }
+}
+
 # MR-3050: the same two cases for our uninstaller, which asks the same question.
 function Test-HeldUninstall {
     try {
@@ -1162,6 +1227,7 @@ $entries = @(Get-ProductEntries)
 if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
 Test-RetakenExe 'copying the files'
 Test-ClosableExe
+Test-ReconcileBesideAnotherUser
 Test-HeldUninstall
 if ($null -ne (Get-InstallWait)) { Fail "$stateKey $waitValue outlived the install" }
 Assert-Clean 'after phase E'
@@ -1365,6 +1431,521 @@ Invoke-OurUninstall
 Assert-NoOldVersionRecord 'after our uninstall'
 Assert-Clean 'after phase G'
 
+# -- phase I ------------------------------------------------------------------
+# MR-3479. Before phase H, which leaves a lost MSI on the runner.
+# NSIS writes each file over the old one. One that it cannot write it skips, and a
+# silent install tells nobody and ends with 0: that is what each case here is about.
+# Every case begins with a freshly installed old version and puts one thing in the
+# way of one of its files. It proves something only if that is there before the
+# installer starts and still there when it has ended, so both are checked.
+Add-Type -Namespace BirdoCi -Name File -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint how, uint flags, IntPtr template);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern bool MoveFileExW(string from, string to, uint flags);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+static extern uint GetShortPathNameW(string path, System.Text.StringBuilder shortPath, uint size);
+static int Open(string path, uint access, uint share, uint how) {
+    using (var h = CreateFileW(path, access, share, IntPtr.Zero, how, 0, IntPtr.Zero)) { return h.IsInvalid ? Marshal.GetLastWin32Error() : 0; }
+}
+// Each returns 0 or Windows' error. These two change nothing: opening for writing
+// as NSIS does (others may only read), and opening for renaming.
+public static int TryWrite(string path) { return Open(path, 0x40000000, 1, 3); }
+public static int TryRename(string path) { return Open(path, 0x00010000, 7, 3); }
+// NSIS's own way (CREATE_ALWAYS). It empties the file.
+public static int WriteOver(string path) { return Open(path, 0x40000000, 1, 2); }
+// Puts a file on Windows' list of what to delete at its next start.
+public static int DeleteAtNextStart(string path) { return MoveFileExW(path, null, 4) ? 0 : Marshal.GetLastWin32Error(); }
+public static string ShortPath(string path) {
+    var s = new System.Text.StringBuilder(1024);
+    return GetShortPathNameW(path, s, 1024) == 0 ? "" : s.ToString();
+}
+'@
+# A process that has a file open ('open': others may only read it, 'open-write':
+# read and write, 'open-delete': read and delete), or that has closed it but still
+# has it mapped ('mapped'). It ends by itself. With $Firm no program may close it.
+$fileHolderScript = Join-Path $work 'mr3479-holder.ps1'
+Set-Content -LiteralPath $fileHolderScript -Encoding ascii -Value @'
+param([string]$Path, [string]$Kind, [string]$Ready, [int]$Seconds, [int]$Firm)
+$ErrorActionPreference = 'Stop'
+$held = $null
+if ($Firm) {
+    # As the holder of MR-3027: nobody may end this process.
+    Add-Type -Namespace BirdoCi -Name Holder -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);'
+    $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new('D:(D;;0x1;;;WD)(A;;0x1fffff;;;WD)')
+    $bytes = [byte[]]::new($sd.BinaryLength)
+    $sd.GetBinaryForm($bytes, 0)
+    if (-not [BirdoCi.Holder]::SetKernelObjectSecurity([System.Diagnostics.Process]::GetCurrentProcess().Handle, 4, $bytes)) { throw "SetKernelObjectSecurity: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+}
+if ($Kind -eq 'mapped') {
+    Add-Type -Namespace BirdoCi -Name Mapping -MemberDefinition '
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint how, uint flags, IntPtr template);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern IntPtr CreateFileMappingW(IntPtr file, IntPtr sa, uint protect, uint high, uint low, string name);
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern IntPtr MapViewOfFile(IntPtr mapping, uint access, uint high, uint low, UIntPtr size);
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool CloseHandle(IntPtr handle);
+public static void Map(string path) {
+    IntPtr file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+    if (file == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
+    IntPtr mapping = CreateFileMappingW(file, IntPtr.Zero, 2, 0, 0, null);
+    if (mapping == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    if (MapViewOfFile(mapping, 4, 0, 0, UIntPtr.Zero) == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    if (!CloseHandle(mapping) || !CloseHandle(file)) throw new System.ComponentModel.Win32Exception();
+}'
+    [BirdoCi.Mapping]::Map($Path)
+} else {
+    $share = switch ($Kind) { 'open' { 'Read' } 'open-write' { 'Read, Write' } 'open-delete' { 'Read, Delete' } default { throw "unknown: $Kind" } }
+    $held = [System.IO.File]::Open($Path, 'Open', 'Read', $share)
+}
+Set-Content -LiteralPath $Ready -Value $PID
+Start-Sleep -Seconds $Seconds
+[GC]::KeepAlive($held)
+'@
+$script:fileHolders = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+function Start-FileHolder([string]$path, [string]$kind, [int]$seconds, [switch]$firm) {
+    $ready = Join-Path $work 'mr3479-ready.txt'
+    Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-File', "`"$fileHolderScript`"", '-Path', "`"$path`"", '-Kind', $kind, '-Ready', "`"$ready`"", '-Seconds', "$seconds", '-Firm', "$([int][bool]$firm)")
+    # Opened before the process refuses to be closed: Stop-FileHolders needs it.
+    $null = $p.Handle
+    $script:fileHolders.Add($p)
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $ready) -and -not $p.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (-not (Test-Path -LiteralPath $ready)) { Fail "the process that should hold $path did not start" }
+    $is = "$([BirdoCi.File]::TryWrite($path)) $([BirdoCi.File]::TryRename($path))"
+    $want = switch ($kind) { 'mapped' { '0 0' } 'open' { '32 32' } 'open-write' { '0 32' } 'open-delete' { '32 0' } }
+    if ($is -ne $want) { Fail "$path held as '$kind': opening it for writing and for renaming gives '$is', expected '$want': this runner cannot model it" }
+    Disable-DebugPrivilege # as the installer will ask
+    $holder = Get-FileHolder $path
+    Write-Host "   $path is held as '$kind' for $seconds s (pid $($p.Id)); open for writing and for renaming: $is; Restart Manager names: $($holder.Text)"
+    if ($firm -and -not ($holder.Reasons -band 1)) { Fail 'Restart Manager does not report the holder as a program that may not be closed: this runner cannot model it' }
+}
+function Assert-StillHeld {
+    if ($script:fileHolders.Count -eq 0 -or @($script:fileHolders | Where-Object { $_.HasExited }).Count -ne 0) { Fail 'a process that held a file had ended before the installer did: this run proves nothing (raise -LongHoldSec)' }
+}
+# Also on every failure (the end of this phase).
+function Stop-FileHolders {
+    foreach ($p in $script:fileHolders) {
+        if (-not $p.HasExited) { $p.Kill() }
+        if (-not $p.WaitForExit(30000)) { Write-Host "::warning::nsis-msi-era-upgrade: a process that held a file (pid $($p.Id)) did not end" }
+    }
+    $script:fileHolders.Clear()
+}
+# Nobody may rename, delete or write this file (by the rights of the file and of its
+# folder), and nobody has it open.
+$script:refusal = $null
+function Set-Refusal([string]$path) {
+    $script:refusal = $path
+    foreach ($r in @($path, '(DE,WD,AD)'), @((Split-Path -Parent $path), '(DC)')) {
+        $null = & icacls.exe $r[0] /deny "*S-1-1-0:$($r[1])"
+        if ($LASTEXITCODE -ne 0) { Fail "icacls /deny for $($r[0]) exited $LASTEXITCODE" }
+    }
+    Assert-Refused $path
+}
+function Assert-Refused([string]$path) {
+    $is = "$([BirdoCi.File]::TryWrite($path)) $([BirdoCi.File]::TryRename($path))"
+    if ($is -ne '5 5') { Fail "opening $path for writing and for renaming gives '$is', expected '5 5' (access denied): this run proves nothing" }
+}
+# Also on every failure (the end of this phase).
+function Clear-Refusal {
+    if (-not $script:refusal) { return }
+    foreach ($p in (Split-Path -Parent $script:refusal), $script:refusal) {
+        $null = & icacls.exe $p /remove:d '*S-1-1-0'
+        if ($LASTEXITCODE -ne 0) { Write-Host "::warning::nsis-msi-era-upgrade: icacls /remove:d for $p exited $LASTEXITCODE" }
+    }
+    $script:refusal = $null
+}
+# Windows' two lists of what it deletes or renames at its next start.
+$restartKey = 'SYSTEM\CurrentControlSet\Control\Session Manager'
+$restartLists = @('PendingFileRenameOperations', 'PendingFileRenameOperations2')
+function Get-RestartList([string]$name) {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($restartKey)
+    try { $v = $k.GetValue($name) } finally { $k.Close() }
+    if ($null -eq $v) { return , [string[]]@() }
+    return , [string[]]$v
+}
+function Set-RestartList([string]$name, [string[]]$value) {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($restartKey, $true)
+    try {
+        if ($value.Count -eq 0) { $k.DeleteValue($name, $false) }
+        else { $k.SetValue($name, $value, [Microsoft.Win32.RegistryValueKind]::MultiString) }
+    } finally { $k.Close() }
+}
+function Get-RestartText { return @($restartLists | ForEach-Object { "   $_`: $((Get-RestartList $_) -join ' | ')" }) -join "`n" }
+function Test-OnRestartList([string]$path) {
+    foreach ($n in $restartLists) { foreach ($e in (Get-RestartList $n)) { if ($e.EndsWith("\??\$path", [System.StringComparison]::OrdinalIgnoreCase)) { return $true } } }
+    return $false
+}
+$listsBefore = @{}
+foreach ($n in $restartLists) { $listsBefore[$n] = Get-RestartList $n }
+function Reset-RestartLists { foreach ($n in $restartLists) { Set-RestartList $n $listsBefore[$n] } }
+
+# The files of ours (nsis-hooks.nsh, BirdoOurFile), and what is in the folder.
+$xrayFile = Join-Path $instDir 'resources\xray.exe'
+$ourFiles = @("$MainBinaryName.exe", 'uninstall.exe', 'resources\xray.exe', 'resources\wintun.dll', 'resources\THIRD-PARTY-NOTICES.txt')
+function Get-FileSums {
+    $sums = [ordered]@{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $instDir -Recurse -File -Force | Sort-Object FullName)) {
+        $sums[$f.FullName.Substring($instDir.Length + 1)] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+    }
+    return $sums
+}
+# v1.4.46, or with $msiCode the MSI-era install. Windows itself still has files open
+# that were just written (MR-3027: about two seconds after an install). Only the
+# case's own obstacle is wanted here.
+function Install-OldVersion([string]$msiCode) {
+    Assert-Clean 'before the next case'
+    if ($msiCode) { Install-MsiEra $msiCode } else {
+        Step "v1.4.46, silently: $(Split-Path -Leaf $Previous) /S"
+        $rc = Invoke-Bounded $Previous @('/S') 'the v1.4.46 installer'
+        if ($rc -ne 0) { Fail "the v1.4.46 installer exited $rc" }
+    }
+    Start-Sleep -Seconds 5
+}
+$inAppForm = @('/S', '/R', '/UPDATE', '/ARGS', '--reconcile-and-exit') # as in Test-HeldExe
+# Start-Upgrade, with nothing left of an earlier run that could pass for this one's.
+function Start-Case([string[]]$arguments, [string]$setup = $Installer) {
+    Clear-AppLog
+    Remove-ItemProperty -LiteralPath $stateKey -Name $failedValue -ErrorAction SilentlyContinue
+    $run = Start-Upgrade $arguments $setup
+    Write-Host ('   the installer exited {0} after {1:N1} s; {2}: {3}' -f $run.ExitCode, $run.Seconds, $waitValue, $(if ($run.Wait) { $run.Wait } else { 'none' }))
+    return $run
+}
+# The installer said 0: then every file is the new one, and nothing is left beside
+# them but $besides.
+function Assert-WentIn($run, [string[]]$besides = @()) {
+    if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode), expected 0 ($waitValue`: $($run.Wait))" }
+    $now = Get-FileSums
+    $wrong = @($ourFiles | Where-Object { $now[$_] -ne $newFiles[$_] })
+    if ($wrong.Count -ne 0) { Fail "the installer exited 0, and not every file is the new one: $($wrong -join ', ') (MR-3479)" }
+    $more = @($now.Keys | Where-Object { $_ -notin $ourFiles } | Sort-Object)
+    if (($more -join ', ') -ne (($besides | Sort-Object) -join ', ')) { Fail "beside the new files there is [$($more -join ', ')], expected [$($besides -join ', ')]" }
+    $mine = @(Get-ProductEntries)
+    if ($mine.Count -ne 1 -or $mine[0].DisplayVersion -ne $version) { Show-Entries 'after the upgrade'; Fail "expected one entry, for $version" }
+    Write-Host '   every file is the new one'
+}
+# The installer stopped: then the old version is as it was, every file and entry,
+# nothing is left beside them, and it starts.
+function Assert-Stopped($run, [string[]]$before) {
+    if ($run.ExitCode -ne 2) { Fail "the installer exited $($run.ExitCode), expected 2 (stopped)" }
+    $damage = @(Get-UpgradeDamage $before)
+    if ($damage.Count -ne 0) { $damage | ForEach-Object { Write-Host "   $_" }; Fail 'the stopped upgrade did not leave the old version as it was' }
+    Write-Host '   every file and entry as before; the old version starts'
+}
+# And after a stopped in-app update BirdoVPN runs again, and has its note.
+# $linesBefore: how many lines $waitValue has before the one about that.
+function Assert-StartedAgain($run, [int]$linesBefore) {
+    Assert-AfterFailedUpdate $run.Wait $startedAgain $linesBefore
+    if (-not (Test-AppStarted 30)) { Fail "the installer did not start the old version again (no --reconcile-and-exit line in $appLog)" }
+    $note = Get-FailedUpdateNote
+    if ($note -ne $version) { Fail "$stateKey $failedValue is '$note', expected $version" }
+    Write-Host "   the installer started the old version again; $failedValue = $note"
+}
+function Assert-NotStarted {
+    if ($null -ne (Get-FailedUpdateNote)) { Fail "$stateKey $failedValue is there after an administrator's silent install" }
+    if (Test-AppStarted 5) { Fail 'the installer started the app after an administrator''s silent install' }
+}
+function Assert-MsiWhole {
+    if ((Get-ProductState $code) -ne 5) { Fail "the MSI is no longer installed (state $(Get-ProductState $code))" }
+    if (Test-Path -LiteralPath $hookLog) { Fail "msiexec /x ran although the installer had to stop first ($hookLog exists)" }
+    Write-Host '   the MSI is still installed, and msiexec was not started'
+}
+# Whatever the case left: with nothing in the way this build goes in ($again), and
+# our uninstaller removes it all, the second names too.
+function Complete-Case([switch]$again) {
+    if ($again) {
+        Step 'the same installer again, with nothing in the way'
+        Assert-WentIn (Start-Upgrade @('/S'))
+        if ($null -ne (Get-FailedUpdateNote)) { Fail "$stateKey $failedValue is still there after an upgrade that went in" }
+    }
+    Invoke-OurUninstall
+}
+
+# A changed copy of the installer that the bundler generated, compiled with the
+# same makensis: for what no obstacle can bring about at the right moment. Each
+# change is a pattern that must fit once, and what stands there instead ("<it>" is
+# what stood there). It packs the app as cargo left it, without the bundler's mark,
+# so its exe is not the one of $Installer.
+$nsisDir = (Resolve-Path -LiteralPath 'src-tauri/target/release/nsis/x64').Path
+$makensis = Join-Path $env:LOCALAPPDATA 'tauri\NSIS\makensis.exe'
+function Edit-Once([string]$text, [object[]]$changes, [string]$of) {
+    foreach ($c in $changes) {
+        $n = [regex]::Matches($text, $c[0], 'Multiline').Count
+        if ($n -ne 1) { Fail "$of has $n places like [$($c[0])], expected one: the changed copy cannot be made" }
+        $text = [regex]::Replace($text, $c[0], $c[1].Replace('$', '$$').Replace('<it>', '$0'), 'Multiline')
+    }
+    return $text
+}
+function New-ChangedInstaller([string]$name, [object[]]$changes, [object[]]$hookChanges = @()) {
+    $setup = Join-Path $work "$name.exe"
+    $all = @(, @('^!define OUTFILE ".*"', "!define OUTFILE `"$setup`"")) + $changes
+    if ($hookChanges.Count -ne 0) {
+        $hook = Join-Path $work "$name.nsh"
+        [System.IO.File]::WriteAllText($hook, (Edit-Once ([System.IO.File]::ReadAllText((Resolve-Path -LiteralPath 'src-tauri/nsis-hooks.nsh').Path)) $hookChanges 'nsis-hooks.nsh'), [System.Text.UTF8Encoding]::new($true))
+        $all += , @('^[ \t]*!include ".*nsis-hooks\.nsh"', "!include `"$hook`"")
+    }
+    # Beside the generated one, which includes its other files by their bare names.
+    $nsi = Join-Path $nsisDir "$name.nsi"
+    [System.IO.File]::WriteAllText($nsi, (Edit-Once ([System.IO.File]::ReadAllText((Join-Path $nsisDir 'installer.nsi'))) $all 'installer.nsi'), [System.Text.UTF8Encoding]::new($true))
+    # As the bundler calls it. zlib: these are used once, here, and lzma takes longer.
+    Remove-Item -Path Env:NSISDIR, Env:NSISCONFDIR -ErrorAction SilentlyContinue
+    & $makensis '/V2' '/INPUTCHARSET' 'UTF8' '/OUTPUTCHARSET' 'UTF8' '/XSetCompressor /FINAL zlib' $nsi | ForEach-Object { Write-Host "   | $_" }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup -PathType Leaf)) { Fail "makensis exited $LASTEXITCODE for the changed copy $name" }
+    Remove-Item -LiteralPath $nsi -Force
+    Write-Host "   made $setup"
+    return $setup
+}
+
+Write-Host ''
+Write-Host '== Phase I: something in the way of one file of the old version -> this build (MR-3479)'
+try {
+    Step 'NSIS cannot write over a mapped file on this runner'
+    $scratch = Join-Path $work 'mr3479-scratch.bin'
+    Set-Content -LiteralPath $scratch -Value 'scratch'
+    Start-FileHolder $scratch 'mapped' $LongHoldSec
+    $rc = [BirdoCi.File]::WriteOver($scratch)
+    if ($rc -ne 1224) { Fail "writing over a mapped file gives $rc, expected 1224 (ERROR_USER_MAPPED_FILE): the cases with a mapped file would prove nothing here" }
+    Stop-FileHolders
+
+    Install-OldVersion
+    Step 'nothing in the way: what this installer leaves are the new files'
+    $oldFiles = Get-FileSums
+    $run = Start-Case @('/S')
+    if ($run.ExitCode -ne 0) { Fail "the installer exited $($run.ExitCode)" }
+    if ($run.Wait) { Write-Host "::notice::nsis-msi-era-upgrade: the installer had to wait (MR-3027): $($run.Wait)" }
+    $newFiles = Get-FileSums
+    $newFiles.Keys | ForEach-Object { Write-Host "   $($newFiles[$_].Substring(0, 12))  $_" }
+    if ((@($newFiles.Keys | Sort-Object) -join ', ') -ne (@($ourFiles | Sort-Object) -join ', ')) { Fail "the install folder has [$($newFiles.Keys -join ', ')], expected [$($ourFiles -join ', ')]" }
+    foreach ($n in $ourFiles[0..2]) { if (-not $oldFiles[$n] -or $oldFiles[$n] -eq $newFiles[$n]) { Fail "$n is the same in both versions: no case could tell which one is there" } }
+    Complete-Case
+
+    foreach ($name in @("$MainBinaryName.exe", 'resources\xray.exe')) {
+        Install-OldVersion
+        Step "$name closed by a program that still has it mapped: every file new"
+        Start-FileHolder (Join-Path $instDir $name) 'mapped' $LongHoldSec
+        $run = Start-Case @('/S')
+        Assert-StillHeld
+        Assert-WentIn $run
+        Stop-FileHolders
+        Complete-Case
+    }
+
+    Install-OldVersion
+    Step "resources\xray.exe open for $ShortHoldSec s, others may only read it: the upgrade waits, and goes through"
+    Start-FileHolder $xrayFile 'open' $ShortHoldSec
+    $run = Start-Case @('/S')
+    Assert-WentIn $run
+    Assert-InstallWait ($run.Wait -split '; ')[0] 'writing the files' 'released' 1000
+    Stop-FileHolders
+    Complete-Case
+
+    Install-OldVersion
+    Step "the same for $LongHoldSec s: the upgrade stops, and changes nothing"
+    $before = @(Get-InstallSnapshot)
+    Start-FileHolder $xrayFile 'open' $LongHoldSec
+    $run = Start-Case @('/S')
+    Assert-StillHeld
+    Assert-NotStarted
+    Assert-Stopped $run $before
+    Assert-InstallWait $run.Wait 'writing the files' 'still held' 30000
+    if ($run.Wait -notmatch ' ms for resources\\xray\.exe, error 32, open in [^ ]') { Fail "$waitValue does not say which file it was, Windows' error, and who has it open" }
+    Stop-FileHolders
+    Step 'and as an in-app update: the old version is started again'
+    Start-FileHolder $xrayFile 'open' $LongHoldSec
+    $run = Start-Case $inAppForm
+    Assert-StillHeld
+    Assert-InstallWait ($run.Wait -split '; ')[0] 'writing the files' 'still held' 30000
+    Assert-StartedAgain $run 1
+    Assert-Stopped $run $before
+    Stop-FileHolders
+
+    # As when a virus scanner guards a file: no program has it open, and Windows
+    # refuses all the same. Then it is not "held", and no program is to be closed.
+    Step 'nobody has resources\xray.exe open, but Windows refuses to rename or write it: the upgrade stops, and says so'
+    Set-Refusal $xrayFile
+    $run = Start-Case @('/S')
+    Assert-Refused $xrayFile
+    Clear-Refusal
+    Assert-NotStarted
+    Assert-Stopped $run $before
+    Assert-InstallWait $run.Wait 'writing the files' 'still refused' 30000
+    if ($run.Wait -notmatch ' ms for resources\\xray\.exe, error 5 \(') { Fail "$waitValue is '$($run.Wait)', expected resources\xray.exe with error 5, and no program" }
+    Complete-Case -again
+
+    # A program that lets others write the file but not rename it: written over, as
+    # every install did before. A file that is not ours does not count, and neither do
+    # the second names that an earlier install had to leave.
+    Install-OldVersion
+    Step 'resources\xray.exe open so that it can be written but not renamed, another file held, and old second names: every file new'
+    $foreign = 'resources\old.dat'
+    Set-Content -LiteralPath (Join-Path $instDir $foreign) -Value 'not ours'
+    foreach ($n in $ourFiles) { Set-Content -LiteralPath (Join-Path $instDir "$n.00003479.birdo-old") -Value 'left by an earlier install' }
+    $leftOpen = 'resources\wintun.dll.00003479.birdo-old'
+    Start-FileHolder $xrayFile 'open-write' $LongHoldSec
+    Start-FileHolder (Join-Path $instDir $foreign) 'open' $LongHoldSec
+    Start-FileHolder (Join-Path $instDir $leftOpen) 'open' $LongHoldSec
+    $run = Start-Case @('/S')
+    Assert-StillHeld
+    Assert-WentIn $run @($foreign, $leftOpen)
+    Stop-FileHolders
+    Remove-Item -LiteralPath (Join-Path $instDir $foreign) -Force
+    Complete-Case # it checks that the folder is gone, and so the last second name
+
+    # The copy is stopped once the exe and xray.exe have been written. What was in the
+    # exe's place by then is kept, to show that this was really in the middle.
+    $middle = Join-Path $work 'mr3479-middle.bin'
+    $stops = New-ChangedInstaller 'mr3479-stops' @(, @('^[ \t]*File /a "/oname=resources\\xray\.exe" ".*"',
+            "<it>`n  System::Call 'kernel32::CopyFileW(w `"`$INSTDIR\$MainBinaryName.exe`", w `"$middle`", i 0)'`n  Abort"))
+    Install-OldVersion
+    $before = @(Get-InstallSnapshot)
+    foreach ($inApp in $false, $true) {
+        Step "an installer that stops in the middle of the copy$(if ($inApp) { ', as an in-app update' }): the old files come back"
+        Remove-Item -LiteralPath $middle -Force -ErrorAction SilentlyContinue
+        $run = Start-Case $(if ($inApp) { $inAppForm } else { @('/S') }) $stops
+        if ($inApp) { Assert-StartedAgain $run 1 } else { Assert-NotStarted }
+        Assert-Stopped $run $before
+        if (-not (Test-Path -LiteralPath $middle -PathType Leaf) -or (Get-FileHash -LiteralPath $middle -Algorithm SHA256).Hash -eq $oldFiles["$MainBinaryName.exe"]) { Fail 'the new exe was not in its place when the copy stopped: this run proves nothing' }
+        if (($run.Wait -split '; ')[0] -notmatch ' UTC while writing the files: stopped$') { Fail "$waitValue is '$($run.Wait)', expected a line that the copy stopped, without a file" }
+    }
+
+    # And when it is Windows that does not let NSIS make one of the new files, again
+    # as a virus scanner may, by the file's name. Here a folder of that name is in the
+    # way: Windows gives the same answer, error 5. (Not a right of the folder: that
+    # would also keep the old file from getting its name back.) NSIS stops by itself.
+    $refused = New-ChangedInstaller 'mr3479-refused' @(, @('^[ \t]*File /a "/oname=resources\\xray\.exe" ".*"',
+            "  CreateDirectory `"`$INSTDIR\resources\xray.exe`"`n<it>"))
+    Step 'Windows does not let the installer make the new resources\xray.exe: the old files come back, and it says which file it was'
+    $run = Start-Case @('/S') $refused
+    Assert-NotStarted
+    $folder = @(Get-ChildItem -LiteralPath (Join-Path $instDir 'resources') -Directory -Force)
+    if ($folder.Count -ne 1 -or $folder[0].Name -notmatch '^xray\.exe\.[0-9A-F]{8}-new\.birdo-old$') { Fail "the folder that was in the way is not there under a second name [$($folder.Name -join ', ')]: this run proves nothing" }
+    Remove-Item -LiteralPath $folder[0].FullName -Force
+    Assert-Stopped $run $before
+    if ($run.Wait -notmatch ' UTC while writing the files: could not write resources\\xray\.exe, error 5$') { Fail "$waitValue is '$($run.Wait)', expected resources\xray.exe with error 5" }
+    Complete-Case -again
+
+    # A file that is gone again after the copy, as when a virus scanner takes it.
+    $noExe = New-ChangedInstaller 'mr3479-no-exe' @(, @('^[ \t]*File "\$\{MAINBINARYSRCPATH\}"', "<it>`n  Delete `"`$INSTDIR\$MainBinaryName.exe`""))
+    $noUninstaller = New-ChangedInstaller 'mr3479-no-uninstaller' @(, @('^[ \t]*WriteUninstaller "\$INSTDIR\\uninstall\.exe"', "<it>`n  Delete `"`$INSTDIR\uninstall.exe`""))
+    Install-OldVersion
+    $before = @(Get-InstallSnapshot)
+    foreach ($c in @(@($noExe, "$MainBinaryName.exe", $false), @($noExe, "$MainBinaryName.exe", $true), @($noUninstaller, 'uninstall.exe', $false))) {
+        $changed, $gone, $inApp = $c
+        Step "$gone is gone after the copy$(if ($inApp) { ', in an in-app update' }): the old version comes back, with its number"
+        $run = Start-Case $(if ($inApp) { $inAppForm } else { @('/S') }) $changed
+        if ($inApp) { Assert-StartedAgain $run 1 } else { Assert-NotStarted }
+        Assert-Stopped $run $before # the entry's number is part of it
+        if (($run.Wait -split '; ')[0] -notmatch " UTC after writing the files: $([regex]::Escape($gone)) is missing after the copy\. ") { Fail "$waitValue is '$($run.Wait)', expected a line about $gone" }
+    }
+    Complete-Case -again
+
+    # Windows' lists. The first entry is made by Windows itself, for the path in
+    # capitals, behind one of another program. In the second list our exe is the name
+    # that another file is to get.
+    Install-OldVersion
+    $before = @(Get-InstallSnapshot)
+    $other = Join-Path $work 'mr3479-other.tmp'
+    Set-Content -LiteralPath $other -Value 'of another program'
+    foreach ($p in $other, $xrayFile.ToUpperInvariant()) {
+        $rc = [BirdoCi.File]::DeleteAtNextStart($p)
+        if ($rc -ne 0) { Fail "MoveFileEx for ${p}: error $rc" }
+    }
+    foreach ($c in @(@('resources\xray.exe', $null), @("$MainBinaryName.exe", [string[]]@("\??\$other", "!\??\$exe")))) {
+        $file, $second = $c
+        if ($null -ne $second) { Reset-RestartLists; Set-RestartList $restartLists[1] $second }
+        Step "Windows is to $(if ($null -eq $second) { 'delete' } else { 'replace' }) $file at its next start: the upgrade stops, a restart comes first"
+        $lists = Get-RestartText
+        Write-Host $lists
+        if (-not (Test-OnRestartList (Join-Path $instDir $file))) { Fail "$file is not on Windows' lists: this run proves nothing" }
+        $run = Start-Case @('/S')
+        Assert-NotStarted
+        Assert-Stopped $run $before
+        if ($run.Wait -notmatch " UTC before writing the files: Windows removes or replaces $([regex]::Escape($file)) at its next start`$") { Fail "$waitValue is '$($run.Wait)', expected a line about $file on Windows' list" }
+        if ((Get-RestartText) -cne $lists) { Fail 'the installer changed Windows'' lists' }
+    }
+    Reset-RestartLists
+    $rc = [BirdoCi.File]::DeleteAtNextStart($other)
+    if ($rc -ne 0) { Fail "MoveFileEx for ${other}: error $rc" }
+    Step 'only the entry of the other program is left: the upgrade goes in, and that entry stays'
+    $lists = Get-RestartText
+    Write-Host $lists
+    if (-not (Test-OnRestartList $other)) { Fail 'the entry of the other program is not there: this run proves nothing' }
+    Assert-WentIn (Start-Case @('/S'))
+    if ((Get-RestartText) -cne $lists) { Fail 'the installer changed Windows'' lists' }
+    Reset-RestartLists
+    Complete-Case
+
+    # The same two reasons to stop over an MSI-era install: before the MSI goes.
+    Install-OldVersion $code
+    $before = @(Get-InstallSnapshot)
+    Step 'an old MSI, and Windows is to delete one of its files at its next start: the MSI stays'
+    $short = [BirdoCi.File]::ShortPath($xrayFile)
+    if (-not $short -or $short -eq $xrayFile) { Write-Host '::warning::nsis-msi-era-upgrade: this runner has no short file names, so the short form on Windows'' list is not tested'; $short = $xrayFile }
+    Set-RestartList $restartLists[0] ([string[]]@($listsBefore[$restartLists[0]]) + @("\??\$short", ''))
+    Write-Host (Get-RestartText)
+    if (-not (Test-OnRestartList $short)) { Fail "$short is not on Windows' lists: this run proves nothing" }
+    $run = Start-Case @('/S')
+    Assert-Stopped $run $before
+    Assert-MsiWhole
+    if ($run.Wait -notmatch " UTC before removing the old MSI: Windows removes or replaces resources\\xray\.exe at its next start`$") { Fail "$waitValue is '$($run.Wait)', expected a line about resources\xray.exe on Windows' list" }
+    Reset-RestartLists
+    Step "an old MSI, and resources\xray.exe open for $LongHoldSec s, others may only read it: the MSI stays"
+    Start-FileHolder $xrayFile 'open' $LongHoldSec
+    $run = Start-Case @('/S')
+    Assert-StillHeld
+    Assert-Stopped $run $before
+    Assert-MsiWhole
+    Assert-InstallWait $run.Wait 'removing the old MSI' 'still held' 30000
+    Stop-FileHolders
+    Invoke-Upgrade @('/S')
+    Assert-Upgraded $code
+    Complete-Case
+
+    # Somebody takes a file in the moment in which msiexec removes the old MSI. That
+    # cannot be timed, so this copy does not look before the removal. What msiexec
+    # makes of such a file is its own affair, and what is wanted depends on it: no 0
+    # while an old file is there, and no new file under a name that Windows is to
+    # delete at its next start. With /qn msiexec closes every program that has one of
+    # its files open, if it may; so the holder is one that it may not close, as a
+    # virus scanner is.
+    $late = New-ChangedInstaller 'mr3479-late' @() @(, @('^ +Push "removing the old MSI"\r?\n +Push 1\r?\n +Call BirdoMakeRoom\r?\n +Pop \$0', '    StrCpy $0 ""'))
+    foreach ($kind in 'open-delete', 'open') {
+        Install-OldVersion $code
+        Step "resources\xray.exe held as '$kind' while msiexec removes the old MSI"
+        Start-FileHolder $xrayFile $kind $LongHoldSec -firm
+        $run = Start-Case @('/S') $late
+        # First what msiexec did, or a red line below would not say why.
+        if (Test-Path -LiteralPath $hookLog) { Select-String -LiteralPath $hookLog -Pattern 'RESTART MANAGER|Removal success or error status|MainEngineThread is returning|reboot' | Select-Object -Last 16 | ForEach-Object { Write-Host "   | $($_.Line.Trim())" } }
+        Write-Host (Get-RestartText)
+        Assert-StillHeld
+        if ((Get-ProductState $code) -ne -1) { Fail "the MSI is still installed (state $(Get-ProductState $code)): this run proves nothing" }
+        $listed = Test-OnRestartList $xrayFile
+        if ($run.ExitCode -eq 0) {
+            if ($listed) { Fail 'the installer exited 0 although Windows is to delete resources\xray.exe at its next start' }
+            $now = Get-FileSums
+            $wrong = @($ourFiles[0..1] | Where-Object { -not $now[$_] }) + @($ourFiles[2..4] | Where-Object { $now[$_] -ne $newFiles[$_] })
+            if ($wrong.Count -ne 0) { Fail "the installer exited 0, and not every file is the new one: $($wrong -join ', ') (MR-3479)" }
+            Write-Host '   msiexec got the old file out of the way: every file is the new one'
+        } elseif ($run.ExitCode -eq 2) {
+            $why = if ($listed) { ' UTC before writing the files: Windows removes or replaces resources\\xray\.exe at its next start$' } else { ' UTC before writing the files: waited \d+ ms for resources\\xray\.exe, .* \(still (held|refused)\)$' }
+            if ($run.Wait -notmatch $why) { Fail "$waitValue is '$($run.Wait)', and resources\xray.exe is $(if (-not $listed) { 'not ' })on Windows' lists" }
+            Write-Host "   stopped, and it says why; on Windows' lists: $listed"
+        } else { Fail "the installer exited $($run.ExitCode), expected 0 or 2" }
+        Stop-FileHolders
+        Reset-RestartLists
+        Complete-Case -again
+    }
+    Assert-Clean 'after phase I'
+} finally {
+    Stop-FileHolders
+    Clear-Refusal
+    Reset-RestartLists
+}
+
 Write-Host ''
 Write-Host '== Phase H: MSI-era install whose MSI Windows can no longer open -> this build (MR-3065)'
 Assert-Clean 'before phase H'
@@ -1427,5 +2008,5 @@ if ($script:copiesSeen -eq 0) { Fail 'no uninstaller copy was seen running from 
 Write-Host "   $($script:copiesSeen) uninstaller copies seen by where they ran from, every one matched by $copyPattern"
 
 Write-Host ''
-Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed, and after a failed in-app update the old version starts again; an MSI-era install that cannot be removed is said (exit code 3, OldVersionLeft, the notice for the app) and removed by the next install, a busy Windows Installer is waited for, and a lost MSI loses only its entry, and only when its folder is ours'
+Write-Host 'OK - an upgrade over an MSI-era install leaves one entry and no MSI, matches nothing else, never runs an UninstallString, and survives the old msiexec /x; a pre-#287 upgrade leaves the legacy-upgrade marker (which --reconcile-and-exit does not consume and the uninstall removes), and a post-#287 reinstall writes none; an exe held by a program the installer may not close delays an upgrade or an uninstall, or stops it with everything still installed, and after a failed in-app update the old version starts again; an MSI-era install that cannot be removed is said (exit code 3, OldVersionLeft, the notice for the app) and removed by the next install, a busy Windows Installer is waited for, and a lost MSI loses only its entry, and only when its folder is ours; a file that cannot be written over does not leave an old one behind an exit code 0, and an upgrade that stops for it, in the middle of the copy or after it leaves the old version as it was'
 exit 0

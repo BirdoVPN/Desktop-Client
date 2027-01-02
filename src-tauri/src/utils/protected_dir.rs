@@ -312,12 +312,13 @@ pub const OLD_VERSION_NOTICE_VALUE: &str = "OldVersionLeftNotice";
 /// an administrator can write there, so no unelevated process can leave one.
 pub fn take_old_version_notice() -> bool {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
-    use winreg::RegKey;
-    let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(STATE_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
-    else {
-        return false;
-    };
+        .is_ok_and(|key| take_old_version_notice_in(&key))
+}
+
+/// Core of [`take_old_version_notice`], on the key with the two values.
+fn take_old_version_notice_in(key: &winreg::RegKey) -> bool {
     if key.get_raw_value(OLD_VERSION_NOTICE_VALUE).is_err() {
         return false;
     }
@@ -1958,5 +1959,35 @@ mod tests {
             inspect(&base.path().join("absent")).unwrap(),
             State::Missing
         );
+    }
+
+    /// MR-3065: the installer's request is used once, only with its record, and
+    /// not if it cannot be deleted. On a key of this test's own.
+    #[test]
+    fn the_old_version_request_is_used_once_and_only_with_its_record() {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE};
+        let user = winreg::RegKey::predef(HKEY_CURRENT_USER);
+        let path = format!(r"Software\BirdoVPN test {}", std::process::id());
+        let (key, _) = user.create_subkey(&path).unwrap();
+        let there = |name: &str| key.get_raw_value(name).is_ok();
+
+        key.set_value(OLD_VERSION_LEFT_VALUE, &"{GUID} msiexec 1603")
+            .unwrap();
+        assert!(!take_old_version_notice_in(&key), "a record alone");
+
+        key.set_value(OLD_VERSION_NOTICE_VALUE, &1u32).unwrap();
+        let read_only = user.open_subkey_with_flags(&path, KEY_QUERY_VALUE);
+        assert!(!take_old_version_notice_in(&read_only.unwrap()));
+        assert!(there(OLD_VERSION_NOTICE_VALUE), "it could not be deleted");
+
+        assert!(take_old_version_notice_in(&key));
+        assert!(!there(OLD_VERSION_NOTICE_VALUE), "deleted as it is read");
+        assert!(there(OLD_VERSION_LEFT_VALUE), "the record stays");
+        assert!(!take_old_version_notice_in(&key), "used once");
+
+        key.set_value(OLD_VERSION_NOTICE_VALUE, &1u32).unwrap();
+        key.delete_value(OLD_VERSION_LEFT_VALUE).unwrap();
+        assert!(!take_old_version_notice_in(&key), "a request alone");
+        user.delete_subkey(&path).unwrap();
     }
 }

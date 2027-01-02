@@ -5,6 +5,8 @@
 import { ArrowDown, ChevronRight, Info } from 'lucide-react';
 import { BirdoCard } from '@/components/birdo';
 import { brand, hairline, status, white } from '@/lib/birdo-theme';
+import { MULTI_HOP_SAME_COUNTRY_COPY } from '@/lib/errors';
+import type { PairFault } from '@/lib/server-choice';
 import { serverLabel, serverSubtitle, serverTitle } from '@/lib/vpn-display';
 import type { LoadStatus, Server } from '@/store/app-store';
 import { countryCodeToFlag } from '@/utils/helpers';
@@ -94,10 +96,16 @@ export const MULTI_HOP_EXPLANATION =
   'address. It is not onion routing: the entry server can see your IP address and the ' +
   'destinations you connect to.';
 
+const PAIR_FAULT_COPY: Record<PairFault, string> = {
+  'same-server': 'Entry and exit must be different servers.',
+  'same-country': MULTI_HOP_SAME_COUNTRY_COPY,
+};
+
 interface MultiHopServerPairProps {
   entry: Server | null;
   exit: Server | null;
-  sameServer: boolean;
+  /** Why this pair cannot be dialled. */
+  fault: PairFault | null;
   disabled: boolean;
   /** A session is up (or coming up) on this route: it cannot change now (W2-010). */
   routeLocked: boolean;
@@ -108,7 +116,7 @@ interface MultiHopServerPairProps {
 export function MultiHopServerPair({
   entry,
   exit,
-  sameServer,
+  fault,
   disabled,
   routeLocked,
   onPickEntry,
@@ -121,9 +129,9 @@ export function MultiHopServerPair({
         <ArrowDown size={16} color={white.w40} aria-hidden />
       </div>
       <MultiHopServerCard label="Exit server" server={exit} disabled={disabled || routeLocked} onClick={onPickExit} />
-      {sameServer && (
+      {fault && (
         <p className="mt-1.5 text-[11px]" style={{ color: status.red }}>
-          Entry and exit must be different servers.
+          {PAIR_FAULT_COPY[fault]}
         </p>
       )}
       <p className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-snug" style={{ color: white.w60 }}>

@@ -9,14 +9,20 @@ import {
   ADDRESS_BLOCKED_COPY,
   appealUrl,
   CLIENT_ATTESTATION_COPY,
+  CONNECTION_BLOCKED_COPY,
   CONSENT_REQUIRED_COPY,
   errorCopy,
   errorText,
+  giveUpCopy,
   giveUpKind,
   HOLD_UNAVAILABLE_COPY,
   giveUpMessage,
+  heldCopy,
   isSilentError,
   KILLSWITCH_HOLDING_COPY,
+  MULTI_HOP_EXIT_CHANGE_COPY,
+  MULTI_HOP_NOT_IN_PLAN_COPY,
+  MULTI_HOP_SAME_COUNTRY_COPY,
   PQ_FAILED_COPY,
   PQ_KEY_MISMATCH_COPY,
   QUOTA_EXCEEDED_COPY,
@@ -28,7 +34,10 @@ import {
   EVICTED_COPY,
   SERVER_UNAVAILABLE_BLOCKED_COPY,
   SESSION_EXPIRED_COPY,
+  SESSION_LOST_BLOCKED_COPY,
+  SESSION_LOST_COPY,
   STEALTH_FAILED_COPY,
+  STEALTH_FAILED_GIVE_UP_COPY,
   TLS_INTERCEPTED_COPY,
   UPDATE_REQUIRED_COPY,
   vpnErrorCopy,
@@ -50,9 +59,13 @@ const ALL: IpcErrorCode[] = [
   'session_expired',
   'revoked',
   'evicted',
+  'session_lost',
   'quota_exceeded',
   'device_limit',
   'subscription_required',
+  'multi_hop_not_in_plan',
+  'multi_hop_same_country',
+  'multi_hop_exit_change',
   'upgrade_required',
   'rate_limited',
   'invalid_credentials',
@@ -84,6 +97,7 @@ const ALL: IpcErrorCode[] = [
   'consent_required',
   'email_not_verified',
   'voucher_refused',
+  'connection_blocked',
   'unknown',
 ];
 
@@ -159,6 +173,58 @@ describe('hold_unavailable', () => {
   });
 });
 
+/** MR-3654: only the server's sentence says which limit a connect is over. */
+describe('a connect over a limit of its own', () => {
+  const BUSY_SERVER = 'This server is busy. Please try again shortly or pick another location.';
+  const BUSY_ACCOUNT = 'Too many connection attempts. Please wait a moment and try again.';
+  const PLAIN = 'Too many attempts. Please wait a moment.';
+
+  /** Rust's rate limit on the wire, with `server_sentence`. */
+  const limited = (server_sentence: unknown, extra: Record<string, unknown> = {}) =>
+    toIpcError({
+      code: 'rate_limited',
+      message: 'raw',
+      retryable: true,
+      retry_after_secs: null,
+      server_sentence,
+      ...extra,
+    });
+
+  it.each([BUSY_SERVER, BUSY_ACCOUNT])('shows the server sentence without a button: %s', (sentence) => {
+    const copy = { message: sentence, action: null };
+    expect(errorCopy(limited(sentence), 'vpn')).toEqual(copy);
+    expect(vpnErrorCopy(limited(sentence), true)).toEqual(copy);
+  });
+
+  it('says it once when auto-reconnect gave up', () => {
+    const last = limited(BUSY_SERVER, {
+      message: `BirdoVPN stopped reconnecting after 10 attempts. ${BUSY_SERVER}`,
+    });
+    const { message, action } = giveUpCopy({ kind: giveUpKind(last), attempts: 10 }, last, false);
+    expect(message).toBe(
+      `BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ${BUSY_SERVER}`,
+    );
+    expect(action).toBeNull();
+  });
+
+  it.each([undefined, null, '', '  ', 7])('keeps the words of the app when the sentence is %j', (none) => {
+    // `message` is on every rate limit, so it is not the sentence.
+    expect(errorCopy(limited(none, { message: BUSY_SERVER }), 'vpn')).toEqual({ message: PLAIN, action: null });
+  });
+
+  it('says how long to wait when Rust knows', () => {
+    expect(errorCopy(limited(BUSY_SERVER, { retry_after_secs: 30 }), 'vpn').message).toBe(
+      'Too many attempts. Please wait 30 seconds.',
+    );
+  });
+
+  it('reads the sentence on a rate limit only', () => {
+    const other = limited(BUSY_SERVER, { code: 'server_error' });
+    expect(other.server_sentence).toBeUndefined();
+    expect(errorCopy(other, 'vpn')).toEqual(errorCopy(err('server_error'), 'vpn'));
+  });
+});
+
 describe('errorCopy', () => {
   it.each(ALL.filter((c) => c !== 'cancelled'))('%s has canonical copy and never echoes Rust\'s message', (code) => {
     const { message } = errorCopy(err(code));
@@ -182,6 +248,9 @@ describe('errorCopy', () => {
     expect(errorCopy(err('evicted'))).toEqual({ message: EVICTED_COPY, action: 'connect' });
     expect(EVICTED_COPY).toMatch(/another device on your account took over/i);
     expect(EVICTED_COPY).not.toMatch(/revoked/i);
+    // No record of the connection: it says that it is over, never who ended it.
+    expect(errorCopy(err('session_lost'))).toEqual({ message: SESSION_LOST_COPY, action: 'connect' });
+    expect(SESSION_LOST_COPY).not.toMatch(/revoked|another device|block/i);
     expect(errorCopy(err('quota_exceeded'))).toEqual({ message: QUOTA_EXCEEDED_COPY, action: 'view_plans' });
     expect(QUOTA_EXCEEDED_COPY).toBe(
       "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
@@ -229,8 +298,17 @@ describe('errorCopy', () => {
     expect(copy.message).not.toBe(errorCopy(err('cert_pin_failed')).message);
   });
 
-  // MR-3169: a 403 the API did not write used to arrive as
-  // `subscription_required` and read "Upgrade to unlock".
+  // The cause is on this computer: another server or a reinstall cannot help.
+  it('names this computer when its firewall blocked the connection', () => {
+    const copy = errorCopy(err('connection_blocked'), 'vpn');
+    expect(copy).toEqual({ message: CONNECTION_BLOCKED_COPY, action: 'retry' });
+    expect(copy.message).toMatch(/on this computer/);
+    expect(copy.message).not.toMatch(/location|server|reinstall/i);
+    // Rust's wire shape is a known code, not `unknown`.
+    expect(errorText({ code: 'connection_blocked', message: 'raw' })).toBe(CONNECTION_BLOCKED_COPY);
+  });
+
+  // MR-3169: a 403 the API did not write says nothing about the plan.
   it('a request refused on the way is not a plan refusal and offers Try again (MR-3169)', () => {
     const wire = { code: 'request_blocked', message: 'raw', retryable: true, retry_after_secs: null };
     expect(toIpcError(wire).code).toBe('request_blocked');
@@ -247,6 +325,41 @@ describe('errorCopy', () => {
     expect(copy.message).not.toMatch(/plan|upgrade|subscription|your account|raw/i);
     expect(copy.message).toMatch(/hotel or an office/);
     expect(copy.message).toMatch(/Try again later, or use a different network/);
+  });
+
+  it('a Multi-Hop route outside the plan names both ways out, and its button is the free one (MR-3510)', () => {
+    const wire = { code: 'multi_hop_not_in_plan', message: 'raw', retryable: false, retry_after_secs: null };
+    expect(toIpcError(wire).code).toBe('multi_hop_not_in_plan');
+    expect(errorCopy(toIpcError(wire), 'vpn')).toEqual({
+      message: MULTI_HOP_NOT_IN_PLAN_COPY,
+      action: 'turn_off_multi_hop',
+    });
+    expect(MULTI_HOP_NOT_IN_PLAN_COPY).toBe(
+      "Your plan doesn't include this Multi-Hop route. Upgrade to use it, or turn off Multi-Hop to " +
+        'connect to one server.',
+    );
+    // A refusal of one server keeps its own words and its own button.
+    expect(errorCopy(err('subscription_required'), 'vpn').action).toBe('view_plans');
+  });
+
+  it.each([
+    [
+      'multi_hop_same_country',
+      MULTI_HOP_SAME_COUNTRY_COPY,
+      'Entry and exit must be in different countries.',
+      'choose_server',
+    ],
+    [
+      'multi_hop_exit_change',
+      MULTI_HOP_EXIT_CHANGE_COPY,
+      'To change only the exit server, disconnect first, then connect again.',
+      'disconnect',
+    ],
+  ])('%s says what to do, not that a server is unavailable', (code, copy, words, action) => {
+    const wire = { code, message: 'raw', retryable: false, retry_after_secs: null };
+    expect(toIpcError(wire).code).toBe(code);
+    expect(errorCopy(toIpcError(wire), 'vpn')).toEqual({ message: copy, action });
+    expect(copy).toBe(words);
   });
 
   it('words invalid credentials for the place they happened', () => {
@@ -320,6 +433,46 @@ describe('vpnErrorCopy', () => {
     expect(plain.message).not.toMatch(/block/i);
   });
 
+  // The always-on kill switch keeps its block for a connection the
+  // server has no record of; a new connection or Disconnect ends it.
+  it('says the block is on purpose, with Connect, for a lost connection while blocking', () => {
+    expect(vpnErrorCopy(err('session_lost'), true)).toEqual({
+      message: SESSION_LOST_BLOCKED_COPY,
+      action: 'connect',
+    });
+    expect(SESSION_LOST_BLOCKED_COPY).toMatch(/internet is blocked on purpose by the always-on kill switch/);
+    expect(SESSION_LOST_BLOCKED_COPY).toMatch(/until you click Connect or Disconnect/);
+    expect(vpnErrorCopy(err('session_lost'), false)).toEqual(errorCopy(err('session_lost'), 'vpn'));
+  });
+
+  // MR-3622: the block goes with a session that the server ended.
+  it('says first that the VPN is off and the block gone, when the session took it along', () => {
+    for (const code of ['quota_exceeded', 'evicted', 'revoked', 'server_unavailable', 'session_lost'] as const) {
+      const plain = errorCopy(err(code), 'vpn');
+      expect(vpnErrorCopy(err(code), false, true), code).toEqual({
+        message: `The VPN is off, and traffic is no longer being blocked. ${plain.message}`,
+        action: plain.action,
+      });
+      expect(vpnErrorCopy(err(code), false), code).toEqual(plain);
+      // The block is being lifted, or it stayed.
+      expect(vpnErrorCopy(err(code), null), code).toEqual(plain);
+      expect(vpnErrorCopy(err(code), true, true).message, code).not.toMatch(/no longer being blocked/);
+    }
+    // The server's own sentence stays behind it.
+    const restricted = err('account_restricted', { message: 'Paused until Monday.' });
+    expect(vpnErrorCopy(restricted, false, true).message).toBe(
+      'The VPN is off, and traffic is no longer being blocked. Paused until Monday.',
+    );
+  });
+
+  it('knows which errors say themselves what holds the traffic', () => {
+    for (const code of ['killswitch_failed', 'server_unavailable', 'session_lost'] as const) {
+      expect(heldCopy(err(code)), code).toEqual(vpnErrorCopy(err(code), true));
+      expect(heldCopy(err(code))?.message, code).toMatch(/traffic is held|internet is blocked on purpose/);
+    }
+    for (const e of [err('quota_exceeded'), err('network_offline'), null]) expect(heldCopy(e)).toBeNull();
+  });
+
   it('is errorCopy for everything else', () => {
     expect(vpnErrorCopy(err('killswitch_failed'), false)).toEqual(errorCopy(err('killswitch_failed'), 'vpn'));
     expect(vpnErrorCopy(err('server_unreachable'), true)).toEqual(errorCopy(err('server_unreachable'), 'vpn'));
@@ -331,8 +484,106 @@ describe('reconnect give-up (P1-parity-020)', () => {
     expect(giveUpKind(err('revoked'))).toBe('revoked');
     expect(giveUpKind(err('evicted'))).toBe('revoked');
     expect(giveUpKind(err('server_unreachable'))).toBe('never_established');
-    expect(giveUpKind(err('adapter_failed'))).toBe('died_after_handshake');
     expect(giveUpKind(null)).toBe('died_after_handshake');
+  });
+
+  // "The connection to this server keeps dropping ... pick another location"
+  // helps with none of these.
+  it('shows the cause and the button of a code that has words of its own', () => {
+    for (const code of [
+      'address_blocked',
+      'request_blocked',
+      'network_offline',
+      'connection_blocked',
+      'tls_intercepted',
+      'cert_pin_failed',
+      'server_unavailable',
+      'server_error',
+      'rate_limited',
+      'device_limit',
+      'subscription_required',
+      'upgrade_required',
+      'client_attestation_required',
+      'not_elevated',
+      'adapter_failed',
+      'pq_failed',
+      'pq_key_mismatch',
+    ] as const) {
+      const e = err(code);
+      expect(giveUpKind(e), code).toBe('named');
+      expect(giveUpCopy({ kind: 'named', attempts: 10 }, e, false), code).toEqual({
+        message:
+          'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' +
+          errorCopy(e, 'vpn').message,
+        action: errorCopy(e, 'vpn').action,
+      });
+    }
+  });
+
+  it('reads as one text, for a blocked address and for the device limit', () => {
+    expect(giveUpCopy({ kind: 'named', attempts: 10 }, err('address_blocked'), false).message).toBe(
+      'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' +
+        'Too many requests came from this network, so BirdoVPN has blocked its address for a while. ' +
+        'On a shared network, such as a hotel or an office, this can be somebody else. Try again later, ' +
+        'or use a different network.',
+    );
+    expect(giveUpCopy({ kind: 'named', attempts: 1 }, err('device_limit'), true)).toEqual({
+      message:
+        'BirdoVPN stopped reconnecting after 1 attempt. The kill switch is still blocking traffic; click ' +
+        'Disconnect to restore your connection. This account is already connected on the maximum number of ' +
+        'devices for its plan. Disconnect another device or upgrade your plan.',
+      action: null,
+    });
+  });
+
+  it('never says that nothing is sent unprotected after the block is gone', () => {
+    const e = err('stealth_failed');
+    const { message, action } = giveUpCopy({ kind: giveUpKind(e), attempts: 3 }, e, false);
+    expect(message).toBe(
+      `BirdoVPN stopped reconnecting after 3 attempts. Traffic is no longer being blocked. ${STEALTH_FAILED_GIVE_UP_COPY}`,
+    );
+    expect(message).not.toMatch(/unprotected/);
+    expect(action).toBe('retry');
+  });
+
+  it('keeps the old words where the code says nothing about the cause', () => {
+    for (const code of ['unknown', 'cancelled'] as const) {
+      expect(giveUpKind(err(code)), code).toBe('died_after_handshake');
+    }
+    for (const kind of ['died_after_handshake', 'killswitch_failed', 'revoked'] as const) {
+      expect(giveUpCopy({ kind, attempts: 10 }, err('unknown'), false), kind).toEqual({
+        message: giveUpMessage(kind, 10, false),
+        action: 'connect',
+      });
+    }
+    expect(giveUpCopy({ kind: 'never_established', attempts: 10 }, err('server_unreachable'), false)).toEqual({
+      message: giveUpMessage('never_established', 10, false),
+      action: 'choose_server',
+    });
+    expect(giveUpCopy({ kind: 'never_established', attempts: 10 }, err('server_unreachable'), true).action).toBeNull();
+  });
+
+  it('names no other cause when the one it had is over', () => {
+    expect(giveUpCopy({ kind: 'named', attempts: 10 }, null, false)).toEqual({
+      message:
+        'BirdoVPN stopped reconnecting after 10 attempts. Traffic is no longer being blocked. ' +
+        'Click Connect to try again.',
+      action: 'connect',
+    });
+  });
+
+  // MR-3622: what becomes of the block is not known yet.
+  it('says nothing of a block that is being lifted, and keeps its button', () => {
+    for (const code of ['evicted', 'server_unreachable', 'unknown', 'killswitch_failed', 'device_limit'] as const) {
+      const say = (stillBlocking: boolean | null) =>
+        giveUpCopy({ kind: giveUpKind(err(code)), attempts: 10 }, err(code), stillBlocking);
+      const gone = say(false);
+      expect(gone.message, code).toContain('. Traffic is no longer being blocked. ');
+      expect(say(null), code).toEqual({
+        message: gone.message.replace(' Traffic is no longer being blocked.', ''),
+        action: gone.action,
+      });
+    }
   });
 
   it('says what stopped, how many tries, and the next step', () => {
@@ -347,7 +598,7 @@ describe('reconnect give-up (P1-parity-020)', () => {
   // user to another location, when the cause is on this device.
   it('names the kill switch when it is why reconnecting stopped', () => {
     expect(giveUpKind(err('killswitch_failed'))).toBe('killswitch_failed');
-    const m = giveUpMessage(giveUpKind(err('killswitch_failed')), 10, false);
+    const m = giveUpMessage('killswitch_failed', 10, false);
     expect(m).toBe(
       "BirdoVPN stopped reconnecting after 10 attempts: the kill switch couldn't be armed on this " +
         "device, so BirdoVPN didn't reconnect without it. Traffic is no longer being blocked. " +

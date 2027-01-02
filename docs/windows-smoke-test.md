@@ -170,8 +170,10 @@ fails, the fix is a hotfix release, not a settings flip.
 ## 5. Stealth + post-quantum (if a stealth/PQ node is available)
 
 1. Enable stealth + quantum in settings, connect to a stealth/PQ-capable node.
-2. EXPECT: connection succeeds (xray.exe spawns; the app aborts rather than
-   downgrading if stealth/PQ was requested but the server didn't grant it).
+2. EXPECT: connection succeeds (xray.exe spawns). If stealth/PQ was requested and
+   the server didn't grant it, the app aborts rather than downgrading. The one
+   exception: on a plan without Stealth Mode it connects without it and Home
+   says so.
 3. Confirm `XRAY_BINARY_SHA256` was injected at build time — otherwise stealth
    fails closed at runtime (see the Windows job in release.yml). A successful stealth connect
    from a signed release confirms this.

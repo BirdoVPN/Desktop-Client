@@ -21,7 +21,9 @@ use crate::commands::settings::{
 };
 use crate::storage::CredentialStore;
 use crate::vpn::auto_reconnect::ReconnectInfo;
-use crate::vpn::manager::{ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, VpnManager};
+use crate::vpn::manager::{
+    BlockEnd, ConnectPhase, ConnectionState, GaveUp, MultiHopStatus, VpnManager,
+};
 use crate::vpn::relay_retry::{self, SelectionOrigin};
 use crate::vpn::xray::XrayManager;
 use crate::vpn::AutoReconnectService;
@@ -67,7 +69,8 @@ pub(super) fn get_device_name() -> String {
 /// Wire value for "no WireGuard handshake inside the window" — the common DPI
 /// case. MUST match the backend ConnectDto `fallbackReason` @IsIn list.
 pub(crate) const FALLBACK_HANDSHAKE_TIMEOUT: &str = "handshake-timeout";
-/// Wire value for "the transport was actively refused" (ICMP unreachable, RST).
+/// Wire value for "the transport was actively refused" (ICMP unreachable, RST,
+/// or this computer would not send the handshake).
 pub(crate) const FALLBACK_TRANSPORT_BLOCKED: &str = "transport-blocked";
 
 /// Classify a failed connect: `Some(reason)` when the establish-time WireGuard
@@ -80,7 +83,7 @@ pub(crate) fn transport_fallback_reason(error: &IpcError) -> Option<&'static str
     use crate::commands::ipc_error::TransportFailure;
     match error.transport? {
         TransportFailure::NoResponse => Some(FALLBACK_HANDSHAKE_TIMEOUT),
-        TransportFailure::Refused => Some(FALLBACK_TRANSPORT_BLOCKED),
+        TransportFailure::Refused | TransportFailure::NotSent => Some(FALLBACK_TRANSPORT_BLOCKED),
     }
 }
 
@@ -433,23 +436,19 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     // request reads the gate as it is then.
     let dns_filtering = effective_dns_filtering(dns_filtering, custom_dns.as_deref());
 
-    // Mirror Local Network Sharing to the kill switch on every platform, so an
-    // engaged block still permits the LAN when the user asked for that. Lives
-    // here rather than at the connect sites so a settings CHANGE takes effect
-    // too, matching the Windows call directly below.
-    crate::commands::killswitch::set_lan_sharing(local_network_sharing);
+    // The mode of the session being dialled. A session that runs on keeps its
+    // own ([`reapply_kill_switch_settings`], `session::fail_connect`).
     #[cfg(target_os = "windows")]
-    {
-        crate::vpn::wfp::set_local_network_sharing(local_network_sharing);
-        crate::vpn::wfp::set_lockdown_mode(lockdown_mode);
-        if split_tunneling_enabled && !split_tunnel_apps.is_empty() {
-            crate::vpn::wfp::set_split_tunnel_apps(split_tunnel_apps).await;
-        } else {
-            crate::vpn::wfp::set_split_tunnel_apps(vec![]).await;
-        }
-    }
+    crate::vpn::wfp::set_lockdown_mode(lockdown_mode);
     #[cfg(not(target_os = "windows"))]
-    let _ = (split_tunneling_enabled, split_tunnel_apps, lockdown_mode);
+    let _ = lockdown_mode;
+    apply_exceptions(
+        custom_dns.as_deref(),
+        local_network_sharing,
+        split_tunneling_enabled,
+        split_tunnel_apps,
+    )
+    .await;
 
     VpnSettings {
         custom_dns,
@@ -463,6 +462,38 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
     }
 }
 
+/// The kill switch's exceptions, process-wide: the LAN, on Linux the user's own
+/// name servers there and, on Windows, the excepted apps.
+async fn apply_exceptions(
+    custom_dns: Option<&[String]>,
+    local_network_sharing: bool,
+    split_tunneling_enabled: bool,
+    split_tunnel_apps: Vec<String>,
+) {
+    // Mirror Local Network Sharing to the kill switch on every platform, so an
+    // engaged block still permits the LAN when the user asked for that. Lives
+    // here rather than at the connect sites so a settings CHANGE takes effect
+    // too, matching the Windows call directly below.
+    crate::commands::killswitch::set_lan_sharing(local_network_sharing);
+    // The Linux block lets the LAN out but no lookup, except to these.
+    // Windows' DNS guard has them from the session itself.
+    #[cfg(target_os = "linux")]
+    crate::commands::killswitch::set_lan_resolvers(custom_dns.unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
+    let _ = custom_dns;
+    #[cfg(target_os = "windows")]
+    {
+        crate::vpn::wfp::set_local_network_sharing(local_network_sharing);
+        if split_tunneling_enabled && !split_tunnel_apps.is_empty() {
+            crate::vpn::wfp::set_split_tunnel_apps(split_tunnel_apps).await;
+        } else {
+            crate::vpn::wfp::set_split_tunnel_apps(vec![]).await;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (split_tunneling_enabled, split_tunnel_apps);
+}
+
 /// Bring the kill switch's process-wide settings back in line with the
 /// settings file, and rebuild a block in force with them (WIN3-005).
 ///
@@ -474,6 +505,11 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
 /// A block in force now (lockdown holds one for the whole session) is rebuilt
 /// at once; any later one reads the restored values.
 ///
+/// Not the lockdown mode itself: that belongs to the session. One that was
+/// kept has its own back already (`session::fail_connect`), which need not be
+/// the saved one: an OFF is saved for the next connection, and a change that
+/// is owed is not in force yet. Every dial sets its own.
+///
 /// The rebuild is the failed rebuild's own (REVIEW-WIN4-001): under the commit
 /// lock, and only while its `epoch` is current, the `fail_connect` pattern. A
 /// Disconnect that landed first moved the epoch, and the rebuild is skipped;
@@ -482,7 +518,15 @@ pub(super) async fn apply_vpn_settings(app: &AppHandle) -> VpnSettings {
 /// block-all in force with no session (macOS, Linux). The process-wide values
 /// are set either way: they only describe the file.
 async fn reapply_kill_switch_settings(app: &AppHandle, epoch: Option<u64>) {
-    apply_vpn_settings(app).await;
+    let live = app.state::<AutoReconnectService>().current_info().await;
+    let (saved, _) = settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref());
+    apply_exceptions(
+        saved.custom_dns.as_deref(),
+        saved.local_network_sharing,
+        saved.split_tunneling_enabled,
+        saved.split_tunnel_apps,
+    )
+    .await;
     rebuild_block_for(
         &app.state::<VpnManager>(),
         epoch,
@@ -524,17 +568,39 @@ fn stealth_failed(detail: impl AsRef<str>) -> IpcError {
     IpcError::new(IpcErrorCode::StealthFailed, detail)
 }
 
-/// Phase 1 helper: Start Xray Reality stealth tunnel if the server provided config.
-/// Returns the local `127.0.0.1:<port>` endpoint for WireGuard to route through.
-pub(crate) async fn start_stealth_tunnel(
-    app: &AppHandle,
+/// MR-826: where the Stealth server sends the WireGuard traffic: the host and
+/// the port of the server's WireGuard endpoint. A host that is not an IPv4
+/// address ends the Stealth start, so no name ever reaches xray (MR-2135). So
+/// does an endpoint without a readable port: the app does not guess one. The
+/// errors name no address, because they reach release logs (P6-CLI-D-03).
+fn stealth_wireguard_target(
+    endpoint: Option<&str>,
+    custom_port: &str,
+) -> Result<(std::net::Ipv4Addr, u16), IpcError> {
+    let endpoint =
+        endpoint.ok_or_else(|| stealth_failed("No WireGuard endpoint in server response"))?;
+    let host = parse_endpoint_ip(endpoint).ok_or_else(|| {
+        stealth_failed("Invalid WireGuard endpoint in server response: not an IPv4 address")
+    })?;
+    let port = dialable_wireguard_port(custom_port)
+        .or_else(|| {
+            let (_, port) = endpoint.rsplit_once(':')?;
+            port.parse::<u16>().ok().filter(|port| *port != 0)
+        })
+        .ok_or_else(|| {
+            stealth_failed("Invalid WireGuard endpoint in server response: no readable port")
+        })?;
+    Ok((host, port))
+}
+
+/// What xray is started with, from a response that carries Stealth parameters.
+/// xray connects to the Stealth endpoint, which is also the only relay the
+/// kill switch permits (`session::stealth_relay`). The WireGuard endpoint is
+/// only what the Stealth server is asked to reach (MR-826).
+pub(crate) fn stealth_config(
     response: &ConnectResponse,
     custom_port: &str,
-) -> Result<Option<String>, IpcError> {
-    if !response.stealth_enabled.unwrap_or(false) || response.xray_endpoint.is_none() {
-        return Ok(None);
-    }
-
+) -> Result<crate::vpn::xray::XrayConfig, IpcError> {
     // SEC: Validate all Xray parameters from the server response before use.
     // A compromised or MitM'd server could send malformed values to crash the client.
     let uuid = response.xray_uuid.clone().unwrap_or_default();
@@ -605,32 +671,37 @@ pub(crate) async fn start_stealth_tunnel(
         )));
     }
 
-    // P1-dk-xray-wgport-hardcoded: derive the far-side WireGuard port from the
-    // port setting (as far as `dialable_wireguard_port` allows), else from the
-    // server-supplied WG endpoint, falling back to the relays' port only when
-    // neither yields one. The previous hardcoded 51820 made any node on a
-    // non-default port unreachable through stealth with no diagnostic.
-    let wg_port = dialable_wireguard_port(custom_port)
-        .or_else(|| {
-            response
-                .endpoint
-                .as_deref()
-                .and_then(|ep| ep.rfind(':').map(|i| &ep[i + 1..]))
-                .and_then(|p| p.parse::<u16>().ok())
-        })
-        .unwrap_or(RELAY_WIREGUARD_PORT);
+    let endpoint = response.xray_endpoint.clone().ok_or_else(|| {
+        stealth_failed("Server indicated stealth mode but provided no Xray endpoint")
+    })?;
+    let (wg_host, wg_port) = stealth_wireguard_target(response.endpoint.as_deref(), custom_port)?;
+    if parse_endpoint_ip(&endpoint) != Some(wg_host) {
+        tracing::info!("Stealth: the WireGuard server is not the Stealth server");
+    }
 
-    let xray_config = crate::vpn::xray::XrayConfig {
-        endpoint: response.xray_endpoint.clone().ok_or_else(|| {
-            stealth_failed("Server indicated stealth mode but provided no Xray endpoint")
-        })?,
+    Ok(crate::vpn::xray::XrayConfig {
+        endpoint,
         uuid,
         public_key,
         short_id,
         sni,
         flow,
+        wg_host,
         wg_port,
-    };
+    })
+}
+
+/// Phase 1 helper: Start Xray Reality stealth tunnel if the server provided config.
+/// Returns the local `127.0.0.1:<port>` endpoint for WireGuard to route through.
+pub(crate) async fn start_stealth_tunnel(
+    app: &AppHandle,
+    response: &ConnectResponse,
+    custom_port: &str,
+) -> Result<Option<String>, IpcError> {
+    if !response.stealth_enabled.unwrap_or(false) || response.xray_endpoint.is_none() {
+        return Ok(None);
+    }
+    let xray_config = stealth_config(response, custom_port)?;
 
     let app_data_dir = app
         .path()
@@ -844,6 +915,18 @@ pub struct VpnStatus {
     pub reconnect_attempt: Option<u32>,
     pub reconnect_max: Option<u32>,
     pub kill_switch_blocking: bool,
+    /// MR-3622: the session has ended and takes the block with it
+    /// (`PublishedStatus::block_end`). The lift is not over yet, so the UI says
+    /// nothing of the block.
+    pub kill_switch_ending: bool,
+    /// The same, and the block is gone. The UI says so.
+    pub kill_switch_lifted: bool,
+    /// The mode the session has, not the saved switch: the block stays up while
+    /// connected (`PublishedStatus::kill_switch_always_on`).
+    pub kill_switch_always_on: bool,
+    /// MR-3329: the block is the one this start put back after a run that did
+    /// not end normally (macOS). The UI asks the user while it is set.
+    pub kill_switch_held_over: bool,
     pub error: Option<IpcError>,
     pub server_id: Option<String>,
     /// MR-2569: who chose `server_id`, `"user"` or `"automatic"` (the word
@@ -861,6 +944,7 @@ pub struct VpnStatus {
     pub bytes_received: u64,
     pub connected_at: Option<String>,
     pub server_name: Option<String>,
+    /// This session goes through the Stealth helper, and the helper runs.
     pub stealth_active: bool,
     /// Stealth Mode was asked for and this session runs without it, because
     /// the plan does not include it (`SessionLabel::stealth_not_in_plan`).
@@ -894,6 +978,11 @@ pub struct VpnStatus {
     /// be restored on re-attach, but there is no fault to report and nothing the
     /// user could do about one.
     pub dns_degraded: Vec<String>,
+
+    /// Connected, and something other than BirdoVPN was seen answering website
+    /// names, usually a second VPN (`vpn::name_watch`). `false` means not
+    /// seen, never that the lookups are protected.
+    pub names_elsewhere: bool,
 }
 
 /// The one status builder: `get_vpn_status` and the event emitter both call
@@ -920,12 +1009,18 @@ pub(crate) async fn build_vpn_status(
         _ => (None, None),
     };
 
+    let connected = published.state == ConnectionState::Connected;
     VpnStatus {
+        names_elsewhere: connected && crate::vpn::name_watch::answered_elsewhere(),
         state: published.state.wire_name(),
         phase: published.phase,
         reconnect_attempt,
         reconnect_max: published.reconnect_max,
         kill_switch_blocking: published.kill_switch_blocking,
+        kill_switch_ending: published.block_end == Some(BlockEnd::Going),
+        kill_switch_lifted: published.block_end == Some(BlockEnd::Gone),
+        kill_switch_always_on: published.kill_switch_always_on,
+        kill_switch_held_over: published.kill_switch_held_over,
         error,
         server_id: published.server_id,
         server_origin: published.server_origin.map(SelectionOrigin::as_str),
@@ -936,7 +1031,7 @@ pub(crate) async fn build_vpn_status(
         bytes_received: stats.bytes_received,
         connected_at: stats.connected_at.map(|t| t.to_rfc3339()),
         server_name: stats.server_name,
-        stealth_active: xray_manager.is_running_now(),
+        stealth_active: published.over_stealth && xray_manager.is_running_now(),
         stealth_not_in_plan: published.stealth_not_in_plan,
         quantum_active: crate::vpn::birdo_pq::current_mode()
             == crate::vpn::birdo_pq::PqMode::Bilateral,
@@ -1242,6 +1337,10 @@ pub enum ReapplyOutcome {
     /// back and the session runs on them; the UI re-reads its settings and
     /// says so.
     Reverted,
+    /// A change that waited for a reconnect to end could not be applied.
+    /// It stays saved, and the session runs on, or is being
+    /// reconnected, on the settings it had: the UI still owes it.
+    Owed,
 }
 
 /// Live-reapply tunnel-affecting settings to the ACTIVE session (mobile parity).
@@ -1262,8 +1361,18 @@ pub enum ReapplyOutcome {
 /// went down (a failure before the old tunnel was touched keeps it, W1-010).
 /// Only if THAT fails does the rebuild end in `error`, with the block held
 /// where the kill switch is armed and a working Disconnect, as before.
+///
+/// `owed` is a change saved while the app was reconnecting, applied
+/// now that the tunnel has been up for a while. It is never reverted: the
+/// choice was made, and may be a Kill Switch exception taken away. A rebuild
+/// that fails leaves it saved and owed, and a session whose tunnel went with
+/// it goes back to the auto-reconnect ([`keep_owed_change`]).
 #[tauri::command]
-pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcError> {
+pub async fn reapply_vpn_settings(
+    app: AppHandle,
+    owed: Option<bool>,
+) -> Result<ReapplyOutcome, IpcError> {
+    let owed = owed.unwrap_or(false);
     let vm = app.state::<VpnManager>();
     if !vm.get_state().await.is_tunnel_active() {
         tracing::debug!("reapply_vpn_settings: no active session — applies at next connect");
@@ -1302,11 +1411,14 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
         info.server_id
     );
     let target = ConnectTarget::of(&info);
-    let purpose = ConnectPurpose::SettingsReapply {
-        fallback_reason: info
-            .fallback_reason
-            .as_deref()
-            .and_then(known_fallback_reason),
+    let fallback_reason = info
+        .fallback_reason
+        .as_deref()
+        .and_then(known_fallback_reason);
+    let purpose = if owed {
+        ConnectPurpose::OwedSettings { fallback_reason }
+    } else {
+        ConnectPurpose::SettingsReapply { fallback_reason }
     };
     let rebuild = connect_session_for(&app, target.clone(), purpose, None).await;
     let error = match rebuild.result {
@@ -1328,6 +1440,12 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
         Ok(()) => return Ok(ReapplyOutcome::Applied),
         Err(error) => error,
     };
+    if owed {
+        return keep_owed_change(vm.get_state().await, error, || {
+            reapply_kill_switch_settings(&app, rebuild.epoch)
+        })
+        .await;
+    }
     revert_failed_reapply(
         &AppRevert {
             app: &app,
@@ -1340,6 +1458,40 @@ pub async fn reapply_vpn_settings(app: AppHandle) -> Result<ReapplyOutcome, IpcE
         rebuild.epoch,
     )
     .await
+}
+
+/// The rebuild for a change that was owed failed with `error` and left the
+/// session in `state`. The change stays saved.
+///
+/// Still connected: the old tunnel was never touched, and the session runs on.
+/// `refresh_block` rebuilds a block in force with the saved settings, so an
+/// app just taken off the exceptions is not let through it any longer.
+/// Reconnecting: `session::fail_connect` handed the session back to the
+/// auto-reconnect, behind a block made from the saved settings already.
+/// Anything else, and the user's own Disconnect, ended the session: the next
+/// connect reads the file, and the error says what happened.
+async fn keep_owed_change<F, Fut>(
+    state: ConnectionState,
+    error: IpcError,
+    refresh_block: F,
+) -> Result<ReapplyOutcome, IpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if error.code == IpcErrorCode::Cancelled {
+        return Err(error);
+    }
+    match state {
+        ConnectionState::Connected => refresh_block().await,
+        ConnectionState::Reconnecting { .. } => {}
+        _ => return Err(error),
+    }
+    tracing::warn!(
+        "The settings change could not be applied ({:?}) — it stays saved and is tried again",
+        error.code
+    );
+    Ok(ReapplyOutcome::Owed)
 }
 
 /// What the revert of a failed reapply does to the world, apart from the
@@ -1738,6 +1890,158 @@ mod revert_tests {
         assert_eq!(world.log(), ["restore", "kill switch for None"]);
     }
 
+    /// A change that was owed and could not be applied is never
+    /// reverted. It stays owed while there is a session, on the old tunnel
+    /// (whose block is rebuilt from the saved settings) or in the hands of the
+    /// auto-reconnect. A session that ended, by the user or not, reports the
+    /// error and owes nothing.
+    #[tokio::test]
+    async fn an_owed_change_that_fails_stays_saved_and_owed() {
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 1,
+            last_error: None,
+        };
+        for (state, refreshed) in [(ConnectionState::Connected, 1), (reconnecting.clone(), 0)] {
+            let refreshes = std::cell::Cell::new(0);
+            let outcome = keep_owed_change(state.clone(), handshake_failed(), || async {
+                refreshes.set(refreshes.get() + 1);
+            })
+            .await;
+            assert_eq!(outcome.unwrap(), ReapplyOutcome::Owed, "{state:?}");
+            assert_eq!(refreshes.get(), refreshed, "{state:?}");
+        }
+        for (state, error) in [
+            (reconnecting, IpcError::cancelled()),
+            (ConnectionState::Connected, IpcError::cancelled()),
+            (ConnectionState::Disconnected, handshake_failed()),
+            (
+                ConnectionState::Error(handshake_failed()),
+                handshake_failed(),
+            ),
+        ] {
+            let code = error.code;
+            let refreshes = std::cell::Cell::new(0);
+            let reported = keep_owed_change(state, error, || async {
+                refreshes.set(refreshes.get() + 1);
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(reported.code, code);
+            assert_eq!(refreshes.get(), 0);
+            assert!(!reported.settings_restored, "nothing was saved back");
+        }
+        assert_eq!(
+            serde_json::to_value(ReapplyOutcome::Owed).unwrap(),
+            serde_json::json!("owed")
+        );
+
+        // The command: an owed change has its own purpose, and returns before
+        // the revert, which saves the previous settings back.
+        let source = include_str!("vpn.rs").replace('\r', "");
+        let command = &source[source.find("pub async fn reapply_vpn_settings(").unwrap()..];
+        let command = &command[..command.find("\n}\n").unwrap()];
+        let at = |needle: &str| command.find(needle).expect(needle);
+        assert!(at("let purpose = if owed {") < at("ConnectPurpose::OwedSettings {"));
+        assert!(at("ConnectPurpose::OwedSettings {") < at("connect_session_for("));
+        assert!(
+            at("    if owed {\n        return keep_owed_change(") < at("revert_failed_reapply(")
+        );
+        assert!(at("reapply_kill_switch_settings(&app,") < at("revert_failed_reapply("));
+    }
+
+    /// The always-on mode is process-wide: the tests that set it take turns,
+    /// and leave it as they found it.
+    #[cfg(target_os = "windows")]
+    static ONE_MODE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[cfg(target_os = "windows")]
+    struct ModeBackToDefault;
+    #[cfg(target_os = "windows")]
+    impl Drop for ModeBackToDefault {
+        fn drop(&mut self) {
+            crate::vpn::wfp::set_lockdown_mode(false);
+            crate::commands::killswitch::session_came_up();
+        }
+    }
+
+    /// A rebuild for a change of the switch that a server switch overtakes, and
+    /// the switch then fails. Both had put the saved mode in force before they
+    /// dialled; the rebuild put nothing back, because the newer connect owns the
+    /// outcome. The session that is kept gets the mode it came up with, so its
+    /// status and its block agree. After a fallback that is the ordinary mode.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_session_kept_after_two_connects_gets_its_own_mode_back() {
+        use crate::commands::killswitch::{self, Fallback};
+        use crate::vpn::wfp;
+        let _one = ONE_MODE_AT_A_TIME.lock().await;
+        let _back = ModeBackToDefault;
+        for own in [false, true] {
+            wfp::set_lockdown_mode(own);
+            killswitch::session_came_up();
+            wfp::set_lockdown_mode(!own); // the rebuild, overtaken
+            wfp::set_lockdown_mode(!own); // the server switch, which fails
+            killswitch::back_to_the_mode_of_the_session();
+            assert_eq!(wfp::is_lockdown_mode(), own);
+        }
+        killswitch::fall_back_to_reactive(Fallback::Standard);
+        wfp::set_lockdown_mode(true);
+        killswitch::back_to_the_mode_of_the_session();
+        assert!(!wfp::is_lockdown_mode(), "it had fallen back");
+    }
+
+    /// Always-on turned OFF during a reconnect, then a rebuild that fails
+    /// before the old tunnel is touched, in the order it happens: `fail_connect`
+    /// keeps the session and puts its own mode back, the change stays saved and
+    /// owed, and the block in force is refreshed from the saved settings. The
+    /// refresh leaves the mode alone, so the block goes on permitting the
+    /// tunnel that carries the session.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn the_block_of_a_kept_session_goes_on_permitting_its_tunnel() {
+        use crate::vpn::wfp;
+        let _one = ONE_MODE_AT_A_TIME.lock().await;
+        let _back = ModeBackToDefault;
+        let code = |source: &str| source.replace('\r', "");
+        let saved = AppSettings {
+            lockdown_mode: false,
+            ..AppSettings::default()
+        };
+
+        // What `fail_connect` does for a kept session, before it returns.
+        let session = code(include_str!("session.rs"));
+        let kept = &session[session.find("FailureOutcome::KeepOldSession => {").unwrap()..];
+        let kept = &kept[..kept.find("return error;").unwrap()];
+        assert!(kept.contains("killswitch::back_to_the_mode_of_the_session();"));
+        wfp::set_lockdown_mode(true);
+
+        // The command's step after it, with the refresh's own settings half.
+        let outcome = keep_owed_change(ConnectionState::Connected, handshake_failed(), || {
+            apply_exceptions(
+                saved.custom_dns.as_deref(),
+                saved.local_network_sharing,
+                saved.split_tunneling_enabled,
+                saved.split_tunnel_apps.clone(),
+            )
+        })
+        .await;
+        assert_eq!(outcome.unwrap(), ReapplyOutcome::Owed);
+        assert!(wfp::is_lockdown_mode(), "the refresh took the saved mode");
+
+        // The refresh sets nothing else before it rebuilds the block, and the
+        // block's permit for the tunnel goes by that mode.
+        let vpn = code(include_str!("vpn.rs"));
+        let refresh = &vpn[vpn.find("async fn reapply_kill_switch_settings(").unwrap()..];
+        let refresh = &refresh[..refresh.find("\n}\n").unwrap()];
+        assert!(!refresh.contains("lockdown_mode") && !refresh.contains("apply_vpn_settings("));
+        assert!(
+            refresh.find("apply_exceptions(").unwrap()
+                < refresh.find("rebuild_block_for(").unwrap()
+        );
+        let block = code(include_str!("../vpn/wfp.rs"));
+        assert!(block.contains("let lockdown = LOCKDOWN_MODE.load(Ordering::SeqCst);"));
+        assert!(block.contains("tunnel_luid: tunnel_luid.filter(|_| lockdown),"));
+    }
+
     /// WIN3-005 / REVIEW-WIN4-001: the block in force is rebuilt with the
     /// restored settings only for the session it was asked for, and under the
     /// commit lock, so a Disconnect's teardown either lands first (and the
@@ -1871,8 +2175,11 @@ mod tests {
     /// WIN3-005: a reverted reapply puts the kill switch's side back too —
     /// the globals from the restored file, then the block in force rebuilt
     /// with them (`rebuild_block_for`, driven in `revert_tests`). This pins
-    /// the wiring: `apply_vpn_settings` needs an `AppHandle`, and the rebuild
-    /// the real WFP engine, which a unit test must not touch.
+    /// the wiring: it needs an `AppHandle`, and the rebuild the real WFP
+    /// engine, which a unit test must not touch.
+    ///
+    /// The lockdown mode is the one setting it leaves alone: the session that
+    /// runs on has its own, and the block is rebuilt by it.
     #[test]
     fn a_reverted_reapply_puts_the_kill_switch_settings_back() {
         let source = include_str!("vpn.rs");
@@ -1881,8 +2188,15 @@ mod tests {
             .unwrap()..];
         let body = &body[..body.find("\n}").unwrap()];
         let mut last = 0;
+        assert!(!body.contains("lockdown_mode"), "the session's own");
+        assert!(!body.contains("apply_vpn_settings("), "sets the saved mode");
         for needle in [
-            "apply_vpn_settings(app).await;",
+            "settings_in_force(load_session_settings_off_runtime(app).await, live.as_ref())",
+            "apply_exceptions(",
+            "saved.custom_dns.as_deref(),",
+            "saved.local_network_sharing,",
+            "saved.split_tunneling_enabled,",
+            "saved.split_tunnel_apps,",
             "rebuild_block_for(",
             "epoch,",
             "crate::commands::killswitch::platform_is_blocking,",
@@ -1893,18 +2207,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{needle}` missing or out of order"));
             last += at + needle.len();
         }
-        // What apply_vpn_settings sets is exactly the kill switch's side.
-        let apply = &source[source
-            .find("pub(super) async fn apply_vpn_settings(")
-            .unwrap()..];
-        let apply = &apply[..apply.find("\n}").unwrap()];
+        // With the mode, what a dial sets is exactly the kill switch's side.
+        let of = |signature: &str| {
+            let rest = &source[source.find(signature).unwrap()..];
+            &rest[..rest.find("\n}").unwrap()]
+        };
+        let exceptions = of("async fn apply_exceptions(");
         for global in [
             "killswitch::set_lan_sharing(local_network_sharing)",
+            "killswitch::set_lan_resolvers(custom_dns.unwrap_or_default())",
             "wfp::set_local_network_sharing(local_network_sharing)",
-            "wfp::set_lockdown_mode(lockdown_mode)",
             "wfp::set_split_tunnel_apps(split_tunnel_apps)",
         ] {
-            assert!(apply.contains(global), "{global}");
+            assert!(exceptions.contains(global), "{global}");
+        }
+        let dial = of("pub(super) async fn apply_vpn_settings(");
+        for needle in ["wfp::set_lockdown_mode(lockdown_mode)", "apply_exceptions("] {
+            assert!(dial.contains(needle), "{needle}");
         }
     }
 
@@ -2088,6 +2407,96 @@ mod tests {
         }
     }
 
+    /// A Stealth response as the API sends it, with the two endpoints given.
+    fn stealth_response(stealth: &str, wireguard: Option<&str>) -> ConnectResponse {
+        let mut response = serde_json::json!({
+            "success": true,
+            "stealthEnabled": true,
+            "xrayEndpoint": stealth,
+            "xrayUuid": "123e4567-e89b-12d3-a456-426614174000",
+            "xrayPublicKey": "A".repeat(43),
+            "xrayShortId": "abcdef01",
+            "xraySni": "www.example.com",
+        });
+        if let Some(wireguard) = wireguard {
+            response["endpoint"] = wireguard.into();
+        }
+        serde_json::from_value(response).unwrap()
+    }
+
+    /// `stealth_config`, and what it logged.
+    fn stealth_config_logged(
+        response: &ConnectResponse,
+        custom_port: &str,
+    ) -> (Result<crate::vpn::xray::XrayConfig, IpcError>, String) {
+        use std::io::{Read, Seek};
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
+            .finish();
+        let config =
+            tracing::subscriber::with_default(subscriber, || stealth_config(response, custom_port));
+        let mut text = String::new();
+        log.rewind().unwrap();
+        log.read_to_string(&mut text).unwrap();
+        (config, text)
+    }
+
+    /// MR-826: with two different servers, xray connects to the Stealth one
+    /// and asks it for the WireGuard one, and the kill switch permits the
+    /// Stealth one only. Today the API sends the same address for both. (That
+    /// the two reach xray's config as they should:
+    /// `xray::tests::the_target_is_the_wireguard_host`.)
+    #[test]
+    fn stealth_connects_to_its_own_server_and_targets_the_wireguard_one() {
+        let response = stealth_response("203.0.113.9:8443", Some("203.0.113.1:41820"));
+        let (config, log) = stealth_config_logged(&response, "auto");
+        let config = config.expect("a valid Stealth response");
+        assert_eq!(config.endpoint, "203.0.113.9:8443");
+        assert_eq!(config.wg_host, std::net::Ipv4Addr::new(203, 0, 113, 1));
+        assert_eq!(config.wg_port, 41820);
+        assert_eq!(
+            crate::commands::session::stealth_relay(&response).as_deref(),
+            Some("203.0.113.9:8443")
+        );
+        // The difference is logged once, without the addresses.
+        assert_eq!(log.matches("not the Stealth server").count(), 1, "{log}");
+        assert!(!log.contains("203.0.113"), "{log}");
+
+        // One server, as today: nothing to log.
+        let response = stealth_response("203.0.113.1:8443", Some("203.0.113.1:41820"));
+        let (config, log) = stealth_config_logged(&response, "auto");
+        let config = config.expect("a valid Stealth response");
+        assert_eq!(config.wg_host, std::net::Ipv4Addr::new(203, 0, 113, 1));
+        assert_eq!(config.wg_port, 41820);
+        assert!(!log.contains("not the Stealth server"), "{log}");
+    }
+
+    /// MR-826: without a WireGuard address and port that can be read, Stealth
+    /// does not start. No port is guessed.
+    #[test]
+    fn stealth_does_not_start_without_a_readable_wireguard_endpoint() {
+        for endpoint in [
+            None,
+            Some("203.0.113.1"),
+            Some("203.0.113.1:"),
+            Some("203.0.113.1:0"),
+            Some("203.0.113.1:65536"),
+            Some("203.0.113.1:port"),
+            Some(":41820"),
+            Some("relay.example.net:41820"),
+            Some("[2001:db8::1]:41820"),
+        ] {
+            let response = stealth_response("203.0.113.1:8443", endpoint);
+            let error = stealth_config(&response, "auto").expect_err("no target to give xray");
+            assert_eq!(error.code, IpcErrorCode::StealthFailed, "{endpoint:?}");
+        }
+        // A saved "51820" is the user's own word for the port, not a guess.
+        let response = stealth_response("203.0.113.1:8443", Some("203.0.113.1"));
+        assert_eq!(stealth_config(&response, "51820").unwrap().wg_port, 51820);
+    }
+
     /// WIN-FIX-3 P0: `get_vpn_status` answers while every lock the engine has
     /// is held (a connect stuck in a synchronous step, a teardown stopping the
     /// tunnel) and while the stealth helper's slot is busy. In T5 the status
@@ -2098,6 +2507,8 @@ mod tests {
             crate::vpn::manager::BlockProbe {
                 blocking: false,
                 holds_block_while_connected: false,
+                permits_tunnel: false,
+                held_over: false,
             }
         }
         let vm = VpnManager::with_block_probe(not_blocking);
@@ -2112,6 +2523,71 @@ mod tests {
         .expect("the status waited on the engine");
         assert_eq!(status.state, "disconnected");
         assert!(!status.stealth_active);
+    }
+
+    /// The Stealth sign is about this session. After a connect that goes
+    /// direct, the helper of the session before runs a moment longer: no sign.
+    /// The child only waits; nothing leaves the machine.
+    #[tokio::test]
+    async fn a_helper_that_still_runs_does_not_make_a_direct_session_stealth() {
+        let mut waits = if cfg!(target_os = "windows") {
+            let mut waits = std::process::Command::new("cmd.exe");
+            waits.args(["/c", "ping -n 30 127.0.0.1 >nul"]);
+            waits
+        } else {
+            let mut waits = std::process::Command::new("sleep");
+            waits.arg("30");
+            waits
+        };
+        let child = waits
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a long-running child");
+        let vm = VpnManager::new();
+        let xray = XrayManager::new();
+        xray.adopt_for_test(child).await;
+
+        vm.connected_for_test(false, true).await;
+        let direct = build_vpn_status(&vm, &xray).await;
+        assert!(direct.stealth_not_in_plan && !direct.stealth_active);
+
+        vm.connected_for_test(true, false).await;
+        let stealth = build_vpn_status(&vm, &xray).await;
+        assert!(stealth.stealth_active && !stealth.stealth_not_in_plan);
+
+        xray.stop().await;
+        let ended = build_vpn_status(&vm, &xray).await;
+        assert!(!ended.stealth_active, "the helper has ended");
+    }
+
+    /// The status carries the kill switch mode the session has, which the
+    /// screen compares with the saved switch, and a change of it alone is
+    /// published.
+    #[tokio::test]
+    async fn the_status_carries_the_mode_the_session_has() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLDS: AtomicBool = AtomicBool::new(true);
+        fn probe() -> crate::vpn::manager::BlockProbe {
+            crate::vpn::manager::BlockProbe {
+                blocking: false,
+                holds_block_while_connected: HOLDS.load(Ordering::SeqCst),
+                permits_tunnel: false,
+                held_over: false,
+            }
+        }
+        let vm = VpnManager::with_block_probe(probe);
+        let xray = XrayManager::new();
+        vm.refresh_status();
+        let status = build_vpn_status(&vm, &xray).await;
+        assert!(status.kill_switch_always_on && !status.kill_switch_blocking);
+
+        HOLDS.store(false, Ordering::SeqCst);
+        vm.refresh_status();
+        let after = build_vpn_status(&vm, &xray).await;
+        assert!(!after.kill_switch_always_on);
+        assert_eq!(after.seq, status.seq + 1);
     }
 
     // ------------------------------------------------------------------
@@ -2313,6 +2789,21 @@ mod tests {
         );
     }
 
+    /// A firewall on this computer that forbids the direct path is a case
+    /// Stealth Mode can get around.
+    #[test]
+    fn classifies_a_handshake_this_computer_refused_as_fallback() {
+        let err = IpcError::from_tunnel_failure(&format!(
+            "Failed to start tunnel: Handshake failed after 3 attempts: {}: \
+             Failed to send handshake: (os error 10013)",
+            crate::vpn::ERR_HANDSHAKE_BLOCKED
+        ));
+        assert_eq!(
+            transport_fallback_reason(&err),
+            Some(FALLBACK_TRANSPORT_BLOCKED)
+        );
+    }
+
     /// Every other failure must NOT trigger a fallback — a stealth rebuild
     /// would mask the real error (auth, config, elevation, server refusal).
     /// A code alone, whatever its words, never carries a transport outcome.
@@ -2371,6 +2862,10 @@ mod tests {
             reconnect_attempt: Some(2),
             reconnect_max: Some(10),
             kill_switch_blocking: true,
+            kill_switch_ending: false,
+            kill_switch_lifted: false,
+            kill_switch_always_on: true,
+            kill_switch_held_over: false,
             error: Some(IpcError::new(IpcErrorCode::ServerUnreachable, "x")),
             server_id: Some("exit-1".into()),
             server_origin: Some(SelectionOrigin::User.as_str()),
@@ -2391,6 +2886,7 @@ mod tests {
             quantum_active: false,
             pq_mode: crate::vpn::birdo_pq::PqMode::Disabled,
             dns_degraded: vec![],
+            names_elsewhere: true,
         };
         let json = serde_json::to_value(&status).unwrap();
         let mut keys: Vec<&str> = json
@@ -2409,8 +2905,13 @@ mod tests {
                 "dnsDegraded",
                 "error",
                 "gaveUp",
+                "killSwitchAlwaysOn",
                 "killSwitchBlocking",
+                "killSwitchEnding",
+                "killSwitchHeldOver",
+                "killSwitchLifted",
                 "multiHop",
+                "namesElsewhere",
                 "phase",
                 "pqMode",
                 "quantumActive",
@@ -2427,6 +2928,7 @@ mod tests {
         );
         assert_eq!(json["phase"], "handshaking");
         assert_eq!(json["serverOrigin"], "user", "MR-2569");
+        assert_eq!(json["namesElsewhere"], true);
         assert_eq!(json["stealthNotInPlan"], true);
         assert_eq!(json["gaveUp"], serde_json::json!({ "attempts": 10 }));
         assert_eq!(json["error"]["code"], "server_unreachable");
@@ -2529,6 +3031,9 @@ mod tests {
             serde_json::json!({ "stealthUnavailableReason": "entitlement" }),
             // Granted, and nowhere to run it to.
             serde_json::json!({ "stealthEnabled": true }),
+            // Somewhere to run it to, and no word that it was granted.
+            serde_json::json!({ "xrayEndpoint": "203.0.113.7:443" }),
+            serde_json::json!({ "stealthEnabled": null, "xrayEndpoint": "203.0.113.7:443" }),
             serde_json::json!({
                 "stealthEnabled": true, "stealthUnavailableReason": "entitlement"
             }),

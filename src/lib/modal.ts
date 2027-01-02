@@ -71,7 +71,9 @@ export interface ModalOptions {
 export function useModalRoot({ onEscape, initialFocusRef }: ModalOptions = {}): (
   root: HTMLElement | null,
 ) => (() => void) | undefined {
-  const latest = useRef<ModalOptions>({});
+  // Filled from the first render on: the callback ref below runs before any
+  // effect does, and it is the one that reads `initialFocusRef`.
+  const latest = useRef<ModalOptions>({ onEscape, initialFocusRef });
   useEffect(() => {
     latest.current = { onEscape, initialFocusRef };
   });

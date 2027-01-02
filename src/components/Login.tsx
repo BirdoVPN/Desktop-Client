@@ -2,23 +2,28 @@ import { useState, useRef, useId, useEffect, type FormEvent, type KeyboardEvent 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { useAppStore } from '@/store/app-store';
+import { useAppStore, type SessionEndedReason } from '@/store/app-store';
 import { useShallow } from 'zustand/react/shallow';
 import { ShieldCheck, KeyRound, Copy, Check, ShieldAlert, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { BirdoButton, BirdoTextField, AppIconMark } from './birdo';
 import { MacAdminNotice } from './MacAdminNotice';
+import { StillBillingDialog } from './StillBillingDialog';
 import { brand, gradient, white, status, hairline, motion as motionTokens } from '@/lib/birdo-theme';
 import { copySensitive } from '@/lib/clipboard';
 import {
   ACCOUNT_ALREADY_DELETED_COPY,
   errorCopy,
   SESSION_EXPIRED_COPY,
+  SIGNED_OUT_DEVICE_CONFLICT_COPY,
+  SIGNED_OUT_SESSION_LIMIT_COPY,
+  VPN_ENDED_WITH_SIGN_IN_COPY,
   type ErrorContext,
 } from '@/lib/errors';
 import { toIpcError } from '@/lib/ipc';
 import { formatAccountNumber, identityPatch, isMacPlatform, type AuthStateIdentity } from '@/utils/helpers';
 import { loadAdminStatus } from '@/session/session-data';
+import { loadSignInFile } from '@/session/sign-in-file';
 import {
   isTwoFactorCode,
   sanitizeTwoFactorInput,
@@ -80,6 +85,15 @@ const ErrorBanner = ({ message }: { message: string }) => (
     {message}
   </motion.div>
 );
+
+/** The banner for each way a session ends. */
+const SESSION_ENDED_COPY: Record<SessionEndedReason, string> = {
+  expired: SESSION_EXPIRED_COPY,
+  revoked: 'You were signed out because this session was ended. Sign in again.',
+  deleted: ACCOUNT_ALREADY_DELETED_COPY,
+  signed_out_session_limit: SIGNED_OUT_SESSION_LIMIT_COPY,
+  signed_out_device_conflict: SIGNED_OUT_DEVICE_CONFLICT_COPY,
+};
 
 export function Login() {
   const [activeTab, setActiveTab] = useState<AuthTab>('email');
@@ -151,16 +165,20 @@ export function Login() {
   const signedIn = () => {
     setSessionEndedReason(null);
     setAuthenticated(true);
+    // MR-3369: Linux without a keyring. Rust has stored the sign-in by now.
+    void loadSignInFile({ announce: true });
   };
 
   // After a login that doesn't carry the email in its response (native SSO
   // exchange, 2FA, anonymous create), fetch the canonical profile so the app
   // shows the REAL identity immediately. Only what was received is written
   // back: `setAccount` MERGES, and explicit nulls would overwrite a known-good
-  // identity on a transient profile-fetch failure.
-  const hydrateIdentity = async () => {
+  // identity on a transient profile-fetch failure. And nothing for a sign-in
+  // that is no longer `wanted`.
+  const hydrateIdentity = async (wanted = () => true) => {
     try {
       const st = await invoke<AuthStateIdentity>('get_auth_state');
+      if (!wanted()) return;
       if (st?.email) setUserEmail(st.email);
       const patch = st ? identityPatch(st) : {};
       if (Object.keys(patch).length > 0) useAppStore.getState().setAccount(patch);
@@ -313,35 +331,37 @@ export function Login() {
     setSigningIn(true);
     setSsoWaiting(provider);
     const attempt = ++ssoAttemptRef.current;
+    // Not cancelled: asked again after each wait.
+    const wanted = () => attempt === ssoAttemptRef.current;
     try {
       const result = await invoke<LoginResponse>('native_oauth_login', { provider });
-      // Ignore a result the user already cancelled.
-      if (attempt !== ssoAttemptRef.current) return;
+      if (!wanted()) return;
       if (result.requires_two_factor && result.challenge_token) {
         setTwoFactorRequired(true);
         setChallengeToken(result.challenge_token);
       } else if (result.success) {
-        await hydrateIdentity();
-        signedIn();
+        await hydrateIdentity(wanted);
+        if (wanted()) signedIn();
       } else {
         setError(refusedCopy(result, 'sign_in', 'Sign-in was cancelled or did not finish. Please try again.'));
       }
     } catch (err) {
-      if (attempt !== ssoAttemptRef.current) return;
+      if (!wanted()) return;
       setError(signInError(err));
     } finally {
-      if (attempt === ssoAttemptRef.current) {
+      if (wanted()) {
         setSigningIn(false);
         setSsoWaiting(null);
       }
     }
   };
 
-  // Abandon an in-flight SSO attempt and return to the buttons. The backend
-  // loopback keeps waiting harmlessly until it times out; the attempt guard
-  // makes its eventual result a no-op.
+  // Abandon an in-flight SSO attempt and return to the buttons. Rust stops
+  // waiting for the browser and takes no session of it any more, or ends the
+  // one it has just begun; the attempt guard makes its answer a no-op here.
   const cancelSso = () => {
     ssoAttemptRef.current += 1;
+    invoke('cancel_native_oauth').catch(() => {});
     setSsoWaiting(null);
     setSigningIn(false);
     setError(null);
@@ -409,18 +429,13 @@ export function Login() {
     buttons?.[next]?.focus();
   };
 
-  const sessionBanner =
-    sessionEndedReason === 'expired'
-      ? SESSION_EXPIRED_COPY
-      : sessionEndedReason === 'revoked'
-        ? 'You were signed out because this session was ended. Sign in again.'
-        : sessionEndedReason === 'deleted'
-          ? ACCOUNT_ALREADY_DELETED_COPY
-          : null;
+  const vpnEnded = useAppStore((s) => s.vpnEndedWithSignIn);
+  const sessionBanner = sessionEndedReason ? SESSION_ENDED_COPY[sessionEndedReason] : null;
 
   return (
     // Transparent root so the App-level PixelCanvas shows through.
     <div className="flex h-full flex-col">
+      <StillBillingDialog />
       {/* Scrollable: the window can be shorter than the content (a small or
           high-DPI display, W2-020). `min-h-full` keeps it centred when it fits. */}
       <div className="flex-1 overflow-y-auto">
@@ -462,7 +477,10 @@ export function Login() {
                 style={{ backgroundColor: white.w05, border: `1px solid ${hairline.strong}`, color: white.w80 }}
               >
                 <Info size={16} aria-hidden className="mt-0.5 shrink-0" color={white.w60} />
-                <span>{sessionBanner}</span>
+                <div className="flex flex-col gap-1">
+                  <span>{sessionBanner}</span>
+                  {vpnEnded && <span>{VPN_ENDED_WITH_SIGN_IN_COPY[vpnEnded]}</span>}
+                </div>
               </div>
             )}
 

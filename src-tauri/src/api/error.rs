@@ -43,12 +43,48 @@ impl StepUpKind {
     }
 }
 
+/// MR-3300: why the server ended this sign-in, where the refresh's 401 names
+/// it: its `error` code, one to one (birdo-web contract README, "Device-limit
+/// notices"). Read by the code only, never by the sentence beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedOutReason {
+    /// A sign-in somewhere else went past the plan's limit on signed-in apps.
+    SessionLimit,
+    /// Another device kept taking the free plan's one connection.
+    DeviceConflict,
+}
+
+impl SignedOutReason {
+    /// `error` of a refresh's 401, or None for any other code: an ordinary
+    /// expiry, and whatever a later server may name.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "signed_out_session_limit" => Some(Self::SessionLimit),
+            "signed_out_device_conflict" => Some(Self::DeviceConflict),
+            _ => None,
+        }
+    }
+
+    /// The server's code, which `session-expired` carries to the UI as it is.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SessionLimit => "signed_out_session_limit",
+            Self::DeviceConflict => "signed_out_device_conflict",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     /// Network error (no connection, timeout, etc.)
     Network(String),
     /// Not authenticated (no token)
     NotAuthenticated,
+    /// The session the request was made in is over and another one is signed
+    /// in. The request is not sent for that one, and an answer to it changes
+    /// nothing there. Not `NotAuthenticated`: that reads as an expired
+    /// session, and the one signed in now has not expired.
+    SessionReplaced,
     /// Authentication failed (401)
     Unauthorized,
     /// A 403 the API did not write (MR-3169): something in front of it refused
@@ -57,11 +93,18 @@ pub enum ApiError {
     Forbidden,
     /// Resource not found (404)
     NotFound,
-    /// Rate limited (429) — EVERY 429, whatever its body says (MR-1808): the
-    /// UI words it by its code, and the wait must travel with it.
-    /// `retry_after_secs` is the response's `Retry-After`, clamped by
-    /// [`retry_after_header`]; `None` when it sent none.
+    /// Rate limited (429) — EVERY 429 but [`Self::ConnectLimited`], whatever
+    /// its body says (MR-1808): the UI words it by its code, and the wait must
+    /// travel with it. `retry_after_secs` is the response's `Retry-After`,
+    /// clamped by [`retry_after_header`]; `None` when it sent none.
     RateLimited { retry_after_secs: Option<u64> },
+    /// MR-3654: a connect (one server, or a Multi-Hop pair) over a limit of
+    /// its own: a 429 in the API's own JSON that names neither a wait nor a
+    /// `details.code`. Carries the backend's sentence, the only thing that
+    /// says which limit it is: this account's connects in a minute, or this
+    /// server's, where another location helps at once. A rate limit in every
+    /// other way.
+    ConnectLimited(String),
     /// 426: this build is below the backend's forced version floor. Carries the
     /// version to move to so the UI can name it. Distinct from every other
     /// variant because it is TERMINAL for this process — retrying cannot help.
@@ -96,6 +139,11 @@ pub enum ApiError {
     /// actionable one ("Stealth mode requires an Operative or Sovereign
     /// subscription") rather than a generic "Access denied".
     Rejected { status: u16, message: String },
+    /// MR-3300: the refresh's 401 where it names why the server ended the
+    /// session. Made only by `BirdoApi::classify_refresh_error_after`; to the
+    /// session gate it is the refusal any refresh 401 is, and a caller is told
+    /// `Unauthorized` (`session_gate::error_after_failed_refresh`).
+    SignedOut(SignedOutReason),
     /// 403 with `details.code: "registration_country_not_allowed"`: the server
     /// does not create new accounts from this country. Carries the backend's
     /// own sentence, which is the only explanation there is.
@@ -298,7 +346,11 @@ impl fmt::Display for ApiError {
         match self {
             ApiError::Network(msg) => write!(f, "Network error: {}", msg),
             ApiError::NotAuthenticated => write!(f, "Not authenticated"),
+            ApiError::SessionReplaced => write!(f, "The session that asked has ended."),
             ApiError::Unauthorized => write!(f, "Authentication failed"),
+            ApiError::SignedOut(reason) => {
+                write!(f, "The server ended this session ({})", reason.code())
+            }
             ApiError::Forbidden => write!(f, "Access denied"),
             ApiError::AddressBlocked => {
                 write!(f, "The address of this network is blocked for a while")
@@ -346,6 +398,7 @@ impl fmt::Display for ApiError {
             | ApiError::StepUp { message, .. }
             | ApiError::DeletionAlreadyOnHold(message)
             | ApiError::RegistrationNotAllowed(message)
+            | ApiError::ConnectLimited(message)
             | ApiError::PowRefused { message, .. }
             | ApiError::ClientAttestationRequired(message) => write!(f, "{}", message),
             ApiError::EmailNotVerified => write!(f, "Please verify your email address before signing in"),

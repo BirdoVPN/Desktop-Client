@@ -29,7 +29,7 @@
 
 use std::sync::OnceLock;
 
-use super::error::ApiError;
+use super::error::{ApiError, SignedOutReason};
 
 /// What one refresh attempt says about the sign-in session (Android/iOS
 /// `RefreshOutcome {SUCCESS, UNAUTHORIZED, TRANSIENT}` parity). The tests'
@@ -79,6 +79,10 @@ pub struct EndedSession {
     /// teardown then clears what a confirmed deletion clears, and the UI says
     /// the account is deleted, not that the session expired.
     pub account_deleted: bool,
+    /// MR-3300: why the server ended the session, where the refresh's 401
+    /// named it. None: an ordinary expiry, or a reason this build does not
+    /// know, and Login says the session expired.
+    pub reason: Option<SignedOutReason>,
 }
 
 type Handler = Box<dyn Fn(EndedSession) + Send + Sync>;
@@ -105,16 +109,13 @@ pub(crate) fn refresh_outcome<T>(result: &Result<T, ApiError>) -> RefreshOutcome
 pub(crate) fn refresh_rejected(error: &ApiError) -> bool {
     matches!(
         error,
-        ApiError::Unauthorized | ApiError::Rejected { status: 401, .. }
+        ApiError::Unauthorized | ApiError::Rejected { status: 401, .. } | ApiError::SignedOut(_)
     )
 }
 
 /// What becomes of the stored tokens when `error` ends the session.
 pub(crate) fn stored_session_after(error: &ApiError) -> StoredSession {
-    if matches!(
-        error,
-        ApiError::Unauthorized | ApiError::Rejected { status: 401, .. }
-    ) {
+    if refresh_rejected(error) {
         StoredSession::Discard
     } else {
         StoredSession::Keep
@@ -184,7 +185,7 @@ pub(crate) fn report_rejection(ended: EndedSession) {
 /// rejection named. The token is kept only as "this one" comparisons.
 #[cfg(test)]
 pub(crate) mod reported {
-    use super::{EndedSession, StoredSession};
+    use super::{EndedSession, SignedOutReason, StoredSession};
     use std::cell::RefCell;
 
     /// One report, without its token: whether it named `expected`.
@@ -192,6 +193,7 @@ pub(crate) mod reported {
         pub(crate) expired: Option<String>,
         pub(crate) stored: StoredSession,
         pub(crate) account_deleted: bool,
+        pub(crate) reason: Option<SignedOutReason>,
     }
 
     thread_local! {
@@ -204,6 +206,7 @@ pub(crate) mod reported {
                 expired: ended.expired.as_ref().map(|t| t.as_str().to_owned()),
                 stored: ended.stored,
                 account_deleted: ended.account_deleted,
+                reason: ended.reason,
             })
         });
     }

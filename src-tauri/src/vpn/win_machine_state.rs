@@ -38,7 +38,13 @@
 //!   re-resolved at restore time.
 //! * **I10 ROUTE OWNERSHIP** — a route is deleted only by the owner that
 //!   installed it, matched on (destination prefix, interface index, next hop).
+//!   The record names the run of BirdoVPN that wrote it: while that run is
+//!   alive, as when another Windows user starts BirdoVPN beside it, the
+//!   reconcile leaves the record and its routes alone
+//!   ([`in_use_by_another_run`]).
 //!   An unattributable route (interface index 0) is never deleted (#100).
+//!   Gateway routes are held across a transition; the session that takes over
+//!   keeps those it installs itself and deletes the others once it is up.
 //!
 //! # Deliberately synchronous
 //!
@@ -52,6 +58,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::tunnel::{AdapterDnsSnapshot, ADAPTER_GUID, ADAPTER_NAME};
 use super::wfp_policy::DnsGuard;
@@ -124,6 +131,32 @@ impl OwnedRoute {
     }
 }
 
+/// The run of BirdoVPN that wrote a record: its process id, and when it
+/// started, because Windows gives the id to another process once it is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Writer {
+    pub(super) pid: u32,
+    pub(super) started: u64,
+}
+
+impl Writer {
+    /// This run. `None` when Windows does not say when it started.
+    pub(super) fn this_run() -> Option<Self> {
+        let pid = std::process::id();
+        let started = crate::utils::win_api::process_started(pid, Duration::ZERO);
+        Some(Self {
+            pid,
+            started: started.ok().flatten()?,
+        })
+    }
+}
+
+/// How long the reconcile waits for the writer of a record to end before it
+/// takes it for alive. The uninstaller stops the app, by force if it must, and
+/// runs `--reconcile-and-exit` right after: the app may still be ending then.
+/// A start beside another user's live session takes this much longer.
+const WRITER_END_WAIT: Duration = Duration::from_millis(500);
+
 struct MachineState {
     /// The generation permitted to mutate. `None` = nothing is held.
     owner: Option<Gen>,
@@ -134,6 +167,14 @@ struct MachineState {
     park: BTreeMap<String, AdapterDnsSnapshot>,
     /// Routes this process installed, for owner-qualified deletion (I10).
     routes: Vec<OwnedRoute>,
+    /// The gateway routes among `routes` that the owner took over and has not
+    /// installed itself: [`drop_adopted_routes`] deletes them once it is up.
+    adopted: Vec<OwnedRoute>,
+    /// MR-3370: gateway routes a dead session of this boot left, which start-up
+    /// could not delete, and those [`drop_adopted_routes`] could not. On record
+    /// with ours, but no part of a session: they are only ever deleted, never
+    /// moved or put back.
+    left_over: Vec<OwnedRoute>,
     /// What the user should know about DNS right now, keyed so an entry CLEARS
     /// when its cause does. Surfaced through `VpnStatus::dns_degraded`.
     degraded: BTreeMap<String, Degradation>,
@@ -173,6 +214,8 @@ static STATE: Mutex<MachineState> = Mutex::new(MachineState {
     dns_guard: false,
     park: BTreeMap::new(),
     routes: Vec::new(),
+    adopted: Vec::new(),
+    left_over: Vec::new(),
     degraded: BTreeMap::new(),
 });
 
@@ -203,6 +246,11 @@ pub(super) trait MachineIo {
     fn delete_route(&self, route: &OwnedRoute) -> bool;
     fn install_dns_guard(&self, guard: &DnsGuard) -> Result<(), String>;
     fn release_dns_guard(&self);
+    /// When the process `pid` started; `None` when it does not run, or ends
+    /// within [`WRITER_END_WAIT`].
+    fn process_started(&self, pid: u32) -> Result<Option<u64>, String>;
+    /// The process ids of the copies of BirdoVPN that run, this one included.
+    fn copies(&self) -> Vec<u32>;
 }
 
 /// The real implementation: native IP Helper for enumeration and routes, WFP
@@ -230,6 +278,7 @@ impl MachineIo for SystemIo {
             v6_was_dhcp,
             dns_servers,
             dns_servers_v6,
+            restore_begun: false,
         })
     }
 
@@ -277,6 +326,14 @@ impl MachineIo for SystemIo {
         if let Err(e) = crate::vpn::wfp::set_dns_guard(None) {
             tracing::warn!("Could not lift the DNS guard: {}", e);
         }
+    }
+
+    fn process_started(&self, pid: u32) -> Result<Option<u64>, String> {
+        crate::utils::win_api::process_started(pid, WRITER_END_WAIT).map_err(|e| e.to_string())
+    }
+
+    fn copies(&self) -> Vec<u32> {
+        crate::utils::win_api::processes_named(concat!(env!("CARGO_PKG_NAME"), ".exe"))
     }
 }
 
@@ -447,16 +504,21 @@ enum FamilyState {
 ///     machine against 1.4.45: `WiFi 3`, static 8.8.8.8 / 8.8.4.4, on DHCP
 ///     resolvers after two connect/disconnect cycles).
 ///
+/// And once a restore has `begun`, the start of the recorded list is our own
+/// half-done write (MR-3371): netsh takes a list one server at a time. Without
+/// that note it may be the user's choice.
+///
 /// Anything else — a static list other than the recorded one, DHCP on a family
 /// the park never touched — is someone else's configuration.
-fn family_state(intent: (bool, &[String]), live: (bool, &[String])) -> FamilyState {
+fn family_state(intent: (bool, &[String]), live: (bool, &[String]), begun: bool) -> FamilyState {
     let (intent_dhcp, intent_servers) = intent;
     let (live_dhcp, live_servers) = live;
     let static_none = !live_dhcp && live_servers.is_empty();
     let erased_to_dhcp = !intent_dhcp && !intent_servers.is_empty() && live_dhcp;
+    let half_written = begun && !live_dhcp && intent_servers.starts_with(live_servers);
     if live_dhcp == intent_dhcp && live_servers == intent_servers {
         FamilyState::Restored
-    } else if static_none || erased_to_dhcp {
+    } else if static_none || erased_to_dhcp || half_written {
         FamilyState::Parked
     } else {
         FamilyState::Foreign
@@ -478,8 +540,16 @@ fn entry_state(entry: &AdapterDnsSnapshot, live: &AdapterDnsSnapshot) -> EntrySt
     let (v4_dhcp, v4) = intent_v4(entry);
     let (v6_dhcp, v6) = intent_v6(entry);
     let families = [
-        family_state((v4_dhcp, &v4), (live.v4_was_dhcp, &live.dns_servers)),
-        family_state((v6_dhcp, &v6), (live.v6_was_dhcp, &live.dns_servers_v6)),
+        family_state(
+            (v4_dhcp, &v4),
+            (live.v4_was_dhcp, &live.dns_servers),
+            entry.restore_begun,
+        ),
+        family_state(
+            (v6_dhcp, &v6),
+            (live.v6_was_dhcp, &live.dns_servers_v6),
+            entry.restore_begun,
+        ),
     ];
     if families.contains(&FamilyState::Foreign) {
         EntryState::Foreign
@@ -650,6 +720,9 @@ fn restore_pass(
                 label,
                 last_problem
             );
+            if let Some(kept) = park.get_mut(&key) {
+                kept.restore_begun = true;
+            }
             degraded.insert(key, Degradation::fault(unrestored(&label)));
         }
     }
@@ -676,6 +749,7 @@ fn flush_record(st: &MachineState, io: &dyn MachineIo) {
     let routes: Vec<OwnedRoute> = st
         .routes
         .iter()
+        .chain(st.left_over.iter().filter(|r| !st.routes.contains(r)))
         .copied()
         .filter(OwnedRoute::outlives_the_tunnel)
         .collect();
@@ -706,8 +780,11 @@ fn flush_record(st: &MachineState, io: &dyn MachineIo) {
 /// the routes across the gap, and this is where the incoming tunnel picks them
 /// up.
 pub(super) fn take_ownership(gen: Gen) {
+    let io = SystemIo;
     let mut st = state();
     take_ownership_locked(&mut st, gen);
+    // Before this session adds routes of its own.
+    retry_left_over_locked(&mut st, &io);
 }
 
 /// Core of [`take_ownership`], over an explicit state so the tests can drive it.
@@ -729,6 +806,12 @@ fn take_ownership_locked(st: &mut MachineState, gen: Gen) {
     if st.park.is_empty() && st.routes.is_empty() && !st.dns_guard {
         st.degraded.clear();
     }
+    st.adopted = st
+        .routes
+        .iter()
+        .copied()
+        .filter(OwnedRoute::outlives_the_tunnel)
+        .collect();
     st.owner = Some(gen);
 }
 
@@ -840,7 +923,21 @@ fn release_routes_locked(st: &mut MachineState, io: &dyn MachineIo, gen: Gen) {
         );
         flush_record(st, io);
     }
+    retry_left_over_locked(st, io);
     release_owner_if_clean(st);
+}
+
+/// Try again to delete the routes start-up could not (MR-3370). One that still
+/// cannot be deleted stays on record; one this session has installed itself is
+/// the session's, and goes with it.
+fn retry_left_over_locked(st: &mut MachineState, io: &dyn MachineIo) {
+    let before = st.left_over.len();
+    let routes = &st.routes;
+    st.left_over
+        .retain(|route| !routes.contains(route) && !io.delete_route(route));
+    if st.left_over.len() != before {
+        flush_record(st, io);
+    }
 }
 
 /// Is `gen` the current owner? The liveness predicate every teardown decision
@@ -925,9 +1022,75 @@ fn record_route_locked(st: &mut MachineState, io: &dyn MachineIo, gen: Gen, rout
         );
         return;
     }
+    st.adopted.retain(|adopted| *adopted != route);
     if !already && route.outlives_the_tunnel() {
         flush_record(st, io);
     }
+}
+
+/// The tunnel of `gen` is about to add the route to `dest` (an address and a
+/// prefix length) through `gateway`. The same one of the session before stays,
+/// also when this add fails because it is there, or cannot be recorded because
+/// the interface is not known (`if_index` is `None`: the gateway decides then).
+pub(super) fn keep_adopted_route(
+    gen: Gen,
+    dest: (Ipv4Addr, u8),
+    gateway: Ipv4Addr,
+    if_index: Option<u32>,
+) {
+    let mut st = state();
+    keep_adopted_route_locked(&mut st, gen, dest, gateway, if_index);
+}
+
+fn keep_adopted_route_locked(
+    st: &mut MachineState,
+    gen: Gen,
+    (dest, prefix_len): (Ipv4Addr, u8),
+    gateway: Ipv4Addr,
+    if_index: Option<u32>,
+) {
+    if st.owner != Some(gen) {
+        return;
+    }
+    st.adopted.retain(|route| {
+        route.dest != IpAddr::V4(dest)
+            || route.prefix_len != prefix_len
+            || route.next_hop != IpAddr::V4(gateway)
+            || if_index.is_some_and(|known| known != route.if_index)
+    });
+}
+
+/// The tunnel of `gen` is up: delete the gateway routes it took over from the
+/// session before and does not use itself. Owner only (I1).
+///
+/// Only now, because a start that fails must leave everything in force: the
+/// next one, or [`release_all`], takes care of it. A route that cannot be
+/// deleted stays on record among the left-overs, which are tried again later
+/// and are no part of this session.
+pub(super) fn drop_adopted_routes(gen: Gen) {
+    let io = SystemIo;
+    let mut st = state();
+    drop_adopted_routes_locked(&mut st, &io, gen);
+}
+
+fn drop_adopted_routes_locked(st: &mut MachineState, io: &dyn MachineIo, gen: Gen) {
+    if st.owner != Some(gen) {
+        return;
+    }
+    let adopted = std::mem::take(&mut st.adopted);
+    let (unused, used): (Vec<_>, Vec<_>) = std::mem::take(&mut st.routes)
+        .into_iter()
+        .partition(|route| adopted.contains(route));
+    st.routes = used;
+    if unused.is_empty() {
+        return;
+    }
+    tracing::debug!(
+        "{} route(s) of the session before are not in use any more",
+        unused.len()
+    );
+    st.left_over.extend(unused);
+    retry_left_over_locked(st, io);
 }
 
 /// Append `route` unless it is unattributable or already recorded. Returns
@@ -1091,23 +1254,33 @@ pub fn release_dns_at_exit() -> bool {
     }
 }
 
-/// Load the entries a reconcile could NOT restore into the RUNNING process, so
-/// the record on disk and the record in memory describe the same machine, and
-/// every later release (disconnect, quit) retries them.
+/// Load what a reconcile could NOT undo into the RUNNING process, so the record
+/// on disk and the record in memory describe the same machine, and every later
+/// release (disconnect, quit) retries the adapters. The routes are retried by
+/// [`retry_left_over_locked`]; they need no owner.
 ///
 /// Refuses to act when this process already holds state of its own — from the
 /// panic hook that state is the newer truth and the file must not overwrite it.
-fn adopt_unrestored(st: &mut MachineState, park: BTreeMap<String, AdapterDnsSnapshot>) {
-    if park.is_empty() {
+fn adopt_unrestored(
+    st: &mut MachineState,
+    park: BTreeMap<String, AdapterDnsSnapshot>,
+    left_over: Vec<OwnedRoute>,
+) {
+    if park.is_empty() && left_over.is_empty() {
         return;
     }
     if !st.park.is_empty() || st.owner.is_some() {
         tracing::debug!(
-            "Not adopting {} unrestored record entr(ies) — this process already owns machine \
-             state (owner {:?})",
+            "Not adopting {} unrestored record entr(ies) and {} route(s) — this process already \
+             owns machine state (owner {:?})",
             park.len(),
+            left_over.len(),
             st.owner
         );
+        return;
+    }
+    st.left_over = left_over;
+    if park.is_empty() {
         return;
     }
     let gen = next_generation();
@@ -1146,14 +1319,37 @@ pub(super) fn boot_epoch_ms() -> Option<u64> {
     now.checked_sub(uptime)
 }
 
+/// Does the record belong to another run of BirdoVPN that is still alive? The
+/// app's lock against a second copy is per Windows session, so one user can
+/// start BirdoVPN while another user's is connected, and the record is then
+/// that session's.
+///
+/// Where the writer cannot be told, any other copy that runs counts: Windows
+/// does not let this process look at it, or the record names none (written by
+/// an older version, or taken over from %APPDATA%).
+fn in_use_by_another_run(io: &dyn MachineIo, writer: Option<Writer>) -> bool {
+    let this = std::process::id();
+    let alive = match writer {
+        // The panic hook: this run's own record.
+        Some(writer) if writer.pid == this => Some(false),
+        Some(writer) => io
+            .process_started(writer.pid)
+            .ok()
+            .map(|started| started == Some(writer.started)),
+        None => None,
+    };
+    alive.unwrap_or_else(|| io.copies().iter().any(|pid| *pid != this))
+}
+
 /// The crash twin: put back whatever a PREVIOUS process left behind, driven
 /// entirely off the on-disk record — gateway routes a crash stranded (W1-041)
-/// and adapters an older build parked.
+/// and adapters an older build parked. The record of a run that is still alive
+/// is no leftover and is left alone ([`in_use_by_another_run`]).
 ///
-/// Runs at start-up (no tunnel can be up that early), from the uninstaller's
-/// `--reconcile-and-exit`, and from the panic hook. Deliberately never BLOCKS
-/// on the global lock: the panic hook's thread may already hold it, and a
-/// `std::sync::Mutex` re-entered on one thread deadlocks.
+/// Runs at start-up (this process has no tunnel that early), from the
+/// uninstaller's `--reconcile-and-exit`, and from the panic hook. Deliberately
+/// never BLOCKS on the global lock: the panic hook's thread may already hold
+/// it, and a `std::sync::Mutex` re-entered on one thread deadlocks.
 ///
 /// Owns the record's lifecycle itself — entries it could not verifiably
 /// restore stay on disk.
@@ -1161,18 +1357,30 @@ pub(super) fn reconcile_record(
     entries: &[AdapterDnsSnapshot],
     routes: &[OwnedRoute],
     boot: Option<u64>,
+    writer: Option<Writer>,
 ) -> bool {
     let io = SystemIo;
-    reconcile_record_with(&io, entries, routes, same_boot(boot, boot_epoch_ms()))
+    let this_boot = same_boot(boot, boot_epoch_ms());
+    reconcile_record_with(&STATE, &io, entries, routes, this_boot, writer)
 }
 
+/// Core of [`reconcile_record`]; `running` is the state of this process.
 fn reconcile_record_with(
+    running: &Mutex<MachineState>,
     io: &dyn MachineIo,
     entries: &[AdapterDnsSnapshot],
     routes: &[OwnedRoute],
     this_boot: bool,
+    writer: Option<Writer>,
 ) -> bool {
     if entries.is_empty() && routes.is_empty() {
+        return false;
+    }
+    if in_use_by_another_run(io, writer) {
+        tracing::info!(
+            "Another BirdoVPN is running on this computer — leaving the routes and DNS on \
+             record to it"
+        );
         return false;
     }
     // REVIEW-WIN2-032: a route whose delete failed stays on record, for the
@@ -1215,15 +1423,17 @@ fn reconcile_record_with(
         owner: None,
         dns_guard: false,
         park: park.clone(),
-        routes: undeleted,
+        routes: Vec::new(),
+        adopted: Vec::new(),
+        left_over: undeleted,
         degraded: BTreeMap::new(),
     };
     flush_record(&survivors, io);
     // try_lock, never lock: see above. Losing the adoption from the panic hook
     // is acceptable — every entry was logged and the record is still on disk.
-    if !park.is_empty() || !degraded.is_empty() {
-        if let Ok(mut st) = STATE.try_lock() {
-            adopt_unrestored(&mut st, park);
+    if !park.is_empty() || !survivors.left_over.is_empty() || !degraded.is_empty() {
+        if let Ok(mut st) = running.try_lock() {
+            adopt_unrestored(&mut st, park, survivors.left_over);
             st.degraded.extend(degraded);
         }
     }
@@ -1466,10 +1676,12 @@ fn delete_owned_route(route: &OwnedRoute) -> bool {
         );
         return false;
     };
-    cmd("route")
-        .args(&argv)
-        .output()
-        .is_ok_and(|out| out.status.success())
+    let Ok(out) = cmd("route").args(&argv).output() else {
+        return false;
+    };
+    // route.exe can exit 0 when it fails; what it writes to stderr tells (see
+    // `add_endpoint_host_route` in tunnel.rs).
+    out.status.success() && out.stderr.trim_ascii().is_empty()
 }
 
 #[cfg(test)]
@@ -1492,6 +1704,7 @@ mod tests {
             v6_was_dhcp: v6_dhcp,
             dns_servers: v4.iter().map(|s| s.to_string()).collect(),
             dns_servers_v6: v6.iter().map(|s| s.to_string()).collect(),
+            restore_begun: false,
         }
     }
 
@@ -1508,6 +1721,8 @@ mod tests {
         reads: Vec<String>,
         read_fails: Vec<String>,
         restore_fails: Vec<String>,
+        /// Adapters where a restore writes the first IPv4 server and fails then.
+        restore_stops_halfway: Vec<String>,
         enumerate_fails: bool,
         added_routes: Vec<OwnedRoute>,
         add_route_fails: bool,
@@ -1516,7 +1731,12 @@ mod tests {
         delete_fails: Vec<OwnedRoute>,
         guard: Option<DnsGuard>,
         guard_fails: bool,
+        processes: Vec<Running>,
     }
+
+    /// A process of the made-up machine: its id, when it started (`None`:
+    /// Windows does not let us ask), and whether it is a copy of BirdoVPN.
+    type Running = (u32, Option<u64>, bool);
 
     struct FakeIo(RefCell<Machine>);
 
@@ -1575,8 +1795,12 @@ mod tests {
                 if m.restore_fails.contains(&adapter.guid) {
                     return Err("netsh set dns failed".to_string());
                 }
-                let (v4_dhcp, v4) = intent_v4(entry);
+                let halfway = m.restore_stops_halfway.contains(&adapter.guid);
+                let (v4_dhcp, mut v4) = intent_v4(entry);
                 let (v6_dhcp, v6) = intent_v6(entry);
+                if halfway {
+                    v4.truncate(1);
+                }
                 for (a, live) in m.adapters.iter_mut() {
                     if a.guid == adapter.guid {
                         *live = AdapterDnsSnapshot {
@@ -1586,8 +1810,12 @@ mod tests {
                             v6_was_dhcp: v6_dhcp,
                             dns_servers: v4.clone(),
                             dns_servers_v6: v6.clone(),
+                            restore_begun: false,
                         };
                     }
+                }
+                if halfway {
+                    return Err("netsh add dns failed".to_string());
                 }
                 Ok(())
             })
@@ -1639,6 +1867,18 @@ mod tests {
         fn release_dns_guard(&self) {
             self.with(|m| m.guard = None);
         }
+
+        fn process_started(&self, pid: u32) -> Result<Option<u64>, String> {
+            self.with(|m| match m.processes.iter().find(|p| p.0 == pid) {
+                Some((_, None, _)) => Err("access is denied".to_string()),
+                Some((_, started, _)) => Ok(*started),
+                None => Ok(None),
+            })
+        }
+
+        fn copies(&self) -> Vec<u32> {
+            self.with(|m| m.processes.iter().filter(|p| p.2).map(|p| p.0).collect())
+        }
     }
 
     fn adapter(guid: &str, name: &str) -> AdapterId {
@@ -1654,8 +1894,18 @@ mod tests {
             dns_guard: false,
             park: BTreeMap::new(),
             routes: Vec::new(),
+            adopted: Vec::new(),
+            left_over: Vec::new(),
             degraded: BTreeMap::new(),
         }
+    }
+
+    /// The state of a process that has just started.
+    fn nothing_held() -> Mutex<MachineState> {
+        Mutex::new(MachineState {
+            owner: None,
+            ..state_owned_by(0)
+        })
     }
 
     /// Two adapters an OLDER build parked: Wi-Fi was DHCP, Ethernet had two
@@ -1841,7 +2091,7 @@ mod tests {
             delete_fails: vec![stuck],
             ..Machine::default()
         });
-        reconcile_record_with(&io, &[], &[stuck, gone], true);
+        reconcile_record_with(&nothing_held(), &io, &[], &[stuck, gone], true, None);
         assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![gone]);
         assert_eq!(io.journaled_routes(), vec![stuck]);
 
@@ -1866,13 +2116,283 @@ mod tests {
         assert!(io.with(|m| m.persisted.is_none()));
     }
 
+    /// MR-3370: the route start-up could not delete is taken over by the
+    /// running process. A session that comes and goes does not forget it, does
+    /// not take it along to another path, and tries it again.
+    #[test]
+    fn a_route_start_up_could_not_delete_is_kept_and_tried_again() {
+        let stuck = route("10.0.0.0", 8, "192.168.1.1", 12);
+        let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
+        let moved = route("203.0.113.7", 32, "192.168.2.1", 15);
+        let io = FakeIo::new(Machine {
+            delete_fails: vec![stuck],
+            ..Machine::default()
+        });
+        let running = nothing_held();
+        reconcile_record_with(&running, &io, &[], &[stuck], true, None);
+        let mut st = running.into_inner().unwrap();
+        assert_eq!(st.owner, None, "a route alone needs no owner");
+
+        take_ownership_locked(&mut st, 7);
+        record_route_locked(&mut st, &io, 7, endpoint);
+        assert_eq!(io.journaled_routes(), vec![endpoint, stuck]);
+        let gateway = |r: OwnedRoute| match r.next_hop {
+            IpAddr::V4(ip) => (ip, r.if_index),
+            IpAddr::V6(_) => unreachable!(),
+        };
+        move_gateway_routes_locked(&mut st, &io, 7, gateway(endpoint), gateway(moved)).unwrap();
+        assert_eq!(io.with(|m| m.added_routes.clone()), vec![moved]);
+        release_routes_locked(&mut st, &io, 7);
+        assert_eq!(st.owner, None);
+        assert_eq!(io.journaled_routes(), vec![stuck], "still on record");
+
+        // The next session starts with another try, before its own routes.
+        io.with(|m| m.delete_fails.clear());
+        take_ownership_locked(&mut st, 8);
+        retry_left_over_locked(&mut st, &io);
+        assert!(st.left_over.is_empty());
+        assert!(io.with(|m| m.persisted.is_none()));
+
+        // And the end of a session tries again.
+        st.left_over = vec![stuck];
+        release_routes_locked(&mut st, &io, 8);
+        assert!(st.left_over.is_empty());
+    }
+
+    /// The same route recorded by a session is the session's, once.
+    #[test]
+    fn a_left_over_route_a_session_installs_again_is_the_sessions() {
+        let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
+        let io = FakeIo::new(Machine::default());
+        let mut st = state_owned_by(7);
+        st.left_over = vec![endpoint];
+        record_route_locked(&mut st, &io, 7, endpoint);
+        assert_eq!(io.journaled_routes(), vec![endpoint]);
+        retry_left_over_locked(&mut st, &io);
+        assert!(st.left_over.is_empty());
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "it is in use");
+    }
+
+    // ── I10: what a session takes over from the one before ──────────────
+
+    /// The relay and the LAN range of the session before, on one path.
+    fn held_from_before() -> (OwnedRoute, OwnedRoute) {
+        (
+            route("203.0.113.7", 32, "192.168.1.1", 12),
+            route("10.0.0.0", 8, "192.168.1.1", 12),
+        )
+    }
+
+    /// Session 9, right after it took over the routes of session 7, which the
+    /// manager held in between: the two gateway routes above and one half of
+    /// the tunnel's own pair.
+    fn taken_over(io: &FakeIo) -> MachineState {
+        let (relay, lan) = held_from_before();
+        let mut st = state_owned_by(7);
+        for r in [relay, lan, route("0.0.0.0", 1, "0.0.0.0", 27)] {
+            record_route_locked(&mut st, io, 7, r);
+        }
+        begin_transition_locked(&mut st, 8);
+        take_ownership_locked(&mut st, 9);
+        st
+    }
+
+    #[test]
+    fn a_session_that_is_up_has_the_gateway_routes_it_installed_and_no_others() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        let next = route("198.51.100.9", 32, "192.168.1.1", 12);
+        record_route_locked(&mut st, &io, 9, next);
+        record_route_locked(&mut st, &io, 9, route("0.0.0.0", 1, "0.0.0.0", 31));
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "not up yet");
+        assert_eq!(io.journaled_routes(), vec![relay, lan, next]);
+
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![relay, lan]);
+        assert_eq!(io.journaled_routes(), vec![next]);
+        assert_eq!(
+            st.routes,
+            vec![
+                route("0.0.0.0", 1, "0.0.0.0", 27),
+                next,
+                route("0.0.0.0", 1, "0.0.0.0", 31),
+            ],
+            "the tunnel's own routes are left to the release"
+        );
+
+        // Once is enough: later calls find nothing to do.
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(io.with(|m| m.deleted_routes.len()), 2);
+    }
+
+    /// Local Network Sharing was on for the first session and is off for the
+    /// next one: after a switch to another server and after a reconnect to the
+    /// same one, none of the four ranges is left once the new tunnel is up.
+    #[test]
+    fn the_local_network_routes_go_with_the_setting() {
+        let on_the_path = |dest, len| route(dest, len, "192.168.1.1", 12);
+        let first = on_the_path("203.0.113.7", 32);
+        let ranges = [
+            on_the_path("10.0.0.0", 8),
+            on_the_path("172.16.0.0", 12),
+            on_the_path("192.168.0.0", 16),
+            on_the_path("169.254.0.0", 16),
+        ];
+        for next in [on_the_path("198.51.100.9", 32), first] {
+            let io = FakeIo::new(Machine::default());
+            let mut st = state_owned_by(7);
+            record_route_locked(&mut st, &io, 7, first);
+            for range in ranges {
+                record_route_locked(&mut st, &io, 7, range);
+            }
+            begin_transition_locked(&mut st, 8);
+            release_routes_locked(&mut st, &io, 7); // the old tunnel's stop()
+            take_ownership_locked(&mut st, 9);
+            record_route_locked(&mut st, &io, 9, next);
+            assert!(io.with(|m| m.deleted_routes.is_empty()), "not up yet");
+
+            drop_adopted_routes_locked(&mut st, &io, 9);
+            for range in ranges {
+                assert!(io.with(|m| m.deleted_routes.contains(&range)), "{range:?}");
+            }
+            assert_eq!(st.routes, vec![next]);
+            assert_eq!(io.journaled_routes(), vec![next]);
+        }
+    }
+
+    /// The whole row counts: the same relay over the same path is one route,
+    /// recorded again; over another path it is another one.
+    #[test]
+    fn the_same_route_installed_again_stays_and_one_over_another_path_does_not() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, relay);
+        record_route_locked(&mut st, &io, 9, lan);
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "both are in use");
+        assert_eq!(io.journaled_routes(), vec![relay, lan]);
+
+        for (gateway, if_index) in [("192.168.2.1", 12), ("192.168.1.1", 15)] {
+            let io = FakeIo::new(Machine::default());
+            let mut st = taken_over(&io);
+            let moved = route("203.0.113.7", 32, gateway, if_index);
+            record_route_locked(&mut st, &io, 9, moved);
+            drop_adopted_routes_locked(&mut st, &io, 9);
+            assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![relay, lan]);
+            assert_eq!(io.journaled_routes(), vec![moved]);
+        }
+    }
+
+    /// A route the session asks for stays even when its own add did not record
+    /// it. With no interface index the gateway decides.
+    #[test]
+    fn a_route_the_session_asks_for_stays_without_a_record_of_its_own() {
+        let (relay, lan) = held_from_before();
+        let ten = (Ipv4Addr::new(10, 0, 0, 0), 8);
+        let gateway = Ipv4Addr::new(192, 168, 1, 1);
+        for (dest, via, if_index, stays) in [
+            (ten, gateway, Some(12), true),
+            (ten, gateway, None, true),
+            (ten, gateway, Some(15), false),
+            (ten, Ipv4Addr::new(192, 168, 2, 1), None, false),
+            ((ten.0, 16), gateway, None, false),
+            ((Ipv4Addr::new(172, 16, 0, 0), 8), gateway, None, false),
+        ] {
+            let io = FakeIo::new(Machine::default());
+            let mut st = taken_over(&io);
+            keep_adopted_route_locked(&mut st, 9, dest, via, if_index);
+            drop_adopted_routes_locked(&mut st, &io, 9);
+            let mut gone = vec![relay];
+            if !stays {
+                gone.push(lan);
+            }
+            assert_eq!(io.with(|m| m.deleted_routes.clone()), gone, "{dest:?}");
+            assert_eq!(st.routes.contains(&lan), stays, "{dest:?}");
+        }
+    }
+
+    /// A start that fails has deleted nothing. What it took over is still on
+    /// record: the release deletes it, or the next session that comes up.
+    #[test]
+    fn a_start_that_fails_leaves_what_it_took_over_in_force() {
+        let (relay, lan) = held_from_before();
+        let next = route("198.51.100.9", 32, "192.168.1.1", 12);
+
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, next);
+        assert!(io.with(|m| m.deleted_routes.is_empty()));
+        release_routes_locked(&mut st, &io, 9);
+        assert!(st.routes.is_empty());
+        for r in [relay, lan, next] {
+            assert!(io.with(|m| m.deleted_routes.contains(&r)), "{r:?}");
+        }
+        assert!(io.with(|m| m.persisted.is_none()));
+
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, next);
+        begin_transition_locked(&mut st, 10);
+        take_ownership_locked(&mut st, 11);
+        record_route_locked(&mut st, &io, 11, relay);
+        drop_adopted_routes_locked(&mut st, &io, 11);
+        assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![lan, next]);
+        assert_eq!(io.journaled_routes(), vec![relay]);
+    }
+
+    /// One that cannot be deleted stays on record, but is no part of the
+    /// session: a roam leaves it where it is, and the release tries it again.
+    #[test]
+    fn a_route_taken_over_that_cannot_be_deleted_becomes_a_left_over() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine {
+            delete_fails: vec![lan],
+            ..Machine::default()
+        });
+        let mut st = taken_over(&io);
+        record_route_locked(&mut st, &io, 9, relay);
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(st.left_over, vec![lan]);
+        assert!(!st.routes.contains(&lan));
+        assert_eq!(io.journaled_routes(), vec![relay, lan]);
+
+        let from = (Ipv4Addr::new(192, 168, 1, 1), 12);
+        let to = (Ipv4Addr::new(192, 168, 2, 1), 15);
+        move_gateway_routes_locked(&mut st, &io, 9, from, to).unwrap();
+        let moved = route("203.0.113.7", 32, "192.168.2.1", 15);
+        assert_eq!(io.with(|m| m.added_routes.clone()), vec![moved]);
+
+        io.with(|m| m.delete_fails.clear());
+        release_routes_locked(&mut st, &io, 9);
+        assert!(st.left_over.is_empty());
+        assert!(io.with(|m| m.deleted_routes.contains(&lan)));
+        assert!(io.with(|m| m.persisted.is_none()));
+    }
+
+    /// I1: only the owner decides about the routes it took over.
+    #[test]
+    fn a_non_owner_neither_keeps_nor_gives_up_a_route_taken_over() {
+        let (relay, lan) = held_from_before();
+        let io = FakeIo::new(Machine::default());
+        let mut st = taken_over(&io);
+        let gateway = Ipv4Addr::new(192, 168, 1, 1);
+        drop_adopted_routes_locked(&mut st, &io, 7);
+        assert!(io.with(|m| m.deleted_routes.is_empty()));
+        assert_eq!(st.routes.len(), 3);
+        keep_adopted_route_locked(&mut st, 7, (Ipv4Addr::new(10, 0, 0, 0), 8), gateway, None);
+        drop_adopted_routes_locked(&mut st, &io, 9);
+        assert_eq!(io.with(|m| m.deleted_routes.clone()), vec![relay, lan]);
+    }
+
     #[test]
     fn a_crash_leftover_is_removed_at_the_next_start_in_the_same_boot_only() {
         let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
         let split = route("0.0.0.0", 1, "0.0.0.0", 27);
 
         let io = FakeIo::new(Machine::default());
-        reconcile_record_with(&io, &[], &[endpoint, split], true);
+        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint, split], true, None);
         assert_eq!(
             io.with(|m| m.deleted_routes.clone()),
             vec![endpoint],
@@ -1884,11 +2404,109 @@ mod tests {
         );
 
         let io = FakeIo::new(Machine::default());
-        reconcile_record_with(&io, &[], &[endpoint], false);
+        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint], false, None);
         assert!(
             io.with(|m| m.deleted_routes.is_empty()),
             "a reboot already removed it — and the index may name another adapter now"
         );
+    }
+
+    /// The BirdoVPN of another Windows user. Windows gives this id to no
+    /// process: its ids are multiples of four.
+    const OTHER: Writer = Writer {
+        pid: 900_000_001,
+        started: 134_000_000_000_000_000,
+    };
+
+    /// One user is connected, and after "Switch user" another one starts
+    /// BirdoVPN. The app's lock against a second copy is per Windows session,
+    /// so that start gets as far as the reconcile: it leaves the connected
+    /// user's routes, and the record of them, alone.
+    #[test]
+    fn a_start_beside_another_users_live_session_changes_nothing() {
+        let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
+        let lan = route("10.0.0.0", 8, "192.168.1.1", 12);
+        let entry = snap("{A}", "Wi-Fi", true, &[], true, &[]);
+        let record = (vec![entry], vec![endpoint, lan]);
+        let io = FakeIo::new(Machine {
+            adapters: vec![(adapter("{A}", "Wi-Fi"), parked("{A}", "Wi-Fi"))],
+            persisted: Some(record.clone()),
+            processes: vec![(OTHER.pid, Some(OTHER.started), true)],
+            ..Machine::default()
+        });
+        let running = nothing_held();
+        let restored =
+            reconcile_record_with(&running, &io, &record.0, &record.1, true, Some(OTHER));
+
+        assert!(io.with(|m| m.deleted_routes.is_empty()), "they are in use");
+        assert_eq!(io.with(|m| m.persisted.clone()), Some(record));
+        assert_eq!(io.live("{A}"), parked("{A}", "Wi-Fi"));
+        assert!(!restored);
+        let st = running.into_inner().unwrap();
+        assert!(st.owner.is_none() && st.park.is_empty() && st.left_over.is_empty());
+    }
+
+    /// Does a start delete the route on a record of `writer`, and the record
+    /// with it, while `processes` run? It does both or neither.
+    fn cleans_up(writer: Option<Writer>, processes: Vec<Running>) -> bool {
+        let endpoint = route("203.0.113.7", 32, "192.168.1.1", 12);
+        let io = FakeIo::new(Machine {
+            persisted: Some((Vec::new(), vec![endpoint])),
+            processes,
+            ..Machine::default()
+        });
+        reconcile_record_with(&nothing_held(), &io, &[], &[endpoint], true, writer);
+        let deleted = io.with(|m| m.deleted_routes == [endpoint]);
+        assert_eq!(io.with(|m| m.persisted.is_none()), deleted);
+        deleted
+    }
+
+    /// After a crash nothing runs under the writer's id, or another process
+    /// does by now. A copy that another user opened since does not keep it.
+    #[test]
+    fn the_record_of_a_run_that_is_over_is_cleaned_up() {
+        let later = Some(OTHER.started + 1);
+        for processes in [
+            vec![],
+            vec![(OTHER.pid, later, false)],
+            vec![(OTHER.pid, later, true)],
+            vec![(OTHER.pid + 4, later, true)],
+        ] {
+            assert!(cleans_up(Some(OTHER), processes.clone()), "{processes:?}");
+        }
+    }
+
+    /// The panic hook: a run that dies takes its own routes with it.
+    #[test]
+    fn a_run_cleans_up_its_own_record() {
+        let (pid, started) = (std::process::id(), 5);
+        let this = Writer { pid, started };
+        assert!(cleans_up(Some(this), vec![(pid, Some(started), true)]));
+    }
+
+    /// The record names no writer (an older version's), or one that Windows
+    /// does not let us look at: cleaned up as ever, but not while another copy
+    /// of BirdoVPN is seen.
+    #[test]
+    fn without_word_of_the_writer_any_other_copy_that_runs_keeps_the_record() {
+        let this = (std::process::id(), Some(5), true);
+        let copy = (OTHER.pid + 4, Some(7), true);
+        let closed = |ours| (OTHER.pid, None, ours);
+        for (writer, processes, cleaned) in [
+            (None, vec![], true),
+            (None, vec![this], true),
+            (None, vec![this, copy], false),
+            (Some(OTHER), vec![this, closed(true)], false),
+            // Its id is another program's by now.
+            (Some(OTHER), vec![this, closed(false)], true),
+            (Some(OTHER), vec![this, closed(false), copy], false),
+        ] {
+            assert_eq!(
+                cleans_up(writer, processes.clone()),
+                cleaned,
+                "{writer:?} {processes:?}"
+            );
+        }
     }
 
     #[test]
@@ -2184,6 +2802,7 @@ Configuration for interface \"WiFi 3\"
             v6_was_dhcp: v6_dhcp,
             dns_servers: v4,
             dns_servers_v6: v6,
+            restore_begun: false,
         };
         let recorded = snap("{W}", "WiFi 3", false, &["8.8.8.8", "8.8.4.4"], true, &[]);
         assert_eq!(entry_state(&recorded, &live), EntryState::NeedsRestore);
@@ -2211,6 +2830,10 @@ Configuration for interface \"WiFi 3\"
 
     #[test]
     fn a_family_is_parked_foreign_or_restored() {
+        // No restore began: a_restore_that_stopped_halfway_... has that case.
+        fn family_state(intent: (bool, &[String]), live: (bool, &[String])) -> FamilyState {
+            super::family_state(intent, live, false)
+        }
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         let static_list = s(&["8.8.8.8", "8.8.4.4"]);
         let none: Vec<String> = Vec::new();
@@ -2256,6 +2879,56 @@ Configuration for interface \"WiFi 3\"
                 "Ethernet: DNS settings changed by an earlier Birdo version could not be restored"
             )
         );
+    }
+
+    /// MR-3371: the second server could not be written. The next pass finds the
+    /// first one alone and finishes the list; it is not someone else's.
+    #[test]
+    fn a_restore_that_stopped_halfway_is_finished_by_the_next_pass() {
+        let (io, mut st) = parked_by_an_older_build();
+        io.with(|m| m.restore_stops_halfway.push("{B}".to_string()));
+        let mut degraded = BTreeMap::new();
+        restore_pass(&mut st.park, &io, &mut degraded);
+        assert_eq!(io.live("{B}").dns_servers, vec!["1.1.1.1"]);
+        assert!(degraded.contains_key("{B}"), "the user is told");
+
+        // The note is on the record, so it also holds for the next start.
+        let written = serde_json::to_string(&st.park["{B}"]).unwrap();
+        st.park
+            .insert("{B}".to_string(), serde_json::from_str(&written).unwrap());
+        // A record from before the note is read as one without it.
+        let older = written.replace(",\"restore_begun\":true", "");
+        let older: AdapterDnsSnapshot = serde_json::from_str(&older).unwrap();
+        assert!(st.park["{B}"].restore_begun && !older.restore_begun);
+
+        io.with(|m| m.restore_stops_halfway.clear());
+        restore_pass(&mut st.park, &io, &mut degraded);
+        assert_eq!(io.live("{B}").dns_servers, vec!["1.1.1.1", "8.8.8.8"]);
+        assert!(st.park.is_empty() && degraded.is_empty());
+    }
+
+    /// The IPv6 list is written the same way. With the note too, a list that
+    /// is not the start of the recorded one is someone else's.
+    #[test]
+    fn only_the_start_of_the_recorded_list_is_our_half_done_write() {
+        let two = ["2606:4700:4700::1111", "2606:4700:4700::1001"];
+        let mut entry = snap("{B}", "Ethernet", true, &[], false, &two);
+        entry.restore_begun = true;
+        let half = snap("{B}", "Ethernet", true, &[], false, &two[..1]);
+        assert_eq!(entry_state(&entry, &half), EntryState::NeedsRestore);
+        let other = snap("{B}", "Ethernet", true, &[], false, &two[1..]);
+        assert_eq!(entry_state(&entry, &other), EntryState::Foreign);
+    }
+
+    /// Without a restore that began, the same list is the user's own choice.
+    #[test]
+    fn the_first_recorded_server_alone_is_the_users_choice() {
+        let (io, mut st) = parked_by_an_older_build();
+        io.with(|m| m.adapters[1].1 = snap("{B}", "Ethernet", false, &["1.1.1.1"], false, &[]));
+        let mut degraded = BTreeMap::new();
+        restore_pass(&mut st.park, &io, &mut degraded);
+        assert_eq!(io.live("{B}").dns_servers, vec!["1.1.1.1"]);
+        assert!(!st.park.contains_key("{B}"));
     }
 
     #[test]
@@ -2404,7 +3077,7 @@ Configuration for interface \"WiFi 3\"
             owner: None,
             ..state_owned_by(0)
         };
-        adopt_unrestored(&mut st, parked_state.park);
+        adopt_unrestored(&mut st, parked_state.park, Vec::new());
         assert_eq!(st.park.len(), 2);
         let owner = st.owner.expect("adopted state needs an owner (I1)");
 
@@ -2422,7 +3095,7 @@ Configuration for interface \"WiFi 3\"
         let stale = snap("{Z}", "Old NIC", false, &["9.9.9.9"], false, &[]);
         let mut from_disk = BTreeMap::new();
         from_disk.insert(entry_key(&stale), stale);
-        adopt_unrestored(&mut st, from_disk);
+        adopt_unrestored(&mut st, from_disk, Vec::new());
         assert_eq!(st.park, mine, "the live record wins");
         assert_eq!(st.owner, Some(1));
     }

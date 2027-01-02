@@ -134,6 +134,126 @@ pub fn set_blocking_observer(observer: impl Fn() + Send + Sync + 'static) {
     let _ = BLOCKING_OBSERVER.set(Box::new(observer));
 }
 
+/// What protects a session that cannot hold the always-on block.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fallback {
+    /// The ordinary (reactive) kill switch.
+    Standard,
+    /// No block at all: the firewall engine did not open.
+    None,
+}
+
+#[cfg(target_os = "windows")]
+type FallbackObserver = Box<dyn Fn(Fallback) + Send + Sync>;
+
+#[cfg(target_os = "windows")]
+static FALLBACK_OBSERVER: std::sync::OnceLock<FallbackObserver> = std::sync::OnceLock::new();
+
+/// Register what tells the user that the always-on kill switch could not be
+/// held for this session ([`fall_back_to_reactive`]). Wired at start-up to the
+/// event the UI shows a notice for; the first registration wins.
+#[cfg(target_os = "windows")]
+pub fn set_fallback_observer(observer: impl Fn(Fallback) + Send + Sync + 'static) {
+    let _ = FALLBACK_OBSERVER.set(Box::new(observer));
+}
+
+/// The always-on block cannot be held for this session: run it on the
+/// ordinary (reactive) kill switch, and say so, with what is `left`. In memory
+/// only, so the saved preference stays: the next connect or rebuild tries it
+/// again, and a give-up goes by it ([`ALWAYS_ON_CHOSEN`]). The one place that
+/// drops the mode for a reason the user did not choose. The published status
+/// carries the mode, so it follows first.
+#[cfg(target_os = "windows")]
+pub(crate) fn fall_back_to_reactive(left: Fallback) {
+    fall_back(
+        wfp::is_lockdown_mode(),
+        || {
+            wfp::set_lockdown_mode(false);
+            SESSION_ALWAYS_ON.store(false, Ordering::SeqCst);
+            blocking_may_have_changed();
+        },
+        || {
+            if let Some(observer) = FALLBACK_OBSERVER.get() {
+                observer(left);
+            }
+        },
+    );
+}
+
+/// [`fall_back_to_reactive`] without the process-wide flag: `tell` only when
+/// the always-on mode `was_on`, so a user who runs the ordinary kill switch is
+/// told nothing, and a re-dial that fails the same way is not told again.
+#[cfg(any(target_os = "windows", test))]
+fn fall_back(was_on: bool, turn_off: impl FnOnce(), tell: impl FnOnce()) {
+    turn_off();
+    if was_on {
+        tell();
+    }
+}
+
+/// The always-on mode of the session that is up. The mode in force
+/// ([`is_lockdown_mode`]) is ahead of it while a connect runs: that puts the
+/// saved one in force before it dials, and leaves it there when a newer
+/// connect supersedes it.
+#[cfg(target_os = "windows")]
+static SESSION_ALWAYS_ON: AtomicBool = AtomicBool::new(false);
+
+/// A new tunnel is the session from here on, in the mode in force. Called by
+/// the one place that commits one (`VpnManager::connect`).
+pub(crate) fn session_came_up() {
+    #[cfg(target_os = "windows")]
+    SESSION_ALWAYS_ON.store(wfp::is_lockdown_mode(), Ordering::SeqCst);
+}
+
+/// A connect failed and the session that was up is kept: its own mode is the
+/// one in force again, whatever the connects since have set.
+#[cfg(target_os = "windows")]
+pub(crate) fn back_to_the_mode_of_the_session() {
+    wfp::set_lockdown_mode(SESSION_ALWAYS_ON.load(Ordering::SeqCst));
+}
+
+/// The always-on choice as it is saved. A session takes it up only with its
+/// next dial or rebuild, and one that could not hold the block runs without
+/// it; a give-up goes by this as well as by the mode in force
+/// ([`holds_after_give_up`]). Read nowhere else: the mode itself also decides
+/// the block's tunnel permit, which must not change under a tunnel that is up
+/// or being dialled.
+#[cfg(target_os = "windows")]
+static ALWAYS_ON_CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// The settings are saved with `always_on`. Called by the one function every
+/// save goes through (`settings::save_settings_inner`: the switch, a reset to
+/// the defaults and a revert alike), and by the one every load goes through
+/// (`settings::load_settings`), so it holds from the start of the app, and for
+/// the defaults that stand in for a file just set aside.
+pub(crate) fn always_on_chosen(always_on: bool) {
+    #[cfg(target_os = "windows")]
+    ALWAYS_ON_CHOSEN.store(always_on, Ordering::SeqCst);
+    #[cfg(not(target_os = "windows"))]
+    let _ = always_on;
+}
+
+/// Whether a session that ends on its own keeps its block: the always-on mode
+/// in force, or the saved choice. An OFF chosen since lifts nothing: the block
+/// the session held stays until Disconnect or Connect.
+/// Hard false off Windows, like [`is_lockdown_mode`].
+pub(crate) fn holds_after_give_up() -> bool {
+    #[cfg(target_os = "windows")]
+    let chosen = ALWAYS_ON_CHOSEN.load(Ordering::SeqCst);
+    #[cfg(not(target_os = "windows"))]
+    let chosen = false;
+    keeps_after_give_up(is_lockdown_mode(), chosen, is_enabled())
+}
+
+/// [`holds_after_give_up`] without the process-wide flags. A choice counts only
+/// with the kill switch on at the give-up, not at the save: a Kill Switch OFF
+/// made later in the same re-dial ends it.
+fn keeps_after_give_up(in_force: bool, chosen: bool, enabled: bool) -> bool {
+    in_force || (chosen && enabled)
+}
+
 fn blocking_may_have_changed() {
     if let Some(observer) = BLOCKING_OBSERVER.get() {
         observer();
@@ -158,6 +278,80 @@ pub fn platform_is_blocking() -> bool {
     {
         false
     }
+}
+
+/// MR-3329: is the block that is up the one this start put back after a run
+/// that did not end normally? Only macOS does that ([`settle_last_run`]).
+pub fn block_held_over() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        PF_HELD_OVER.load(Ordering::SeqCst)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Does that block let the tunnel interface through, so that a tunnel which is
+/// up carries traffic under it? On Windows the installed filters answer, not
+/// the mode: a server change puts the saved mode in force before it touches the
+/// block (`wfp::permits_tunnel`). On macOS and Linux the block of an armed kill
+/// switch passes the tunnel in every case.
+pub fn block_permits_tunnel() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        wfp::permits_tunnel()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        holds_block_while_connected()
+    }
+}
+
+/// Raised once the window shows the question about a block this start put back.
+static HELD_BLOCK_SHOWN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// MR-3329: the window shows the user that this start put the block back, and
+/// the way out of it. Called by the page once the question is on it.
+#[tauri::command]
+pub async fn kill_switch_hold_shown() -> Result<(), IpcError> {
+    HELD_BLOCK_SHOWN.notify_one();
+    Ok(())
+}
+
+/// How long the window has to show that question.
+#[cfg(any(target_os = "macos", test))]
+const HELD_BLOCK_NOTICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// MR-3329: lift a block this start put back if the window never shows it. A
+/// page that stays white must not keep a Mac offline: without the question
+/// there is nothing on the screen that says why, and no button that ends it.
+#[cfg(target_os = "macos")]
+pub async fn watch_held_block(app: AppHandle) {
+    use crate::commands::session::{end_session, EndReason};
+    lift_unless_shown(HELD_BLOCK_SHOWN.notified(), block_held_over, async {
+        end_session(&app, EndReason::UserDisconnect).await;
+    })
+    .await;
+}
+
+/// [`watch_held_block`], apart from the app so a test can drive it.
+#[cfg(any(target_os = "macos", test))]
+async fn lift_unless_shown(
+    shown: impl std::future::Future<Output = ()>,
+    held_over: impl FnOnce() -> bool,
+    lift: impl std::future::Future<Output = ()>,
+) {
+    let in_time = tokio::time::timeout(HELD_BLOCK_NOTICE_DEADLINE, shown).await;
+    if in_time.is_ok() || !held_over() {
+        return;
+    }
+    tracing::error!(
+        "The window did not show within {} s that the kill switch's block is up again; lifting it",
+        HELD_BLOCK_NOTICE_DEADLINE.as_secs()
+    );
+    lift.await;
 }
 
 /// Activate the kill switch (block all non-VPN traffic).
@@ -561,6 +755,32 @@ pub fn set_lan_sharing(enabled: bool) {
 pub fn lan_sharing_enabled() -> bool {
     LAN_SHARING_ENABLED.load(Ordering::SeqCst)
 }
+
+/// The user's own name servers on the local network (Custom DNS, a
+/// Pi-hole). With Local Network Sharing on, the Linux block lets lookups out
+/// to these and to nobody else there. A global for [`LAN_SHARING_ENABLED`]'s
+/// reason, and set beside it.
+#[cfg(target_os = "linux")]
+static LAN_RESOLVERS: std::sync::Mutex<Vec<Ipv4Addr>> = std::sync::Mutex::new(Vec::new());
+
+/// Record which of the name servers the user typed in are on the local network.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_lan_resolvers(typed_in: &[String]) {
+    let on_the_lan = crate::vpn::iptables_policy::lan_resolvers(typed_in);
+    *LAN_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = on_the_lan;
+}
+
+/// The name servers on the local network that the block permits.
+#[cfg(target_os = "linux")]
+pub(crate) fn lan_resolvers() -> Vec<Ipv4Addr> {
+    LAN_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 pub async fn set_vpn_server_ip(ip: Option<Ipv4Addr>) {
     *VPN_SERVER_IP
         .lock()
@@ -579,11 +799,11 @@ pub fn is_enabled() -> bool {
     KILLSWITCH_ENABLED.load(Ordering::SeqCst)
 }
 
-/// Whether the kill switch is in lockdown (always-on) mode. Cross-platform
-/// accessor used by the auto-reconnect loop's GIVE-UP and offline-pause-cap
-/// branches: lockdown (ON by default on Windows, switchable in Settings) is
-/// the mode that keeps traffic blocked even when the session is over — for as
-/// long as the app keeps running. Hard false off-Windows — the Unix
+/// Whether the kill switch is in lockdown (always-on) mode. The auto-reconnect
+/// loop's GIVE-UP and offline-pause-cap branches read it through
+/// [`holds_after_give_up`]: lockdown (ON by default on Windows, switchable in
+/// Settings) is the mode that keeps traffic blocked even when the session is
+/// over — for as long as the app keeps running. Hard false off-Windows — the Unix
 /// steady-state block (see [`holds_block_while_connected`]) is NOT lockdown
 /// and must never inherit lockdown's keep-blocked-after-give-up semantics,
 /// or a Unix user would be stranded behind the firewall.
@@ -617,7 +837,7 @@ pub fn is_lockdown_mode() -> bool {
 ///
 /// This must NEVER gate the escape hatches — disconnect_vpn → disarm(),
 /// set_killswitch_live(false), the give-up branches and the offline-pause cap
-/// (those use [`is_lockdown_mode`]) — so it cannot strand anyone.
+/// (those use [`holds_after_give_up`]) — so it cannot strand anyone.
 pub fn holds_block_while_connected() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -754,8 +974,8 @@ async fn arm_with_preference(enabled: bool, seen: u64) -> Result<bool, String> {
     if let Err(e) = open_engine(wfp::initialize(), seen).await {
         // Lockdown's always-on block cannot go up without the engine either:
         // degrade to the reactive kill switch for this session, as when its
-        // activation fails below.
-        wfp::set_lockdown_mode(false);
+        // activation fails below. Nothing blocks then, and the user is told so.
+        fall_back_to_reactive(Fallback::None);
         return Err(e);
     }
 
@@ -780,13 +1000,13 @@ async fn arm_with_preference(enabled: bool, seen: u64) -> Result<bool, String> {
             // entirely — that would leave a later drop fully unprotected, which is
             // worse than reactive. Degrade to the reactive kill switch (block-all
             // installed on drop; it does not need the tunnel LUID) for this
-            // session. KILLSWITCH_ENABLED stays true; set_lockdown_mode is an
-            // in-memory session flag, so the user's saved preference is untouched.
+            // session. KILLSWITCH_ENABLED stays true; the mode is an in-memory
+            // session flag, so the user's saved preference is untouched.
             tracing::warn!(
                 "Lockdown activation failed ({}); falling back to reactive kill switch for this session",
                 e
             );
-            wfp::set_lockdown_mode(false);
+            fall_back_to_reactive(Fallback::Standard);
             return Ok(false);
         }
         tracing::info!("Kill switch armed in LOCKDOWN (always-on) mode");
@@ -1219,32 +1439,40 @@ pub(crate) mod iptables_watchdog {
     pub(crate) struct Live {
         /// The chain hooked into OUTPUT.
         pub out: String,
-        /// The chain hooked into INPUT and FORWARD.
+        /// The chain hooked into INPUT.
         pub inn: String,
-        /// The rules of `out` and `inn`, IPv4, as iptables listed them
+        /// The chain hooked into FORWARD.
+        pub fwd: String,
+        /// The rules of `out`, `inn` and `fwd`, IPv4, as iptables listed them
         /// ([`rules_of`]) once they were loaded (MR-2001).
-        pub v4: (Vec<String>, Vec<String>),
+        pub v4: [Vec<String>; 3],
         /// ...and IPv6. `None` on a host without ip6tables, where there is
         /// nothing to read back.
-        pub v6: Option<(Vec<String>, Vec<String>)>,
+        pub v6: Option<[Vec<String>; 3]>,
     }
 
     /// The rules that may sit above our jump in a built-in chain: the IPv6
     /// leak block's (F-001, `tunnel_linux::install_ipv6_leak_block`), and
     /// the cover a re-install hooks in above it while it rebuilds it, with
     /// the same rules (MR-2128). Every tunnel start inserts them at the top
-    /// of ip6tables' OUTPUT, while our block is held for the whole session,
-    /// and they let nothing routable out (`iptables_policy` keeps our IPv6
-    /// chain from accepting anything they refuse, whichever sits first).
-    /// There alone: the same jumps in iptables, or in INPUT or FORWARD, are
-    /// not ones `tunnel_linux` ever inserted, so they are no exception
-    /// ([`may_precede`]).
-    const LEAK_BLOCK_JUMPS: [&str; 2] = ["-j BIRDO_IPV6_LEAK_BLOCK", "-j BIRDO_IPV6_LEAK_COVER"];
+    /// of ip6tables' OUTPUT and FORWARD, while our block is held for the
+    /// whole session, and they let nothing routable out (`iptables_policy`
+    /// keeps our IPv6 chain from accepting anything they refuse, whichever
+    /// sits first; the FORWARD chains accept nothing). Each where it is
+    /// listed alone: the same jumps in iptables, or in another built-in
+    /// chain, are not ones `tunnel_linux` ever inserted, so they are no
+    /// exception ([`may_precede`]).
+    const LEAK_BLOCK_JUMPS: [(&str, &str); 4] = [
+        ("OUTPUT", "-j BIRDO_IPV6_LEAK_BLOCK"),
+        ("OUTPUT", "-j BIRDO_IPV6_LEAK_COVER"),
+        ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD"),
+        ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD_COVER"),
+    ];
 
     /// Whether `rule` may sit above our jump in `hook` of the family `v6`
-    /// says: the IPv6 leak block's jumps, in ip6tables' OUTPUT only.
+    /// says: the IPv6 leak block's jumps, in ip6tables, where they belong.
     fn may_precede(v6: bool, hook: &str, rule: &str) -> bool {
-        v6 && hook == "OUTPUT" && LEAK_BLOCK_JUMPS.contains(&rule)
+        v6 && LEAK_BLOCK_JUMPS.contains(&(hook, rule))
     }
 
     /// What an iptables probe (`-L <chain>`, `-C <hook> -j <chain>`) says
@@ -1357,13 +1585,10 @@ pub(crate) mod iptables_watchdog {
         if let Some(v6) = &live.v6 {
             families.push((true, v6));
         }
-        for (v6, (out_rules, in_rules)) in families {
+        let chains = [live.out.as_str(), live.inn.as_str(), live.fwd.as_str()];
+        for (v6, loaded) in families {
             let family = if v6 { "ip6tables" } else { "iptables" };
-            for (hook, chain) in [
-                ("OUTPUT", live.out.as_str()),
-                ("INPUT", live.inn.as_str()),
-                ("FORWARD", live.inn.as_str()),
-            ] {
+            for (hook, chain) in ["OUTPUT", "INPUT", "FORWARD"].into_iter().zip(chains) {
                 let jump = format!("-j {chain}");
                 // `None`: no jump (or no listing); `Some(on_top)`: whether
                 // nothing but what may_precede sits above it.
@@ -1380,10 +1605,7 @@ pub(crate) mod iptables_watchdog {
                     Some(true) => {}
                 }
             }
-            for (chain, loaded) in [
-                (live.out.as_str(), out_rules),
-                (live.inn.as_str(), in_rules),
-            ] {
+            for (chain, loaded) in chains.into_iter().zip(loaded) {
                 let Ok(listing) = x.run(v6, &["-S", chain]) else {
                     return Some(format!("{family}: the chain {chain}"));
                 };
@@ -1600,12 +1822,13 @@ pub(crate) mod iptables_watchdog {
 /// Everything the kill switch knows about pf, behind the one lock every writer
 /// of pf's main ruleset takes while the app runs: the block-all, the IPv6
 /// baseline, a tunnel interface change, the startup cleanup (which takes it
-/// before anything else can). One writer does NOT take it: the panic hook in
-/// main.rs restores `/etc/pf.conf` as the process dies, and another thread may
-/// be mid-load right then, so the two can interleave (N11). The process is
-/// going down either way; what is left is the next start's cleanup to remove,
-/// and our pf reference is released there from the journal if the hook could
-/// not take the lock to release it.
+/// before anything else can). One writer does NOT take it: main.rs
+/// (`clean_up_the_system`) restores `/etc/pf.conf` as the process dies of a
+/// panic, or ends with its teardown cut off, and another thread may be
+/// mid-load right then, so the two can interleave (N11). The process is going
+/// down either way; what is left is the next start's cleanup to remove, and
+/// our pf reference is released there from the journal if the lock could not
+/// be taken to release it.
 #[cfg(target_os = "macos")]
 static PF: tokio::sync::Mutex<PfState> = tokio::sync::Mutex::const_new(PfState::new());
 
@@ -1624,10 +1847,15 @@ static PF_LOADED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static PF_PERMITTED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// `PfState::held_over`: the block is the one this start put back (MR-3329).
+#[cfg(target_os = "macos")]
+static PF_HELD_OVER: AtomicBool = AtomicBool::new(false);
+
 #[cfg(target_os = "macos")]
 fn mirror(state: &PfState) {
     PF_BLOCKING.store(state.enforcing, Ordering::SeqCst);
     PF_LOADED.store(state.loaded, Ordering::SeqCst);
+    PF_HELD_OVER.store(state.held_over, Ordering::SeqCst);
     PF_PERMITTED_GEN.store(
         if state.loaded {
             state.table_gen
@@ -1705,6 +1933,9 @@ impl Pf for Pfctl {
     fn rules(&self) -> Result<String, String> {
         pfctl(&["-s", "rules"])
     }
+    fn nat(&self) -> Result<String, String> {
+        pfctl(&["-s", "nat"])
+    }
     fn load(&self, rules: &str) -> Result<(), String> {
         pf_load_ruleset(rules)
     }
@@ -1752,6 +1983,9 @@ impl Pf for Pfctl {
     }
     fn record_reference(&self, held: Option<pf_policy::PfRef>) {
         pf_reference_journal::write(held);
+    }
+    fn record_block(&self, up: bool) {
+        crate::vpn::block_record::set(up);
     }
 }
 
@@ -2071,7 +2305,7 @@ static DNS_HOLD_NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// connect dropped half way) lifts it too: in place when the lock is free,
 /// else on the runtime, and only if no newer hold has replaced it. A process
 /// that dies holding it leaves it in the leak block's ruleset, which carries
-/// our marker: `reconcile_stale_pf_state` and the panic hook remove it.
+/// our marker: `settle_last_run` and the panic hook remove it.
 #[cfg(target_os = "macos")]
 pub(crate) struct DnsHold {
     generation: u64,
@@ -2142,7 +2376,56 @@ pub(crate) async fn hold_dns(
     (hold, result)
 }
 
-/// F-001: remove a leak-block / kill-switch ruleset left behind by a crash.
+/// What a start (or `--reconcile-and-exit`) did about the run before it.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The kill switch's block is up again, and the user must be asked.
+    BlockHeld,
+    /// Nothing of a previous run is in force: pf was asked, and said so.
+    Clean,
+    /// A ruleset of ours is still loaded.
+    StillLoaded,
+    /// pf could not be read, so nobody knows whether one is.
+    Unread,
+}
+
+/// MR-3329: put the block of a run that did not end normally back up. `false`
+/// if it could not be verified: it is down again then, and the start cleans up
+/// as after any other end.
+#[cfg(target_os = "macos")]
+fn put_block_back(pf: &mut PfState) -> bool {
+    // The intent every later re-load of the block asks for, and that a
+    // Disconnect or an OFF clears.
+    if !intent_on_since(intent_seq()) {
+        return false;
+    }
+    match pf.hold_over(&Pfctl, &pf_inputs()) {
+        Ok(()) => {
+            tracing::warn!(
+                "The last run did not end normally with the kill switch on: its block is up again \
+                 until the user connects or lifts it"
+            );
+            ensure_pf_watchdog();
+            true
+        }
+        Err(e) => {
+            intent_off();
+            tracing::error!("The kill switch's block could not be put back: {e}");
+            false
+        }
+    }
+}
+
+/// What this start does about the run before it: put the kill switch's block
+/// back if that run did not end normally (MR-3329, `pf_policy::holds_over`),
+/// else clean up after it.
+///
+/// `switch_on`: the saved kill switch preference. Local Network Sharing must
+/// have been handed over ([`set_lan_sharing`]) before this.
+///
+/// F-001, the clean-up: remove a leak-block / kill-switch ruleset left behind
+/// by a crash.
 ///
 /// pf rules loaded with `pfctl -f` live in the kernel and survive process exit —
 /// unlike Windows WFP dynamic sessions, which self-clean. Without this, a panic
@@ -2153,15 +2436,34 @@ pub(crate) async fn hold_dns(
 /// a third party's pf configuration is never clobbered. Runs at startup, before
 /// anything else can take the lock.
 #[cfg(target_os = "macos")]
-pub fn reconcile_stale_pf_state() {
+pub fn settle_last_run(switch_on: bool) -> Settled {
     let Ok(mut pf) = PF.try_lock() else {
         tracing::error!("Kill switch state is locked at startup; stale pf state not reconciled");
-        return;
+        return Settled::StillLoaded;
     };
-    let reconciled = pf.reconcile(&Pfctl);
+    // Both records are the last run's: read before anything here writes one of
+    // its own, and the block's deleted before it is acted on.
+    let ended = if is_elevated() {
+        crate::vpn::block_record::take()
+    } else {
+        None
+    };
+    let leftover = pf_reference_journal::read();
+    let held = ended.is_some() && {
+        let live = PfState::live(&Pfctl);
+        if switch_on && live == pf_policy::Live::SomeonesRules {
+            tracing::warn!(
+                "The last run did not end normally with the kill switch on, but pf has rules that \
+                 are not ours, or could not be read: they stay, and the block is not put back"
+            );
+        }
+        pf_policy::holds_over(ended, live, switch_on) && put_block_back(&mut pf)
+    };
+    let reconciled = if held { None } else { pf.reconcile(&Pfctl) };
     // N3: the pf reference a crashed earlier run left behind. Released only if
-    // pf still lists it as that run's — token AND pid.
-    if let Some(leftover) = pf_reference_journal::read() {
+    // pf still lists it as that run's — token AND pid. After the block went
+    // back up, on a reference of our own, so pf runs throughout.
+    if let Some(leftover) = leftover {
         match pf.release_leftover(&Pfctl, leftover) {
             Ok(()) => tracing::warn!("Released the pf reference a previous run left behind"),
             Err(e) => tracing::warn!(
@@ -2171,6 +2473,16 @@ pub fn reconcile_stale_pf_state() {
             ),
         }
     }
+    let settled = match &reconciled {
+        _ if held => Settled::BlockHeld,
+        Some(Err(_)) => Settled::StillLoaded,
+        // An unreadable pf looks like a clean one up to here.
+        _ => match PfState::ours_loaded(&Pfctl) {
+            Ok(false) => Settled::Clean,
+            Ok(true) => Settled::StillLoaded,
+            Err(_) => Settled::Unread,
+        },
+    };
     match reconciled {
         None => {}
         Some(Ok(())) => {
@@ -2187,6 +2499,7 @@ pub fn reconcile_stale_pf_state() {
         }
     }
     mirror(&pf);
+    settled
 }
 
 /// Activate pf blocking: block everything except what
@@ -2276,18 +2589,34 @@ fn ensure_pf_watchdog() {
 #[cfg(target_os = "macos")]
 async fn pf_watchdog_tick() {
     let pass = on_pf(|pf| {
-        let (loaded, wanted) = (pf.loaded, pf.wanted);
+        let (loaded, wanted, held_over) = (pf.loaded, pf.wanted, pf.held_over);
+        let failed_before = pf.again.failed;
         let outcome = pf.watchdog(
             &Pfctl,
             pf_inputs,
             crate::api::doh_resolver::control_plane_generation(),
         );
-        outcome.map(|result| (loaded, wanted, result))
+        let let_go = held_over && !pf.held_over;
+        let went_up = !loaded && pf.loaded;
+        // Which load of a streak of failed ones this pass made; 0 for none.
+        let failed = if pf.again.failed > failed_before {
+            pf.again.failed
+        } else {
+            0
+        };
+        outcome.map(|result| (loaded, wanted, let_go, went_up, failed, result))
     });
-    let Ok(Some((loaded, wanted, result))) = pass.await else {
+    let Ok(Some((loaded, wanted, let_go, went_up, failed, result))) = pass.await else {
         return;
     };
     match result {
+        Ok(()) if let_go => tracing::warn!(
+            "Kill switch watchdog: the block this start put back was removed by hand; it stays off"
+        ),
+        Ok(()) if went_up => tracing::warn!(
+            "Kill switch watchdog: the pf block, wanted but not up since a load of it failed, is \
+             up now"
+        ),
         Ok(()) if !loaded => tracing::warn!(
             "Kill switch watchdog: something else had disabled or replaced the IPv6 leak block; restored"
         ),
@@ -2297,6 +2626,19 @@ async fn pf_watchdog_tick() {
         Ok(()) => {
             tracing::info!("Kill switch watchdog: retried an owed lift of the pf block; lifted")
         }
+        // One error for a streak of loads that fail; the ones after it are
+        // counted.
+        Err(e) if failed == 1 => tracing::error!(
+            "Kill switch watchdog: the kill switch is ON but its pf block is NOT up: {}. Asked \
+             for again, at most {}s apart.",
+            e,
+            PF_WATCHDOG_INTERVAL.as_secs() * u64::from(pf_policy::Again::MAX_APART)
+        ),
+        Err(e) if failed > 1 => tracing::debug!(
+            "Kill switch watchdog: the pf block still could not be put up (attempt {}): {}",
+            failed,
+            e
+        ),
         Err(e) => tracing::error!("Kill switch watchdog: {}", e),
     }
     blocking_may_have_changed();
@@ -2311,11 +2653,18 @@ async fn pf_watchdog_tick() {
 /// it. `Err` — the tunnel's traffic would meet `block drop all` — must fail
 /// the start: this used to be only logged, and an automatic reconnect could
 /// reach Connected behind a block that dropped everything in the tunnel.
+///
+/// `names`: which name servers this session may ask beside the tunnel, for that
+/// block and for the leak block the start loads next.
 #[cfg(target_os = "macos")]
-pub async fn tunnel_interface_up(name: &str) -> Result<(), String> {
+pub(crate) async fn tunnel_interface_up(
+    name: &str,
+    names: pf_policy::SessionNames,
+) -> Result<(), String> {
     let name = name.to_string();
     let (held, result) = on_pf(move |pf| {
         let held = pf.loaded;
+        pf.names = Some(names);
         (held, pf.tunnel_up(&Pfctl, &pf_inputs(), &name))
     })
     .await?;
@@ -2433,11 +2782,8 @@ async fn pf_deactivate_blocking() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::test_switch::FLAG_TESTS;
     use super::*;
-
-    /// Every test that writes `KILLSWITCH_ENABLED` holds this, so one test's
-    /// armed intent is never another's precondition.
-    static FLAG_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn lift_into(
         lifted: &'static AtomicBool,
@@ -2952,6 +3298,166 @@ mod tests {
         assert_eq!(intent_seq(), seen);
     }
 
+    /// A session that could not hold the always-on block says so, once, and
+    /// only to a user who had it on. Every place that drops the mode for such
+    /// a reason goes through [`fall_back_to_reactive`] (the engine, the
+    /// activation, the tunnel's interface), and no code calls
+    /// `set_lockdown_mode(false)` on its own. Without the engine nothing can
+    /// block, and what is said is that, not that the ordinary kill switch does.
+    #[test]
+    fn a_session_that_falls_back_to_the_ordinary_kill_switch_says_so() {
+        let run = |was_on: bool| {
+            let events = std::cell::RefCell::new(Vec::new());
+            fall_back(
+                was_on,
+                || events.borrow_mut().push("off"),
+                || events.borrow_mut().push("tell"),
+            );
+            events.into_inner()
+        };
+        assert_eq!(run(true), vec!["off", "tell"]);
+        assert_eq!(run(false), vec!["off"], "nothing was lost, nothing is said");
+
+        let dropped = "set_lockdown_mode(false)";
+        let standard = "fall_back_to_reactive(Fallback::Standard);";
+        let code = |source: &str| source.replace('\r', "");
+        let own = code(include_str!("killswitch.rs"));
+        let own = &own[..own.find("mod tests {").unwrap()];
+        assert_eq!(own.matches(dropped).count(), 1, "only in the one function");
+        assert_eq!(own.matches(standard).count(), 1, "the activation");
+        assert_eq!(
+            own.matches("fall_back_to_reactive(Fallback::None);")
+                .count(),
+            1
+        );
+        let engine = &own[own.find("open_engine(wfp::initialize(), seen)").unwrap()..];
+        let engine = &engine[..engine.find("return Err(e);").unwrap()];
+        assert!(
+            engine.contains("fall_back_to_reactive(Fallback::None);"),
+            "the engine"
+        );
+        let tunnel = code(include_str!("../vpn/tunnel.rs"));
+        assert_eq!(tunnel.matches(dropped).count(), 0);
+        assert_eq!(tunnel.matches("fall_back_to_reactive(").count(), 1);
+        assert!(
+            tunnel.contains("killswitch::fall_back_to_reactive(Fallback::Standard);"),
+            "no tunnel interface"
+        );
+        // The status shows the mode the session has from here on, and the
+        // event comes after it.
+        let fell = &own[own.find("pub(crate) fn fall_back_to_reactive(").unwrap()..];
+        let fell = &fell[..fell.find("\n}\n").unwrap()];
+        let at = |needle: &str| fell.find(needle).expect(needle);
+        assert!(at("set_lockdown_mode(false);") < at("blocking_may_have_changed();"));
+        assert!(at("blocking_may_have_changed();") < at("observer(left);"));
+        for source in [include_str!("session.rs"), include_str!("vpn.rs")] {
+            let source = code(source);
+            let tests = source.find("#[cfg(test)]\nmod ").expect("the tests");
+            assert_eq!(source[..tests].matches(dropped).count(), 0);
+        }
+        let main = code(include_str!("../main.rs"));
+        let wired = main
+            .find("set_fallback_observer(move |left| {")
+            .expect("wired");
+        assert_eq!(
+            main[wired..].lines().nth(1).map(str::trim),
+            Some(r#"let _ = handle.emit("always-on-unavailable", left);"#)
+        );
+        #[cfg(target_os = "windows")]
+        for (left, word) in [(Fallback::Standard, "standard"), (Fallback::None, "none")] {
+            assert_eq!(serde_json::to_value(left).unwrap(), serde_json::json!(word));
+        }
+    }
+
+    /// Always-on chosen while its session cannot take it up yet (a re-dial, a
+    /// connect in progress, the wait after a reconnect) counts at a give-up, so
+    /// the block stays as the switch says. So it does for a session that could
+    /// not hold the block. It is the last saved choice that counts, and only
+    /// while the kill switch is on. An OFF lifts nothing: not from a session
+    /// that holds the block, and not after its give-up.
+    #[test]
+    fn always_on_chosen_before_the_session_has_it_counts_at_the_give_up() {
+        assert!(
+            keeps_after_give_up(false, true, true),
+            "chosen, not in force"
+        );
+        assert!(
+            keeps_after_give_up(true, false, true),
+            "OFF, still in force"
+        );
+        assert!(!keeps_after_give_up(false, false, true), "neither");
+
+        let code = |source: &str| source.replace('\r', "");
+        let of = |source: &str, signature: &str| {
+            let rest = &source[source.find(signature).expect(signature)..];
+            rest[..rest.find("\n}\n").unwrap()].to_string()
+        };
+        let own = code(include_str!("killswitch.rs"));
+        let holds = of(&own, "pub(crate) fn holds_after_give_up() -> bool {");
+        assert!(holds.contains("let chosen = ALWAYS_ON_CHOSEN.load(Ordering::SeqCst);"));
+        assert!(holds.ends_with("keeps_after_give_up(is_lockdown_mode(), chosen, is_enabled())"));
+        // Nothing of a choice reaches the filters of the session that runs.
+        let chosen = of(&own, "pub(crate) fn always_on_chosen(");
+        for touches in ["set_lockdown_mode", "activate_", "deactivate_"] {
+            assert!(!chosen.contains(touches), "a save must not {touches}");
+        }
+        // Noted by the one function every save goes through, once it saved.
+        let settings = code(include_str!("settings.rs"));
+        let save = of(&settings, "fn save_settings_inner(");
+        assert!(
+            save.find("write_signed(").unwrap()
+                < save
+                    .find("killswitch::always_on_chosen(settings.lockdown_mode);")
+                    .expect("noted")
+        );
+        // A session that could not hold the block drops the mode, not the
+        // choice: its give-up goes by what is saved.
+        let fell = of(&own, "pub(crate) fn fall_back_to_reactive(");
+        assert!(fell.contains("set_lockdown_mode(false);"));
+        assert!(!fell.contains("always_on_chosen(") && !fell.contains("ALWAYS_ON_CHOSEN"));
+        let ar = code(include_str!("../vpn/auto_reconnect.rs"));
+        assert!(
+            ar.contains("give_up_keeps_block(error.code, killswitch::holds_after_give_up())"),
+            "the give-up decides by the mode in force and the one chosen"
+        );
+    }
+
+    /// Always-on switched ON during a re-dial, then the Kill Switch itself
+    /// OFF, still in the same re-dial: the give-up keeps nothing for it. The
+    /// OFF saves the settings too, with always-on still ON in them, so the
+    /// give-up must ask for the kill switch itself.
+    #[test]
+    fn a_kill_switch_off_later_in_the_same_re_dial_ends_the_choice() {
+        assert!(keeps_after_give_up(false, true, true), "switched ON");
+        assert!(!keeps_after_give_up(false, true, false), "Kill Switch OFF");
+        assert!(keeps_after_give_up(false, true, true), "and back ON");
+
+        // Nothing chosen: the mode in force alone decides, as it always did.
+        for enabled in [true, false] {
+            assert!(!keeps_after_give_up(false, false, enabled));
+            assert!(keeps_after_give_up(true, false, enabled));
+        }
+    }
+
+    /// A settings reset during a re-dial saves the defaults, which have
+    /// always-on ON on Windows: the give-up keeps the block for it as for the
+    /// switch itself. Only a reset that went ahead counts.
+    #[test]
+    fn a_settings_reset_during_a_re_dial_counts_like_a_save() {
+        let default = crate::commands::settings::AppSettings::default().lockdown_mode;
+        assert_eq!(default, cfg!(target_os = "windows"));
+
+        let settings = include_str!("settings.rs").replace('\r', "");
+        let reset = &settings[settings.find("pub async fn reset_settings(").unwrap()..];
+        let reset = &reset[..reset.find("\n}\n").unwrap()];
+        assert!(reset.contains("let defaults = AppSettings::default();"));
+        let refused = reset.find("return Ok(false);").expect("a reset not needed");
+        let saved = reset
+            .find("save_settings_inner(&app, &defaults)")
+            .expect("through the one save, which notes the choice");
+        assert!(refused < saved, "noted only by a reset that went ahead");
+    }
+
     /// MR-2110: the arm opens its engine through [`open_engine`] (Windows),
     /// ahead of its own ON, and a failure there drops lockdown for the session,
     /// as a lockdown activation that fails does. (The arm's ON path needs an
@@ -2965,7 +3471,7 @@ mod tests {
             .find("if let Err(e) = open_engine(wfp::initialize(), seen).await {")
             .expect("the engine is opened through open_engine");
         let degrade = arm[open..]
-            .find("wfp::set_lockdown_mode(false);\n        return Err(e);")
+            .find("fall_back_to_reactive(Fallback::None);\n        return Err(e);")
             .expect("a failed open drops lockdown, then fails the arm");
         assert!(open + degrade < arm.find("if !intent_on_since(seen) {").unwrap());
         assert_eq!(arm.matches("wfp::initialize()").count(), 1);
@@ -3204,41 +3710,44 @@ mod tests {
                 control_plane: &control,
                 euid: 0,
                 lan_sharing: false,
+                lan_resolvers: &[],
             });
-            let (out, inn) = (format!("BIRDO_KS_OUT{gen}"), format!("BIRDO_KS_IN{gen}"));
-            let mut families = vec![(false, &chains.out_v4, &chains.in_v4)];
-            if !self.no_ip6tables {
-                families.push((true, &chains.out_v6, &chains.in_v6));
-            }
+            let names = ["OUT", "IN", "FWD"].map(|kind| format!("BIRDO_KS_{kind}{gen}"));
             let text = |rules: &Vec<Vec<String>>| -> Vec<String> {
                 rules.iter().map(|r| r.join(" ")).collect()
             };
-            for (v6, out_rules, in_rules) in families {
+            // What iptables lists once they are loaded: the fake lists the
+            // text it was given.
+            let v4 = [&chains.out_v4, &chains.in_v4, &chains.fwd_v4].map(text);
+            let v6 = (!self.no_ip6tables)
+                .then(|| [&chains.out_v6, &chains.in_v6, &chains.fwd_v6].map(text));
+            for (v6, rules) in [(false, Some(&v4)), (true, v6.as_ref())] {
+                let Some(rules) = rules else { continue };
                 let mut table = self.table(v6);
-                table.insert(out.clone(), text(out_rules));
-                table.insert(inn.clone(), text(in_rules));
-                for (hook, chain) in [("OUTPUT", &out), ("INPUT", &inn), ("FORWARD", &inn)] {
+                table.extend(names.iter().cloned().zip(rules.iter().cloned()));
+                for (hook, chain) in BUILT_IN.into_iter().zip(&names) {
                     table
                         .get_mut(hook)
                         .unwrap()
                         .insert(0, format!("-j {chain}"));
                 }
                 if let Some(old) = retire {
-                    let jumps = [format!("-j {}", old.out), format!("-j {}", old.inn)];
-                    for hook in BUILT_IN {
-                        table.get_mut(hook).unwrap().retain(|r| !jumps.contains(r));
+                    for chain in [&old.out, &old.inn, &old.fwd] {
+                        let jump = format!("-j {chain}");
+                        for hook in BUILT_IN {
+                            table.get_mut(hook).unwrap().retain(|r| *r != jump);
+                        }
+                        table.remove(chain);
                     }
-                    table.remove(&old.out);
-                    table.remove(&old.inn);
                 }
             }
-            // What iptables lists once they are loaded: the fake lists the
-            // text it was given.
+            let [out, inn, fwd] = names;
             Live {
                 out,
                 inn,
-                v4: (text(&chains.out_v4), text(&chains.in_v4)),
-                v6: (!self.no_ip6tables).then(|| (text(&chains.out_v6), text(&chains.in_v6))),
+                fwd,
+                v4,
+                v6,
             }
         }
 
@@ -3351,6 +3860,7 @@ mod tests {
         let now = Live {
             out: "BIRDO_KS_OUT1".into(),
             inn: "BIRDO_KS_IN1".into(),
+            fwd: "BIRDO_KS_FWD1".into(),
             ..live.clone()
         };
         assert_eq!(missing(&x, &now), None, "the new generation is whole");
@@ -3381,7 +3891,7 @@ mod tests {
             missing(&x, &live),
             Some(format!(
                 "iptables: BIRDO_KS_OUT0 holds 0 rules where {} were loaded",
-                live.v4.0.len()
+                live.v4[0].len()
             ))
         );
         let watched = watch(&x, true, true, Some(&live), rearm(&x, &live), no_lift);
@@ -3415,10 +3925,20 @@ mod tests {
     #[test]
     fn a_missing_jump_a_changed_rule_count_or_a_lost_final_drop_is_noticed() {
         let (x, live) = armed();
-        x.unhook(false, "FORWARD", &live.inn);
+        x.unhook(false, "FORWARD", &live.fwd);
         assert_eq!(
             missing(&x, &live).as_deref(),
-            Some("iptables: the FORWARD jump to BIRDO_KS_IN0")
+            Some("iptables: the FORWARD jump to BIRDO_KS_FWD0")
+        );
+
+        let (x, live) = armed();
+        x.flush(false, &live.fwd);
+        assert_eq!(
+            missing(&x, &live),
+            Some(format!(
+                "iptables: BIRDO_KS_FWD0 holds 0 rules where {} were loaded",
+                live.v4[2].len()
+            ))
         );
 
         let (x, live) = armed();
@@ -3427,8 +3947,8 @@ mod tests {
             missing(&x, &live),
             Some(format!(
                 "iptables: BIRDO_KS_OUT0 holds {} rules where {} were loaded",
-                live.v4.0.len() + 1,
-                live.v4.0.len()
+                live.v4[0].len() + 1,
+                live.v4[0].len()
             ))
         );
 
@@ -3795,6 +4315,241 @@ mod tests {
         assert!(code.matches("on_pf(").count() >= 12);
     }
 
+    /// MR-3329: a page that never shows the question must not keep a Mac
+    /// offline; one that does keeps the block, however long the user thinks.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_block_is_lifted_unless_the_window_shows_it_in_time() {
+        use std::future::{pending, ready};
+        let lifted = AtomicBool::new(false);
+        let lift = || async { lifted.store(true, Ordering::SeqCst) };
+        let before = tokio::time::Instant::now();
+
+        lift_unless_shown(ready(()), || true, lift()).await;
+        assert!(!lifted.load(Ordering::SeqCst), "shown at once");
+        lift_unless_shown(
+            tokio::time::sleep(HELD_BLOCK_NOTICE_DEADLINE - std::time::Duration::from_secs(1)),
+            || true,
+            lift(),
+        )
+        .await;
+        assert!(!lifted.load(Ordering::SeqCst), "shown just in time");
+        // The user connected, or removed the block, before the page said so.
+        lift_unless_shown(pending(), || false, lift()).await;
+        assert!(!lifted.load(Ordering::SeqCst), "nothing is held any more");
+
+        lift_unless_shown(pending(), || true, lift()).await;
+        assert!(lifted.load(Ordering::SeqCst), "never shown");
+        assert!(before.elapsed() < std::time::Duration::from_secs(181));
+    }
+
+    /// MR-3329: only macOS compiles the start's decision, so its order is read
+    /// here. Both records of the last run are read before anything writes one
+    /// of this run; whose rules pf has is asked before they are replaced; the
+    /// last run's reference on pf goes only after ours is taken; and the clean
+    /// end is called one only after pf was asked again.
+    #[test]
+    fn a_start_reads_the_last_run_before_it_changes_anything() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let settle = fn_body(
+            non_test(&source),
+            "pub fn settle_last_run(switch_on: bool) -> Settled {",
+        );
+        let mut from = 0;
+        for step in [
+            "crate::vpn::block_record::take",
+            "pf_reference_journal::read()",
+            "let live = PfState::live(&Pfctl);",
+            "pf_policy::holds_over(ended, live, switch_on) && put_block_back(&mut pf)",
+            "if held { None } else { pf.reconcile(&Pfctl) }",
+            "pf.release_leftover(&Pfctl, leftover)",
+            "_ => match PfState::ours_loaded(&Pfctl) {",
+            "Ok(false) => Settled::Clean,",
+            "Ok(true) => Settled::StillLoaded,",
+            "Err(_) => Settled::Unread,",
+            "mirror(&pf)",
+        ] {
+            let at = settle[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {settle}"));
+        }
+        // Another tool's rules can be translation rules only.
+        let pfctl = &source[source.find("impl Pf for Pfctl {").expect("the real pf")..];
+        let nat = &pfctl[pfctl.find("fn nat(").expect("its nat")..][..100];
+        assert!(nat.contains("pfctl(&[\"-s\", \"nat\"])"), "{nat}");
+    }
+
+    /// MR-3329: whatever became of the block (put back, removed by the user's
+    /// own hand, lifted), the DNS and the routes of the last run are restored
+    /// as after any other end. The call stands in setup()'s own body, after the
+    /// decision: no branch on it, and no early end in between.
+    #[test]
+    fn dns_and_routes_are_restored_whatever_became_of_the_block() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        let decided = "settle_last_run(switch_on) == Settled::BlockHeld\n            };\n";
+        let (_, after) = main.split_once(decided).expect("the start decides");
+        let (between, _) = after
+            .split_once("\n            if crate::vpn::dns_journal::reconcile() {\n")
+            .expect("restored in setup()'s own body");
+        for skips in ["return", "?;", "if block_held"] {
+            assert!(!between.contains(skips), "`{skips}` in between: {between}");
+        }
+    }
+
+    /// MR-3329: `--reconcile-and-exit` ends without a word only when pf has
+    /// said that no block of ours is left. Only macOS compiles it, so its text
+    /// is read here.
+    #[test]
+    fn the_command_line_says_so_when_the_block_may_be_left() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        let lift = fn_body(
+            &main,
+            "fn lift_last_runs_block() -> Result<std::fs::File, &'static str> {",
+        );
+        let (_, answers) = lift
+            .split_once("match settle_last_run(false) {")
+            .expect("it settles the last run");
+        for refused in ["Settled::StillLoaded => Err(", "Settled::Unread => Err("] {
+            assert!(answers.contains(refused), "`{refused}`: {answers}");
+        }
+        assert_eq!(answers.matches("=> Ok(alone)").count(), 1, "{answers}");
+        assert!(answers.contains("Settled::Clean | Settled::BlockHeld => Ok(alone),"));
+    }
+
+    /// MR-3329: neither command does its work beside a running copy, or while
+    /// the block may be left, and it keeps the lock until it is done. Only
+    /// macOS compiles that, so its text is read here.
+    #[test]
+    fn a_refused_command_line_changes_nothing() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        for (command, work) in [
+            (
+                "fn reconcile_and_exit() -> ! {",
+                "vpn::dns_journal::reconcile()",
+            ),
+            (
+                "fn remove_leftovers_and_exit() -> ! {",
+                "app_data_removal::remove_app_data()",
+            ),
+        ] {
+            let body = fn_body(&main, command);
+            let mut from = 0;
+            for step in [
+                "let _alone = match lift_last_runs_block() {",
+                "Ok(alone) => alone,",
+                "Err(why) => {",
+                "std::process::exit(RECONCILE_REFUSED_EXIT);",
+                work,
+            ] {
+                let at = body[from..].find(step);
+                from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {body}"));
+            }
+            assert_eq!(body.matches(work).count(), 1, "{command}");
+        }
+    }
+
+    /// `steps` stand in `text`, in this order.
+    fn in_order(text: &str, steps: &[&str]) {
+        let mut from = 0;
+        for step in steps {
+            let at = text[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {text}"));
+            from += step.len();
+        }
+    }
+
+    /// MR-3329: a block is put back only behind an intent that a Disconnect or
+    /// an OFF clears; once up it is watched; and one that could not be verified
+    /// leaves no intent, or the next re-load would put it up after all. Only
+    /// macOS compiles it, so its text is read here.
+    #[test]
+    fn a_block_put_back_is_wanted_and_watched_or_neither() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let put = fn_body(
+            non_test(&source),
+            "fn put_block_back(pf: &mut PfState) -> bool {",
+        );
+        in_order(
+            &put,
+            &[
+                "if !intent_on_since(intent_seq()) {",
+                "return false;",
+                "match pf.hold_over(&Pfctl, &pf_inputs()) {",
+                "Ok(()) => {",
+                "ensure_pf_watchdog();",
+                "true",
+                "Err(e) => {",
+                "intent_off();",
+                "false",
+            ],
+        );
+    }
+
+    /// A start that could not clean up after the last run says so, and the
+    /// watchdog goes on trying. Only macOS compiles it, so its text is read.
+    #[test]
+    fn a_start_that_could_not_clean_up_says_so_and_goes_on() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let settle = fn_body(
+            non_test(&source),
+            "pub fn settle_last_run(switch_on: bool) -> Settled {",
+        );
+        in_order(
+            &settle,
+            &[
+                "let Ok(mut pf) = PF.try_lock() else {",
+                "return Settled::StillLoaded;",
+                "let settled = match &reconciled {",
+                "_ if held => Settled::BlockHeld,",
+                "Some(Err(_)) => Settled::StillLoaded,",
+                "match reconciled {",
+                "Some(Err(e)) => {",
+                "ensure_pf_watchdog();",
+                "mirror(&pf);\n    settled",
+            ],
+        );
+    }
+
+    /// MR-3329: a start that cannot read the saved preferences takes the
+    /// switch for on, as arming does, and Local Network Sharing for off. It
+    /// marks itself as running and hands the sharing over before it settles
+    /// the last run; and a block that is held gets its question and its end.
+    #[test]
+    fn a_start_that_cannot_read_the_preference_holds_the_block() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        in_order(
+            &main,
+            &[
+                "crate::utils::running_copy::note_running();",
+                "set_lan_sharing(saved.is_some_and(|s| s.local_network_sharing));",
+                "let switch_on = saved.is_none_or(|s| s.killswitch_enabled);",
+                "settle_last_run(switch_on) == Settled::BlockHeld",
+                "if block_held {",
+                "app.state::<VpnManager>().refresh_status();",
+                "commands::killswitch::watch_held_block(",
+            ],
+        );
+    }
+
+    /// A pf that goes on refusing the wanted block is one error, by the load
+    /// that opens the streak; the ones after it are for the debug log. Only
+    /// macOS compiles the pass, so its text is read here.
+    #[test]
+    fn a_pf_that_goes_on_refusing_is_one_error() {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let tick = fn_body(non_test(&source), "async fn pf_watchdog_tick() {");
+        let mut from = 0;
+        for step in [
+            "let failed_before = pf.again.failed;",
+            "let outcome = pf.watchdog(",
+            "let failed = if pf.again.failed > failed_before {",
+            "Err(e) if failed == 1 => tracing::error!(",
+            "Err(e) if failed > 1 => tracing::debug!(",
+            "Err(e) => tracing::error!(",
+        ] {
+            let at = tick[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {tick}"));
+        }
+    }
+
     /// MR-3239: `PfState` learns from the real `Pf` whether this process may
     /// ask pf at all. Only macOS compiles it, so its text is read here.
     #[test]
@@ -3859,7 +4614,7 @@ mod tests {
             for (hook, chain) in [
                 ("OUTPUT", "BIRDO_KS_OUT0"),
                 ("INPUT", "BIRDO_KS_IN0"),
-                ("FORWARD", "BIRDO_KS_IN0"),
+                ("FORWARD", "BIRDO_KS_FWD0"),
             ] {
                 let (x, live) = armed();
                 x.rules(v6, hook).insert(0, "-j ACCEPT".into());
@@ -3872,12 +4627,8 @@ mod tests {
                     matches!(watched, Some(Watched::Restored { .. })),
                     "{family} {hook}: {watched:?}"
                 );
-                let jump = if hook == "OUTPUT" {
-                    "-j BIRDO_KS_OUT1"
-                } else {
-                    "-j BIRDO_KS_IN1"
-                };
-                assert_eq!(*x.rules(v6, hook), vec![jump, "-j ACCEPT"]);
+                let jump = format!("-j {}", chain.replace('0', "1"));
+                assert_eq!(*x.rules(v6, hook), [jump.as_str(), "-j ACCEPT"]);
             }
         }
     }
@@ -3912,26 +4663,36 @@ mod tests {
     /// MR-2001: the rules that may sit above our jump are the IPv6 leak
     /// block's (F-001), and since MR-2128 the cover a re-install puts above
     /// it while it rebuilds it. Every tunnel start inserts them at the top of
-    /// ip6tables' OUTPUT while our block is held for the whole session, and
-    /// they let nothing routable out; flagging them would re-arm the block,
-    /// and blame another tool, at every connect. Their names are
-    /// tunnel_linux.rs's. There alone: tunnel_linux inserts them nowhere
-    /// else, so the same jumps above our IPv4 OUTPUT jump, or above an INPUT
-    /// or FORWARD jump, are another tool's rules, and noticed.
+    /// ip6tables' OUTPUT and FORWARD while our block is held for the whole
+    /// session, and they let nothing routable out; flagging them would re-arm
+    /// the block, and blame another tool, at every connect. Their names are
+    /// tunnel_linux.rs's. There alone: tunnel_linux inserts each nowhere
+    /// else, so the same jump above our jump in iptables, or in another
+    /// built-in chain, is another tool's rule, and noticed.
     #[test]
     fn the_ipv6_leak_block_may_sit_above_our_jump() {
-        for leak_block in ["-j BIRDO_IPV6_LEAK_BLOCK", "-j BIRDO_IPV6_LEAK_COVER"] {
+        for (home, leak_block) in [
+            ("OUTPUT", "-j BIRDO_IPV6_LEAK_BLOCK"),
+            ("OUTPUT", "-j BIRDO_IPV6_LEAK_COVER"),
+            ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD"),
+            ("FORWARD", "-j BIRDO_IPV6_LEAK_FWD_COVER"),
+        ] {
             let (x, live) = armed();
-            x.rules(true, "OUTPUT").insert(0, leak_block.into());
+            x.rules(true, home).insert(0, leak_block.into());
             assert_eq!(missing(&x, &live), None, "{leak_block}");
             assert_eq!(watch(&x, true, true, Some(&live), no_rearm, no_lift), None);
 
             for (v6, family, hook, chain) in [
                 (false, "iptables", "OUTPUT", "BIRDO_KS_OUT0"),
                 (false, "iptables", "INPUT", "BIRDO_KS_IN0"),
+                (false, "iptables", "FORWARD", "BIRDO_KS_FWD0"),
+                (true, "ip6tables", "OUTPUT", "BIRDO_KS_OUT0"),
                 (true, "ip6tables", "INPUT", "BIRDO_KS_IN0"),
-                (true, "ip6tables", "FORWARD", "BIRDO_KS_IN0"),
+                (true, "ip6tables", "FORWARD", "BIRDO_KS_FWD0"),
             ] {
+                if v6 && hook == home {
+                    continue;
+                }
                 let (x, live) = armed();
                 x.rules(v6, hook).insert(0, leak_block.into());
                 assert_eq!(
@@ -3943,12 +4704,40 @@ mod tests {
         }
 
         let tunnel = include_str!("../vpn/tunnel_linux.rs").replace('\r', "");
-        assert!(tunnel.contains("const IPV6_BLOCK_CHAIN: &str = \"BIRDO_IPV6_LEAK_BLOCK\";"));
-        assert!(tunnel.contains("const IPV6_BLOCK_COVER: &str = \"BIRDO_IPV6_LEAK_COVER\";"));
-        assert!(tunnel.contains("ip6t(&[\"-I\", \"OUTPUT\", \"1\", \"-j\", IPV6_BLOCK_CHAIN])"));
-        assert!(tunnel.contains("ip6t(&[\"-I\", \"OUTPUT\", \"1\", \"-j\", IPV6_BLOCK_COVER])"));
-        // ...and inserts them nowhere else.
-        assert_eq!(tunnel.matches("ip6t(&[\"-I\", ").count(), 2, "{tunnel}");
+        for (home, chain, cover, jump) in [
+            ("OUTPUT", "IPV6_BLOCK_CHAIN", "IPV6_BLOCK_COVER", "OUT"),
+            (
+                "FORWARD",
+                "IPV6_BLOCK_FWD_CHAIN",
+                "IPV6_BLOCK_FWD_COVER",
+                "FWD",
+            ),
+        ] {
+            let at = format!(
+                "const IPV6_BLOCK_{jump}: Hooked = Hooked {{\n    hook: \"{home}\",\n    \
+                 chain: {chain},\n    cover: {cover},\n}};"
+            );
+            assert!(tunnel.contains(&at), "{at}");
+            assert!(tunnel.contains(&format!("install_covered(ip6t, IPV6_BLOCK_{jump}, ")));
+        }
+        for (name, chain) in [
+            ("IPV6_BLOCK_CHAIN", "BIRDO_IPV6_LEAK_BLOCK"),
+            ("IPV6_BLOCK_COVER", "BIRDO_IPV6_LEAK_COVER"),
+            ("IPV6_BLOCK_FWD_CHAIN", "BIRDO_IPV6_LEAK_FWD"),
+            ("IPV6_BLOCK_FWD_COVER", "BIRDO_IPV6_LEAK_FWD_COVER"),
+        ] {
+            assert!(tunnel.contains(&format!("const {name}: &str = \"{chain}\";")));
+        }
+        // ...and inserts them nowhere else: the one place that hooks a chain
+        // in takes the hook and the names from there.
+        for jump in ["chain", "cover"] {
+            let insert = format!("t(&[\"-I\", hook, \"1\", \"-j\", {jump}])");
+            assert_eq!(tunnel.matches(&insert).count(), 1, "{insert}");
+        }
+        let code = &tunnel[..tunnel
+            .find("\nmod ipv6_leak_block_tests {")
+            .expect("the tests")];
+        assert_eq!(code.matches("(&[\"-I\", ").count(), 2, "another insert");
     }
 
     /// MR-2000: with `-w 5`, a probe (`-L <chain>`, `-C <hook> -j <chain>`)
@@ -4166,7 +4955,7 @@ mod tests {
         // arm still in flight, built from the previous relay, said no, and
         // kept it until the next reconnect.
         let session = include_str!("session.rs").replace('\r', "");
-        let permit = fn_body(&session, "pub(crate) async fn apply_relay_permit(");
+        let permit = fn_body(&session, "async fn rebuild_for_recorded_relay(");
         let linux_permit = permit
             .find("#[cfg(target_os = \"linux\")]")
             .expect("a Linux re-arm");
@@ -4281,5 +5070,359 @@ mod tests {
         let tick = fn_body(&source, "async fn iptables_watchdog_tick(");
         let counted = tick.find("failing.record(").expect("failures counted");
         assert!(counted < tick.find("match watched").unwrap());
+    }
+}
+
+/// The macOS runner's half of the block-all's permits: the block in the runner's
+/// own pf for a few seconds, while two connections are open. Root-only, so
+/// `#[ignore]`d here and run by tests.yml's "Open connections under the kill
+/// switch (macOS, root)" step.
+#[cfg(all(test, target_os = "macos"))]
+mod pf_open_connection_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// Does what one end says reach the other?
+    fn arrives(mut from: &TcpStream, mut to: &TcpStream) -> bool {
+        let mut heard = [0u8; 5];
+        from.write_all(b"hello").is_ok() && to.read_exact(&mut heard).is_ok() && heard == *b"hello"
+    }
+
+    /// Does the web server at the other end answer?
+    fn answers(mut server: &TcpStream) -> bool {
+        let asked = b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n";
+        let mut said = [0u8; 4];
+        server.write_all(asked).is_ok() && server.read_exact(&mut said).is_ok() && said == *b"HTTP"
+    }
+
+    /// Two programs on this Mac have a connection, and Stealth has one to the
+    /// relay, when the block goes up: both go on under it. A public web server
+    /// stands for the relay.
+    #[test]
+    #[ignore = "loads pf rules; run as root via --ignored (CI does)"]
+    fn a_connection_that_is_open_goes_on_under_the_block() {
+        let limited = |stream: TcpStream| {
+            let limit = Some(Duration::from_secs(3));
+            stream.set_read_timeout(limit).expect("a limit");
+            stream
+        };
+        let relay = Ipv4Addr::new(1, 1, 1, 1);
+        let web = SocketAddr::from((relay, 80));
+        // Three tries each without the block: a runner's network loses packets.
+        let dial = || {
+            let limit = Duration::from_secs(5);
+            let open = (0..3).find_map(|_| TcpStream::connect_timeout(&web, limit).ok());
+            limited(open.expect("the web server"))
+        };
+        let web_answers = || (0..3).any(|_| answers(&dial()));
+        assert!(web_answers(), "it answers nothing without the block");
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let here = TcpStream::connect(listener.local_addr().unwrap()).expect("this Mac");
+        let there = limited(listener.accept().expect("the other end").0);
+        let stealth = dial();
+        assert!(arrives(&here, &there));
+
+        let mut pf = PfState::new();
+        let inputs = pf_policy::Inputs {
+            relay: Some(relay),
+            ..pf_inputs()
+        };
+        let up = pf.engage(&Pfctl, &inputs);
+        let blocks = PfState::block_in_force(&Pfctl);
+        let on_this_mac = arrives(&here, &there);
+        let to_the_relay = answers(&stealth);
+        // Away again before anything is judged.
+        let lifted = pf.disengage(&Pfctl);
+        up.expect("the block");
+        assert!(blocks, "it was not in force");
+        assert!(on_this_mac, "two programs on this Mac were cut off");
+        assert!(to_the_relay, "Stealth's connection was cut off");
+        lifted.expect("the block is gone");
+        assert!(web_answers(), "the network did not come back");
+    }
+}
+
+/// The macOS runner's half of `pf_policy::names_rules`: a session's rules in the
+/// runner's own pf for a few seconds, as a session with the kill switch off
+/// loads them. Root-only, so `#[ignore]`d here and run by tests.yml's "Website
+/// names only through the tunnel (macOS, root)" step.
+#[cfg(all(test, target_os = "macos"))]
+mod pf_names_tests {
+    use super::*;
+    use crate::vpn::pf_policy::SessionNames;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    /// The name server of the network this Mac is in.
+    fn networks_own() -> Ipv4Addr {
+        let out = std::process::Command::new("scutil")
+            .arg("--dns")
+            .output()
+            .expect("scutil");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.trim_start().starts_with("nameserver["))
+            .find_map(|line| line.split_once(" : ")?.1.trim().parse().ok())
+            .expect("an IPv4 name server")
+    }
+
+    /// Does `server` answer a lookup from this Mac, past any tunnel?
+    fn answers(server: Ipv4Addr) -> bool {
+        // example.com, type A.
+        const LOOKUP: &[u8] = b"\x42\x42\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+        let socket = UdpSocket::bind("0.0.0.0:0").expect("a socket");
+        let limit = Some(Duration::from_secs(2));
+        socket.set_read_timeout(limit).expect("a limit");
+        socket.connect((server, 53)).expect("a peer");
+        let mut answer = [0u8; 512];
+        // A datagram can get lost: three tries.
+        (0..3).any(|_| {
+            socket.send(LOOKUP).is_ok()
+                && socket.recv(&mut answer).is_ok_and(|n| n > 12)
+                && answer[..2] == LOOKUP[..2]
+        })
+    }
+
+    /// The network's own name server answers before a session, not during one,
+    /// because nobody has entered it, and again after it. During a session it
+    /// answers once the user has entered it.
+    #[test]
+    #[ignore = "loads pf rules; run as root via --ignored (CI does)"]
+    fn a_name_leaves_beside_the_tunnel_only_to_a_server_the_user_has_entered() {
+        const TUNNEL: &str = "utun250"; // no adapter of this Mac's
+        let server = networks_own();
+        let during_a_session = |names: SessionNames| {
+            let mut pf = PfState::new();
+            pf.names = Some(names);
+            let up = pf.tunnel_up(&Pfctl, &pf_inputs(), TUNNEL);
+            let on = pf.ipv6_on(&Pfctl);
+            let left_to = Pfctl.rules().map(|rules| pf_policy::names_tunnel(&rules));
+            let answered = answers(server);
+            // Away again before anything is judged.
+            pf.ipv6_off(&Pfctl, false);
+            up.and(on).expect("the rules of a session");
+            assert_eq!(left_to, Ok(Some(TUNNEL.to_string())));
+            answered
+        };
+        let before = answers(server);
+        let entered_by_nobody = during_a_session(SessionNames::default());
+        let entered_by_the_user = during_a_session(SessionNames {
+            lan: vec![server],
+            ..SessionNames::default()
+        });
+        let after = answers(server);
+        assert!(before, "this network's name server answers nothing at all");
+        assert!(!entered_by_nobody, "a name left beside the tunnel");
+        assert!(entered_by_the_user, "the user's own name server is silent");
+        assert!(after, "the rules of the session are still there");
+    }
+}
+
+/// The switch as tests hold it, here and in `session` and `auto_reconnect`:
+/// the intent and its observer are the process's, and the tests of a run
+/// share them.
+#[cfg(test)]
+pub(crate) mod test_switch {
+    use std::cell::Cell;
+
+    /// Every test that writes the intent holds this, so one test's armed
+    /// intent is never another's precondition.
+    pub(crate) static FLAG_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The switch in one position until this is dropped, which turns it off.
+    pub(crate) struct Held {
+        _tests: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    pub(crate) async fn off() -> Held {
+        let held = Held {
+            _tests: FLAG_TESTS.lock().await,
+        };
+        super::intent_off();
+        held
+    }
+
+    pub(crate) async fn on() -> Held {
+        let held = off().await;
+        assert!(super::intent_on_since(super::intent_seq()));
+        held
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            super::intent_off();
+        }
+    }
+
+    thread_local! {
+        static TOLD: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// How often the observer was told on this thread that the block may have
+    /// changed. A test's runtime runs on the test's own thread, so it counts
+    /// its own steps alone.
+    pub(crate) fn told() -> u32 {
+        super::set_blocking_observer(|| TOLD.with(|told| told.set(told.get() + 1)));
+        TOLD.with(Cell::get)
+    }
+}
+
+/// Lines whose fault no other test here sees.
+#[cfg(test)]
+mod switch_tests {
+    use super::test_switch::{self, told};
+    use super::*;
+    use std::cell::Cell;
+
+    /// With the switch off an activation loads nothing. One that did would
+    /// cut the traffic of a user without a kill switch at every reconnect,
+    /// until the check behind it lifts the block again.
+    #[tokio::test]
+    async fn with_the_switch_off_an_activation_loads_nothing() {
+        let _off = test_switch::off().await;
+        assert_eq!(activate_platform_block().await, Ok(false));
+        let before = told();
+        assert_eq!(activate_killswitch().await, Ok(false));
+        assert_eq!(told(), before + 1, "the published status looks again");
+    }
+
+    /// A switch that flips under every step is followed for four lifts and
+    /// then left with the last block up: too much is blocked, not too little.
+    #[tokio::test]
+    async fn a_switch_that_never_settles_ends_blocked() {
+        let _off = test_switch::off().await;
+        let up = Cell::new(true);
+        let lifts = Cell::new(0);
+        let result = unless_turned_off(
+            std::future::ready(Ok(true)),
+            || {
+                up.set(false);
+                lifts.set(lifts.get() + 1);
+                assert!(intent_on_since(intent_seq()));
+                std::future::ready(Ok(true))
+            },
+            || {
+                up.set(true);
+                intent_off();
+                std::future::ready(Ok(true))
+            },
+            || up.get(),
+        )
+        .await;
+        assert_eq!((result, up.get()), (Ok(true), true));
+        assert_eq!(lifts.get(), 4);
+    }
+
+    /// Without the rights to change the firewall the arm says that nothing is
+    /// armed, and leaves the switch as the user has it: read as an OFF, the
+    /// preference ON would clear it, and no later drop would be blocked.
+    #[tokio::test]
+    async fn an_arm_without_the_rights_leaves_the_switch_on() {
+        if is_elevated() {
+            return; // It would put a real block up.
+        }
+        let _on = test_switch::on().await;
+        let seen = intent_seq();
+        assert_eq!(arm_with_preference(true, seen).await, Ok(false));
+        assert!(is_enabled());
+        assert_eq!(intent_seq(), seen, "nothing was written");
+    }
+
+    /// The status shows whether traffic is blocked, so it looks again after
+    /// every step that may have changed that: a relay that moved, a lift, a
+    /// Disconnect. Not told, the window goes on showing a block that is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_relay_that_moved_tells_the_status() {
+        let _off = test_switch::off().await;
+        let before = told();
+        assert_eq!(rearm_for_relay().await, Ok(false));
+        assert_eq!(told(), before + 1);
+    }
+
+    /// The same for the two steps that change the firewall.
+    #[test]
+    fn a_lift_and_a_disconnect_tell_the_status() {
+        in_order(
+            "pub async fn deactivate_killswitch(",
+            &[
+                "let result = deactivate_platform_block().await;",
+                "blocking_may_have_changed();",
+                "\n    result",
+            ],
+        );
+        in_order(
+            "async fn deactivate_platform_block(",
+            &[
+                "firewall_linux::deactivate_blocking().await",
+                "return Err(",
+                "\n    Ok(true)",
+            ],
+        );
+        in_order(
+            "pub async fn disarm(",
+            &[
+                "disarm_with(disarm_platform()).await;",
+                "blocking_may_have_changed();",
+                "\n    result",
+            ],
+        );
+    }
+
+    /// `steps` stand in this order in the function `signature` begins. For
+    /// what needs the app itself, or a host that may change the firewall.
+    fn in_order(signature: &str, steps: &[&str]) {
+        let source = include_str!("killswitch.rs").replace('\r', "");
+        let body = &source[source.find(signature).expect(signature)..];
+        let mut rest = &body[..body.find("\n}\n").expect("its end")];
+        for step in steps {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
+
+    /// The live ON arms a session that is up or coming up, and no other: with
+    /// none, its block would take the PC offline with nothing connected.
+    #[test]
+    fn a_live_on_without_a_session_arms_nothing() {
+        in_order(
+            "pub async fn set_killswitch_live(",
+            &[
+                "if enabled {",
+                "if !(state.is_tunnel_active() || state.can_disconnect()) {",
+                "return Ok(false);",
+                "arm_since(&app, seen)",
+            ],
+        );
+    }
+
+    /// Settings that cannot be read count as a kill switch that is on.
+    #[test]
+    fn a_preference_that_cannot_be_read_arms() {
+        in_order(
+            "pub(crate) async fn arm_since(",
+            &[
+                "load_settings_off_runtime(app)",
+                ".map(|s| s.killswitch_enabled)",
+                ".unwrap_or(true)",
+            ],
+        );
+    }
+
+    /// The Linux watchdog waits before each pass. Without the wait it holds
+    /// the chains' lock without end, and an activation waits behind it.
+    #[test]
+    fn the_linux_watchdog_rests_between_its_passes() {
+        in_order(
+            "fn ensure_iptables_watchdog(",
+            &[
+                "loop {",
+                "tokio::time::sleep(IPTABLES_WATCHDOG_INTERVAL).await;",
+                "iptables_watchdog_tick(&mut failing).await;",
+            ],
+        );
     }
 }

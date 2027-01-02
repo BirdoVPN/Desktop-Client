@@ -938,7 +938,23 @@ impl Loaded {
 fn load_settings(app: &AppHandle) -> Result<Loaded, LoadError> {
     let _write = SETTINGS_WRITE.lock();
     let path = get_settings_path(app).map_err(LoadError::Other)?;
-    load_at(&path, &OsKeys::new(&path))
+    let loaded = load_at(&path, &OsKeys::new(&path));
+    if let Some(always_on) = saved_always_on(&loaded) {
+        crate::commands::killswitch::always_on_chosen(always_on);
+    }
+    loaded
+}
+
+/// The always-on choice that is saved, for a give-up
+/// (`killswitch::holds_after_give_up`): the file's own, or that of the
+/// defaults that took the place of a file set aside. `None` for a file that
+/// is root's, or cannot be read or verified right now: nobody chose its
+/// stand-in defaults.
+fn saved_always_on(loaded: &Result<Loaded, LoadError>) -> Option<bool> {
+    match loaded {
+        Ok(Loaded::Saved(settings) | Loaded::Quarantined(settings)) => Some(settings.lockdown_mode),
+        Ok(Loaded::Unverified(_) | Loaded::AdminOwned(_)) | Err(_) => None,
+    }
 }
 
 /// The keys a load may verify settings.json with, and what they allow.
@@ -1677,8 +1693,12 @@ fn quarantine(
 
 /// Internal save function used by both save_settings command and migration
 fn save_settings_inner(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    // For the choice too: a load notes the one it read under the same lock.
+    let _write = SETTINGS_WRITE.lock();
     let path = get_settings_path(app)?;
-    write_signed(&path, settings, &OsKeys::new(&path))
+    write_signed(&path, settings, &OsKeys::new(&path))?;
+    crate::commands::killswitch::always_on_chosen(settings.lockdown_mode);
+    Ok(())
 }
 
 /// [`write_signed_settings`] signed with `keys`, recording the new MAC once
@@ -1864,7 +1884,19 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> Result<(), String>
 /// Save application settings
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, settings: AppSettings) -> Result<bool, IpcError> {
-    off_the_runtime(move || save_settings_blocking(&app, &settings)).await
+    let stealth_off = !settings.stealth_mode;
+    let session = app.clone();
+    let saved = off_the_runtime(move || save_settings_blocking(&app, &settings)).await?;
+    if stealth_off {
+        // Beside the answer: this may wait for a connect in progress, and a
+        // save never waits for the engine.
+        tauri::async_runtime::spawn(async move {
+            if let Some(ar) = session.try_state::<crate::vpn::AutoReconnectService>() {
+                ar.stealth_turned_off().await;
+            }
+        });
+    }
+    Ok(saved)
 }
 
 /// The whole-object save behind `save_settings`. Holds the settings lock
@@ -2098,6 +2130,18 @@ fn with_tunnel_settings_of(
             &good.split_tunnel_apps,
             &attempted.split_tunnel_apps,
         ),
+        // ON only: the rebuild could not bring the block, and the switch shows
+        // that. An OFF is saved for the next connection, whatever this rebuild
+        // was for, so it stays.
+        lockdown_mode: if attempted.lockdown_mode {
+            back(
+                current.lockdown_mode,
+                &good.lockdown_mode,
+                &attempted.lockdown_mode,
+            )
+        } else {
+            current.lockdown_mode
+        },
         ..current
     }
 }
@@ -2323,12 +2367,12 @@ fn schtasks(args: &[&str]) -> Result<std::process::Output, String> {
 /// elevated logon trigger for `exe`. The action is quoted here — Task
 /// Scheduler splits an unquoted "C:\Program Files\…" at the first space.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn launch_task_create_args(exe: &std::path::Path) -> Vec<String> {
+fn launch_task_create_args(name: &str, exe: &std::path::Path) -> Vec<String> {
     [
         "/Create",
         "/F",
         "/TN",
-        LAUNCH_TASK,
+        name,
         "/TR",
         &format!("\"{}\"", exe.display()),
         "/SC",
@@ -2341,11 +2385,188 @@ fn launch_task_create_args(exe: &std::path::Path) -> Vec<String> {
     .collect()
 }
 
+/// The settings of the launch-at-login task that `schtasks` has no switch
+/// for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct LaunchSettings {
+    /// It starts while the PC runs on battery power.
+    starts_on_battery: bool,
+    /// It runs on when the PC changes over to battery power.
+    stays_on_battery: bool,
+    /// How long it may run, as ISO 8601; "PT0S" is no time limit.
+    time_limit: String,
+}
+
+impl LaunchSettings {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn wanted() -> Self {
+        Self {
+            starts_on_battery: true,
+            stays_on_battery: true,
+            time_limit: "PT0S".into(),
+        }
+    }
+}
+
+/// What [`update_launch_task_with`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum LaunchTask {
+    AsWanted,
+    Created,
+    Updated,
+    /// The task is there, but without [`LaunchSettings::wanted`]. It stays,
+    /// and the next start tries again.
+    NotUpdated(String),
+}
+
+/// `create` the launch task if it is missing, and `set` its settings, also
+/// those of a task that is there already. Everything else in such a task
+/// stays as it is, and no task is taken away here.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn update_launch_task_with(
+    exists: impl FnOnce() -> Result<bool, String>,
+    create: impl FnOnce() -> Result<(), String>,
+    set: impl FnOnce() -> Result<bool, String>,
+) -> Result<LaunchTask, String> {
+    let there = exists()?;
+    if !there {
+        create()?;
+    }
+    Ok(match set() {
+        Err(e) => LaunchTask::NotUpdated(e),
+        Ok(_) if !there => LaunchTask::Created,
+        Ok(true) => LaunchTask::Updated,
+        Ok(false) => LaunchTask::AsWanted,
+    })
+}
+
 #[cfg(windows)]
-fn create_launch_task() -> Result<(), String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("Failed to resolve the app path: {}", e))?;
-    let args = launch_task_create_args(&exe);
+fn read_launch_settings(
+    settings: &windows::Win32::System::TaskScheduler::ITaskSettings,
+) -> windows::core::Result<LaunchSettings> {
+    use windows::Win32::Foundation::VARIANT_BOOL;
+
+    let mut no_start = VARIANT_BOOL::default();
+    let mut stop = VARIANT_BOOL::default();
+    let mut time_limit = windows::core::BSTR::new();
+    // SAFETY: every pointer is to a local of the type that the getter writes.
+    unsafe {
+        settings.DisallowStartIfOnBatteries(&mut no_start)?;
+        settings.StopIfGoingOnBatteries(&mut stop)?;
+        settings.ExecutionTimeLimit(&mut time_limit)?;
+    }
+    Ok(LaunchSettings {
+        starts_on_battery: !no_start.as_bool(),
+        stays_on_battery: !stop.as_bool(),
+        time_limit: time_limit.to_string(),
+    })
+}
+
+/// The root folder of the Task Scheduler. COM must be up on this thread.
+#[cfg(windows)]
+fn task_folder() -> windows::core::Result<windows::Win32::System::TaskScheduler::ITaskFolder> {
+    use windows::core::BSTR;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+    use windows::Win32::System::Variant::VARIANT;
+
+    let none = VARIANT::default();
+    // SAFETY: plain calls; empty variants mean this computer and this user.
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        service.Connect(&none, &none, &none, &none)?;
+        service.GetFolder(&BSTR::from("\\"))
+    }
+}
+
+/// Give the task `name` [`LaunchSettings::wanted`]; `false` if it has them.
+/// The rest of its definition is registered again as it was read, and only
+/// over a task that is still there. No file is involved, as `schtasks /Create
+/// /XML` would need one.
+#[cfg(windows)]
+fn set_launch_settings_here(name: &str) -> windows::core::Result<bool> {
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::E_UNEXPECTED;
+    use windows::Win32::System::TaskScheduler::{ITaskSettings, TASK_LOGON_TYPE, TASK_UPDATE};
+    use windows::Win32::System::Variant::VARIANT;
+
+    let wanted = LaunchSettings::wanted();
+    let check = |settings: &ITaskSettings| {
+        if read_launch_settings(settings)? == wanted {
+            Ok(())
+        } else {
+            Err(windows::core::Error::from(E_UNEXPECTED))
+        }
+    };
+    let name = BSTR::from(name);
+    let none = VARIANT::default();
+    let folder = task_folder()?;
+    // SAFETY: plain calls on interfaces held here, and a pointer to a local.
+    // Empty variants leave the task's user as the definition names him.
+    unsafe {
+        let definition = folder.GetTask(&name)?.Definition()?;
+        let settings = definition.Settings()?;
+        if read_launch_settings(&settings)? == wanted {
+            return Ok(false);
+        }
+        settings.SetDisallowStartIfOnBatteries((!wanted.starts_on_battery).into())?;
+        settings.SetStopIfGoingOnBatteries((!wanted.stays_on_battery).into())?;
+        settings.SetExecutionTimeLimit(&BSTR::from(wanted.time_limit.as_str()))?;
+        check(&settings)?;
+        let mut logon = TASK_LOGON_TYPE::default();
+        definition.Principal()?.LogonType(&mut logon)?;
+        folder.RegisterTaskDefinition(
+            &name,
+            &definition,
+            TASK_UPDATE.0,
+            &none,
+            &none,
+            logon,
+            &none,
+        )?;
+        check(&folder.GetTask(&name)?.Definition()?.Settings()?)?;
+    }
+    Ok(true)
+}
+
+/// Run `work` with COM up, on a thread of its own: COM belongs to a thread,
+/// and the caller waits [`SCHTASKS_LIMIT`] at most, as for `schtasks`.
+#[cfg(windows)]
+fn on_com_thread<T: Send + 'static>(
+    work: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    let (answer, answered) = std::sync::mpsc::channel();
+    crate::utils::run_on_helper_for("birdo-launch-task", SCHTASKS_LIMIT, move || {
+        // Of an error only the code is kept: the error itself can hold an
+        // interface, and its text the name of the user.
+        // SAFETY: this thread is ours alone.
+        let up = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok();
+        let result = up.map_err(|e| e.code()).and_then(|()| {
+            let result = work().map_err(|e| e.code());
+            // SAFETY: no interface is left, neither of `work` nor of its error.
+            unsafe { CoUninitialize() };
+            result
+        });
+        let _ = answer.send(result.map_err(|code| format!("error {code}")));
+    });
+    answered
+        .try_recv()
+        .unwrap_or_else(|_| Err(format!("no answer within {SCHTASKS_LIMIT:?}")))
+}
+
+#[cfg(windows)]
+fn set_launch_settings(name: &str) -> Result<bool, String> {
+    let name = name.to_owned();
+    on_com_thread(move || set_launch_settings_here(&name))
+}
+
+#[cfg(windows)]
+fn create_launch_task(name: &str, exe: &std::path::Path) -> Result<(), String> {
+    let args = launch_task_create_args(name, exe);
     let out = schtasks(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     if !out.status.success() {
         return Err(format!(
@@ -2359,8 +2580,33 @@ fn create_launch_task() -> Result<(), String> {
 /// schtasks error text is localized, so existence is probed by exit code
 /// rather than by parsing "cannot find" out of its stderr.
 #[cfg(windows)]
-fn launch_task_exists() -> Result<bool, String> {
-    Ok(schtasks(&["/Query", "/TN", LAUNCH_TASK])?.status.success())
+fn launch_task_exists(name: &str) -> Result<bool, String> {
+    Ok(schtasks(&["/Query", "/TN", name])?.status.success())
+}
+
+/// The start-up look at the launch task.
+#[cfg(windows)]
+fn update_launch_task(name: &str, exe: &std::path::Path) -> Result<LaunchTask, String> {
+    update_launch_task_with(
+        || launch_task_exists(name),
+        || create_launch_task(name, exe),
+        || set_launch_settings(name),
+    )
+}
+
+/// The toggle: the task is made, whether or not one is there.
+#[cfg(windows)]
+fn make_launch_task(name: &str, exe: &std::path::Path) -> Result<LaunchTask, String> {
+    update_launch_task_with(
+        || Ok(false),
+        || create_launch_task(name, exe),
+        || set_launch_settings(name),
+    )
+}
+
+#[cfg(windows)]
+fn this_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("Failed to resolve the app path: {}", e))
 }
 
 /// Windows launch-at-login via a logon-triggered Scheduled Task.
@@ -2381,9 +2627,11 @@ fn set_autostart_windows(app: &AppHandle, enabled: bool) -> Result<(), String> {
     }
 
     if enabled {
-        create_launch_task()?;
+        if let LaunchTask::NotUpdated(e) = make_launch_task(LAUNCH_TASK, &this_exe()?)? {
+            tracing::warn!("Could not update the launch-at-login task: {}", e);
+        }
         tracing::info!("Registered elevated launch-at-login task");
-    } else if launch_task_exists()? {
+    } else if launch_task_exists(LAUNCH_TASK)? {
         let out = schtasks(&["/Delete", "/F", "/TN", LAUNCH_TASK])?;
         if !out.status.success() {
             return Err(format!(
@@ -2402,17 +2650,22 @@ fn set_autostart_windows(app: &AppHandle, enabled: bool) -> Result<(), String> {
 /// uninstall; nothing re-created it while the toggle still read ON, so the
 /// next boot did not start BirdoVPN and an auto-connect user booted
 /// unprotected. Called at every start with the setting on, off the main
-/// thread (schtasks is a process); a task that exists is left exactly as it
-/// is.
+/// thread (schtasks is a process); a task that exists only gets its
+/// [`LaunchSettings`].
 #[cfg(windows)]
 pub fn restore_launch_at_login_task() {
-    std::thread::spawn(|| match launch_task_exists() {
-        Ok(true) => {}
-        Ok(false) => match create_launch_task() {
-            Ok(()) => tracing::info!("Re-created the missing launch-at-login task"),
-            Err(e) => tracing::warn!("Could not re-create the launch-at-login task: {}", e),
-        },
-        Err(e) => tracing::warn!("Could not check the launch-at-login task: {}", e),
+    std::thread::spawn(|| {
+        let updated = this_exe().and_then(|exe| update_launch_task(LAUNCH_TASK, &exe));
+        match updated {
+            Ok(LaunchTask::AsWanted) => {}
+            Ok(LaunchTask::Created) => {
+                tracing::info!("Re-created the missing launch-at-login task")
+            }
+            Ok(LaunchTask::Updated) => tracing::info!("Updated the launch-at-login task"),
+            Ok(LaunchTask::NotUpdated(e)) | Err(e) => {
+                tracing::warn!("Could not update the launch-at-login task: {}", e)
+            }
+        }
     });
 }
 
@@ -2438,6 +2691,10 @@ mod tests {
         assert!(verify_hmac(data, &expected.to_uppercase(), key));
         // one flipped bit in the stored tag is a tamper
         assert!(!verify_hmac(data, &expected.replace("5bdc", "5bdd"), key));
+        // and what is no tag at all verifies nothing
+        for bad in ["", "zz", &expected[..62]] {
+            assert!(!verify_hmac(data, bad, key), "{bad:?}");
+        }
     }
 
     /// A settings file signed by a pre-multi-hop build must still verify via
@@ -2603,6 +2860,78 @@ mod tests {
         assert!(restored.notifications_enabled);
         assert_eq!(restored.preferred_server_id.as_deref(), Some("fra-1"));
         assert!(restored.auto_connect);
+    }
+
+    /// The always-on choice a give-up goes by is the one that is saved: noted
+    /// by every load, at the start of the app too, and by every save, each
+    /// under the settings lock, so an older read never lands on a newer save.
+    /// The stand-in defaults of a file that cannot be verified right now are
+    /// nobody's choice; the defaults that took the place of one set aside are
+    /// what is saved from then on.
+    #[test]
+    fn the_always_on_choice_is_the_one_that_is_saved() {
+        let with = |lockdown_mode: bool| AppSettings {
+            lockdown_mode,
+            ..AppSettings::default()
+        };
+        for on in [true, false] {
+            assert_eq!(saved_always_on(&Ok(Loaded::Saved(with(on)))), Some(on));
+            assert_eq!(
+                saved_always_on(&Ok(Loaded::Quarantined(with(on)))),
+                Some(on)
+            );
+            assert_eq!(saved_always_on(&Ok(Loaded::Unverified(with(on)))), None);
+            assert_eq!(saved_always_on(&Ok(Loaded::AdminOwned(with(on)))), None);
+        }
+        let unreadable = Err(LoadError::Other("x".into()));
+        assert_eq!(saved_always_on(&unreadable), None);
+
+        let source = include_str!("settings.rs").replace('\r', "");
+        for (signature, work, note) in [
+            (
+                "fn load_settings(app: &AppHandle) -> Result<Loaded, LoadError> {",
+                "load_at(&path, &OsKeys::new(&path))",
+                "killswitch::always_on_chosen(always_on);",
+            ),
+            (
+                "fn save_settings_inner(",
+                "write_signed(&path, settings, &OsKeys::new(&path))?;",
+                "killswitch::always_on_chosen(settings.lockdown_mode);",
+            ),
+        ] {
+            let body = &source[source.find(signature).expect(signature)..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let at = |needle: &str| body.find(needle).expect(needle);
+            assert!(at("let _write = SETTINGS_WRITE.lock();") < at(work));
+            assert!(at(work) < at(note), "{signature}");
+        }
+    }
+
+    /// The always-on kill switch is one of them when it was switched ON: a
+    /// rebuild that could not take it leaves the session without it, and the
+    /// switch must show that. An OFF waits for the next connection by design, so
+    /// a rebuild that failed, for whatever other change, does not undo it. A
+    /// choice made since stands.
+    #[test]
+    fn a_revert_puts_always_on_back_to_off_and_never_back_to_on() {
+        let with = |lockdown_mode: bool| AppSettings {
+            lockdown_mode,
+            ..AppSettings::default()
+        };
+        let revert = |current: bool, good: bool, attempted: bool| {
+            with_tunnel_settings_of(with(current), &with(good), &with(attempted)).lockdown_mode
+        };
+        assert!(!revert(true, false, true), "an ON that could not be taken");
+        assert!(
+            !revert(false, true, false),
+            "an OFF for the next connection"
+        );
+        // Switched since, or not part of it: what is saved stands.
+        assert!(!revert(false, false, true));
+        assert!(!revert(false, true, true));
+        assert!(revert(true, false, false));
+        assert!(revert(true, true, false));
+        assert!(revert(true, true, true));
     }
 
     /// WIN3-009 item 3: a revert puts back only what the failed change moved.
@@ -3008,6 +3337,11 @@ mod tests {
             "unverified defaults must not switch the log on"
         );
         assert!(!file_logging_for_session(None, false));
+        // The load at launch says that of them.
+        let source = include_str!("settings.rs");
+        let load = &source[source.find("pub fn load_startup_settings(").unwrap()..];
+        let load = &load[..load.find("Loaded::Quarantined").unwrap()];
+        assert!(load.contains("Loaded::AdminOwned(settings)) => (Some(settings), false),"));
     }
 
     /// MR-808 (review F4): a quarantine resets every setting to its default
@@ -3169,9 +3503,10 @@ mod tests {
     /// the uninstaller removes.
     #[test]
     fn the_launch_task_is_elevated_at_logon_with_a_quoted_path() {
-        let args = launch_task_create_args(std::path::Path::new(
-            r"C:\Program Files\BirdoVPN\BirdoVPN.exe",
-        ));
+        let args = launch_task_create_args(
+            LAUNCH_TASK,
+            std::path::Path::new(r"C:\Program Files\BirdoVPN\BirdoVPN.exe"),
+        );
         assert_eq!(
             args,
             [
@@ -3198,6 +3533,118 @@ mod tests {
             .rfind(".autostart")
             .expect("only with the setting on");
         assert!(repair - gate < 200, "the repair is gated on the setting");
+    }
+
+    /// What the start-up look does, and which of its steps ran.
+    fn update_steps(
+        exists: Result<bool, String>,
+        create: Result<(), String>,
+        set: Result<bool, String>,
+    ) -> (Result<LaunchTask, String>, Vec<&'static str>) {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let step = |name| ran.borrow_mut().push(name);
+        let result = update_launch_task_with(
+            || {
+                step("exists");
+                exists
+            },
+            || {
+                step("create");
+                create
+            },
+            || {
+                step("set");
+                set
+            },
+        );
+        (result, ran.into_inner())
+    }
+
+    /// The start-up look sets the settings of every launch task: of one that
+    /// is there already and of one it makes.
+    #[test]
+    fn a_start_sets_the_settings_of_the_launch_task() {
+        let no = || Err::<(), String>("no".into());
+        let (result, ran) = update_steps(Ok(true), no(), Ok(true));
+        assert_eq!(result, Ok(LaunchTask::Updated));
+        assert_eq!(ran, ["exists", "set"], "it is not made again");
+        let (result, ran) = update_steps(Ok(true), no(), Ok(false));
+        assert_eq!(result, Ok(LaunchTask::AsWanted));
+        assert_eq!(ran, ["exists", "set"]);
+        let (result, ran) = update_steps(Ok(false), Ok(()), Ok(true));
+        assert_eq!(result, Ok(LaunchTask::Created));
+        assert_eq!(ran, ["exists", "create", "set"]);
+
+        // What fails is said, and does not cost the task.
+        for there in [true, false] {
+            let (result, _) = update_steps(Ok(there), Ok(()), Err("x".into()));
+            assert_eq!(result, Ok(LaunchTask::NotUpdated("x".into())));
+        }
+        let (result, ran) = update_steps(Err("x".into()), Ok(()), Ok(true));
+        assert_eq!(result, Err("x".into()));
+        assert_eq!(ran, ["exists"]);
+        let (result, ran) = update_steps(Ok(false), no(), Ok(true));
+        assert_eq!(result, Err("no".into()));
+        assert_eq!(ran, ["exists", "create"]);
+    }
+
+    /// The Windows half, read as text, because it runs only there. The three
+    /// settings are compared before anything is written, each one is set, and
+    /// they are read back before and after the write, which is an update of a
+    /// task that is there. The toggle and the start-up look both set them,
+    /// within the time limit of a `schtasks` call, and only the toggle takes
+    /// the task away.
+    #[test]
+    fn three_settings_of_the_launch_task_change_and_nothing_else() {
+        let source = include_str!("settings.rs").replace('\r', "");
+        let of = |name: &str| {
+            let from = source.find(&format!("fn {name}")).expect(name);
+            let rest = &source[from..];
+            rest[..rest.find("\n}\n").expect(name)].to_string()
+        };
+        let set = of("set_launch_settings_here(");
+        let mut last = 0;
+        for step in [
+            "if read_launch_settings(&settings)? == wanted {",
+            "settings.SetDisallowStartIfOnBatteries((!wanted.starts_on_battery).into())?;",
+            "settings.SetStopIfGoingOnBatteries((!wanted.stays_on_battery).into())?;",
+            "settings.SetExecutionTimeLimit(&BSTR::from(wanted.time_limit.as_str()))?;",
+            "check(&settings)?;",
+            "definition.Principal()?.LogonType(&mut logon)?;",
+            "folder.RegisterTaskDefinition(",
+            "TASK_UPDATE.0,",
+            "check(&folder.GetTask(&name)?.Definition()?.Settings()?)?;",
+        ] {
+            let at = set.find(step).expect(step);
+            assert!(last < at, "{step}");
+            last = at;
+        }
+        assert_eq!(set.matches("settings.Set").count(), 3);
+
+        // The settings lock is held meanwhile: no call without a time limit.
+        let limited = r#"run_on_helper_for("birdo-launch-task", SCHTASKS_LIMIT, move || {"#;
+        assert!(of("on_com_thread<").contains(limited));
+        assert!(of("set_launch_settings(").contains("on_com_thread(move || "));
+
+        let update = of("update_launch_task(");
+        assert!(update.contains("|| launch_task_exists(name),"));
+        for way in [update, of("make_launch_task(")] {
+            assert!(way.contains("|| set_launch_settings(name),"));
+        }
+        let toggle = of("set_autostart_windows(");
+        assert!(toggle.contains("= make_launch_task(LAUNCH_TASK, &this_exe()?)? {"));
+        let start = of("restore_launch_at_login_task(");
+        assert!(start.contains("update_launch_task(LAUNCH_TASK, &exe)"));
+        let own = &source[..source.find("\n#[cfg(test)]\nmod tests {").expect("tests")];
+        assert_eq!(own.matches("\"/Delete\"").count(), 1);
+        assert!(toggle.contains("\"/Delete\""));
+    }
+
+    #[test]
+    fn the_launch_task_runs_on_battery_power_and_without_a_time_limit() {
+        let wanted = LaunchSettings::wanted();
+        assert!(wanted.starts_on_battery && wanted.stays_on_battery);
+        assert_eq!(wanted.time_limit, "PT0S");
     }
 
     /// MR-2513: settings.json keeps the country of the server the user chose
@@ -3249,12 +3696,19 @@ mod tests {
         // Nothing to forget: nothing to write.
         assert!(!forget_account_choices(&mut settings));
 
-        // A route alone is still the account's.
-        let mut route_only = AppSettings {
-            multi_hop_exit_node_id: Some("is-1".into()),
-            ..AppSettings::default()
-        };
-        assert!(forget_account_choices(&mut route_only));
+        // Each of them alone is still the account's.
+        for (choice, value) in [
+            ("preferred_server_id", serde_json::json!("node-7")),
+            ("preferred_server_country", serde_json::json!("DE")),
+            ("multi_hop_entry_node_id", serde_json::json!("ch-1")),
+            ("multi_hop_exit_node_id", serde_json::json!("is-1")),
+            ("multi_hop_enabled", serde_json::json!(true)),
+        ] {
+            let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+            json[choice] = value;
+            let mut settings: AppSettings = serde_json::from_value(json).unwrap();
+            assert!(forget_account_choices(&mut settings), "{choice}");
+        }
     }
 
     /// REVIEW-WIN2-023: the account-boundary read-modify-write holds the
@@ -3828,6 +4282,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "the user's settings");
     }
 
+    /// The same on Linux and macOS: a file that cannot be moved aside is not
+    /// saved over. The user's settings would be gone, with no copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_that_cannot_move_the_file_aside_saves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // no mode keeps root out
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "the user's settings").unwrap();
+        let set_mode = |mode| {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o500);
+        let mut saved = false;
+        let failed = reset_over(&path, false, || {
+            saved = true;
+            Ok(())
+        });
+        set_mode(0o700);
+        assert!(failed.is_err() && !saved, "saved over it: {failed:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the user's settings");
+    }
+
     /// The other side: while a key source cannot be read right now, the key
     /// may be in it. Nothing is touched, and saves wait (`settings_unverified`).
     #[test]
@@ -3952,6 +4433,54 @@ mod tests {
                 "{command} does its work on the async runtime"
             );
         }
+    }
+
+    /// Stealth Mode turned off reaches the session on record once it is saved:
+    /// a save that failed put the switch back on. The answer does not wait for
+    /// it.
+    #[test]
+    fn stealth_turned_off_reaches_the_session_once_it_is_saved() {
+        // A Windows checkout has CRLF endings (core.autocrlf).
+        let source = include_str!("settings.rs").replace('\r', "");
+        let save = &source[source.find("pub async fn save_settings(").unwrap()..];
+        let save = &save[..save.find("\n}\n").unwrap()];
+        let mut from = 0;
+        for step in [
+            "let stealth_off = !settings.stealth_mode;",
+            "save_settings_blocking(&app, &settings)).await?;",
+            "if stealth_off {",
+            "tauri::async_runtime::spawn(async move {",
+            "ar.stealth_turned_off().await;",
+            "Ok(saved)",
+        ] {
+            let at = save[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early: {save}"));
+        }
+    }
+
+    /// A session without Stealth Mode, because the plan does not include it.
+    /// The switch is turned off in it, and a later change cannot be applied:
+    /// only that change is put back, and Stealth Mode stays off.
+    #[tokio::test]
+    async fn a_failed_change_does_not_turn_stealth_mode_on_again() {
+        use std::sync::Arc;
+        let vm = Arc::new(crate::vpn::VpnManager::new());
+        let api = Arc::new(crate::api::BirdoApi::new());
+        let ar = crate::vpn::AutoReconnectService::new(Arc::clone(&vm), api);
+        let with = |stealth_mode: bool, wireguard_mtu: u16| AppSettings {
+            stealth_mode,
+            wireguard_mtu,
+            ..AppSettings::default()
+        };
+        vm.connected_for_test(false, true).await;
+        ar.store_connected_settings(Some(with(true, 1420))).await;
+
+        ar.stealth_turned_off().await;
+        let attempted = with(false, 1280);
+        let good = ar.connected_settings().await.expect("on record");
+        let restored = with_tunnel_settings_of(attempted.clone(), &good, &attempted);
+        assert!(!restored.stealth_mode, "as the user left it");
+        assert_eq!(restored.wireguard_mtu, 1420, "the change is put back");
     }
 
     /// For a quarantine that writes nothing: there is nothing to sign.
@@ -4729,5 +5258,159 @@ mod root_write_tests {
             hex::encode(KEY)
         );
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
+    }
+}
+
+/// The launch task on a real Windows, under names of the tests' own. Both
+/// need an administrator, the second one also a desktop he is signed in at.
+#[cfg(all(test, windows))]
+mod launch_task_tests {
+    use super::*;
+    use windows::core::BSTR;
+    use windows::Win32::System::TaskScheduler::{IRegisteredTask, TASK_STATE_RUNNING};
+
+    /// A scheduled task that is taken away at the end of the test.
+    struct Task(String);
+
+    impl Task {
+        /// The task as `schtasks` makes it.
+        fn plain(what: &str) -> Self {
+            let task = Self(format!("BirdoVPN test {what} {}", std::process::id()));
+            create_launch_task(&task.0, &exe()).expect("schtasks makes the task");
+            task
+        }
+
+        fn delete(&self) {
+            let _ = schtasks(&["/Delete", "/F", "/TN", &self.0]);
+        }
+
+        fn read<T: Send + 'static>(
+            &self,
+            what: impl FnOnce(IRegisteredTask) -> windows::core::Result<T> + Send + 'static,
+        ) -> T {
+            let name = self.0.clone();
+            // SAFETY: a plain call on an interface held here.
+            on_com_thread(move || what(unsafe { task_folder()?.GetTask(&BSTR::from(name))? }))
+                .expect("the task can be read")
+        }
+
+        fn settings(&self) -> LaunchSettings {
+            // SAFETY: as in `read`.
+            self.read(|task| read_launch_settings(&unsafe { task.Definition()?.Settings()? }))
+        }
+
+        fn xml(&self) -> String {
+            // SAFETY: as in `read`.
+            self.read(|task| Ok(unsafe { task.Xml()? }.to_string()))
+        }
+
+        /// Who owns the task and who may do what with it (owner, group, DACL).
+        fn security(&self) -> String {
+            // SAFETY: as in `read`.
+            self.read(|task| Ok(unsafe { task.GetSecurityDescriptor(1 | 2 | 4)? }.to_string()))
+        }
+
+        fn runs(&self) -> bool {
+            // SAFETY: as in `read`.
+            self.read(|task| unsafe { task.State() }) == TASK_STATE_RUNNING
+        }
+    }
+
+    impl Drop for Task {
+        fn drop(&mut self) {
+            let _ = schtasks(&["/End", "/TN", &self.0]);
+            self.delete();
+        }
+    }
+
+    /// A program that needs no arguments and runs until it is ended.
+    fn exe() -> PathBuf {
+        let windows = std::env::var_os("SystemRoot").expect("SystemRoot");
+        PathBuf::from(windows).join(r"System32\cmd.exe")
+    }
+
+    /// The lines that only one of two definitions has: "-" of the first one,
+    /// "+" of the second one.
+    fn differences(first: &str, second: &str) -> Vec<String> {
+        let only = |sign: char, a: &str, b: &str| {
+            let of_b: Vec<_> = b.lines().map(str::trim).collect();
+            let of_a = a.lines().map(str::trim);
+            of_a.filter(|line| !of_b.contains(line))
+                .map(|line| format!("{sign}{line}"))
+                .collect::<Vec<_>>()
+        };
+        [only('-', first, second), only('+', second, first)].concat()
+    }
+
+    #[test]
+    #[ignore = "makes scheduled tasks: needs an administrator on Windows"]
+    fn a_launch_task_that_is_there_gets_its_settings_on_windows() {
+        // A start with a task that is there.
+        let task = Task::plain("settings");
+        println!("made: {:?}", task.settings());
+        assert_ne!(task.settings(), LaunchSettings::wanted());
+        let (xml, security) = (task.xml(), task.security());
+        println!("{security}");
+        let updated = update_launch_task(&task.0, &exe());
+        assert_eq!(updated, Ok(LaunchTask::Updated));
+        println!("updated: {:?}", task.settings());
+        assert_eq!(task.settings(), LaunchSettings::wanted());
+
+        // Nothing else has changed: who owns it, who may do what with it, what
+        // it runs, when and with which rights, and its other settings.
+        assert_eq!(task.security(), security);
+        let after = task.xml();
+        assert!(after.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        let changes = differences(&xml, &after);
+        println!("{changes:#?}");
+        let others = changes.iter().filter(|line| {
+            ![
+                "<DisallowStartIfOnBatteries>",
+                "<StopIfGoingOnBatteries>",
+                "<ExecutionTimeLimit>",
+            ]
+            .iter()
+            .any(|name| line[1..].starts_with(name))
+        });
+        assert_eq!(others.count(), 0);
+
+        // The next start finds nothing to do.
+        let updated = update_launch_task(&task.0, &exe());
+        assert_eq!(updated, Ok(LaunchTask::AsWanted));
+
+        // The toggle over a task that is there, and a start without one.
+        create_launch_task(&task.0, &exe()).expect("schtasks makes the task");
+        assert_ne!(task.settings(), LaunchSettings::wanted());
+        let made = make_launch_task(&task.0, &exe());
+        assert_eq!(made, Ok(LaunchTask::Created));
+        assert_eq!(task.settings(), LaunchSettings::wanted());
+        task.delete();
+        assert_eq!(launch_task_exists(&task.0), Ok(false));
+        let updated = update_launch_task(&task.0, &exe());
+        assert_eq!(updated, Ok(LaunchTask::Created));
+        assert_eq!(task.settings(), LaunchSettings::wanted());
+
+        // A task that was taken away meanwhile does not come back.
+        task.delete();
+        assert!(set_launch_settings(&task.0).is_err());
+        assert_eq!(launch_task_exists(&task.0), Ok(false));
+    }
+
+    /// The app is the program of its own task while it updates it.
+    #[test]
+    #[ignore = "starts a scheduled task: needs an administrator at a desktop"]
+    fn a_running_program_stays_when_its_task_is_updated() {
+        let task = Task::plain("running");
+        let started = schtasks(&["/Run", "/TN", &task.0]).expect("schtasks runs");
+        assert!(started.status.success());
+        let since = std::time::Instant::now();
+        while !task.runs() {
+            assert!(since.elapsed().as_secs() < 20, "the task did not start");
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let updated = update_launch_task(&task.0, &exe());
+        assert_eq!(updated, Ok(LaunchTask::Updated));
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(task.runs(), "the task's program was ended");
     }
 }

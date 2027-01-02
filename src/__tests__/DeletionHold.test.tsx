@@ -164,6 +164,7 @@ beforeEach(() => {
   setConnectionState.mockReset();
   setCurrentServer.mockReset();
   mockStoreState.account.hasPassword = false;
+  mockStoreState.connectionState = 'connected';
   preflightResult = preflight(['account_number'], true);
   holdResult = () => Promise.resolve(HELD);
   listResult = () => Promise.resolve([]);
@@ -507,7 +508,7 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
 
   it('reads the list on opening; a listed hold: the date, "may not cancel", and Cancel deletion', async () => {
     listResult = () => Promise.resolve(listed);
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     expect(await screen.findByRole('alert')).toHaveTextContent(SIGN_OUT_FILED_ELSEWHERE);
     expect(SIGN_OUT_FILED_ELSEWHERE).toContain(`on ${holdTimeText(APPLY_AFTER)}`);
     expect(screen.getByRole('button', { name: 'Cancel deletion' })).toBeInTheDocument();
@@ -523,7 +524,7 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
     // What the dialog does with the 202: straight into the shared state.
     noteHeldDeletion({ id: HOLD_ID, applyAfter: APPLY_AFTER }, { filedHere: true, generation: heldDeletionGeneration() });
     listResult = () => Promise.reject(refusal('network_offline'));
-    render(<SignOutDialog open stillConnected onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     // No waiting on the read: the warning is in the first paint.
     expect(screen.getByRole('alert')).toHaveTextContent(SIGN_OUT_FILED_HERE);
     expect(SIGN_OUT_FILED_HERE).toBe(
@@ -540,12 +541,12 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
     noteHeldDeletion({ id: HOLD_ID, applyAfter: APPLY_AFTER }, { filedHere: true, generation: heldDeletionGeneration() });
     const answers = [() => Promise.resolve(listed), () => Promise.resolve([{ ...listed[0], id: 'cmother' }])];
     listResult = () => answers.shift()!();
-    const { unmount } = render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    const { unmount } = render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
     expect(getHeldDeletion()).toEqual({ id: HOLD_ID, applyAfter: APPLY_AFTER, filedHere: true });
     expect(screen.getByRole('alert')).toHaveTextContent(SIGN_OUT_FILED_HERE);
     unmount();
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(getHeldDeletion()?.id).toBe('cmother'));
     expect(getHeldDeletion()?.filedHere).toBe(false);
     expect(screen.getByRole('alert')).toHaveTextContent(SIGN_OUT_KEEPS_HOLD);
@@ -554,7 +555,7 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
   it('Sign out waits for the opening read, so the warning cannot be skipped by a fast click', async () => {
     const read = deferred<unknown>();
     listResult = () => read.promise;
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     const button = screen.getByRole('button', { name: 'Sign out' });
     expect(button).toBeDisabled();
     await act(async () => {
@@ -566,7 +567,8 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
   });
 
   it('without a hold (the read answered) it asks only the usual question', async () => {
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    mockStoreState.connectionState = 'disconnected';
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Sign out' })).toBeEnabled());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText(HOLD_UNCHECKED_CAUTION)).not.toBeInTheDocument();
@@ -579,7 +581,7 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
 
   it('L1: a read that fails and no hold known: the generic caution, and signing out is not blocked', async () => {
     listResult = () => Promise.reject(refusal('network_offline'));
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Sign out' })).toBeEnabled());
     expect(screen.getByRole('note')).toHaveTextContent(
       "We couldn't check whether a deletion is waiting. Signing out may not cancel it. " +
@@ -599,7 +601,7 @@ describe('the Home sign-out dialog (SignOutDialog, opened from the Connect scree
     vi.useFakeTimers();
     try {
       listResult = () => new Promise(() => {});
-      render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+      render(<SignOutDialog open onClose={() => {}} />);
       expect(screen.getByRole('button', { name: 'Sign out' })).toBeDisabled();
       await act(async () => {
         vi.advanceTimersByTime(HOLD_READ_WAIT_MS - 100);
@@ -627,7 +629,7 @@ describe('signing out with a hold filed here: the app cancels it first (M1)', ()
   async function openWithHoldFiledHere() {
     noteHeldDeletion({ id: HOLD_ID, applyAfter: APPLY_AFTER }, { filedHere: true, generation: heldDeletionGeneration() });
     listResult = () => Promise.resolve(listed);
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
     expect(getHeldDeletion()?.filedHere).toBe(true);
   }
@@ -703,7 +705,7 @@ describe('MR-2532: the Sign Out flow never refreshes', () => {
   it("the dialog's read and its cancel-first go in the Sign Out's mode", async () => {
     noteHeldDeletion({ id: HOLD_ID, applyAfter: APPLY_AFTER }, { filedHere: true, generation: heldDeletionGeneration() });
     listResult = () => Promise.resolve(listed);
-    render(<SignOutDialog open stillConnected onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
     expect(calls('list_pending_changes')[0]).toEqual(['list_pending_changes', { signingOut: true }]);
     await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
@@ -722,7 +724,7 @@ describe('MR-2532: the Sign Out flow never refreshes', () => {
 
   it('a read Rust did not send (no usable access token) is "could not check", never an expired session', async () => {
     listResult = notSent;
-    render(<SignOutDialog open stillConnected onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     expect(await screen.findByText(HOLD_UNCHECKED_CAUTION)).toBeInTheDocument();
     expect(expireSession).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
@@ -733,7 +735,7 @@ describe('MR-2532: the Sign Out flow never refreshes', () => {
     noteHeldDeletion({ id: HOLD_ID, applyAfter: APPLY_AFTER }, { filedHere: true, generation: heldDeletionGeneration() });
     listResult = () => Promise.resolve(listed);
     cancelResult = notSent;
-    render(<SignOutDialog open stillConnected onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
     await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
     expect(await screen.findByText(/The deletion is still scheduled/)).toBeInTheDocument();
@@ -752,7 +754,7 @@ describe('MR-2532: the Sign Out flow never refreshes', () => {
     listResult = () => Promise.resolve(listed);
     const answers = [notSent, () => Promise.resolve({ cancelled: true, alreadyGone: false })];
     cancelResult = () => answers.shift()!();
-    render(<SignOutDialog open stillConnected onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
     await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
     expect(await screen.findByText(/The deletion is still scheduled/)).toBeInTheDocument();
@@ -1088,7 +1090,7 @@ describe('overlapping list reads (LOW-2): a dropped answer is not "answered"', (
     const newerRead = deferred<unknown>();
     const answers = [() => openingRead.promise, () => newerRead.promise];
     listResult = () => (answers.shift() ?? (() => new Promise(() => {})))();
-    render(<SignOutDialog open stillConnected={false} onClose={() => {}} />);
+    render(<SignOutDialog open onClose={() => {}} />);
     await waitFor(() => expect(calls('list_pending_changes')).toHaveLength(1));
     act(() => {
       void refreshHeldDeletion();

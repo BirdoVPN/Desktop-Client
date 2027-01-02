@@ -429,6 +429,32 @@ describe('useAppStore', () => {
       expect(useAppStore.getState().giveUp).toEqual({ kind: 'never_established', attempts: 0 })
     })
 
+    it('says that the block went with the session for as long as that error stands (MR-3622)', () => {
+      const ended = {
+        state: 'error',
+        kill_switch_lifted: true,
+        error: { code: 'evicted', message: 'x', retryable: false, retry_after_secs: null },
+      }
+      const block = () => {
+        const s = useAppStore.getState()
+        return [s.killSwitchEnding, s.killSwitchLifted]
+      }
+      const going = { ...ended, kill_switch_lifted: false, kill_switch_ending: true, kill_switch_blocking: true }
+      useAppStore.getState().applyVpnStatus(status({ ...going, seq: 1 }))
+      expect(block()).toEqual([true, false])
+      useAppStore.getState().applyVpnStatus(status({ ...ended, seq: 2 }))
+      expect(block()).toEqual([false, true])
+      useAppStore.getState().applyVpnStatus(status({ state: 'connecting', seq: 3 }))
+      expect(block()).toEqual([false, false])
+
+      for (const last of [going, ended]) {
+        useAppStore.getState().applyVpnStatus(status({ ...last, seq: useAppStore.getState().statusSeq + 1 }))
+        expect(block()).toEqual([last === going, last === ended])
+        useAppStore.getState().setConnectionState('disconnected')
+        expect(block()).toEqual([false, false])
+      }
+    })
+
     it('an error that ends no recovery is not a give-up, whatever came before it', () => {
       useAppStore.getState().applyVpnStatus(status({ state: 'reconnecting', seq: 1 }))
       useAppStore.getState().applyVpnStatus(

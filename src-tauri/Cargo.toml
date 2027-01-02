@@ -77,11 +77,25 @@ erased-serde = "0.4"  # H-1: trait-object serialization for retry interceptor
 
 # HTTP client
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "cookies"], default-features = false }
+# The reqwest tauri-plugin-updater builds its client with, for the one trait
+# that client's name lookup takes (`UpdaterDns` in src/commands/updater.rs) and
+# for the second try of its TLS connections (src/api/key_exchange.rs).
+# No features of its own: it is the crate the plugin already compiles, no new
+# lock entry. It must be the plugin's major version; the build fails otherwise.
+reqwest-updater = { package = "reqwest", version = "0.13", default-features = false }
 
 # TLS certificate pinning (CA-chain SPKI — see src/api/cert_pin.rs).
 # Pinned to the same rustls (0.23, ring provider) reqwest's rustls-tls uses so the
 # custom ClientConfig type matches `use_preconfigured_tls`.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# `aws_lc_rs` is there for one thing, the X25519MLKEM768 key exchange
+# (src/api/key_exchange.rs); everything else stays with ring. It brings
+# aws-lc-sys, a C and assembly build that needs a C compiler and, on Windows,
+# uses the assembly objects the crate ships instead of NASM.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12", "logging"] }
+# The second try of a TLS connection (src/api/key_exchange.rs): the two traits
+# of reqwest's `connector_layer`. Both are in the graph already.
+tower-layer = "0.3"
+tower-service = "0.3"
 # 1.0 (2026-10): 0.26.11 was a semver-trick shim whose entire API was
 # `pub use parent::TLS_SERVER_ROOTS` with `parent` = webpki-roots "1".
 # This is the Mozilla root store the WebPKI verifier in cert_pin.rs and
@@ -280,9 +294,12 @@ windows = { version = "0.62", features = [
     "Win32_System_DataExchange", # clipboard for copy_sensitive (MR-1723)
     "Win32_System_JobObjects",   # xray in a kill-on-close job (W1-005)
     "Win32_System_Memory",       # the clipboard's GlobalAlloc buffers (MR-1723)
+    "Win32_System_Ole",          # VARIANT, for the Task Scheduler's calls
     "Win32_System_Power",        # resume notifications (W1-003)
     "Win32_System_SystemInformation", # boot marker for the route journal (W1-041)
+    "Win32_System_TaskScheduler", # the launch-at-login task's settings
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_Registry",
     "Win32_System_Rpc",
     "Win32_UI_WindowsAndMessaging",

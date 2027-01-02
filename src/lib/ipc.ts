@@ -14,7 +14,7 @@
  * makes. `pick()` reads the camelCase key and then the snake_case one for every
  * field, so the UI is correct under either.
  */
-import type { Server } from '@/store/app-store';
+import type { Server, SessionEndedReason } from '@/store/app-store';
 
 // ── Errors ─────────────────────────────────────────────────────────────────
 
@@ -26,9 +26,16 @@ export type IpcErrorCode =
   | 'session_expired'
   | 'revoked'
   | 'evicted'
+  | 'session_lost'
   | 'quota_exceeded'
   | 'device_limit'
   | 'subscription_required'
+  // MR-3510: the plan does not include the Multi-Hop route.
+  | 'multi_hop_not_in_plan'
+  // Its two servers are in one country; only the exit of a
+  // live route was to change.
+  | 'multi_hop_same_country'
+  | 'multi_hop_exit_change'
   | 'upgrade_required'
   | 'rate_limited'
   | 'invalid_credentials'
@@ -66,6 +73,8 @@ export type IpcErrorCode =
   // MR-2672, `redeem_voucher` only: the server refused the code itself, and
   // `message` is Rust's sentence for why (the dialog shows it).
   | 'voucher_refused'
+  // A firewall or a policy on this computer would not let the handshake out.
+  | 'connection_blocked'
   | 'unknown';
 
 const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
@@ -75,9 +84,13 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'session_expired',
   'revoked',
   'evicted',
+  'session_lost',
   'quota_exceeded',
   'device_limit',
   'subscription_required',
+  'multi_hop_not_in_plan',
+  'multi_hop_same_country',
+  'multi_hop_exit_change',
   'upgrade_required',
   'rate_limited',
   'invalid_credentials',
@@ -111,6 +124,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<IpcErrorCode>([
   'registration_not_allowed',
   'email_not_verified',
   'voucher_refused',
+  'connection_blocked',
   'unknown',
 ]);
 
@@ -123,6 +137,8 @@ export interface IpcError {
   retry_after_secs: number | null;
   /** `account_restricted` only: when the pause ends and the review page's path. */
   restriction?: { until: string | null; appeal_path: string | null };
+  /** `rate_limited` only, for a connect over a limit of its own: the server's sentence, to be shown (MR-3654). */
+  server_sentence?: string;
 }
 
 type Obj = Record<string, unknown>;
@@ -162,6 +178,8 @@ export function toIpcError(e: unknown): IpcError {
         appeal_path: str(pick(e.restriction, 'appealPath', 'appeal_path')),
       };
     }
+    const sentence = str(pick(e, 'serverSentence', 'server_sentence'))?.trim();
+    if (code === 'rate_limited' && sentence) error.server_sentence = sentence;
     return error;
   }
   const message =
@@ -221,6 +239,23 @@ export interface VpnStatus {
   reconnectMax: number | null;
   killSwitchBlocking: boolean;
   /**
+   * MR-3622: the session has ended and takes the kill switch's block with it.
+   * `Ending`: the block is still up, its lift is not over. `Lifted`: it was up
+   * and is gone. Neither: there was none, or it stays.
+   */
+  killSwitchEnding: boolean;
+  killSwitchLifted: boolean;
+  /**
+   * The block stays up while this session is connected: the always-on mode as
+   * the session has it, not as it is saved. `null` = not said.
+   */
+  killSwitchAlwaysOn: boolean | null;
+  /**
+   * MR-3329: that block is one this start put back after a run that ended
+   * without lifting it (macOS), and no connection has taken it over yet.
+   */
+  killSwitchHeldOver: boolean;
+  /**
    * `undefined` = the field was ABSENT (a pre-v2 backend), which must not be
    * read as "no error": it would wipe the error a failed command just reported.
    */
@@ -250,12 +285,17 @@ export interface VpnStatus {
   /**
    * This session was asked for with Stealth Mode and runs without it, because
    * the plan does not include it. Every other reason ends the connect in an
-   * error. Home says it while the switch is on (`selectStealthNotInPlan`).
+   * error. Home says it while the switch is on (`selectWithoutStealth`).
    */
   stealthNotInPlan: boolean;
   quantumActive: boolean;
   /** `undefined` = unknown (older backend), never "fine" — see Dashboard's banner. */
   dnsDegraded: string[] | undefined;
+  /**
+   * Connected, and something other than BirdoVPN answers website names. `false`
+   * = not seen, which is not "protected".
+   */
+  namesElsewhere: boolean;
 }
 
 /**
@@ -307,6 +347,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
   const error = rawError === undefined ? undefined : rawError === null ? null : toIpcError(rawError);
 
   const blocking = pick(raw, 'killSwitchBlocking', 'kill_switch_blocking');
+  const alwaysOn = pick(raw, 'killSwitchAlwaysOn', 'kill_switch_always_on');
   const degraded = pick(raw, 'dnsDegraded', 'dns_degraded');
 
   return {
@@ -315,6 +356,10 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     reconnectAttempt: num(pick(raw, 'reconnectAttempt', 'reconnect_attempt')),
     reconnectMax: num(pick(raw, 'reconnectMax', 'reconnect_max')),
     killSwitchBlocking: bool(blocking, legacy?.blocking ?? false),
+    killSwitchEnding: bool(pick(raw, 'killSwitchEnding', 'kill_switch_ending')),
+    killSwitchLifted: bool(pick(raw, 'killSwitchLifted', 'kill_switch_lifted')),
+    killSwitchAlwaysOn: typeof alwaysOn === 'boolean' ? alwaysOn : null,
+    killSwitchHeldOver: bool(pick(raw, 'killSwitchHeldOver', 'kill_switch_held_over')),
     error,
     serverId: str(pick(raw, 'serverId', 'server_id')),
     serverOrigin: parseOrigin(pick(raw, 'serverOrigin', 'server_origin')),
@@ -331,6 +376,7 @@ export function parseVpnStatus(raw: unknown): VpnStatus | null {
     dnsDegraded: Array.isArray(degraded)
       ? degraded.filter((d): d is string => typeof d === 'string')
       : undefined,
+    namesElsewhere: bool(pick(raw, 'namesElsewhere', 'names_elsewhere')),
   };
 }
 
@@ -365,13 +411,29 @@ export function parseQuotaWarning(raw: unknown): { secondsRemaining: number | nu
 /**
  * `session-expired` (contract §3.3). An unrecognised reason is treated as expiry.
  * MR-2517: `deleted` when a refresh was refused after a deletion whose answer
- * was lost (MR-2370): the session went with the account.
+ * was lost (MR-2370): the session went with the account. MR-3300: the server's
+ * own code when it ended the sign-in itself and said why.
  */
-export function parseSessionExpired(raw: unknown): 'expired' | 'revoked' | 'deleted' {
-  if (!isObj(raw)) return 'expired';
-  if (raw.reason === 'revoked') return 'revoked';
-  if (raw.reason === 'deleted') return 'deleted';
-  return 'expired';
+export function parseSessionExpired(raw: unknown): SessionEndedReason {
+  const reason = isObj(raw) ? raw.reason : null;
+  return SESSION_ENDED_REASONS.find((known) => known === reason) ?? 'expired';
+}
+
+const SESSION_ENDED_REASONS: readonly SessionEndedReason[] = [
+  'expired',
+  'revoked',
+  'deleted',
+  'signed_out_session_limit',
+  'signed_out_device_conflict',
+];
+
+/** What was on and ended with the sign-in. The kill switch is named only if it was on. */
+export type EndedWithSignIn = 'vpn' | 'vpn_and_kill_switch';
+
+/** The same event: what ended with the sign-in, `null` when the VPN was off. */
+export function parseVpnEnded(raw: unknown): EndedWithSignIn | null {
+  if (!isObj(raw) || raw.vpnEnded !== true) return null;
+  return raw.killSwitchEnded === true ? 'vpn_and_kill_switch' : 'vpn';
 }
 
 /**

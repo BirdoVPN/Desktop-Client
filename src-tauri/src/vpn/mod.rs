@@ -9,6 +9,7 @@ pub mod birdo_pq; // AUDIT-C1: BirdoPQ v1 ML-KEM-1024 PSK derivation (twin of An
 pub mod buffer_pool; // FIX-2-4: Reduced to packet size constants only
 pub mod doh; // DNS-over-HTTPS resolver for SEC-002
 pub mod manager;
+pub mod name_watch; // Does something else answer website names while connected?
 pub mod network_events; // OS route/resume signals for reconnect — zero packets (W1-011)
 pub mod reconnect_policy; // Pure auto-reconnect decisions + circuit breaker (W1-029)
 pub mod relay_retry; // Where a session moves when its server leaves the pool (MR-2390)
@@ -90,8 +91,10 @@ mod wireguard_new;
 // Windows Filtering Platform for kill switch
 #[cfg(target_os = "windows")]
 pub mod wfp;
-// What the WFP session must contain, as testable data (W1-007/013/014)
-#[cfg(target_os = "windows")]
+// What the WFP session must contain, as testable data (W1-007/013/014).
+// Compiled into every test build too, so the Linux job runs its tests.
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) mod wfp_policy;
 
 // One-time heal of the netsh firewall rules builds <= 1.3.19 left (W1-036)
@@ -116,12 +119,28 @@ pub(crate) mod pf_policy;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod dns_hold;
 
+// A typed-in name server on the home network, as the general one of a
+// Linux machine with systemd-resolved, for the length of a session.
+#[cfg(target_os = "linux")]
+mod general_dns;
+
+// A name server the Linux session's DNS guard holds is refused by TCP
+// at once, so that systemd-resolved does not wait for it.
+#[cfg(target_os = "linux")]
+mod dns_refusal;
+
 // MR-740: the crash-recovery record of the routes a Linux/macOS session puts
 // via the physical gateway, which outlive the tunnel device. Root-only; the
 // next start removes what a killed session left. Compiled into every test
 // build too, so the Windows job runs its tests.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod route_journal;
+
+// MR-3329: the record that the macOS kill switch's block was up when a run
+// ended, so the next start puts it back instead of opening the machine.
+// Compiled into the Linux test build too, so its tests run there.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub mod block_record;
 
 // Re-export the new boringtun-based implementation
 pub use manager::VpnManager;
@@ -135,7 +154,10 @@ pub use wireguard_new::WgPrivateKey;
 // ADAPTIVE TRANSPORT: the establish-time handshake failure markers, re-exported
 // so commands::vpn::transport_fallback_reason can classify a failed connect
 // without wireguard_new becoming a public module.
-pub(crate) use wireguard_new::{ERR_HANDSHAKE_NO_RESPONSE, ERR_HANDSHAKE_RECV};
+pub(crate) use wireguard_new::{
+    ERR_HANDSHAKE_BLOCKED, ERR_HANDSHAKE_NO_RESPONSE, ERR_HANDSHAKE_NO_ROUTE,
+    ERR_HANDSHAKE_NO_ROUTE_OR_PF, ERR_HANDSHAKE_RECV,
+};
 
 /// Marks a connect that failed because the platform firewall (macOS pf)
 /// could not be enforced — the IPv6 leak block, or the kill switch letting
@@ -263,6 +285,35 @@ pub(crate) fn settle_scope(config: &mut crate::api::types::VpnConfig) -> Result<
         None => Vec::new(),
     };
     Ok(())
+}
+
+/// The routes into the tunnel for `config`: its scope, and one route for each
+/// name server of the VPN's own on a private address.
+///
+/// Such a server exists only inside the tunnel. The scope covers it, but Local
+/// Network Sharing sends the private ranges to the home router, and a network
+/// can have a route of its own over the same address; both are narrower than
+/// the scope's two halves. A route to exactly this address is narrower than
+/// either.
+///
+/// A name server the user has entered gets none: a private one is in the
+/// home network, where Local Network Sharing reaches it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn tunnel_routes(config: &crate::api::types::VpnConfig) -> Vec<String> {
+    let mut routes = config.allowed_ips.clone();
+    if config.custom_dns {
+        return routes;
+    }
+    for server in &config.dns {
+        let Ok(std::net::IpAddr::V4(ip)) = server.parse() else {
+            continue;
+        };
+        let route = format!("{ip}/32");
+        if dns_hold::is_lan_address(&ip.into()) && !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    routes
 }
 
 fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
@@ -401,6 +452,13 @@ pub mod dns_journal {
         #[cfg(target_os = "windows")]
         #[serde(default)]
         boot: Option<u64>,
+
+        /// Windows: the run that wrote this record. While it is alive, the
+        /// record is no leftover: another Windows user can start BirdoVPN
+        /// beside it. `None` in records older builds wrote.
+        #[cfg(target_os = "windows")]
+        #[serde(default)]
+        writer: Option<super::win_machine_state::Writer>,
 
         /// macOS: every enabled service `configure_dns` repointed, with the
         /// resolvers it had (empty = networksetup's "empty", i.e. back to DHCP).
@@ -546,15 +604,16 @@ pub mod dns_journal {
     ///
     /// Rewrite an unverified %APPDATA% journal for a takeover OUTSIDE the
     /// legacy-upgrade window (D6c): drop every route (nothing is deleted on an
-    /// unverified record) and heal every recorded adapter to DHCP / automatic
-    /// DNS rather than to its journal-supplied resolver values. `None` when the
-    /// bytes do not parse or the record does not serialise again: the caller
-    /// then takes nothing over and never falls back to the bytes as they are
-    /// (MR-2017).
+    /// unverified record) and the writer it names, and heal every recorded
+    /// adapter to DHCP / automatic DNS rather than to its journal-supplied
+    /// resolver values. `None` when the bytes do not parse or the record does
+    /// not serialise again: the caller then takes nothing over and never falls
+    /// back to the bytes as they are (MR-2017).
     #[cfg(windows)]
     fn sanitize_unverified_journal(bytes: &[u8]) -> Option<Vec<u8>> {
         let mut journal: DnsJournal = serde_json::from_slice(bytes).ok()?;
         journal.routes.clear();
+        journal.writer = None;
         for adapter in &mut journal.adapters {
             adapter.dns_servers.clear();
             adapter.dns_servers_v6.clear();
@@ -981,6 +1040,15 @@ pub mod dns_journal {
             self.unverified += 1;
         }
 
+        /// Both passes as one, for one [`settle`].
+        #[cfg(target_os = "linux")]
+        pub(super) fn and(mut self, other: Self) -> Self {
+            self.restored += other.restored;
+            self.unverified += other.unverified;
+            self.problems.extend(other.problems);
+            self
+        }
+
         /// The rule this type exists to carry: the record may be dropped only
         /// when nothing is left that it alone knows how to put back.
         pub(super) fn may_clear_journal(&self) -> bool {
@@ -1095,7 +1163,7 @@ pub mod dns_journal {
     /// baseline, so the older one is kept.
     ///
     /// Pure and free of `cfg` so the Windows job actually runs its tests; only
-    /// `record_macos` calls it outside them.
+    /// `record_macos` and `own_before_connect` go by it outside them.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn merge_macos_capture(
         fresh: &[(String, Vec<String>)],
@@ -1133,6 +1201,62 @@ pub mod dns_journal {
             }
         }
         merged
+    }
+
+    /// The name servers that are the user's own, service by service, from what
+    /// the services have when a session starts (macOS). They are what the
+    /// disconnect puts back, and what [`record_macos`] writes down.
+    #[cfg(target_os = "macos")]
+    pub(super) fn own_before_connect(
+        live: &[(String, Vec<String>)],
+        config: &crate::api::types::VpnConfig,
+    ) -> Vec<(String, Vec<String>)> {
+        let (services, tunnel_dns) = read()
+            .map(|old| (old.services, old.tunnel_dns))
+            .unwrap_or_default();
+        own_lists(live, &services, &tunnel_dns, &config.dns, config.custom_dns)
+    }
+
+    /// The rule of `own_before_connect` (MR-3626).
+    ///
+    /// A list that is exactly the tunnel's does not say who put it there: many
+    /// people enter 1.1.1.1 and 1.0.0.1 themselves, and the server sends those
+    /// two. Taken for a leftover it would be written down as automatic, and the
+    /// first disconnect would take the user's own name servers away. Two things
+    /// do say it. One is the record of a session that has not been put back
+    /// (`old_services`, `old_tunnel_dns`); it has the service's own list too.
+    /// The other is a name server on a private address in the list about to be
+    /// installed (`dns`): unless the user has `entered` it, it exists only
+    /// inside the tunnel, and with no record automatic is all there is to go
+    /// back to.
+    #[cfg(any(target_os = "macos", test))]
+    fn own_lists(
+        live: &[(String, Vec<String>)],
+        old_services: &[(String, Vec<String>)],
+        old_tunnel_dns: &[String],
+        dns: &[String],
+        entered: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let inside = |server: &String| {
+            let ip = server.parse::<std::net::IpAddr>();
+            ip.is_ok_and(|ip| super::dns_hold::is_lan_address(&ip))
+        };
+        let only_ours = !entered && dns.iter().any(inside);
+        let mut own = merge_macos_capture(live, old_services, old_tunnel_dns);
+        // Without the services that only the record has: they are not here now.
+        own.truncate(live.len());
+        for ((service, servers), (_, now)) in own.iter_mut().zip(live) {
+            if only_ours && servers.as_slice() == dns {
+                servers.clear();
+            }
+            if servers != now {
+                tracing::warn!(
+                    "'{service}' still has the name servers of an earlier session; what it \
+                     had before is put back at the disconnect"
+                );
+            }
+        }
+        own
     }
 
     /// The same rule for the Linux record.
@@ -1207,12 +1331,22 @@ pub mod dns_journal {
         adapters: &[super::tunnel::AdapterDnsSnapshot],
         routes: &[super::win_machine_state::OwnedRoute],
     ) -> Result<(), String> {
-        write(&DnsJournal {
+        write(&record_of_this_run(adapters, routes))
+    }
+
+    /// What [`record_windows`] writes.
+    #[cfg(target_os = "windows")]
+    fn record_of_this_run(
+        adapters: &[super::tunnel::AdapterDnsSnapshot],
+        routes: &[super::win_machine_state::OwnedRoute],
+    ) -> DnsJournal {
+        DnsJournal {
             os: std::env::consts::OS.to_string(),
             adapters: adapters.to_vec(),
             routes: routes.to_vec(),
             boot: super::win_machine_state::boot_epoch_ms(),
-        })
+            writer: super::win_machine_state::Writer::this_run(),
+        }
     }
 
     /// Record the services `configure_dns` is about to repoint, and the tunnel
@@ -1266,6 +1400,11 @@ pub mod dns_journal {
     /// means exactly one thing. The startup call is the ONLY thing that can heal
     /// a SIGKILL, an OOM kill or a power cut, none of which reach the hook.
     ///
+    /// Except on Windows, where another user's BirdoVPN can have a tunnel up
+    /// (the lock against a second copy is per Windows session): a record whose
+    /// writer is still alive is that session's, and nothing is put back
+    /// (`win_machine_state::in_use_by_another_run`).
+    ///
     /// Each platform re-checks that the live state is still the state it left
     /// before touching anything, so a machine the user has already fixed by
     /// hand is examined once and then left alone. The record is dropped only
@@ -1290,7 +1429,15 @@ pub mod dns_journal {
             }
         }
 
+        // A record of its own too, a file systemd-resolved reads.
+        #[cfg(target_os = "linux")]
+        let general = super::general_dns::take_back();
+
         let Some(journal) = read() else {
+            #[cfg(target_os = "linux")]
+            if general != DnsRestoreOutcome::default() {
+                return settle(general, || {});
+            }
             return false;
         };
 
@@ -1306,6 +1453,7 @@ pub mod dns_journal {
                 &journal.adapters,
                 &journal.routes,
                 journal.boot,
+                journal.writer,
             )
         }
 
@@ -1321,7 +1469,8 @@ pub mod dns_journal {
                 journal.resolv_conf_backup,
                 journal.resolv_conf_link,
                 journal.uses_systemd_resolved,
-            );
+            )
+            .and(general);
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let outcome = {
                 let _ = &journal;
@@ -1344,7 +1493,8 @@ pub mod dns_journal {
     #[cfg(test)]
     mod settle_tests {
         use super::{
-            degradation_report, merge_linux_capture, merge_macos_capture, settle, DnsRestoreOutcome,
+            degradation_report, merge_linux_capture, merge_macos_capture, own_lists, settle,
+            DnsRestoreOutcome,
         };
         use std::cell::Cell;
         use std::sync::{Mutex, MutexGuard};
@@ -1579,6 +1729,82 @@ pub mod dns_journal {
             );
         }
 
+        // ── own_lists (MR-3626) ──────────────────────────────────────────────
+
+        /// The Mac's own name servers are the ones the session uses too: the two
+        /// that the server sends, or one that the user has entered in the app.
+        #[test]
+        fn a_list_like_the_tunnels_is_the_users_own() {
+            let old = vec![svc("Wi-Fi", &["192.168.1.1"])];
+            let other = lines(&["9.9.9.9"]);
+            for (servers, entered) in [
+                (&["1.1.1.1", "1.0.0.1"][..], false),
+                (&["192.168.1.2"][..], true),
+            ] {
+                let live = vec![svc("Wi-Fi", servers), svc("Ethernet", &[])];
+                let dns = lines(servers);
+                // No record: whatever ran before has put everything back.
+                assert_eq!(own_lists(&live, &[], &[], &dns, entered), live);
+                // Nor is it left from a session that had other name servers.
+                assert_eq!(own_lists(&live, &old, &other, &dns, entered), live);
+            }
+        }
+
+        /// A session that was never put back: its record has what was there
+        /// before, for the disconnect too and not only on the disk.
+        #[test]
+        fn a_list_left_by_a_session_gives_way_to_the_one_in_its_record() {
+            let tunnel = lines(&["1.1.1.1", "1.0.0.1"]);
+            let live = vec![
+                svc("Wi-Fi", &["1.1.1.1", "1.0.0.1"]),
+                svc("Ethernet", &["1.1.1.1", "1.0.0.1"]),
+                svc("New since then", &["1.1.1.1", "1.0.0.1"]),
+            ];
+            let old = vec![
+                svc("Wi-Fi", &["192.168.1.1"]),
+                svc("Ethernet", &["1.1.1.1", "1.0.0.1"]),
+                svc("Unplugged", &["9.9.9.9"]),
+            ];
+            for dns in [tunnel.clone(), lines(&["10.13.13.1"])] {
+                assert_eq!(
+                    own_lists(&live, &old, &tunnel, &dns, false),
+                    vec![
+                        svc("Wi-Fi", &["192.168.1.1"]),
+                        svc("Ethernet", &["1.1.1.1", "1.0.0.1"]),
+                        svc("New since then", &["1.1.1.1", "1.0.0.1"]),
+                    ]
+                );
+            }
+        }
+
+        /// A name server that exists only inside the tunnel is nobody's own.
+        #[test]
+        fn the_vpns_own_name_server_is_never_the_users() {
+            let ours = lines(&["10.13.13.1"]);
+            let live = vec![svc("Wi-Fi", &["10.13.13.1"]), svc("Ethernet", &["9.9.9.9"])];
+            assert_eq!(
+                own_lists(&live, &[], &[], &ours, false),
+                vec![svc("Wi-Fi", &[]), svc("Ethernet", &["9.9.9.9"])]
+            );
+            let old = vec![svc("Wi-Fi", &["192.168.1.1"])];
+            assert_eq!(
+                own_lists(&live, &old, &ours, &ours, false)[0],
+                svc("Wi-Fi", &["192.168.1.1"])
+            );
+        }
+
+        /// Only a Mac compiles the capture: it asks the rule, for every service.
+        #[test]
+        fn the_macs_capture_goes_by_the_rule() {
+            let mac = include_str!("tunnel_macos.rs").replace('\r', "");
+            let from = mac.find("async fn capture_network_snapshot(").expect("it");
+            let capture = &mac[from..];
+            let capture = &capture[..capture.find("\n}").expect("its end")];
+            let live = capture.find("let live: ").expect("live");
+            let own = "let all_dns = crate::vpn::dns_journal::own_before_connect(&live, config);";
+            assert!(capture[live..].contains(own), "{capture}");
+        }
+
         // ── merge_linux_capture ──────────────────────────────────────────────
 
         /// `record_linux` filters out a resolv.conf carrying our own marker, so
@@ -1757,9 +1983,10 @@ pub mod dns_journal {
         #[test]
         fn an_unverified_journal_is_sanitised_outside_the_window() {
             use super::super::tunnel::AdapterDnsSnapshot;
-            use super::super::win_machine_state::OwnedRoute;
+            use super::super::win_machine_state::{OwnedRoute, Writer};
             use std::net::{IpAddr, Ipv4Addr};
 
+            let writer = Some(Writer { pid: 4, started: 5 });
             let make = || DnsJournal {
                 os: std::env::consts::OS.to_string(),
                 adapters: vec![AdapterDnsSnapshot {
@@ -1769,6 +1996,7 @@ pub mod dns_journal {
                     v6_was_dhcp: false,
                     dns_servers: vec!["203.0.113.53".into()],
                     dns_servers_v6: vec!["2001:db8::53".into()],
+                    restore_begun: false,
                 }],
                 routes: vec![OwnedRoute {
                     dest: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
@@ -1777,6 +2005,7 @@ pub mod dns_journal {
                     if_index: 7,
                 }],
                 boot: Some(123),
+                writer,
             };
             let bytes = serde_json::to_vec(&make()).unwrap();
 
@@ -1801,6 +2030,7 @@ pub mod dns_journal {
                 "adapter must be healed to DHCP"
             );
             assert_eq!(a.adapter_guid, "{GUID}", "the adapter identity is kept");
+            assert!(got.writer.is_none(), "it cannot say who is running");
 
             // Inside the window: trusted verbatim.
             let d2 = dirs();
@@ -1812,6 +2042,7 @@ pub mod dns_journal {
             let kept: DnsJournal =
                 serde_json::from_slice(&std::fs::read(&d2.protected).unwrap()).unwrap();
             assert_eq!(kept.routes.len(), 1, "routes kept inside the window");
+            assert_eq!(kept.writer, writer);
             assert_eq!(
                 kept.adapters[0].dns_servers,
                 vec!["203.0.113.53".to_string()]
@@ -2334,9 +2565,10 @@ pub mod dns_journal {
 
         /// MR-3027: the installer waits for a program that has the exe open
         /// and that it cannot close, before each check that would stop the
-        /// install: before the MSI is removed, and as the hook's last act (the
-        /// template's own check comes right after it). Both waits share one
-        /// limit, because the VPN and the kill switch are off meanwhile.
+        /// install: before the MSI is removed, and before the files are copied.
+        /// Both waits share one limit, because the VPN and the kill switch are
+        /// off meanwhile. MR-3479: the second check is the template's own too,
+        /// but the hook makes it, because after it the old exe has another name.
         #[test]
         fn the_installer_waits_for_a_program_that_has_the_exe() {
             assert!(HOOKS.contains(r#"!define BIRDO_MAIN_EXE "birdo-vpn-desktop.exe""#));
@@ -2383,16 +2615,91 @@ pub mod dns_journal {
                     r#"!insertmacro BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
                     "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
                     r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    "Call BirdoMakeRoom",
                 ],
             );
             assert_eq!(pre.matches("BIRDO_WAIT_FOR_EXE").count(), 2);
-            assert!(pre
-                .trim_end()
-                .ends_with(r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#));
             assert!(hook_macro("BIRDO_WAIT_FOR_EXE").contains("Call BirdoWaitForExe"));
             assert!(hook_macro("NSIS_HOOK_POSTUNINSTALL").contains(
                 r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_INSTALL_WAIT_VALUE}""#
             ));
+        }
+
+        /// The lines of `body` that do something, trimmed: no comments.
+        fn acts(body: &str) -> Vec<&str> {
+            body.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                .collect()
+        }
+
+        /// MR-3664: BirdoVPN 1.4.45 and older leave their xray.exe running, and
+        /// a program that runs keeps its file from being replaced. The install
+        /// ends it, wherever it is about to change files, and only once
+        /// BirdoVPN itself is closed: right after the check that stops the
+        /// install if it is not. Before the copy that is the wait, the check
+        /// and this, and then the old files step aside (MR-3479).
+        /// (nsis-install-smoke.ps1 runs it.)
+        #[test]
+        fn an_install_ends_our_own_xray_once_the_app_is_closed() {
+            let pre = acts(hook_macro("NSIS_HOOK_PREINSTALL"));
+            let last_wait = r#"!insertmacro BIRDO_WAIT_FOR_EXE "copying the files""#;
+            let at = pre.iter().position(|l| *l == last_wait).unwrap();
+            assert_eq!(
+                pre[at + 1..at + 5],
+                [
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    "Call BirdoEndOurXray",
+                    r#"Push "writing the files""#,
+                    "Push 0",
+                ]
+            );
+            let ends: Vec<usize> = (0..pre.len())
+                .filter(|&i| pre[i] == "Call BirdoEndOurXray")
+                .collect();
+            assert_eq!(ends.len(), 2);
+            for at in ends {
+                assert_eq!(pre[at - 1], "!insertmacro BIRDO_STOP_APP_IF_RUNNING");
+            }
+        }
+
+        /// MR-3664: "ours" is the full path of the running program, never its
+        /// name: other VPN programs have an xray.exe too. Nothing in the hooks
+        /// ends a program by its name.
+        #[test]
+        fn only_the_xray_in_the_install_folder_is_ended() {
+            let end = hook_function("BirdoEndOurXray");
+            in_order(
+                end,
+                &[
+                    r#"Push "$INSTDIR\resources\xray.exe""#,
+                    "Call BirdoLongPath",
+                    "Pop $1",
+                    "kernel32::K32EnumProcesses(",
+                    // Held until the end of its turn, so the id stays its own.
+                    "kernel32::OpenProcess(i 0x00101000, i 0, i r5) p .r6",
+                    "kernel32::QueryFullProcessImageNameW(p r6, i 0, w .r0,",
+                    "${If} $8 = 0",
+                    r#"StrCpy $0 """#,
+                    "${EndIf}",
+                    "Call BirdoLongPath",
+                    "${If} $0 == $1",
+                    "kernel32::OpenProcess(i 1, i 0, i r5) p .r5",
+                    "kernel32::TerminateProcess(p r5,",
+                    "kernel32::WaitForSingleObject(p r6, i ${BIRDO_XRAY_WAIT_MS})",
+                    "kernel32::CloseHandle(p r6)",
+                    // The file is free, or the wait is over.
+                    "kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3,",
+                    "${If} $4 >= ${BIRDO_XRAY_WAIT_MS}",
+                    "${ExitDo}",
+                ],
+            );
+            assert_eq!(HOOKS.matches("TerminateProcess(").count(), 1);
+            let code = acts(HOOKS).join("\n").to_lowercase();
+            for by_name in ["taskkill", "killprocess", "findprocess"] {
+                assert!(!code.contains(by_name), "{by_name}");
+            }
         }
 
         /// MR-3027: one answer decides. The template's check starts with the
@@ -2558,6 +2865,10 @@ pub mod dns_journal {
                     r#"${If} $BirdoExeOpenIn != """#,
                     r#"Push "at the last check: open in $BirdoExeOpenIn""#,
                     "Call BirdoLogInstallWait",
+                    // MR-3479: which file it was, while that can still be
+                    // seen; and the old version is whole before it starts.
+                    "Call BirdoNameFailedCopy",
+                    "Call BirdoPutBack",
                     r#"${If} $BirdoUpdateFailed != """#,
                     "Call $BirdoUpdateFailed",
                 ],
@@ -2568,6 +2879,173 @@ pub mod dns_journal {
                 &[
                     r#"StrCpy $BirdoUpdateFailed """#,
                     r#"DeleteRegValue HKLM "${BIRDO_STATE_KEY}" "${BIRDO_UPDATE_FAILED_VALUE}""#,
+                ],
+            );
+        }
+
+        /// MR-3479: a silent NSIS install skips a file that it cannot write, and
+        /// ends with 0. So each old file gets a second name before the copy, and
+        /// NSIS writes to free paths. Nothing may come between that and the copy.
+        /// Behaviour: scripts/ci/nsis-msi-era-upgrade.ps1, phase I. That the
+        /// files are the ones the installer writes: check-generated-nsis.sh.
+        #[test]
+        fn the_old_files_step_aside_before_the_copy() {
+            let pre = hook_macro("NSIS_HOOK_PREINSTALL");
+            in_order(
+                pre,
+                &[
+                    // Only a look, while the old MSI is still there to go back to.
+                    r#"BIRDO_WAIT_FOR_EXE "removing the old MSI""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    r#"Push "removing the old MSI""#,
+                    "Push 1",
+                    "Call BirdoMakeRoom",
+                    "!insertmacro BIRDO_STOP_INSTALL $0",
+                    r#"StrCpy $BirdoOldApp """#,
+                    "Call BirdoMsiEraEntries",
+                    // BirdoVPN is stopped first: then nobody finds it by the
+                    // exe's path any more.
+                    r#"BIRDO_WAIT_FOR_EXE "copying the files""#,
+                    "!insertmacro BIRDO_STOP_APP_IF_RUNNING",
+                    r#"Push "writing the files""#,
+                    "Push 0",
+                    "Call BirdoMakeRoom",
+                    "${BIRDO_OLD_VERSION_GONE_TEXT}",
+                    "!insertmacro BIRDO_STOP_INSTALL $0",
+                ],
+            );
+            // For the template's files, which come next, and only for them.
+            assert!(pre.trim_end().ends_with("AllowSkipFiles off"));
+            for line in ["AllowSkipFiles off", "AllowSkipFiles on"] {
+                assert_eq!(HOOKS.lines().filter(|l| l.trim() == line).count(), 1);
+            }
+            in_order(
+                hook_function("BirdoMakeRoom"),
+                &[
+                    "Call BirdoNeedsRestart",
+                    r#"${If} $2 == """#,
+                    "Call BirdoWaitForFiles",
+                    "${OrIf} $1 = 1",
+                    "${ExitDo}",
+                    "Call BirdoMoveAside",
+                ],
+            );
+            // Both of Windows' lists for its next start.
+            in_order(
+                hook_function("BirdoNeedsRestart"),
+                &[
+                    r#"Push "PendingFileRenameOperations""#,
+                    "Call BirdoListedForRestart",
+                    r#"Push "PendingFileRenameOperations2""#,
+                    "Call BirdoListedForRestart",
+                ],
+            );
+            in_order(
+                hook_function("BirdoMoveAside"),
+                &[
+                    // 0: never over another file.
+                    "MoveFileExW(",
+                    r#", w "$INSTDIR\$2.$BirdoAsideTag.birdo-old", i 0)"#,
+                    r#"StrCpy $BirdoAside "m$BirdoAside""#,
+                    "Call BirdoCanWrite",
+                    "${If} $3 = 0",
+                    "Call BirdoPutBack",
+                    "${ExitFor}",
+                    r#"StrCpy $BirdoAside "w$BirdoAside""#,
+                ],
+            );
+        }
+
+        /// MR-3479: an install that stops after that puts the old files back, and
+        /// one that ends looks for the new ones first. An in-app update starts
+        /// BirdoVPN again before its window waits for a click (MR-3026).
+        #[test]
+        fn a_stopped_install_puts_the_old_files_back() {
+            in_order(
+                hook_macro("BIRDO_STOP_INSTALL"),
+                &[
+                    "${If} $UpdateMode = 1",
+                    "Call :birdo_update_failed",
+                    r#"Abort "BirdoVPN was not updated: ${why}""#,
+                    "${EndIf}",
+                    r#"Abort "BirdoVPN was not installed: ${why}""#,
+                ],
+            );
+            in_order(
+                hook_macro("NSIS_HOOK_POSTINSTALL"),
+                &[
+                    "AllowSkipFiles on",
+                    r#"GetFileTimeLocal "${MAINBINARYSRCPATH}" $0 $1"#,
+                    "Call BirdoLookAfterCopy",
+                    r#"${If} $0 != """#,
+                    "Call BirdoPutBack",
+                    // The old number only beside the old files.
+                    "Call BirdoAppStamp",
+                    "${AndIf} $1 == $BirdoOldApp",
+                    r#""DisplayVersion" $BirdoPriorVersion"#,
+                    "${EndIf}",
+                    "!insertmacro BIRDO_STOP_INSTALL $0",
+                    "${EndIf}",
+                    r#"StrCpy $BirdoAside """#,
+                    "!insertmacro BIRDO_DELETE_ASIDE",
+                    r#"StrCpy $BirdoUpdateFailed """#,
+                ],
+            );
+            // The uninstaller too: one that is left would keep the folder.
+            assert!(hook_macro("NSIS_HOOK_PREUNINSTALL")
+                .trim_end()
+                .ends_with("!insertmacro BIRDO_DELETE_ASIDE"));
+            // Second names, and nothing else.
+            let deletes: Vec<&str> = hook_macro("BIRDO_DELETE_ASIDE")
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert_eq!(
+                deletes,
+                [
+                    r#"Delete "$INSTDIR\*.birdo-old""#,
+                    r#"Delete "$INSTDIR\resources\*.birdo-old""#,
+                ]
+            );
+        }
+
+        /// MR-3479: a file that Windows refuses is not "in use": there is no
+        /// program to close, and a virus scanner may refuse it for good. A
+        /// silent install shows no window, so LastInstallWait names the file
+        /// and Windows' error, also when NSIS could not write the new one.
+        #[test]
+        fn a_refused_file_is_named_and_not_called_in_use() {
+            in_order(
+                hook_function("BirdoInTheWayText"),
+                &[
+                    r#"${If} $BirdoFileOpenIn != """#,
+                    r#""$0 is still open in another program ($BirdoFileOpenIn).""#,
+                    r#"${ElseIf} $BirdoFileWhy == "error 32""#,
+                    r#""$0 is still in use.""#,
+                    "${Else}",
+                    r#""Windows does not allow $0 to be replaced ($BirdoFileWhy). A virus scanner may be blocking it.""#,
+                    "${EndIf}",
+                ],
+            );
+            // The only place with these words, for both ways to end there.
+            for words in ["is still in use.", "does not allow $0 to be replaced"] {
+                assert_eq!(HOOKS.matches(words).count(), 1);
+            }
+            for name in ["BirdoWaitForFiles", "BirdoMakeRoom"] {
+                assert!(hook_function(name).contains("Call BirdoInTheWayText"));
+            }
+            in_order(
+                hook_function("BirdoNameFailedCopy"),
+                &[
+                    // As NSIS asks, but with OPEN_ALWAYS: it empties nothing.
+                    r#"CreateFileW(w "$INSTDIR\$2", i 0x40000000, i 1, p 0, i 4, "#,
+                    r#"StrCpy $0 "could not write $2, error $4""#,
+                    r#"${If} $3 == """#,
+                    r#"Delete "$INSTDIR\$2""#,
+                    r#"Push "while writing the files: $0""#,
+                    "Call BirdoLogInstallWait",
                 ],
             );
         }
@@ -2743,10 +3221,13 @@ pub mod dns_journal {
         #[test]
         fn an_old_msi_that_stays_is_said() {
             // Asked again only while another installation runs, within the
-            // time that this install's waits share.
+            // time that this install's waits share: from what it has waited
+            // before, and what it waits here is added.
             in_order(
                 hook_function("BirdoMsiexecRemove"),
                 &[
+                    "IntOp $3 $BirdoInstallWaitedMs + 0",
+                    "IntOp $2 $2 - $3",
                     "ExecWait",
                     "${If} $1 != 1618",
                     "${ExitDo}",
@@ -2754,6 +3235,7 @@ pub mod dns_journal {
                     "${ExitDo}",
                     "Sleep ${BIRDO_MSI_BUSY_RETRY_MS}",
                     "${Loop}",
+                    "StrCpy $BirdoInstallWaitedMs $3",
                 ],
             );
             in_order(
@@ -2861,6 +3343,24 @@ pub mod dns_journal {
             let path = dir.path().join("dns-restore.json");
             write_bytes_atomically(&path, &record_for_this_os()).unwrap();
             assert!(read_at(&path).is_some());
+        }
+
+        /// A record names the run that wrote it, so that a start beside that
+        /// run can leave it alone. An older build's names none.
+        #[cfg(windows)]
+        #[test]
+        fn a_record_names_the_run_that_wrote_it() {
+            use super::super::win_machine_state::Writer;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dns-restore.json");
+            let record = super::record_of_this_run(&[], &[]);
+            write_bytes_atomically(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+            let writer = read_at(&path).unwrap().writer.expect("this run");
+            assert_eq!(writer.pid, std::process::id());
+            assert_eq!(Writer::this_run(), Some(writer));
+
+            write_bytes_atomically(&path, &record_for_this_os()).unwrap();
+            assert!(read_at(&path).unwrap().writer.is_none());
         }
 
         #[test]
@@ -3122,6 +3622,54 @@ mod scope_tests {
             allowed_ips_v6: allowed_ips_v6.iter().map(|s| s.to_string()).collect(),
             mtu: 1420,
             persistent_keepalive: 25,
+        }
+    }
+
+    #[test]
+    fn the_vpns_own_private_name_server_gets_a_route_of_its_own() {
+        let mut c = config(&["0.0.0.0/0"], &[], None);
+        let routes = |c: &VpnConfig| super::tunnel_routes(c);
+        c.dns = vec!["10.13.13.1".into(), "1.1.1.1".into(), "10.13.13.1".into()];
+        assert_eq!(routes(&c), ["0.0.0.0/0", "10.13.13.1/32"]);
+        for (server, private) in [
+            ("172.16.0.1", true),
+            ("192.168.1.2", true),
+            ("169.254.1.1", true),
+            ("100.64.0.1", false),
+            ("1.0.0.1", false),
+            ("fd00::53", false),
+        ] {
+            c.dns = vec![server.into()];
+            assert_eq!(routes(&c).len(), 1 + usize::from(private), "{server}");
+        }
+        // One the user has entered is in the home network, not in the tunnel.
+        c.dns = vec!["10.13.13.1".into()];
+        c.custom_dns = true;
+        assert_eq!(routes(&c), ["0.0.0.0/0"]);
+    }
+
+    /// Both starts hand them to their route code, not the scope alone.
+    #[test]
+    fn both_unix_starts_route_the_vpns_own_name_server() {
+        for (file, source) in [
+            ("tunnel_linux.rs", include_str!("tunnel_linux.rs")),
+            ("tunnel_macos.rs", include_str!("tunnel_macos.rs")),
+        ] {
+            let source = source.replace('\r', "");
+            let from = |text: &str| {
+                let at = source.find(text);
+                &source[at.unwrap_or_else(|| panic!("{file}: {text}"))..]
+            };
+            let start = from("    pub async fn start(");
+            let at = |text: &str| start.find(text).unwrap_or_else(|| panic!("{file}: {text}"));
+            assert!(at("self.route_session(") < at("configure_dns("), "{file}");
+            let routes = from("    async fn route_session(");
+            let routes = &routes[..routes.find("\n    }\n").expect("its end")];
+            assert!(
+                routes.contains("&super::tunnel_routes(&self.config),"),
+                "{file}"
+            );
+            assert!(!routes.contains("allowed_ips"), "{file}");
         }
     }
 

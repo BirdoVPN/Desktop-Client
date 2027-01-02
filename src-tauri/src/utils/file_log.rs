@@ -560,6 +560,37 @@ mod tests {
         assert!(!absent.exists(), "deleting must not create a directory");
     }
 
+    /// "Delete Logs Now" says how many files it could not delete. A folder
+    /// that cannot be listed, reached or changed counts too: without that the
+    /// user is told that the logs are gone while they are still there.
+    #[cfg(unix)]
+    #[test]
+    fn what_could_not_be_deleted_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // no mode keeps root out
+        }
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        let logs = app.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = write(&logs, LOG_FILE_NAME);
+        let told = || delete_logs_in(Some(&under(&logs)), None);
+        let counts = |deleted, failed| Deleted { deleted, failed };
+        let set_mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (dir, mode) in [(&logs, 0o500), (&logs, 0), (&app, 0)] {
+            set_mode(dir, mode);
+            let told = told();
+            set_mode(dir, 0o700);
+            assert_eq!(told, counts(0, 1), "{} at {mode:o}", dir.display());
+        }
+        assert!(log.exists());
+        assert_eq!(told(), counts(1, 0));
+    }
+
     /// A directory inside one of ours, named like a log, is not a log.
     #[test]
     fn a_directory_named_like_a_log_is_left_alone() {
@@ -900,6 +931,76 @@ mod tests {
             r#"{"settings":{"file_logging_enabled":"no"},"hmac":"ab"}"#,
         ] {
             assert_eq!(choice(unreadable), SavedChoice::Unknown, "{unreadable}");
+        }
+    }
+
+    /// The text `settings.json` has in the child process below; not set: no
+    /// such file.
+    #[cfg(unix)]
+    const CHILD_SETTINGS: &str = "BIRDO_FILE_LOG_CHILD_SETTINGS";
+
+    /// The app's start as far as the log goes. A process of its own, because
+    /// the switch is one per process, with a home folder of its own.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "a child process of the test below"]
+    fn the_start_with_a_saved_choice() {
+        let path = settings_path().unwrap();
+        let home = std::env::var_os("HOME").unwrap();
+        assert!(path.starts_with(&home), "not the test's own folder");
+        if let Ok(text) = std::env::var(CHILD_SETTINGS) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        read_saved_choice();
+        let read = (saved(), FILE_LOGGING.is_undecided(), persists());
+        let decided = decide_from_saved_choice();
+        println!(
+            "read {read:?}, decided {:?}, again {}",
+            (decided, FILE_LOGGING.is_undecided(), persists()),
+            decide_from_saved_choice()
+        );
+    }
+
+    /// A saved "off" is off from the start and stays off when the app ends
+    /// early; "on" and a first run write only once that is decided; settings
+    /// nobody can read decide nothing, so nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_off_is_off_before_the_app_is_set_up() {
+        for (settings, want) in [
+            (
+                Some(r#"{"settings":{"file_logging_enabled":false},"hmac":"ab"}"#),
+                "read (Off, false, false), decided (false, false, false), again false",
+            ),
+            (
+                Some(r#"{"settings":{"file_logging_enabled":true},"hmac":"ab"}"#),
+                "read (On, true, false), decided (true, false, true), again false",
+            ),
+            (
+                None,
+                "read (On, true, false), decided (true, false, true), again false",
+            ),
+            (
+                Some("not json"),
+                "read (Unknown, true, false), decided (false, true, false), again false",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("utils::file_log::tests::the_start_with_a_saved_choice")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env_remove(CHILD_SETTINGS);
+            if let Some(text) = settings {
+                child.env(CHILD_SETTINGS, text);
+            }
+            let out = child.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{settings:?}: {said}");
+            assert!(said.contains(want), "{settings:?}: {said}");
         }
     }
 

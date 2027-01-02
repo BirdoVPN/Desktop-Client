@@ -76,28 +76,30 @@ function MultiHopTopAction({
   routeLocked: boolean;
   onClick: () => void;
 }) {
-  const active = armed && unlocked === true;
-  const tint = unlocked === false ? white.w40 : active ? brand.accent : white.w80;
-  const label =
-    unlocked === false
-      ? `Multi-Hop (${plan} plan)`
-      : routeLocked
-        ? 'Multi-Hop (disconnect to change your route)'
-        : 'Multi-Hop';
+  // While Multi-Hop is on the button shows it, whatever the plan says: the
+  // next connect takes that route, and the button is what turns it off
+  // (MR-3510). The lock is for turning it on.
+  const locked = unlocked === false && !armed;
+  const tint = locked ? white.w40 : armed ? brand.accent : white.w80;
+  const label = locked
+    ? `Multi-Hop (${plan} plan)`
+    : routeLocked
+      ? 'Multi-Hop (disconnect to change your route)'
+      : 'Multi-Hop';
   return (
     <button
       type="button"
       onClick={onClick}
       aria-label={label}
-      aria-pressed={active}
+      aria-pressed={armed}
       className="birdo-toggle relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors"
       style={{
-        backgroundColor: active ? brand.accentBg : white.w05,
-        border: `1px solid ${active ? 'rgba(16,185,129,0.55)' : hairline.soft}`,
+        backgroundColor: armed ? brand.accentBg : white.w05,
+        border: `1px solid ${armed ? 'rgba(16,185,129,0.55)' : hairline.soft}`,
       }}
     >
       <AltRoute size={20} color={tint} aria-hidden />
-      {unlocked === false && (
+      {locked && (
         <span
           className="absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full"
           style={{ backgroundColor: 'rgba(0,0,0,0.6)' }}

@@ -15,12 +15,13 @@
 //!    tears the old generation down — the equivalent of the WFP transaction on
 //!    Windows.
 //!
-//! 2. **Separate OUT and IN chains.** One chain hooked into OUTPUT, INPUT and
-//!    FORWARD forced every rule to be written for all three directions at once.
-//!    That produced a blanket `ESTABLISHED,RELATED` accept (which let
+//! 2. **Separate OUT, IN and FWD chains.** One chain hooked into OUTPUT, INPUT
+//!    and FORWARD forced every rule to be written for all three directions at
+//!    once. That produced a blanket `ESTABLISHED,RELATED` accept (which let
 //!    pre-existing plaintext flows keep running straight through the block) and
 //!    an `-m owner` rule in a chain hooked into INPUT/FORWARD, where xt_owner is
-//!    not valid at all.
+//!    not valid at all. FORWARD has its own chain: what the machine forwards
+//!    is judged by where it goes.
 //!
 //! WHAT the chains permit is decided in `vpn::iptables_policy`, as plain data
 //! unit-tested on every OS; this module only loads it. In particular root's
@@ -141,9 +142,14 @@ fn chain_out(gen: i8) -> String {
     format!("BIRDO_KS_OUT{gen}")
 }
 
-/// Chain carrying the INPUT/FORWARD policy for generation `gen`.
+/// Chain carrying the INPUT policy for generation `gen`.
 fn chain_in(gen: i8) -> String {
     format!("BIRDO_KS_IN{gen}")
+}
+
+/// Chain carrying the FORWARD policy for generation `gen`.
+fn chain_fwd(gen: i8) -> String {
+    format!("BIRDO_KS_FWD{gen}")
 }
 
 /// Every chain name we may ever have installed, including the single-chain name
@@ -153,8 +159,10 @@ fn all_chain_names() -> Vec<String> {
     vec![
         chain_out(0),
         chain_in(0),
+        chain_fwd(0),
         chain_out(1),
         chain_in(1),
+        chain_fwd(1),
         "BIRDO_KILLSWITCH".to_string(),
     ]
 }
@@ -314,6 +322,7 @@ fn load_chain(
 fn build_chains(gen: i8, inputs: &iptables_policy::BlockAll<'_>) -> Result<(bool, Live), String> {
     let out = chain_out(gen);
     let inn = chain_in(gen);
+    let fwd = chain_fwd(gen);
     let chains = iptables_policy::block_all(inputs);
 
     reset_chain(&out)?;
@@ -322,6 +331,8 @@ fn build_chains(gen: i8, inputs: &iptables_policy::BlockAll<'_>) -> Result<(bool
     let self_permits_loaded = out_v4 == chains.out_v4.len();
     reset_chain(&inn)?;
     load_chain(iptables, &inn, &chains.in_v4)?;
+    reset_chain(&fwd)?;
+    load_chain(iptables, &fwd, &chains.fwd_v4)?;
 
     // AUDIT-N5: IPv6 parity — dual-stack hosts must not leak IPv6 around the
     // IPv4-only tunnel (Windows closes the same gap with block_all_v6).
@@ -329,6 +340,8 @@ fn build_chains(gen: i8, inputs: &iptables_policy::BlockAll<'_>) -> Result<(bool
     load_chain(ip6tables, &out, &chains.out_v6)?;
     reset_chain_v6(&inn)?;
     load_chain(ip6tables, &inn, &chains.in_v6)?;
+    reset_chain_v6(&fwd)?;
+    load_chain(ip6tables, &fwd, &chains.fwd_v6)?;
 
     // MR-2001: what the watchdog compares every later listing with, rule by
     // rule — each chain as iptables lists it (`-S`) once loaded. Not the text
@@ -357,14 +370,13 @@ fn build_chains(gen: i8, inputs: &iptables_policy::BlockAll<'_>) -> Result<(bool
             }
         }
     };
-    let v4 = (read_back(false, &out), read_back(false, &inn));
+    let read_all = |v6: bool| [&out, &inn, &fwd].map(|chain| read_back(v6, chain));
+    let v4 = read_all(false);
     // ip6tables() answers Ok on a host without it, so a load that went
     // through says nothing there: the chain itself does. One the probe
     // could not see is read back and checked like any other (MR-2000): the
     // watchdog does not stop checking IPv6 for a probe that timed out.
-    let v6 = chain_exists_v6(&out)
-        .may_be_there()
-        .then(|| (read_back(true, &out), read_back(true, &inn)));
+    let v6 = chain_exists_v6(&out).may_be_there().then(|| read_all(true));
 
     if inputs.lan_sharing {
         tracing::info!("Kill switch: LAN sharing permitted (RFC1918 + link-local)");
@@ -376,21 +388,31 @@ fn build_chains(gen: i8, inputs: &iptables_policy::BlockAll<'_>) -> Result<(bool
             inputs.control_plane.len()
         );
     }
-    Ok((self_permits_loaded, Live { out, inn, v4, v6 }))
+    Ok((
+        self_permits_loaded,
+        Live {
+            out,
+            inn,
+            fwd,
+            v4,
+            v6,
+        },
+    ))
 }
 
 /// Hook generation `gen` into OUTPUT/INPUT/FORWARD in both families.
 fn hook_chains(gen: i8) -> Result<(), String> {
     let out = chain_out(gen);
     let inn = chain_in(gen);
+    let fwd = chain_fwd(gen);
 
     iptables(&["-I", "OUTPUT", "1", "-j", &out])?;
     iptables(&["-I", "INPUT", "1", "-j", &inn])?;
-    iptables(&["-I", "FORWARD", "1", "-j", &inn])?;
+    iptables(&["-I", "FORWARD", "1", "-j", &fwd])?;
 
     ip6tables(&["-I", "OUTPUT", "1", "-j", &out])?;
     ip6tables(&["-I", "INPUT", "1", "-j", &inn])?;
-    ip6tables(&["-I", "FORWARD", "1", "-j", &inn])?;
+    ip6tables(&["-I", "FORWARD", "1", "-j", &fwd])?;
     Ok(())
 }
 
@@ -399,7 +421,7 @@ fn retire_chains(gen: i8) {
     if gen < 0 {
         return;
     }
-    for name in [chain_out(gen), chain_in(gen)] {
+    for name in [chain_out(gen), chain_in(gen), chain_fwd(gen)] {
         remove_chain(&name);
     }
 }
@@ -506,11 +528,13 @@ fn activate_locked() -> Result<(), String> {
     // previous relay finishes first and is re-armed. So the last re-arm is
     // always built from the latest relay, as macOS's (P3-3).
     let (control_plane, control_plane_gen) = crate::api::doh_resolver::control_plane();
+    let lan_resolvers = crate::commands::killswitch::lan_resolvers();
     let inputs = iptables_policy::BlockAll {
         relay: crate::commands::killswitch::vpn_server_ip(),
         control_plane: &control_plane,
         euid: unsafe { libc::geteuid() },
         lan_sharing: crate::commands::killswitch::lan_sharing_enabled(),
+        lan_resolvers: &lan_resolvers,
     };
     // Review of #259 (L3): `permits` is lock-free, and PERMITTED_GEN is
     // u64::MAX while nothing is live — so on a FIRST activation an address
@@ -1013,12 +1037,13 @@ mod iptables_chain_tests {
             control_plane: &control,
             euid,
             lan_sharing: true,
+            lan_resolvers: &[Ipv4Addr::new(192, 168, 1, 2)],
         };
         let want = iptables_policy::block_all(&inputs);
         // Not 0 or 1, the generations the kill switch itself swaps between,
         // so this can never flush chains a live block is using.
         let gen = 7;
-        let (out, inn) = (chain_out(gen), chain_in(gen));
+        let (out, inn, fwd) = (chain_out(gen), chain_in(gen), chain_fwd(gen));
 
         retire_chains(gen); // a previous run that died part-way
         let built = build_chains(gen, &inputs);
@@ -1026,6 +1051,8 @@ mod iptables_chain_tests {
         let v6 = listing("ip6tables", &out);
         let v4_in = listing("iptables", &inn);
         let v6_in = listing("ip6tables", &inn);
+        let v4_fwd = listing("iptables", &fwd);
+        let v6_fwd = listing("ip6tables", &fwd);
         // A probe that cannot tell counts as hooked, and as left behind.
         let hooked: Vec<&str> = HOOKS
             .into_iter()
@@ -1033,8 +1060,10 @@ mod iptables_chain_tests {
                 [
                     jump_present(h, &out),
                     jump_present(h, &inn),
+                    jump_present(h, &fwd),
                     jump_present_v6(h, &out),
                     jump_present_v6(h, &inn),
+                    jump_present_v6(h, &fwd),
                 ]
                 .into_iter()
                 .any(Probe::may_be_there)
@@ -1046,7 +1075,7 @@ mod iptables_chain_tests {
             jump_present("OUTPUT", &out),
         );
         retire_chains(gen);
-        let left: Vec<&String> = [&out, &inn]
+        let left: Vec<&String> = [&out, &inn, &fwd]
             .into_iter()
             .filter(|c| still_installed([chain_exists(c), chain_exists_v6(c)], true))
             .collect();
@@ -1069,13 +1098,15 @@ mod iptables_chain_tests {
         // second read that differed from it (a listing that is not stable),
         // or a count that differed from what was loaded, would re-arm the
         // block every 30 s on every Linux host.
-        assert_eq!((live.out.as_str(), live.inn.as_str()), (&*out, &*inn));
-        let (base6_out, base6_in) = live.v6.as_ref().expect("the runner has ip6tables");
+        assert_eq!([&live.out, &live.inn, &live.fwd], [&out, &inn, &fwd]);
+        let base6 = live.v6.as_ref().expect("the runner has ip6tables");
         for (text, chain, base, loaded) in [
-            (&v4, &out, &live.v4.0, want.out_v4.len()),
-            (&v4_in, &inn, &live.v4.1, want.in_v4.len()),
-            (&v6, &out, base6_out, want.out_v6.len()),
-            (&v6_in, &inn, base6_in, want.in_v6.len()),
+            (&v4, &out, &live.v4[0], want.out_v4.len()),
+            (&v4_in, &inn, &live.v4[1], want.in_v4.len()),
+            (&v4_fwd, &fwd, &live.v4[2], want.fwd_v4.len()),
+            (&v6, &out, &base6[0], want.out_v6.len()),
+            (&v6_in, &inn, &base6[1], want.in_v6.len()),
+            (&v6_fwd, &fwd, &base6[2], want.fwd_v6.len()),
         ] {
             let text = text.as_deref().expect("-S");
             let held = iptables_watchdog::rules_of(text, chain);
@@ -1095,6 +1126,7 @@ mod iptables_chain_tests {
             "{v4}"
         );
         let tcp443 = |dst: IpAddr, uid: u32| Packet {
+            from: None,
             proto: "tcp",
             dst,
             sport: 40000,
@@ -1135,6 +1167,7 @@ mod iptables_chain_tests {
         // to wherever the lease's server is; DHCPv6 only to its servers'
         // link-scoped group.
         let udp = |sport: u16, dst: IpAddr, dport: u16| Packet {
+            from: None,
             proto: "udp",
             dst,
             sport,
@@ -1142,6 +1175,15 @@ mod iptables_chain_tests {
             oif: "eth0",
             uid: euid,
         };
+        // As the kernel holds it: with Local Network Sharing on, a
+        // lookup goes to the user's own name server and not to the router.
+        for port in [53, 853] {
+            for (last, want) in [(1, "DROP"), (2, "ACCEPT")] {
+                let to = IpAddr::V4(Ipv4Addr::new(192, 168, 1, last));
+                let got = check::verdict(&rules, &udp(40000, to, port));
+                assert_eq!(got, Some(want), "{to}:{port}\n{v4}");
+            }
+        }
         let google = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
         for (sport, to, want) in [
             (40000, google, "DROP"),

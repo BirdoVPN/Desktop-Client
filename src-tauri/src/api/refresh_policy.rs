@@ -325,6 +325,7 @@ mod tests {
         assert!(backoff(40, 0.999_999) <= BACKOFF_CAP);
         assert_eq!(backoff(3, f64::NAN), backoff(3, 0.0));
         assert_eq!(backoff(3, 7.0), backoff(3, 1.0));
+        assert_eq!(backoff(3, 1.0), BACKOFF_BASE * 4, "the whole step at most");
 
         // The server's own wait is a floor.
         let busy = answered(

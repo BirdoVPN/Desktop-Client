@@ -1807,6 +1807,27 @@ mod tests {
         assert_eq!(current_mode(), PqMode::Bilateral);
         set_mode(PqMode::ServerProvided);
         assert_eq!(current_mode(), PqMode::ServerProvided);
+        // A session without quantum protection is shown without it.
+        record_disabled();
+        assert_eq!(current_mode(), PqMode::Disabled);
+    }
+
+    /// The copy of the seed that the key is expanded from is wiped,
+    /// after the key was made of it: the seed IS the secret key. No test can
+    /// see a stack value's wipe after the fact, so the shape is pinned, as for
+    /// the PRK above.
+    #[test]
+    fn the_seeds_stack_copy_is_wiped_once_the_key_is_expanded() {
+        let source = include_str!("birdo_pq.rs").replace('\r', "");
+        let body = &source[source.find("fn decapsulation_key(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let expanded = body
+            .find("DecapsulationKey::<MlKem1024>::from_seed(seed);")
+            .expect("the key is expanded");
+        let wiped = body
+            .find("seed.as_mut_slice().zeroize();")
+            .expect("the copy is wiped");
+        assert!(expanded < wiped, "{body}");
     }
 }
 

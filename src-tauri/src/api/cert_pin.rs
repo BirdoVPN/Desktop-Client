@@ -535,7 +535,7 @@ impl ServerCertVerifier for SpkiPinningVerifier {
 
 /// Build a rustls `ClientConfig` that performs full standard validation PLUS
 /// CA-chain SPKI pinning on EVERY host. Fed to reqwest via
-/// `ClientBuilder::use_preconfigured_tls`.
+/// [`super::key_exchange::with_tls`].
 ///
 /// This is the strict configuration and the right one for the API client.
 ///
@@ -615,14 +615,21 @@ pub(crate) fn rustls_config_trusting(roots: RootCertStore) -> ClientConfig {
 /// its key share for the first group, and a server without that group asks for
 /// another round trip. rustls' own order is not stable across patch releases
 /// (0.23.48 moved P-384 to the front), so a dependency update could change what
-/// our servers and the network see. This is the order 0.23.46 had.
+/// our servers and the network see. This is the order 0.23.46 had, behind
+/// X25519MLKEM768, which only a connection with a second try offers
+/// ([`super::key_exchange`]).
 // 0.23.48 also deprecates this ring constructor, because ring has no
 // post-quantum groups. Moving to another provider is a change of its own.
 #[allow(deprecated)]
 pub(crate) fn tls_provider() -> CryptoProvider {
     use rustls::crypto::ring::{default_provider, kx_group};
     CryptoProvider {
-        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        kx_groups: vec![
+            super::key_exchange::FIRST_GROUP,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ],
         ..default_provider()
     }
 }
@@ -768,7 +775,8 @@ mod tests {
 
     /// The first message of the API client and of the updater does not change
     /// with a rustls update: X25519 first, then P-256 and P-384, and a server
-    /// that has X25519 answers without a second round trip.
+    /// that has X25519 answers without a second round trip. X25519MLKEM768 in
+    /// front of them is tested in `key_exchange`.
     #[test]
     fn the_first_tls_message_puts_x25519_first() {
         use rustls::{HandshakeKind, NamedGroup};

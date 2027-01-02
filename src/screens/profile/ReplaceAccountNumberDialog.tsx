@@ -28,6 +28,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Check, Copy, KeyRound, ShieldAlert } from 'lucide-react';
 import { BirdoButton, BirdoDialog, BirdoTextField } from '@/components/birdo';
 import { brand, hairline, status as statusTokens, white } from '@/lib/birdo-theme';
+import { askingSession } from '@/lib/asking-session';
 import { copySensitive } from '@/lib/clipboard';
 import { errorCopy } from '@/lib/errors';
 import { clearHeldDeletion, rotationWithHoldText, useHeldDeletion } from '@/lib/held-deletion';
@@ -204,10 +205,12 @@ export function ReplaceAccountNumberDialog({
     confirmSent.current = true;
     setBusy(true);
     setError(null);
+    const stillSignedIn = askingSession();
     try {
       const step = await invoke<RotationStep>('rotate_anonymous_number_confirm', {
         newNumber: digits(retyped),
       });
+      if (!stillSignedIn()) return;
       if (step.refusal === null) {
         setNewNumber(null);
         setRetyped('');
@@ -219,7 +222,7 @@ export function ReplaceAccountNumberDialog({
         // shown on Profile is the new one, or its mask).
         try {
           const st = await invoke<AuthStateIdentity>('get_auth_state');
-          const patch = st ? identityPatch(st) : {};
+          const patch = st && stillSignedIn() ? identityPatch(st) : {};
           if (Object.keys(patch).length > 0) useAppStore.getState().setAccount(patch);
         } catch {
           /* non-fatal: the next identity refresh shows it */

@@ -59,6 +59,7 @@ use super::tunnel_linux::LinuxTunnel as PlatformTunnel;
 #[cfg(target_os = "macos")]
 use super::tunnel_macos::UtunTunnel as PlatformTunnel;
 
+use super::wireguard_new::RELAY_SILENT;
 use super::WgPrivateKey;
 use crate::api::connections::{NetworkPath, NETWORK_PATH};
 use crate::api::types::VpnConfig;
@@ -74,29 +75,22 @@ const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// If tunnel creation + start exceeds this, we force-fail to prevent hanging.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The attempt a [`VpnManager::connect`] runs for. An epoch alone is one
-/// without a deadline.
-#[derive(Debug, Clone, Copy)]
-pub struct Attempt {
-    pub epoch: u64,
-    /// The new tunnel is up by then, or the connect fails.
-    pub up_by: Option<Instant>,
-}
-
-impl From<u64> for Attempt {
-    fn from(epoch: u64) -> Self {
-        Self { epoch, up_by: None }
+/// Why a build ran out of its `limit`. The relay, when the last whole attempt
+/// at the handshake had gone unanswered: three of those need 16.5 s, and on a
+/// slow computer the setup leaves a switch less. That is the failure the
+/// Stealth Mode retry and the move to another server are for, as when the
+/// handshake gives up by itself. Otherwise the setup (netsh, AV, the driver).
+pub(crate) fn build_timed_out(limit: Duration, relay_silent: bool) -> IpcError {
+    if relay_silent {
+        return IpcError::from_tunnel_failure(super::ERR_HANDSHAKE_NO_RESPONSE);
     }
-}
-
-impl Attempt {
-    /// How long the new tunnel's build may take from now on.
-    fn build_limit(&self) -> Duration {
-        self.up_by.map_or(CONNECT_TIMEOUT, |by| {
-            by.saturating_duration_since(Instant::now())
-                .min(CONNECT_TIMEOUT)
-        })
-    }
+    IpcError::new(
+        IpcErrorCode::AdapterFailed,
+        format!(
+            "Setting up the VPN adapter timed out after {}s.",
+            limit.as_secs()
+        ),
+    )
 }
 
 /// The connection state. Every variant is set by some path (W1-034 removed the
@@ -242,18 +236,32 @@ pub struct PublishedStatus {
     pub phase: Option<ConnectPhase>,
     pub reconnect_max: Option<u32>,
     pub kill_switch_blocking: bool,
+    /// MR-3622: the session has ended in this `Error` and takes the kill
+    /// switch's block with it. Nobody pressed Disconnect, so the UI says it.
+    pub block_end: Option<BlockEnd>,
+    /// The block stays up while the session is connected
+    /// ([`BlockProbe::holds_block_while_connected`]): on Windows the always-on
+    /// mode as the session has it, which the saved switch may be ahead of.
+    pub kill_switch_always_on: bool,
     /// MR-2070: a failed connect kept its tunnel in place of the block the
     /// kill switch could not put up ([`VpnManager::keep_tunnel_in_error`]).
     /// Its routes hold the traffic as the block would, so the status reads
     /// as blocked (`kill_switch_blocking`), with Disconnect as the way out.
     /// Dropped with the `Error` state or the tunnel, whichever goes first.
     pub tunnel_kept: bool,
+    /// MR-3329: that block is the one this start put back after a run that did
+    /// not end normally, and no connection has taken it over: the UI asks.
+    pub kill_switch_held_over: bool,
     pub server_id: Option<String>,
     /// Who chose `server_id` (MR-2569, [`SessionLabel::origin`]).
     pub server_origin: Option<crate::vpn::relay_retry::SelectionOrigin>,
     pub multi_hop: Option<MultiHopStatus>,
     /// [`SessionLabel::stealth_not_in_plan`] of the session.
     pub stealth_not_in_plan: bool,
+    /// The session goes through the Stealth helper ([`RelayTarget::stealth`]).
+    /// That a helper runs does not say so: the one of the session before can
+    /// still run beside a session that goes direct.
+    pub over_stealth: bool,
     pub gave_up: Option<GaveUp>,
 }
 
@@ -267,12 +275,20 @@ pub struct BlockProbe {
     /// The block stays up for a healthy session and the tunnel interface is
     /// permitted through it (Windows lockdown; macOS/Linux whenever armed).
     pub holds_block_while_connected: bool,
+    /// The block that is up now permits the tunnel interface. On Windows the
+    /// two differ while a session moves: its new mode is in force at once, and
+    /// the block it held stays as it is until the new relay replaces it.
+    pub permits_tunnel: bool,
+    /// The block is one this start put back (macOS, MR-3329).
+    pub held_over: bool,
 }
 
 fn platform_block_probe() -> BlockProbe {
     BlockProbe {
         blocking: crate::commands::killswitch::platform_is_blocking(),
         holds_block_while_connected: crate::commands::killswitch::holds_block_while_connected(),
+        permits_tunnel: crate::commands::killswitch::block_permits_tunnel(),
+        held_over: crate::commands::killswitch::block_held_over(),
     }
 }
 
@@ -294,10 +310,43 @@ pub fn kill_switch_blocking(
     }
     let tunnel_carries_traffic = match state {
         ConnectionState::Connected => true,
-        ConnectionState::Switching => tunnel_present && probe.holds_block_while_connected,
+        ConnectionState::Switching => tunnel_present && probe.permits_tunnel,
         _ => false,
     };
     !tunnel_carries_traffic
+}
+
+/// How far a block is that goes with a session that has ended (MR-3622,
+/// [`VpnManager::block_goes_with_the_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockEnd {
+    /// The `Error` is out. The tunnel stops, and the lift is not over yet.
+    Going,
+    /// The lift is over, and the block is still in force.
+    Stayed,
+    /// The probe finds it no longer in force. The platforms clear that only
+    /// after a lift that has landed.
+    Gone,
+}
+
+impl BlockEnd {
+    /// For the status that follows `before`. `goes`: a [`BlockGoes`] is held.
+    /// Only a block that was in force when the session ended is told as gone,
+    /// and only for as long as the `Error` that ended it stands.
+    fn after(before: &PublishedStatus, now: &PublishedStatus, goes: bool) -> Option<Self> {
+        if !matches!(now.state, ConnectionState::Error(_)) {
+            return None;
+        }
+        if goes && now.kill_switch_blocking {
+            return Some(Self::Going);
+        }
+        let known = before.block_end.is_some() && before.state == now.state;
+        known.then_some(if now.kill_switch_blocking {
+            Self::Stayed
+        } else {
+            Self::Gone
+        })
+    }
 }
 
 struct StatusBus {
@@ -307,6 +356,8 @@ struct StatusBus {
     /// Mirrors `VpnManager::tunnel.is_some()` for the synchronous derivation
     /// of `kill_switch_blocking` (the Option itself sits behind an async lock).
     tunnel_present: AtomicBool,
+    /// A [`BlockGoes`] is held.
+    block_goes: AtomicBool,
 }
 
 impl StatusBus {
@@ -319,16 +370,21 @@ impl StatusBus {
                 phase: None,
                 reconnect_max: None,
                 kill_switch_blocking: false,
+                block_end: None,
+                kill_switch_always_on: false,
                 tunnel_kept: false,
+                kill_switch_held_over: false,
                 server_id: None,
                 server_origin: None,
                 multi_hop: None,
                 stealth_not_in_plan: false,
+                over_stealth: false,
                 gave_up: None,
             }),
             tx,
             probe,
             tunnel_present: AtomicBool::new(false),
+            block_goes: AtomicBool::new(false),
         }
     }
 
@@ -356,11 +412,28 @@ impl StatusBus {
         }
         p.kill_switch_blocking =
             p.tunnel_kept || kill_switch_blocking(probe, &p.state, tunnel_present);
+        let goes = self.block_goes.load(AtomicOrdering::SeqCst);
+        p.block_end = BlockEnd::after(&before, &p, goes);
+        p.kill_switch_always_on = probe.holds_block_while_connected;
+        // Not once a tunnel carries traffic: Connected is published a moment
+        // before its arm takes the block over.
+        p.kill_switch_held_over = probe.held_over && p.kill_switch_blocking;
         p.seq = before.seq;
         if *p != before {
             p.seq = before.seq.wrapping_add(1);
             self.tx.send_replace(p.seq);
         }
+    }
+}
+
+/// See [`VpnManager::block_goes_with_the_session`].
+#[must_use]
+pub struct BlockGoes(Arc<StatusBus>);
+
+impl Drop for BlockGoes {
+    fn drop(&mut self) {
+        self.0.block_goes.store(false, AtomicOrdering::SeqCst);
+        self.0.publish(|_| {});
     }
 }
 
@@ -409,11 +482,131 @@ impl ConnectionStats {
     // P6-CLI-X-01: `push_latency_sample()` is GONE with `latency_samples`.
 }
 
+/// Which session a connect dials for, and under which epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialFor {
+    /// The session on record, dialled again by the reconnect loop. The kill
+    /// switch is armed and the loop runs since its first connect, so the new
+    /// tunnel is that session as it comes up.
+    SessionOnRecord { epoch: u64 },
+    /// A user's connect. Its tunnel is a session only once the caller has
+    /// committed it ([`VpnManager::commit_tunnel`]). `over_session`: it
+    /// replaces a session that protected the user. `up_by`: the new tunnel is
+    /// up by then, or the connect fails; a server switch has such a deadline.
+    NewSession {
+        epoch: u64,
+        over_session: bool,
+        up_by: Option<Instant>,
+    },
+}
+
+impl DialFor {
+    fn epoch(self) -> u64 {
+        match self {
+            DialFor::SessionOnRecord { epoch } | DialFor::NewSession { epoch, .. } => epoch,
+        }
+    }
+
+    /// How long the new tunnel's build may take from now on.
+    fn build_limit(self) -> Duration {
+        match self {
+            DialFor::NewSession {
+                up_by: Some(by), ..
+            } => by
+                .saturating_duration_since(Instant::now())
+                .min(CONNECT_TIMEOUT),
+            _ => CONNECT_TIMEOUT,
+        }
+    }
+}
+
+/// What the tunnel held by the manager is ([`VpnManager::held_tunnel`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldTunnel {
+    None,
+    /// A session's, alive or dead (the [`ConnectionState`] says which).
+    Session,
+    /// Up, and its connect has yet to commit it: arm the kill switch, put it
+    /// on record, start the reconnect loop. A newer connect that begins before
+    /// that supersedes the commit, so it finds a tunnel that is no session and
+    /// never becomes one. `over_session`: see [`DialFor`].
+    Uncommitted {
+        over_session: bool,
+    },
+}
+
+impl HeldTunnel {
+    /// Whether the user was protected when this tunnel came up, so that it
+    /// goes only behind the kill switch's block. Not for the uncommitted
+    /// tunnel of a first connect: nothing was protected before it.
+    pub fn protects(self) -> bool {
+        match self {
+            HeldTunnel::None => false,
+            HeldTunnel::Session => true,
+            HeldTunnel::Uncommitted { over_session } => over_session,
+        }
+    }
+}
+
+/// The relay a connect reaches, as `prepare_tunnel` hands it over.
+#[derive(Clone, Copy)]
+pub struct RelayTarget<'a> {
+    /// `host:port` (`PreparedTunnel::relay_endpoint`).
+    pub endpoint: &'a str,
+    /// Xray dials it over TCP (Stealth), not our own socket over UDP.
+    pub stealth: bool,
+}
+
+/// A relay as the kill switch's block permits it: on Windows by address, port
+/// and transport, elsewhere by address. Its `Debug` names none of them: the
+/// relay is the record of which server a customer chose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PermittedRelay(
+    #[cfg(target_os = "windows")] pub(crate) crate::vpn::wfp_policy::Relay,
+    #[cfg(not(target_os = "windows"))] pub(crate) std::net::Ipv4Addr,
+);
+
+impl PermittedRelay {
+    /// `None` for an endpoint the block has no permit for (a host name), which
+    /// no connect gets past (`session::apply_relay_permit`).
+    pub(crate) fn of(relay: RelayTarget<'_>) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use crate::vpn::wfp_policy::{parse_relay, RelayTransport};
+            let transport = if relay.stealth {
+                RelayTransport::StealthTcp
+            } else {
+                RelayTransport::WireGuardUdp
+            };
+            parse_relay(relay.endpoint, transport).map(Self)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = relay.stealth; // by address alone, whatever dials it
+            crate::commands::vpn::parse_endpoint_ip(relay.endpoint).map(Self)
+        }
+    }
+}
+
+impl std::fmt::Debug for PermittedRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PermittedRelay(..)")
+    }
+}
+
 #[derive(Clone)]
 pub struct VpnManager {
     state: Arc<RwLock<ConnectionState>>,
     pub(crate) stats: Arc<RwLock<ConnectionStats>>,
     tunnel: Arc<RwLock<Option<PlatformTunnel>>>,
+    /// `over_session` of the tunnel held, until its connect commits it
+    /// ([`HeldTunnel::Uncommitted`]); `None` for a session's. Written with
+    /// `tunnel`, under its lock. Means nothing while no tunnel is held.
+    uncommitted: Arc<parking_lot::Mutex<Option<bool>>>,
+    /// The relay the tunnel held reaches ([`held_relay`](Self::held_relay)).
+    /// Written with `tunnel`, under its lock. Means nothing while no tunnel
+    /// is held.
+    relay: Arc<parking_lot::Mutex<Option<PermittedRelay>>>,
     // MR-822: `current_config` is gone. It held a clone of every session's
     // config with the key "scrubbed" (overwritten in place), and nothing ever
     // read it. The tunnel owns its config now, and the key never was its to
@@ -469,8 +662,8 @@ impl VpnManager {
     /// cannot await.
     ///
     /// WHY THIS EXISTS. Two exits cannot run the async teardown:
-    ///   * `RunEvent::ExitRequested` with `RESTART_EXIT_CODE` (a
-    ///     `plugin-process` relaunch) returns before `teardown_for_exit`,
+    ///   * `RunEvent::ExitRequested` with `RESTART_EXIT_CODE`
+    ///     (`updater::restart_into_update`) returns before `teardown_for_exit`,
     ///     because a restart cannot be held open — `prevent_exit()` is a
     ///     documented no-op for it;
     ///   * the Windows updater's `on_before_exit` hook, which runs immediately
@@ -508,6 +701,8 @@ impl VpnManager {
             state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
             stats: Arc::new(RwLock::new(ConnectionStats::empty())),
             tunnel: Arc::new(RwLock::new(None)),
+            uncommitted: Arc::new(parking_lot::Mutex::new(None)),
+            relay: Arc::new(parking_lot::Mutex::new(None)),
             operation_lock: Arc::new(TokioMutex::new(())),
             status: Arc::new(StatusBus::new(probe)),
             epoch: Arc::new(epoch),
@@ -539,6 +734,17 @@ impl VpnManager {
     /// `killswitch::set_blocking_observer` at startup.
     pub fn refresh_status(&self) {
         self.status.publish(|_| {});
+    }
+
+    /// The session is about to end in `Error`, and the kill switch's block is
+    /// lifted once its tunnel is down. While the returned guard is held, that
+    /// `Error` says of a block in force that it is on its way out
+    /// ([`BlockEnd::Going`]). Drop the guard after the lift: a block that is
+    /// still up then, because the lift failed or the caller was stopped before
+    /// it, is told as one that stayed.
+    pub fn block_goes_with_the_session(&self) -> BlockGoes {
+        self.status.block_goes.store(true, AtomicOrdering::SeqCst);
+        BlockGoes(Arc::clone(&self.status))
     }
 
     /// Record the connect phase; ignored unless a tunnel is being built.
@@ -633,6 +839,26 @@ impl VpnManager {
             out = fut => Ok(out),
             _ = self.cancelled(epoch) => Err(IpcError::cancelled()),
         }
+    }
+
+    /// Run `step` under the commit lock, for the attempt `epoch` and only
+    /// while it is the current one. A newer connect or a disconnect begins
+    /// under the same lock, so it finds all of what `step` did, or none of
+    /// it. Superseded: `cancelled`, and nothing of `step` has run.
+    ///
+    /// The wait for the lock ends with the attempt: a newer connect holds the
+    /// lock while it stops the reconnect loop, whose re-dial may be the one
+    /// waiting here. Once `step` runs, it runs to its end.
+    pub(crate) async fn commit_step<F: Future>(
+        &self,
+        epoch: u64,
+        step: F,
+    ) -> Result<F::Output, IpcError> {
+        let _commit = self.run_cancellable(epoch, self.lock_commit()).await?;
+        if !self.is_current(epoch) {
+            return Err(IpcError::cancelled());
+        }
+        Ok(step.await)
     }
 
     /// See the `commit_lock` field.
@@ -778,16 +1004,18 @@ impl VpnManager {
     /// it. (The short synchronous stack temporaries are listed at
     /// `WgPrivateKey`.)
     ///
-    /// `relay_endpoint`: the relay this session reaches, `host:port`
-    /// (`PreparedTunnel::relay_endpoint`). It is `config.endpoint` except in
-    /// Stealth, where `config.endpoint` is the local Xray proxy
-    /// (`127.0.0.1:<port>`) and this is the upstream relay Xray dials. A
-    /// server switch's hold lets this relay out (MR-2255): Xray dials it
-    /// lazily, at the new start()'s handshake, inside the hold. And the Unix
-    /// tunnels keep it outside their own routes.
+    /// `relay`: the relay this session reaches. Its endpoint is
+    /// `config.endpoint` except in Stealth, where `config.endpoint` is the
+    /// local Xray proxy (`127.0.0.1:<port>`) and this is the upstream relay
+    /// Xray dials. A server switch's hold lets this relay out (MR-2255): Xray
+    /// dials it lazily, at the new start()'s handshake, inside the hold. And
+    /// it is recorded with the tunnel ([`held_relay`](Self::held_relay)). The
+    /// tunnel sets its host route.
     ///
-    /// `attempt`: the epoch, and for a server switch when the new tunnel has
-    /// to be up ([`Attempt::up_by`]).
+    /// `dial`: the session this is for. A user's connect publishes its tunnel
+    /// here and commits it afterwards, so the tunnel stays
+    /// [`HeldTunnel::Uncommitted`] until it has. For a server switch it also
+    /// says when the new tunnel has to be up.
     ///
     /// SM-002: Uses operation lock to prevent concurrent connect/disconnect
     pub async fn connect(
@@ -795,15 +1023,11 @@ impl VpnManager {
         config: VpnConfig,
         private_key: WgPrivateKey,
         label: SessionLabel,
-        relay_endpoint: &str,
+        relay: RelayTarget<'_>,
         local_network_sharing: bool,
-        attempt: impl Into<Attempt>,
+        dial: DialFor,
     ) -> Result<(), IpcError> {
-        let attempt = attempt.into();
-        let epoch = attempt.epoch;
-        // Only the Unix server-switch hold and the Unix tunnels' routes read it.
-        #[cfg(target_os = "windows")]
-        let _ = relay_endpoint;
+        let epoch = dial.epoch();
         // LOG-001: the chosen node is connection history — keep the name out
         // of the release log (info reaches birdo.log); debug is dev-only.
         tracing::info!("VpnManager::connect called");
@@ -878,6 +1102,17 @@ impl VpnManager {
         };
         if displaced.is_some() {
             self.set_tunnel_present(false);
+            // The server of a tunnel that never became a session is not shown
+            // any longer. A session's stays until the next one is up.
+            let uncommitted = self.uncommitted.lock().take();
+            if uncommitted.is_some() {
+                self.clear_session_stats().await;
+                self.status.publish(|p| {
+                    p.server_id = None;
+                    p.server_origin = None;
+                    p.multi_hop = None;
+                });
+            }
         }
 
         // The machine state (the DNS guard + installed routes) is deliberately
@@ -970,7 +1205,7 @@ impl VpnManager {
             // euid), DHCP, the LAN with sharing on. A hostname relay keeps
             // the DNS-only hold (`with_ipv4_hold`).
             //
-            // The relay is `relay_endpoint`, NEVER `config.endpoint`: in
+            // The relay is `relay.endpoint`, NEVER `config.endpoint`: in
             // Stealth that is the local Xray proxy, and Xray dials the
             // upstream relay lazily, at the new start()'s handshake, inside
             // this hold. Built from `config.endpoint` (review of #445), the
@@ -980,8 +1215,10 @@ impl VpnManager {
             // with it off).
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let exempt = crate::vpn::dns_hold::dns_hold_exempt(
-                relay_endpoint,
-                &config.dns,
+                relay.endpoint,
+                // Only one the user typed in is on the local network. The
+                // VPN's own is asked through the tunnel or not at all.
+                if config.custom_dns { &config.dns } else { &[] },
                 local_network_sharing,
             )
             .with_ipv4_hold(
@@ -1099,6 +1336,13 @@ impl VpnManager {
         let server_id = config.server_id.clone();
         let key_id = config.key_id.clone();
 
+        // A block of our own can be what keeps the handshake from leaving: the
+        // kill switch's, or this switch's hold. Asked here and again when the
+        // build has failed, so one that came or went meanwhile counts too.
+        let our_block = (self.status.probe)().blocking;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let our_block = our_block || dns_hold.is_some();
+
         // CONNECT-FIX: Wrap the entire tunnel creation + start in a timeout.
         // If tunnel creation or start hangs (e.g. netsh deadlocks on Windows
         // UAC prompt, or antivirus blocks wintun.dll), we fail fast instead of
@@ -1107,23 +1351,23 @@ impl VpnManager {
         // W1-021: and race it against cancellation. A disconnect during the
         // build drops the half-built tunnel at its current await — the SAME
         // unwind the timeout performs, so it needs no new cleanup path.
-        let limit = attempt.build_limit();
+        let limit = dial.build_limit();
         let build = timeout(limit, async {
             let tunnel = PlatformTunnel::create(config, local_network_sharing)
                 .await
                 .map_err(|e| format!("Failed to create tunnel: {}", e))?;
             // With Stealth `config.endpoint` is Xray's local port; the host
             // route has to be the one of the relay that Xray dials.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let tunnel = tunnel.with_relay(relay_endpoint);
+            let tunnel = tunnel.with_relay(relay.endpoint);
             tunnel
                 .start(private_key)
                 .await
                 .map_err(|e| format!("Failed to start tunnel: {}", e))?;
             Ok::<PlatformTunnel, String>(tunnel)
         });
+        let relay_silent = Arc::new(AtomicBool::new(false));
         let tunnel_result = tokio::select! {
-            result = build => Some(result),
+            result = RELAY_SILENT.scope(Arc::clone(&relay_silent), build) => Some(result),
             _ = self.cancelled(epoch) => None,
         };
 
@@ -1180,6 +1424,8 @@ impl VpnManager {
                     self.lift_ipv6_block_after_failed_connect().await;
                     return Err(IpcError::cancelled());
                 }
+                // Still current, so the mode in force is this connect's own.
+                crate::commands::killswitch::session_came_up();
                 tracing::info!("Tunnel started successfully");
 
                 // P1-dk-manager-tunnel-dropped-state-connected: store the tunnel
@@ -1188,7 +1434,14 @@ impl VpnManager {
                 // green UI with traffic on the physical NIC. If the store fails,
                 // stop the tunnel and surface the failure instead.
                 match timeout(STATE_LOCK_TIMEOUT, self.tunnel.write()).await {
-                    Ok(mut guard) => *guard = Some(tunnel),
+                    Ok(mut guard) => {
+                        *guard = Some(tunnel);
+                        *self.uncommitted.lock() = match dial {
+                            DialFor::SessionOnRecord { .. } => None,
+                            DialFor::NewSession { over_session, .. } => Some(over_session),
+                        };
+                        *self.relay.lock() = PermittedRelay::of(relay);
+                    }
                     Err(_) => {
                         tracing::error!(
                             "Tunnel write lock timeout — stopping fresh tunnel instead of \
@@ -1228,6 +1481,7 @@ impl VpnManager {
                         p.server_origin = Some(label.origin);
                         p.multi_hop = label.multi_hop;
                         p.stealth_not_in_plan = label.stealth_not_in_plan;
+                        p.over_stealth = relay.stealth;
                     })
                     .await;
 
@@ -1235,6 +1489,7 @@ impl VpnManager {
                 Ok(())
             }
             Some(Ok(Err(e))) => {
+                let our_block = our_block || (self.status.probe)().blocking;
                 // P6-CLI-D-03 (defence in depth): this is a catch-all for error
                 // strings built anywhere in the tunnel stack. Individual sites redact
                 // their own endpoints, but sanitising here means a future format!()
@@ -1249,7 +1504,7 @@ impl VpnManager {
                 self.release_machine_state_after_failed_connect(transition_gen)
                     .await;
                 self.lift_ipv6_block_after_failed_connect().await;
-                Err(IpcError::from_tunnel_failure(&e))
+                Err(IpcError::from_tunnel_failure_under(&e, our_block))
             }
             // Timed out, or cancelled: both dropped start() mid-await along with
             // the half-built tunnel; if it had already claimed, its Drop released
@@ -1269,15 +1524,8 @@ impl VpnManager {
                 if cancelled {
                     Err(IpcError::cancelled())
                 } else {
-                    // Not transport-shaped: the handshake has its own, shorter
-                    // budget, so a 30 s stall is setup (netsh, AV, the driver).
-                    Err(IpcError::new(
-                        IpcErrorCode::AdapterFailed,
-                        format!(
-                            "Setting up the VPN adapter timed out after {}s.",
-                            limit.as_secs()
-                        ),
-                    ))
+                    let relay_silent = relay_silent.load(AtomicOrdering::SeqCst);
+                    Err(build_timed_out(limit, relay_silent))
                 }
             }
         }
@@ -1323,6 +1571,9 @@ impl VpnManager {
 
         #[cfg(target_os = "linux")]
         crate::vpn::tunnel_linux::remove_ipv6_leak_block();
+        // And the DNS guard, which start() puts up before any route.
+        #[cfg(target_os = "linux")]
+        crate::vpn::tunnel_linux::remove_dns_guard();
     }
 
     /// Disconnect from VPN
@@ -1344,7 +1595,8 @@ impl VpnManager {
     }
 
     /// End a recovery that gave up: tear down whatever tunnel is still held
-    /// and land in `Error` marked [`GaveUp`] — ONE visible change either way.
+    /// and land in `Error` marked [`GaveUp`] — ONE visible change either way:
+    /// the `Error` that is published while a held tunnel stops has the mark too.
     /// `gave_up: None` is an `Error` that ends no recovery (a revocation
     /// noticed on a healthy session).
     pub async fn end_in_error(&self, error: IpcError, gave_up: Option<GaveUp>) {
@@ -1354,7 +1606,12 @@ impl VpnManager {
                 .disconnect_to_with(state, |p| p.gave_up = gave_up)
                 .await;
         } else {
-            let _ = self.write_state_with(state, |p| p.gave_up = gave_up).await;
+            let _ = self
+                .write_state_with(state, |p| {
+                    p.gave_up = gave_up;
+                    p.multi_hop = None;
+                })
+                .await;
         }
     }
 
@@ -1374,7 +1631,7 @@ impl VpnManager {
     async fn disconnect_to_with(
         &self,
         final_state: ConnectionState,
-        extra: impl FnOnce(&mut PublishedStatus),
+        extra: impl Fn(&mut PublishedStatus),
     ) -> Result<(), String> {
         // SM-002: Acquire operation lock first
         let _operation_guard = self
@@ -1404,7 +1661,7 @@ impl VpnManager {
         } else {
             final_state.clone()
         };
-        let _ = self.write_state_with_timeout(interim).await;
+        let _ = self.write_state_with(interim, &extra).await;
 
         tracing::info!("Disconnecting from VPN");
 
@@ -1455,19 +1712,7 @@ impl VpnManager {
         // Connections opened through the tunnel went with it (WIN3-001).
         self.network_path.changed();
 
-        // Update stats with timeout
-        match timeout(STATE_LOCK_TIMEOUT, self.stats.write()).await {
-            Ok(mut stats) => {
-                stats.connected_at = None;
-                stats.server_id = None;
-                stats.key_id = None;
-                stats.server_name = None;
-                // Measurements die with the session (update_stats no longer
-                // clears latency on its own, so do it at the boundary).
-                stats.latency_ms = None;
-            }
-            Err(_) => tracing::error!("Stats write lock timeout during disconnect"),
-        }
+        self.clear_session_stats().await;
 
         // STATE-FIX: ALWAYS reach the final state, even on error.
         // A stuck Disconnecting state blocks all future operations.
@@ -1475,8 +1720,12 @@ impl VpnManager {
             .write_state_with(final_state, |p| {
                 p.server_id = None;
                 p.server_origin = None;
-                p.multi_hop = None;
+                // The loop dials the same route again, so the UI keeps it (MR-3619).
+                if !matches!(p.state, ConnectionState::Reconnecting { .. }) {
+                    p.multi_hop = None;
+                }
                 p.stealth_not_in_plan = false;
+                p.over_stealth = false;
                 extra(p);
             })
             .await;
@@ -1492,6 +1741,22 @@ impl VpnManager {
                 // The caller doesn't need to retry disconnection.
                 Ok(())
             }
+        }
+    }
+
+    /// The tunnel is gone, and what the stats say of its session with it.
+    async fn clear_session_stats(&self) {
+        match timeout(STATE_LOCK_TIMEOUT, self.stats.write()).await {
+            Ok(mut stats) => {
+                stats.connected_at = None;
+                stats.server_id = None;
+                stats.key_id = None;
+                stats.server_name = None;
+                // Measurements die with the session (update_stats no longer
+                // clears latency on its own, so do it at the boundary).
+                stats.latency_ms = None;
+            }
+            Err(_) => tracing::error!("Stats write lock timeout during a teardown"),
         }
     }
 
@@ -1522,6 +1787,49 @@ impl VpnManager {
                 tracing::warn!("Tunnel read lock timeout in holds_tunnel — assuming one exists");
                 true
             }
+        }
+    }
+
+    /// What the tunnel held is: a session's, or one whose connect has not
+    /// committed it. A busy lock answers as [`holds_tunnel`](Self::holds_tunnel)
+    /// does: there is one.
+    pub async fn held_tunnel(&self) -> HeldTunnel {
+        let tunnel = timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await;
+        if matches!(&tunnel, Ok(held) if held.is_none()) {
+            return HeldTunnel::None;
+        }
+        match *self.uncommitted.lock() {
+            None => HeldTunnel::Session,
+            Some(over_session) => HeldTunnel::Uncommitted { over_session },
+        }
+    }
+
+    /// The relay of the tunnel held: what the kill switch's block has to let
+    /// out for that tunnel to go on. `None` with no tunnel. A busy lock reads
+    /// as "there is one", as in [`holds_tunnel`](Self::holds_tunnel).
+    pub(crate) async fn held_relay(&self) -> Option<PermittedRelay> {
+        let tunnel = timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await;
+        match &tunnel {
+            Ok(guard) if guard.is_none() => None,
+            _ => *self.relay.lock(),
+        }
+    }
+
+    /// The tunnel held is the session from here on. Called by the connect that
+    /// brought it up, under the commit lock and while its epoch is current:
+    /// then the tunnel held is its own.
+    pub fn commit_tunnel(&self) {
+        *self.uncommitted.lock() = None;
+    }
+
+    /// The name servers of the live tunnel; none without a tunnel, or while it
+    /// is busy.
+    pub async fn name_servers(&self) -> Vec<String> {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => guard
+                .as_ref()
+                .map_or_else(Vec::new, |tunnel| tunnel.name_servers().to_vec()),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -1575,7 +1883,6 @@ impl VpnManager {
 
     /// Time since the relay last answered an initiation of ours (see
     /// `WireGuardSession::proof_age`). `None` with no tunnel.
-    #[cfg(target_os = "windows")]
     pub async fn proof_age(&self) -> Option<Duration> {
         let guard = timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await.ok()?;
         guard.as_ref()?.proof_age().await
@@ -1623,6 +1930,28 @@ impl VpnManager {
         }
     }
 
+    /// Is a route into the live tunnel gone from the kernel's table
+    /// (see the tunnel's `lost_a_route`)? False with no tunnel, or when the
+    /// tunnel lock is not free in time: the next look asks again.
+    #[cfg(not(target_os = "windows"))]
+    pub async fn lost_a_route(&self) -> bool {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => guard.as_ref().is_some_and(PlatformTunnel::lost_a_route),
+            Err(_) => false,
+        }
+    }
+
+    /// Put the live tunnel's missing routes back (see the tunnel's
+    /// `put_routes_back`). True if all of them are there now; false with no
+    /// tunnel, or when the tunnel lock is not free in time.
+    #[cfg(not(target_os = "windows"))]
+    pub async fn put_routes_back(&self) -> bool {
+        match timeout(STATE_LOCK_TIMEOUT, self.tunnel.read()).await {
+            Ok(guard) => guard.as_ref().is_some_and(PlatformTunnel::put_routes_back),
+            Err(_) => false,
+        }
+    }
+
     /// Forget unanswered handshakes sent before a resume.
     #[cfg(target_os = "windows")]
     pub async fn restart_response_watch(&self) {
@@ -1642,6 +1971,11 @@ impl VpnManager {
                 tunnel.force_handshake().await;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_key_id_for_test(&self, key_id: &str) {
+        self.stats.write().await.key_id = Some(key_id.to_owned());
     }
 
     /// Get the current key_id for API disconnect call
@@ -1724,6 +2058,44 @@ impl VpnManager {
             _tunnel: self.tunnel.write().await,
         }
     }
+
+    /// A session that is up, as a connect publishes it: over the Stealth
+    /// helper or direct, and without the Stealth Mode it asked for or not.
+    pub(crate) async fn connected_for_test(&self, over_stealth: bool, stealth_not_in_plan: bool) {
+        let _ = self
+            .write_state_with(ConnectionState::Connected, |p| {
+                p.over_stealth = over_stealth;
+                p.stealth_not_in_plan = stealth_not_in_plan;
+            })
+            .await;
+    }
+
+    /// Put a route on the held tunnel's record, as its start does once the
+    /// add succeeded. The record only: no route of this machine is touched.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn own_route_for_test(&self, dst: &str, via: Option<&str>, dev: &str) {
+        let mut held = self.tunnel.write().await;
+        let tunnel = held.as_mut().expect("a tunnel");
+        tunnel.own_route_for_test(dst, via, dev);
+    }
+
+    /// Hold a tunnel that is this live `session` and nothing else: no device,
+    /// no routes, no packet loop.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn hold_for_test(
+        &self,
+        session: super::wireguard_new::WireGuardSession,
+    ) -> Arc<RwLock<Option<super::wireguard_new::WireGuardSession>>> {
+        let (tunnel, session) = PlatformTunnel::over_for_test(session);
+        *self.tunnel.write().await = Some(tunnel);
+        session
+    }
+
+    /// Hold `tunnel` as a session's.
+    #[cfg(target_os = "windows")]
+    pub(crate) async fn hold_tunnel_for_test(&self, tunnel: PlatformTunnel) {
+        *self.tunnel.write().await = Some(tunnel);
+    }
 }
 
 #[cfg(test)]
@@ -1737,6 +2109,8 @@ mod tests {
         BlockProbe {
             blocking: false,
             holds_block_while_connected: false,
+            permits_tunnel: false,
+            held_over: false,
         }
     }
 
@@ -1744,6 +2118,8 @@ mod tests {
         BlockProbe {
             blocking: true,
             holds_block_while_connected: false,
+            permits_tunnel: false,
+            held_over: false,
         }
     }
 
@@ -1781,6 +2157,8 @@ mod tests {
         let lockdown = BlockProbe {
             blocking: true,
             holds_block_while_connected: true,
+            permits_tunnel: true,
+            held_over: false,
         };
         // A healthy lockdown session carries its traffic through the permit.
         assert!(!kill_switch_blocking(
@@ -1800,6 +2178,22 @@ mod tests {
             &ConnectionState::Switching,
             false
         ));
+        // In a switch the block that is up decides, not the mode in force: that
+        // one is already the mode of the session to come.
+        for (holds_block_while_connected, permits_tunnel) in [(false, true), (true, false)] {
+            let moving = BlockProbe {
+                holds_block_while_connected,
+                permits_tunnel,
+                ..lockdown
+            };
+            for (tunnel_present, blocked) in [(true, !permits_tunnel), (false, true)] {
+                assert_eq!(
+                    kill_switch_blocking(moving, &ConnectionState::Switching, tunnel_present),
+                    blocked,
+                    "{moving:?}, tunnel {tunnel_present}"
+                );
+            }
+        }
         for state in [
             ConnectionState::Reconnecting {
                 attempt: 1,
@@ -1882,6 +2276,8 @@ mod tests {
             BlockProbe {
                 blocking: BLOCKING.load(AtomicOrdering::SeqCst),
                 holds_block_while_connected: false,
+                permits_tunnel: false,
+                held_over: false,
             }
         }
         let mgr = VpnManager::with_block_probe(probe);
@@ -1895,6 +2291,102 @@ mod tests {
         mgr.refresh_status();
         assert!(mgr.published().kill_switch_blocking);
         assert_eq!(mgr.published().seq, seq + 1);
+    }
+
+    /// Always-on is switched off ("Off from your next connection"),
+    /// then another server is chosen. The saved mode comes into force before
+    /// the server is asked, and until it has answered the block of the old
+    /// tunnel stays up and lets that tunnel through. The status said "all
+    /// traffic blocked" for the whole wait, over a connection that worked.
+    #[tokio::test]
+    async fn a_server_change_reads_as_blocked_once_the_block_drops_the_tunnel() {
+        use std::sync::atomic::AtomicBool;
+        static ALWAYS_ON: AtomicBool = AtomicBool::new(true);
+        static PERMITS_TUNNEL: AtomicBool = AtomicBool::new(true);
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: true,
+            holds_block_while_connected: ALWAYS_ON.load(AtomicOrdering::SeqCst),
+            permits_tunnel: PERMITS_TUNNEL.load(AtomicOrdering::SeqCst),
+            held_over: false,
+        });
+        mgr.set_tunnel_present(true);
+        mgr.set_state(ConnectionState::Connected).await.unwrap();
+        ALWAYS_ON.store(false, AtomicOrdering::SeqCst);
+        mgr.set_state(ConnectionState::Switching).await.unwrap();
+        assert!(
+            !mgr.published().kill_switch_blocking,
+            "the old tunnel still carries everything"
+        );
+
+        // The block is rebuilt for the new relay, without the permit.
+        PERMITS_TUNNEL.store(false, AtomicOrdering::SeqCst);
+        mgr.refresh_status();
+        assert!(mgr.published().kill_switch_blocking);
+    }
+
+    /// The wiring of that answer on Windows, which no other system builds:
+    /// the engine notes with every set it has committed whether the set lets
+    /// the tunnel through, and the probe reads that note, not the mode.
+    #[test]
+    fn the_probe_asks_the_installed_filters_about_the_tunnel() {
+        let body = |source: &str, signature: &str, end: &str| {
+            let source = source.replace('\r', "");
+            let body = &source[source.find(signature).expect(signature)..];
+            body[..body.find(end).expect("its end")].to_string()
+        };
+        let probe = body(
+            include_str!("manager.rs"),
+            "fn platform_block_probe() -> BlockProbe {",
+            "\n}\n",
+        );
+        assert!(
+            probe.contains("permits_tunnel: crate::commands::killswitch::block_permits_tunnel(),")
+        );
+        let killswitch = include_str!("../commands/killswitch.rs");
+        let asks = body(
+            killswitch,
+            "pub fn block_permits_tunnel() -> bool {",
+            "\n}\n",
+        );
+        let windows = &asks[..asks.find("#[cfg(not(").expect("the others")];
+        assert!(windows.contains("wfp::permits_tunnel()"), "{windows}");
+
+        let wfp = include_str!("wfp.rs");
+        let answer = body(wfp, "pub fn permits_tunnel() -> bool {", "\n}\n");
+        assert!(answer.contains("is_blocking() && TUNNEL_PERMITTED.load(Ordering::SeqCst)"));
+        let apply = body(wfp, "fn apply(&mut self, next: Policy)", "\n    }\n");
+        let committed = apply.find(")?;").expect("a commit that can fail");
+        let noted = apply.find("TUNNEL_PERMITTED.store(next.permits_tunnel(), Ordering::SeqCst);");
+        assert!(noted.is_some_and(|noted| committed < noted), "{apply}");
+    }
+
+    /// MR-3329: the question about a block a start put back stands for as long
+    /// as it blocks, through a connect that is under way and one that failed,
+    /// and is over with the tunnel that carries traffic, before its arm has
+    /// taken the block over.
+    #[tokio::test]
+    async fn a_block_put_back_is_asked_about_until_a_tunnel_carries_traffic() {
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: true,
+            holds_block_while_connected: true,
+            permits_tunnel: true,
+            held_over: true,
+        });
+        mgr.refresh_status();
+        assert!(mgr.published().kill_switch_held_over);
+        for (state, asks) in [
+            (ConnectionState::Connecting, true),
+            (ConnectionState::Error(IpcError::unknown("x")), true),
+            (ConnectionState::Connected, false),
+        ] {
+            mgr.set_state(state.clone()).await.unwrap();
+            assert_eq!(mgr.published().kill_switch_held_over, asks, "{state:?}");
+        }
+        // A block of a session of this run is no question.
+        let mgr = VpnManager::with_block_probe(reactive_blocking);
+        mgr.refresh_status();
+        assert!(mgr.published().kill_switch_blocking);
+        assert!(!mgr.published().kill_switch_held_over);
     }
 
     /// MR-2070: a failed connect that keeps its tunnel because the kill
@@ -1942,6 +2434,172 @@ mod tests {
         // With no tunnel held, there is nothing kept.
         mgr.keep_tunnel_in_error(kept()).await;
         assert!(!mgr.published().kill_switch_blocking);
+    }
+
+    /// What the window is told now: the state, whether the kill switch blocks,
+    /// whether its block is on its way out or went with the session, and the
+    /// give-up.
+    async fn told(mgr: &VpnManager) -> serde_json::Value {
+        let helper = crate::vpn::xray::XrayManager::new();
+        let status = crate::commands::vpn::build_vpn_status(mgr, &helper).await;
+        let wire = serde_json::to_value(status).unwrap();
+        let fields = [
+            "state",
+            "killSwitchBlocking",
+            "killSwitchEnding",
+            "killSwitchLifted",
+            "gaveUp",
+        ];
+        fields.iter().map(|field| wire[*field].clone()).collect()
+    }
+
+    /// MR-3622: a session that ends for good takes its block with it. The
+    /// `Error` is published before a held tunnel stops and before the lift, and
+    /// the lift changes no state. So until the block is off, the window is told
+    /// that it is up and on its way out, and that it is gone only then, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_that_goes_with_the_session_is_told_as_gone_once_it_is() {
+        static BLOCKING: AtomicBool = AtomicBool::new(true);
+        for (code, gave_up) in [
+            (IpcErrorCode::QuotaExceeded, None),
+            (IpcErrorCode::Evicted, None),
+            (IpcErrorCode::Revoked, None),
+            (IpcErrorCode::AccountRestricted, None),
+            (IpcErrorCode::ServerUnavailable, None),
+            (
+                IpcErrorCode::ServerUnreachable,
+                Some(GaveUp { attempts: 10 }),
+            ),
+        ] {
+            for tunnel_held in [true, false] {
+                let case = format!("{code:?}, tunnel held: {tunnel_held}");
+                BLOCKING.store(true, AtomicOrdering::SeqCst);
+                let mgr = VpnManager::with_block_probe(|| BlockProbe {
+                    blocking: BLOCKING.load(AtomicOrdering::SeqCst),
+                    holds_block_while_connected: true,
+                    ..not_blocking()
+                });
+                // A tunnel slot that is in use counts as held, and the stop
+                // waits for it.
+                let in_use = if tunnel_held {
+                    mgr.set_state(ConnectionState::Connected).await.unwrap();
+                    Some(mgr.tunnel.write().await)
+                } else {
+                    mgr.set_reconnecting(10, None, Some(10)).await;
+                    None
+                };
+
+                let goes = mgr.block_goes_with_the_session();
+                let ending = tokio::spawn({
+                    let (mgr, error) = (mgr.clone(), IpcError::new(code, "x"));
+                    async move { mgr.end_in_error(error, gave_up).await }
+                });
+                tokio::time::sleep(STATE_LOCK_TIMEOUT + Duration::from_secs(1)).await;
+                assert_eq!(ending.is_finished(), !tunnel_held, "{case}");
+                let going = serde_json::json!(["error", true, true, false, gave_up]);
+                assert_eq!(told(&mgr).await, going, "{case}");
+
+                drop(in_use);
+                ending.await.unwrap();
+                assert_eq!(told(&mgr).await, going, "{case}: the tunnel is down");
+                BLOCKING.store(false, AtomicOrdering::SeqCst);
+                mgr.refresh_status();
+                let gone = serde_json::json!(["error", false, false, true, gave_up]);
+                assert_eq!(told(&mgr).await, gone, "{case}: the block is off");
+                let seq = mgr.published().seq;
+                drop(goes);
+                assert_eq!(told(&mgr).await, gone, "{case}");
+                assert_eq!(mgr.published().seq, seq, "{case}: told once");
+            }
+        }
+    }
+
+    /// A lift that failed, or a loop that was stopped before it: the block is
+    /// still in force, and the window is told. Also when a later lift takes it
+    /// off after all (Linux tries again by itself).
+    #[tokio::test]
+    async fn a_block_that_stayed_after_all_is_told_again() {
+        static BLOCKING: AtomicBool = AtomicBool::new(true);
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: BLOCKING.load(AtomicOrdering::SeqCst),
+            ..not_blocking()
+        });
+        mgr.set_reconnecting(1, None, None).await;
+        let goes = mgr.block_goes_with_the_session();
+        mgr.refresh_status();
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["reconnecting", true, false, false, null]),
+            "nothing has ended yet"
+        );
+        let evicted = IpcError::new(IpcErrorCode::Evicted, "x");
+        mgr.end_in_error(evicted, None).await;
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["error", true, true, false, null])
+        );
+
+        drop(goes);
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["error", true, false, false, null])
+        );
+        BLOCKING.store(false, AtomicOrdering::SeqCst);
+        mgr.refresh_status();
+        assert_eq!(
+            told(&mgr).await,
+            serde_json::json!(["error", false, false, true, null])
+        );
+    }
+
+    /// Only a block that was in force and went is told as gone, and only for as
+    /// long as the error that ended the session stands.
+    #[tokio::test]
+    async fn a_block_is_not_told_as_gone_for_any_other_error() {
+        static BLOCKING: AtomicBool = AtomicBool::new(false);
+        let block = |up| BLOCKING.store(up, AtomicOrdering::SeqCst);
+        let mgr = VpnManager::with_block_probe(|| BlockProbe {
+            blocking: BLOCKING.load(AtomicOrdering::SeqCst),
+            ..not_blocking()
+        });
+        let left = || IpcError::new(IpcErrorCode::ServerUnavailable, "x");
+        let plain = serde_json::json!(["error", false, false, false, null]);
+
+        // The kill switch is off: there was none.
+        let goes = mgr.block_goes_with_the_session();
+        mgr.end_in_error(left(), None).await;
+        drop(goes);
+        assert_eq!(told(&mgr).await, plain);
+
+        // The always-on kill switch keeps its block: told from the first
+        // `Error` on. The user's own OFF then is no news.
+        block(true);
+        mgr.set_reconnecting(1, None, None).await;
+        mgr.end_in_error(left(), None).await;
+        let held = serde_json::json!(["error", true, false, false, null]);
+        assert_eq!(told(&mgr).await, held);
+        block(false);
+        mgr.refresh_status();
+        assert_eq!(told(&mgr).await, plain);
+
+        // One that went, and then the next error: of a connect that fails for
+        // the same reason, or one that comes straight after it.
+        let gone = serde_json::json!(["error", false, false, true, null]);
+        let revoked = IpcError::new(IpcErrorCode::Revoked, "x");
+        for (connects, next) in [(true, left()), (false, revoked)] {
+            block(true);
+            mgr.set_reconnecting(1, None, None).await;
+            let goes = mgr.block_goes_with_the_session();
+            mgr.end_in_error(left(), None).await;
+            block(false);
+            drop(goes);
+            assert_eq!(told(&mgr).await, gone);
+            if connects {
+                mgr.set_state(ConnectionState::Connecting).await.unwrap();
+            }
+            mgr.set_state(ConnectionState::Error(next)).await.unwrap();
+            assert_eq!(told(&mgr).await, plain, "a connect: {connects}");
+        }
     }
 
     /// REVIEW-WIN-013: the module docs promise a Disconnect during a stuck
@@ -2164,18 +2822,31 @@ mod tests {
             .find("let exempt = crate::vpn::dns_hold::dns_hold_exempt(")
             .expect("the exempt")..];
         let built = &built[..built.find(".with_ipv4_hold(").expect("its IPv4 half")];
-        assert!(built.contains("relay_endpoint,"), "{built}");
+        assert!(built.contains("relay.endpoint,"), "{built}");
         assert!(!built.contains("config.endpoint"), "{built}");
         // And the same relay for the host route. On Linux a netns test runs
         // a whole Stealth session
         // (`a_stealth_session_carries_data_to_a_relay_behind_the_default_route`),
         // on a Mac a root test runs its routes
-        // (`a_stealth_session_keeps_its_relay_outside_the_tunnel`). Nothing runs
-        // this hand-over or the Mac's start(), so their lines are read here.
-        assert_eq!(body.matches(".with_relay(relay_endpoint)").count(), 1);
+        // (`a_stealth_session_keeps_its_relay_outside_the_tunnel`), on Windows
+        // an administrator's does (`a_session_sets_the_host_route_of_its_relay`).
+        // Nothing runs this hand-over or the start() of those two, so their
+        // lines are read here.
+        assert_eq!(body.matches(".with_relay(relay.endpoint)").count(), 1);
+        let (_, made) = body
+            .split_once("PlatformTunnel::create(")
+            .expect("the tunnel");
+        let (made, _) = made.split_once(".with_relay(").expect("its relay");
+        assert!(!made.contains("cfg("), "for one system only: {made}");
         let mac = include_str!("tunnel_macos.rs");
         let routed = "self.route_session(&utun_name, endpoint_ip)";
         assert_eq!(mac.matches(routed).count(), 1);
+        let windows = include_str!("tunnel.rs");
+        let routed = "self.route_session(endpoint_ip).await?;";
+        assert_eq!(windows.matches(routed).count(), 1);
+        // Nor a name server of the VPN's own, private address or not.
+        let typed_in = "if config.custom_dns { &config.dns } else { &[] },";
+        assert!(built.contains(typed_in), "{built}");
 
         for (file, source) in [
             ("session.rs", include_str!("../commands/session.rs")),
@@ -2188,10 +2859,40 @@ mod tests {
                 .unwrap_or_else(|| panic!("{file}: no vm.connect("))..];
             let call = &call[..call.find(".await").expect("the call's end")];
             assert!(
-                call.contains("&prepared.relay_endpoint,"),
+                call.contains("endpoint: &prepared.relay_endpoint,"),
                 "{file} must pass the prepared relay endpoint: {call}"
             );
+            // And its transport: the block's permit on Windows goes by it.
+            assert!(
+                call.contains("stealth: prepared.started_stealth,"),
+                "{file} must pass the transport the relay is reached over: {call}"
+            );
         }
+    }
+
+    /// The user is never told that another firewall blocked the connection
+    /// while a block of our own was in force: `connect` asks for one before the
+    /// build (the hold of a switch too) and after it failed, and its error is
+    /// made in one place, which takes that answer.
+    #[test]
+    fn a_failed_build_says_whether_a_block_of_our_own_was_in_force() {
+        let source = include_str!("manager.rs").replace('\r', "");
+        let start = source.find("    pub async fn connect(").expect("connect()");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let mut from = 0;
+        for step in [
+            "let our_block = (self.status.probe)().blocking;",
+            "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]",
+            "let our_block = our_block || dns_hold.is_some();",
+            "let build = timeout(limit, async {",
+            "Some(Ok(Err(e))) => {",
+            "let our_block = our_block || (self.status.probe)().blocking;",
+            "Err(IpcError::from_tunnel_failure_under(&e, our_block))",
+        ] {
+            from += body[from..].find(step).unwrap_or_else(|| panic!("{step}")) + step.len();
+        }
+        assert_eq!(body.matches("from_tunnel_failure").count(), 1);
     }
 
     #[tokio::test]
@@ -2324,9 +3025,16 @@ mod tests {
                 config(),
                 WgPrivateKey::generate(),
                 label(),
-                "203.0.113.1:51820",
+                RelayTarget {
+                    endpoint: "203.0.113.1:51820",
+                    stealth: false,
+                },
                 false,
-                stale,
+                DialFor::NewSession {
+                    epoch: stale,
+                    over_session: false,
+                    up_by: None,
+                },
             )
             .await
             .unwrap_err();
@@ -2334,6 +3042,165 @@ mod tests {
         assert_eq!(mgr.published().seq, seq);
         assert_eq!(mgr.get_state().await, ConnectionState::Disconnected);
         assert!(!mgr.holds_tunnel().await);
+    }
+
+    /// A user's connect publishes its tunnel before it commits it. Until then
+    /// the manager says so, and whether that tunnel replaced a session. The
+    /// reconnect loop's is the session at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_is_a_session_once_its_connect_has_committed_it() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        *mgr.uncommitted.lock() = Some(true);
+        assert_eq!(mgr.held_tunnel().await, HeldTunnel::None);
+        assert!(!HeldTunnel::None.protects());
+
+        // A busy lock reads as "there is one", as in `holds_tunnel`.
+        let busy = mgr.tunnel.write().await;
+        for over_session in [false, true] {
+            *mgr.uncommitted.lock() = Some(over_session);
+            let held = mgr.held_tunnel().await;
+            assert_eq!(held, HeldTunnel::Uncommitted { over_session });
+            assert_eq!(held.protects(), over_session);
+        }
+        mgr.commit_tunnel();
+        assert_eq!(mgr.held_tunnel().await, HeldTunnel::Session);
+        assert!(HeldTunnel::Session.protects());
+        drop(busy);
+
+        // Noted with the tunnel, before it is published as `Connected`; and
+        // the server of one that was never committed goes when it is replaced.
+        let source = include_str!("manager.rs").replace('\r', "");
+        let start = source.find("    pub async fn connect(").expect("connect()");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let mut from = 0;
+        for step in [
+            "let uncommitted = self.uncommitted.lock().take();",
+            "if uncommitted.is_some() {",
+            "self.clear_session_stats().await;",
+            "p.server_id = None;",
+            "*guard = Some(tunnel);",
+            "*self.uncommitted.lock() = match dial {",
+            "DialFor::SessionOnRecord { .. } => None,",
+            "DialFor::NewSession { over_session, .. } => Some(over_session),",
+            "*self.relay.lock() = PermittedRelay::of(relay);",
+            ".write_state_with(ConnectionState::Connected,",
+        ] {
+            from += body[from..]
+                .find(step)
+                .unwrap_or_else(|| panic!("connect() has no {step} after the step before it"));
+        }
+    }
+
+    /// The relay of the tunnel held is known for as long as one is held, and
+    /// a busy lock reads as "there is one".
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_of_the_tunnel_held_is_known() {
+        let target = |endpoint, stealth| RelayTarget { endpoint, stealth };
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        let recorded = PermittedRelay::of(target("192.0.2.10:51820", false));
+        assert!(recorded.is_some());
+        *mgr.relay.lock() = recorded;
+        assert_eq!(mgr.held_relay().await, None, "no tunnel is held");
+        let busy = mgr.tunnel.write().await;
+        assert_eq!(mgr.held_relay().await, recorded);
+        drop(busy);
+
+        // As the block permits it: a host name has no permit, and on Windows
+        // the port and the transport are part of it.
+        for named in ["relay.example.net:443", "[2001:db8::1]:51820"] {
+            assert_eq!(PermittedRelay::of(target(named, false)), None, "{named}");
+        }
+        let other = PermittedRelay::of(target("192.0.2.11:51820", false));
+        assert_ne!(other, recorded);
+        let stealth = PermittedRelay::of(target("192.0.2.10:51820", true));
+        assert_eq!(stealth == recorded, !cfg!(target_os = "windows"));
+
+        // The relay is the record of which server a customer chose.
+        assert_eq!(format!("{recorded:?}"), "Some(PermittedRelay(..))");
+    }
+
+    /// A step under the commit lock is for the current attempt only: one that
+    /// was superseded is `cancelled`, and its step never starts.
+    #[tokio::test]
+    async fn a_superseded_attempt_runs_no_step() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        let ran = AtomicBool::new(false);
+        let superseded = mgr.begin_attempt();
+        let current = mgr.begin_attempt();
+        // More than once: the free lock and the cancellation are both ready,
+        // and which one the wait sees first is chance.
+        for _ in 0..32 {
+            let refused = mgr
+                .commit_step(superseded, async {
+                    ran.store(true, AtomicOrdering::SeqCst)
+                })
+                .await;
+            assert_eq!(refused.unwrap_err().code, IpcErrorCode::Cancelled);
+            assert!(
+                !ran.load(AtomicOrdering::SeqCst),
+                "the step of an old attempt ran"
+            );
+        }
+
+        // The control: the current one runs its step and has its answer.
+        let done = mgr.commit_step(current, async { 7 }).await;
+        assert_eq!(done.unwrap(), 7);
+    }
+
+    /// A newer connect begins under the commit lock and stops the reconnect
+    /// loop before it gives the lock back. The loop's re-dial may be waiting
+    /// for that lock: its wait ends with its attempt, not with the lock.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_of_a_step_ends_with_its_attempt() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        let epoch = mgr.begin_attempt();
+        let newer = mgr.lock_commit().await;
+        let ran = Arc::new(AtomicBool::new(false));
+        let re_dial = {
+            let (mgr, ran) = (mgr.clone(), ran.clone());
+            tokio::spawn(async move {
+                mgr.commit_step(
+                    epoch,
+                    async move { ran.store(true, AtomicOrdering::SeqCst) },
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        mgr.begin_attempt();
+        let ended = timeout(Duration::from_secs(5), re_dial)
+            .await
+            .expect("the re-dial waits for a lock that its stop is waiting under")
+            .unwrap();
+        assert_eq!(ended.unwrap_err().code, IpcErrorCode::Cancelled);
+        assert!(!ran.load(AtomicOrdering::SeqCst));
+        drop(newer);
+    }
+
+    /// Once a step runs, a newer attempt waits for all of it: it is neither
+    /// cut short nor joined by what the newer one does under the same lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_holds_the_commit_lock_to_its_end() {
+        let mgr = VpnManager::with_block_probe(not_blocking);
+        let epoch = mgr.begin_attempt();
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        let step = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.commit_step(epoch, gate).await })
+        };
+        tokio::task::yield_now().await;
+        let early = timeout(Duration::from_secs(1), mgr.lock_commit()).await;
+        assert!(early.is_err(), "the commit lock was free during the step");
+        drop(early);
+        mgr.cancel_in_flight();
+        tokio::task::yield_now().await;
+        assert!(!step.is_finished(), "a running step was cut short");
+        go.send(()).expect("the step still waits for its gate");
+        assert!(matches!(step.await.unwrap(), Ok(Ok(()))));
+        // And it is given back with the step, for the connect that follows.
+        let after = timeout(Duration::from_secs(1), mgr.lock_commit()).await;
+        assert!(after.is_ok(), "the step kept the commit lock");
     }
 
     /// A key on record without a tunnel is not one a request can ride: the
@@ -2353,8 +3220,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_deadline_shortens_the_build_and_never_extends_it() {
         let now = Instant::now();
-        let limit = |up_by| Attempt { epoch: 1, up_by }.build_limit();
-        assert_eq!(Attempt::from(1).build_limit(), CONNECT_TIMEOUT);
+        let limit = |up_by| {
+            let dial = DialFor::NewSession {
+                epoch: 1,
+                over_session: true,
+                up_by,
+            };
+            dial.build_limit()
+        };
+        assert_eq!(limit(None), CONNECT_TIMEOUT);
+        let on_record = DialFor::SessionOnRecord { epoch: 1 };
+        assert_eq!(on_record.build_limit(), CONNECT_TIMEOUT);
         assert_eq!(
             limit(Some(now + Duration::from_secs(12))),
             Duration::from_secs(12)
@@ -2365,6 +3241,38 @@ mod tests {
         let source = include_str!("manager.rs");
         let code = &source[..source.find("\nmod tests {").expect("the tests")];
         assert!(code.contains("let build = timeout(limit, async {"));
+    }
+
+    /// A build that ran out of time on a silent relay fails as the handshake
+    /// does when it gives up by itself; any other is the adapter, as before.
+    /// `connect` listens to its own build and asks at the end.
+    #[test]
+    fn a_build_out_of_time_blames_a_silent_relay_and_nothing_else() {
+        let limit = Duration::from_secs(14);
+        let gave_up = IpcError::from_tunnel_failure(&format!(
+            "Failed to start tunnel: Handshake failed after 3 attempts: {}",
+            crate::vpn::ERR_HANDSHAKE_NO_RESPONSE
+        ));
+        assert_eq!(gave_up.code, IpcErrorCode::ServerUnreachable);
+        assert!(gave_up.transport.is_some());
+        assert_eq!(build_timed_out(limit, true), gave_up);
+        let setup = build_timed_out(limit, false);
+        assert_eq!(setup.code, IpcErrorCode::AdapterFailed);
+        assert_eq!(setup.transport, None);
+
+        let source = include_str!("manager.rs").replace('\r', "");
+        let connect = &source[source.find("let build = timeout(limit, async {").unwrap()..];
+        let connect = &connect[..connect.find("\n    }\n").unwrap()];
+        let mut from = 0;
+        for step in [
+            "let relay_silent = Arc::new(AtomicBool::new(false));",
+            "result = RELAY_SILENT.scope(Arc::clone(&relay_silent), build) => Some(result),",
+            "let relay_silent = relay_silent.load(AtomicOrdering::SeqCst);",
+            "Err(build_timed_out(limit, relay_silent))",
+        ] {
+            let at = connect[from..].find(step);
+            from += at.unwrap_or_else(|| panic!("`{step}` is missing or too early"));
+        }
     }
 
     /// The UI recognises an auto-reconnect give-up as a `reconnecting` →
@@ -2439,6 +3347,7 @@ mod tests {
                     exit_name: "Reykjavik".into(),
                 });
                 p.stealth_not_in_plan = true;
+                p.over_stealth = true;
             })
             .await;
         assert_eq!(mgr.published().server_id.as_deref(), Some("exit-1"));
@@ -2451,7 +3360,44 @@ mod tests {
             "MR-2569: who chose goes with the server"
         );
         assert_eq!(p.multi_hop, None);
-        assert!(!p.stealth_not_in_plan);
+        assert!(!p.stealth_not_in_plan && !p.over_stealth);
+    }
+
+    /// MR-3619: without its route a Multi-Hop session that reconnects looked
+    /// like one hop, and a click on its server card made it one.
+    #[tokio::test]
+    async fn a_multi_hop_route_stays_published_while_it_is_dialled_again() {
+        let route = MultiHopStatus {
+            entry_id: "entry-1".into(),
+            entry_name: "Frankfurt".into(),
+            exit_id: "exit-1".into(),
+            exit_name: "Reykjavik".into(),
+        };
+        for gives_up in [true, false] {
+            let mgr = VpnManager::with_block_probe(not_blocking);
+            let _ = mgr
+                .write_state_with(ConnectionState::Connected, |p| {
+                    p.server_id = Some("exit-1".into());
+                    p.multi_hop = Some(route.clone());
+                })
+                .await;
+            mgr.disconnect_to(ConnectionState::Reconnecting {
+                attempt: 1,
+                last_error: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(mgr.published().multi_hop, Some(route.clone()));
+            assert_eq!(mgr.published().server_id, None);
+            // Nothing dials it after either of these.
+            if gives_up {
+                mgr.end_in_error(IpcError::unknown("x"), Some(GaveUp { attempts: 10 }))
+                    .await;
+            } else {
+                mgr.disconnect().await.unwrap();
+            }
+            assert_eq!(mgr.published().multi_hop, None, "gives up: {gives_up}");
+        }
     }
 
     /// A manager whose disconnect waits on `count` (one cleanup "running"
@@ -2554,9 +3500,16 @@ mod tests {
             refused,
             WgPrivateKey::generate(),
             label(),
-            "203.0.113.1:51820",
+            RelayTarget {
+                endpoint: "203.0.113.1:51820",
+                stealth: false,
+            },
             false,
-            mgr.begin_attempt(),
+            DialFor::NewSession {
+                epoch: mgr.begin_attempt(),
+                over_session: false,
+                up_by: None,
+            },
         )
         .await
         .unwrap_err();

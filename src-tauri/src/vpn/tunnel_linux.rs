@@ -16,7 +16,9 @@ use tokio::io::Interest;
 use tokio::sync::{mpsc, RwLock};
 
 use super::device_fd::{self, CloseOutcome, DeviceSlot, SharedFd};
+use super::dns_refusal;
 use super::emergency_teardown::{self, ERR_EMERGENCY_CLEANUP_RUNNING};
+use super::general_dns;
 use super::wireguard_new::{WgPrivateKey, WireGuardSession};
 use crate::api::types::VpnConfig;
 use crate::utils::{redact_ip, OutputInPlace};
@@ -32,18 +34,19 @@ fn cmd(program: &str) -> Command {
 /// cleanup's thread (`ip route del`, `resolvectl revert`). A hung resolvectl
 /// (systemd-resolved wedged on D-Bus) used to hold that teardown for good,
 /// and with it — now that start() waits for one — every later connect.
-const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the manager waits for a dropped tunnel's emergency cleanup
 /// (MR-2039), after a failed build and before it ends a disconnect: the
 /// EXPECTED bound, not a hard one. The cleanup deletes every route the tunnel
 /// owned (the endpoint route, the allowed-IP halves, any LAN-sharing CIDRs),
-/// then reverts resolvectl, each step capped at [`SUBPROCESS_TIMEOUT`]. The
-/// route deletes are netlink calls that return in milliseconds, so this
-/// covers the revert at its cap with room for three more; a wedged `ip` on a
-/// tunnel with more routes can run past it. The wait then ends with the
-/// cleanup still running (logged), and the next start() waits for it
-/// ([`START_TEARDOWN_WAIT`]) or refuses retryably.
+/// restarts systemd-resolved if the session set general name servers
+/// (`general_dns`), then reverts resolvectl, each step capped at
+/// [`SUBPROCESS_TIMEOUT`]. The route deletes are netlink calls that return in
+/// milliseconds, so this covers the other two at their cap with room for two
+/// more; a wedged `ip` on a tunnel with more routes can run past it. The wait
+/// then ends with the cleanup still running (logged), and the next start()
+/// waits for it ([`START_TEARDOWN_WAIT`]) or refuses retryably.
 pub(super) const EMERGENCY_TEARDOWN_BOUND: Duration =
     Duration::from_secs(4 * SUBPROCESS_TIMEOUT.as_secs());
 
@@ -98,7 +101,7 @@ impl TeardownHooks {
 }
 
 /// TUN device name prefix
-const TUN_DEVICE_NAME: &str = "birdo0";
+pub(super) const TUN_DEVICE_NAME: &str = "birdo0";
 
 /// First line configure_dns writes when it pins /etc/resolv.conf. Also used to
 /// RECOGNISE our own pin on unwind paths where the `Ok(pinned)` flag never
@@ -118,6 +121,38 @@ const IPV6_BLOCK_CHAIN: &str = "BIRDO_IPV6_LEAK_BLOCK";
 /// before it is hooked and flushed only once it is unhooked, so whenever it
 /// is in force it is complete. Gone again once the chain is back on top.
 const IPV6_BLOCK_COVER: &str = "BIRDO_IPV6_LEAK_COVER";
+
+/// The leak block for what this machine forwards: the packets of containers,
+/// virtual machines and a hotspot's guests pass FORWARD, not OUTPUT. A chain
+/// of its own, because [`IPV6_BLOCK_CHAIN`]'s permits ACCEPT, and at the top
+/// of FORWARD that would skip the host's own rules there.
+const IPV6_BLOCK_FWD_CHAIN: &str = "BIRDO_IPV6_LEAK_FWD";
+
+/// Its stand-in while a re-install rebuilds it, as [`IPV6_BLOCK_COVER`].
+const IPV6_BLOCK_FWD_COVER: &str = "BIRDO_IPV6_LEAK_FWD_COVER";
+
+/// A chain of ours, the built-in chain it is hooked into, and the cover that
+/// stands in for it there during a re-install ([`install_covered`]).
+#[derive(Debug, Clone, Copy)]
+struct Hooked {
+    hook: &'static str,
+    chain: &'static str,
+    cover: &'static str,
+}
+
+/// The leak block in ip6tables' filter table: what this machine sends...
+const IPV6_BLOCK_OUT: Hooked = Hooked {
+    hook: "OUTPUT",
+    chain: IPV6_BLOCK_CHAIN,
+    cover: IPV6_BLOCK_COVER,
+};
+
+/// ...and what it forwards.
+const IPV6_BLOCK_FWD: Hooked = Hooked {
+    hook: "FORWARD",
+    chain: IPV6_BLOCK_FWD_CHAIN,
+    cover: IPV6_BLOCK_FWD_COVER,
+};
 
 /// Run an ip6tables command, tolerating ip6tables being absent (IPv4-only host).
 /// Mirrors firewall_linux.rs's ip6tables() so behaviour is identical.
@@ -160,7 +195,7 @@ fn ip6t(args: &[&str]) -> Result<(), String> {
 /// re-install over a block in force never lifts it, not even for a moment
 /// (MR-2128, [`install_ipv6_leak_block_with`]).
 pub(crate) fn install_ipv6_leak_block() -> Result<(), String> {
-    install_ipv6_leak_block_with(&mut ip6t)?;
+    install_ipv6_leak_block_with(&mut ip6t, bridges_meet_iptables(HOST))?;
     tracing::info!("F-001: IPv6 egress blocked for the connect window");
     Ok(())
 }
@@ -170,7 +205,54 @@ pub(crate) fn install_ipv6_leak_block() -> Result<(), String> {
 /// wrapped to read the real table back after each command.
 type Ip6tables<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), String>;
 
-/// [`install_ipv6_leak_block`] through `ip6t`.
+/// [`install_ipv6_leak_block`] through `ip6t`: for what this machine sends
+/// and for what it forwards. Each goes in whatever became of the other, and
+/// the first error is returned. `bridged`: [`bridges_meet_iptables`].
+fn install_ipv6_leak_block_with(ip6t: Ip6tables<'_>, bridged: bool) -> Result<(), String> {
+    let own = install_covered(ip6t, IPV6_BLOCK_OUT, &fill_ipv6_leak_block);
+    let forwarded = install_covered(ip6t, IPV6_BLOCK_FWD, &|t: Ip6tables<'_>, chain: &str| {
+        leave_bridged_alone(&mut *t, chain, bridged);
+        fill_ipv6_leak_block_fwd(t, chain)
+    });
+    own.and(forwarded)
+}
+
+/// The folder that [`bridges_meet_iptables`] looks below, but in the tests.
+const HOST: &str = "/";
+
+/// There while the kernel's br_netfilter is loaded, as Docker loads it.
+const BRIDGE_NETFILTER: &str = "proc/sys/net/bridge/bridge-nf-call-iptables";
+
+/// Whether iptables and ip6tables may be shown what a bridge passes on from
+/// one of its ports to another. Without br_netfilter they never are.
+fn bridges_meet_iptables(root: impl AsRef<std::path::Path>) -> bool {
+    root.as_ref().join(BRIDGE_NETFILTER).exists()
+}
+
+/// Leave what a bridge passes on to the host's own rules, in `chain`, one of
+/// ours in FORWARD. A virtual machine on a bridge with the network card in it
+/// is a computer of the home network of its own: this machine routes none of
+/// its packets. What this machine does route, a container's packets for
+/// example, has no port to leave by yet in FORWARD, so it never matches.
+///
+/// Only if `bridged` ([`bridges_meet_iptables`]): to ask for this match loads
+/// br_netfilter, for every bridge of the machine. Best-effort: where iptables
+/// refuses it, those packets are held as well.
+fn leave_bridged_alone(t: Ip6tables<'_>, chain: &str, bridged: bool) {
+    if !bridged {
+        return;
+    }
+    let passed_on = ["-m", "physdev", "--physdev-is-bridged"];
+    if let Err(e) = t(&[&["-A", chain][..], &passed_on[..], &["-j", "RETURN"][..]].concat()) {
+        tracing::warn!("{chain} holds what a bridge passes on, too: {e}");
+    }
+}
+
+/// Appends a chain's rules to the chain it is given, through the table
+/// command it is given.
+type Fill<'a> = &'a dyn Fn(Ip6tables<'_>, &str) -> Result<(), String>;
+
+/// Build the chain of `at` with `fill` and hook it in on top, through `t`.
 ///
 /// MR-2128: never empties or unhooks a block in force. A re-install (the
 /// manager's at a server switch, then the new tunnel's start()) used to
@@ -182,32 +264,32 @@ type Ip6tables<'a> = &'a mut dyn FnMut(&[&str]) -> Result<(), String>;
 /// stays in force once one was: before the cover is hooked the old block is
 /// untouched, and after, the cover stays (the start's unwind, or the next
 /// install, takes it).
-fn install_ipv6_leak_block_with(ip6t: Ip6tables<'_>) -> Result<(), String> {
+fn install_covered(t: Ip6tables<'_>, at: Hooked, fill: Fill<'_>) -> Result<(), String> {
+    let Hooked { hook, chain, cover } = at;
     // 1. The cover, built off to the side and hooked on top. One already in
     //    force (left by an install that failed half way) is complete, so it
     //    is kept as it is rather than flushed under live traffic.
-    if ip6t(&["-C", "OUTPUT", "-j", IPV6_BLOCK_COVER]).is_err() {
-        let _ = ip6t(&["-N", IPV6_BLOCK_COVER]); // ignore "already exists"
-        let _ = ip6t(&["-F", IPV6_BLOCK_COVER]); // unhooked: nothing passes it
-        let hooked = fill_ipv6_leak_block(ip6t, IPV6_BLOCK_COVER)
-            .and_then(|()| ip6t(&["-I", "OUTPUT", "1", "-j", IPV6_BLOCK_COVER]));
+    if t(&["-C", hook, "-j", cover]).is_err() {
+        let _ = t(&["-N", cover]); // ignore "already exists"
+        let _ = t(&["-F", cover]); // unhooked: nothing passes it
+        let hooked = fill(t, cover).and_then(|()| t(&["-I", hook, "1", "-j", cover]));
         if let Err(e) = hooked {
             // Never hooked: drop it and leave the block (if any) as it was.
-            let _ = ip6t(&["-F", IPV6_BLOCK_COVER]);
-            let _ = ip6t(&["-X", IPV6_BLOCK_COVER]);
+            let _ = t(&["-F", cover]);
+            let _ = t(&["-X", cover]);
             return Err(e);
         }
     }
     // 2. The chain itself: unhooked BEFORE it is flushed (which also keeps
     //    repeated starts from stacking jumps), refilled, and hooked back on
     //    top, above the cover.
-    unhook_ipv6_chain(ip6t, IPV6_BLOCK_CHAIN);
-    let _ = ip6t(&["-N", IPV6_BLOCK_CHAIN]); // create (ignore "already exists")
-    let _ = ip6t(&["-F", IPV6_BLOCK_CHAIN]); // clean slate, under the cover
-    fill_ipv6_leak_block(ip6t, IPV6_BLOCK_CHAIN)?;
-    ip6t(&["-I", "OUTPUT", "1", "-j", IPV6_BLOCK_CHAIN])?;
+    unhook_chain(t, hook, chain);
+    let _ = t(&["-N", chain]); // create (ignore "already exists")
+    let _ = t(&["-F", chain]); // clean slate, under the cover
+    fill(t, chain)?;
+    t(&["-I", hook, "1", "-j", chain])?;
     // 3. The cover goes; the chain on top is complete.
-    remove_ipv6_chain(ip6t, IPV6_BLOCK_COVER);
+    remove_chain(t, hook, cover);
     Ok(())
 }
 
@@ -223,6 +305,22 @@ fn fill_ipv6_leak_block(ip6t: Ip6tables<'_>, chain: &str) -> Result<(), String> 
     // "Packet Too Big") is unaffected: this chain is hooked into OUTPUT only.
     ip6t(&["-A", chain, "-d", "fe80::/10", "-j", "ACCEPT"])?;
     ip6t(&["-A", chain, "-d", "ff02::/16", "-j", "ACCEPT"])?;
+    refuse_the_rest(ip6t, chain)
+}
+
+/// The same for what this machine forwards. Link-local packets and neighbour
+/// discovery are not routed, but with br_netfilter FORWARD also sees the
+/// frames between two guests of one bridge: those are left to the host's own
+/// rules (RETURN, as `iptables_policy::forward`). The tunnel has no permit,
+/// as in the chain above: the block is up while the tunnel carries no IPv6.
+fn fill_ipv6_leak_block_fwd(ip6t: Ip6tables<'_>, chain: &str) -> Result<(), String> {
+    ip6t(&["-A", chain, "-d", "fe80::/10", "-j", "RETURN"])?;
+    ip6t(&["-A", chain, "-d", "ff02::/16", "-j", "RETURN"])?;
+    refuse_the_rest(ip6t, chain)
+}
+
+/// Either chain's last rule: everything else is refused.
+fn refuse_the_rest(ip6t: Ip6tables<'_>, chain: &str) -> Result<(), String> {
     // REJECT, not DROP: the packet is still never allowed out (identical leak
     // protection — the ICMPv6 rejection is generated locally), but the sender
     // fails IMMEDIATELY instead of waiting out a TCP timeout. A silent DROP
@@ -255,11 +353,12 @@ pub(crate) fn remove_ipv6_leak_block() {
     tracing::info!("F-001: IPv6 egress block removed");
 }
 
-/// [`remove_ipv6_leak_block`] through `ip6t`: the chain, and a cover an
+/// [`remove_ipv6_leak_block`] through `ip6t`: both chains, and a cover an
 /// install that failed half way left in force (MR-2128).
 fn remove_ipv6_leak_block_with(ip6t: Ip6tables<'_>) {
-    remove_ipv6_chain(ip6t, IPV6_BLOCK_CHAIN);
-    remove_ipv6_chain(ip6t, IPV6_BLOCK_COVER);
+    for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+        remove_hooked(ip6t, at);
+    }
 }
 
 /// The leak block's part of `stop()`, through `ip6t`: lifted, unless a
@@ -347,6 +446,28 @@ const DNS_HOLD_CHAIN: &str = "BIRDO_DNS_HOLD";
 /// Its stand-in while a re-install rebuilds it, as [`IPV6_BLOCK_COVER`].
 const DNS_HOLD_COVER: &str = "BIRDO_DNS_HOLD_COVER";
 
+/// The hold for what this machine forwards, in the same table. A chain of its
+/// own: [`DNS_HOLD_CHAIN`] may hold owner matches, which iptables takes in
+/// OUTPUT only. It goes up and comes down with that chain.
+const DNS_HOLD_FWD_CHAIN: &str = "BIRDO_DNS_HOLD_FWD";
+
+/// Its stand-in while a re-install rebuilds it.
+const DNS_HOLD_FWD_COVER: &str = "BIRDO_DNS_HOLD_FWD_COVER";
+
+/// The hold in the mangle table: what this machine sends...
+const DNS_HOLD_OUT: Hooked = Hooked {
+    hook: "OUTPUT",
+    chain: DNS_HOLD_CHAIN,
+    cover: DNS_HOLD_COVER,
+};
+
+/// ...and what it forwards.
+const DNS_HOLD_FWD: Hooked = Hooked {
+    hook: "FORWARD",
+    chain: DNS_HOLD_FWD_CHAIN,
+    cover: DNS_HOLD_FWD_COVER,
+};
+
 // The ports it holds and what it lets through are shared with macOS's pf
 // hold: `vpn::dns_hold`.
 use super::dns_hold::DnsHoldExempt;
@@ -382,7 +503,8 @@ fn fill_dns_hold(
     // rules RETURN (loopback, birdo0, the relay, a LAN resolver with sharing
     // on) leaves the chain there and never meets these rules. That changes
     // nothing: each is something the IPv4 rules let through as well (a LAN
-    // resolver is a LAN address, and it is exempt only with sharing on).
+    // resolver is a LAN address, and it is exempt only with sharing on), but
+    // for a LAN resolver's DNS, which only the DNS rules let out.
     // IPv6 is the leak block's.
     let ipv4 = if v6 { None } else { exempt.ipv4.as_ref() };
     if let Some(hold) = ipv4 {
@@ -405,33 +527,58 @@ fn fill_dns_hold(
     Ok(())
 }
 
-/// Put the hold up through `t` (one family), never lifting one already in
-/// force, by the same cover-first sequence as [`install_ipv6_leak_block_with`].
+/// Put the hold on what this machine sends up through `t` (one family), never
+/// lifting one already in force ([`install_covered`]).
 fn install_dns_hold_with(t: Ip6tables<'_>, exempt: &DnsHoldExempt, v6: bool) -> Result<(), String> {
-    if t(&["-C", "OUTPUT", "-j", DNS_HOLD_COVER]).is_err() {
-        let _ = t(&["-N", DNS_HOLD_COVER]);
-        let _ = t(&["-F", DNS_HOLD_COVER]);
-        let hooked = fill_dns_hold(t, DNS_HOLD_COVER, exempt, v6)
-            .and_then(|()| t(&["-I", "OUTPUT", "1", "-j", DNS_HOLD_COVER]));
-        if let Err(e) = hooked {
-            let _ = t(&["-F", DNS_HOLD_COVER]);
-            let _ = t(&["-X", DNS_HOLD_COVER]);
-            return Err(e);
-        }
-    }
-    unhook_ipv6_chain(t, DNS_HOLD_CHAIN);
-    let _ = t(&["-N", DNS_HOLD_CHAIN]);
-    let _ = t(&["-F", DNS_HOLD_CHAIN]);
-    fill_dns_hold(t, DNS_HOLD_CHAIN, exempt, v6)?;
-    t(&["-I", "OUTPUT", "1", "-j", DNS_HOLD_CHAIN])?;
-    remove_ipv6_chain(t, DNS_HOLD_COVER);
-    Ok(())
+    install_covered(t, DNS_HOLD_OUT, &|t: Ip6tables<'_>, chain: &str| {
+        fill_dns_hold(t, chain, exempt, v6)
+    })
 }
 
-/// Lift the hold through `t` (one family): the chain and any cover.
+/// The same for what it forwards: what the kill switch's block-all forwards,
+/// rule for rule (`iptables_policy::switch_hold_forward`), DNS and the rest
+/// of the family in one. It names no relay, so it is the same for every
+/// incoming session. What a bridge passes on is left alone
+/// ([`leave_bridged_alone`]).
+fn install_forward_hold_with(
+    t: Ip6tables<'_>,
+    local_network_sharing: bool,
+    v6: bool,
+    bridged: bool,
+) -> Result<(), String> {
+    let rules = super::iptables_policy::switch_hold_forward(local_network_sharing, v6);
+    install_covered(t, DNS_HOLD_FWD, &|t: Ip6tables<'_>, chain: &str| {
+        leave_bridged_alone(&mut *t, chain, bridged);
+        rules.iter().try_for_each(|rule| {
+            let mut args = vec!["-A", chain];
+            args.extend(rule.iter().map(String::as_str));
+            t(&args)
+        })
+    })
+}
+
+/// The whole hold of one family through `t`. Each half goes in whatever
+/// became of the other, and the first error is returned.
+fn install_hold_with(
+    t: Ip6tables<'_>,
+    exempt: &DnsHoldExempt,
+    v6: bool,
+    bridged: bool,
+) -> Result<(), String> {
+    let own = if v6 {
+        install_dns_hold_with(t, exempt, true)
+    } else {
+        install_v4_hold_with(t, exempt)
+    };
+    let forwarded = install_forward_hold_with(t, exempt.local_network_sharing, v6, bridged);
+    own.and(forwarded)
+}
+
+/// Lift the hold through `t` (one family): both chains and any cover.
 fn remove_dns_hold_with(t: Ip6tables<'_>) {
-    remove_ipv6_chain(t, DNS_HOLD_CHAIN);
-    remove_ipv6_chain(t, DNS_HOLD_COVER);
+    for at in [DNS_HOLD_OUT, DNS_HOLD_FWD] {
+        remove_hooked(t, at);
+    }
 }
 
 /// `<tool> -w -t mangle <args>`. ip6tables absent is an IPv4-only host,
@@ -473,8 +620,12 @@ impl Drop for DnsHold {
 /// goes on, as with the IPv6 hold); dropping it lifts whatever went in.
 pub(crate) fn hold_dns(exempt: &DnsHoldExempt) -> (DnsHold, Result<(), String>) {
     let hold = DnsHold(());
-    let v4 = install_v4_hold_with(&mut |a: &[&str]| mangle("iptables", a), exempt);
-    let v6 = install_dns_hold_with(&mut |a: &[&str]| mangle("ip6tables", a), exempt, true);
+    let bridged = bridges_meet_iptables(HOST);
+    let hold_family = |tool: &str, v6: bool| {
+        install_hold_with(&mut |a: &[&str]| mangle(tool, a), exempt, v6, bridged)
+    };
+    let v4 = hold_family("iptables", false);
+    let v6 = hold_family("ip6tables", true);
     let result = v4.and(v6);
     if result.is_ok() {
         tracing::info!("MR-2135: DNS held for the server switch");
@@ -510,27 +661,186 @@ pub(crate) fn remove_dns_hold() {
     remove_dns_hold_with(&mut |a: &[&str]| mangle("ip6tables", a));
 }
 
-/// Unhook `chain` from OUTPUT, then flush and delete it. Best-effort.
+// ── DNS only through the tunnel, for the whole session ──────────────────────
+//
+// configure_dns points the resolvers at the tunnel. This keeps every lookup in
+// it for the whole session, whichever name server a program, a container or a
+// network manager asks. Windows has done the same since W1-007
+// (`wfp_policy::name_resolution_specs`).
+//
+// mangle, as the switch's hold: it is traversed before filter, so no ACCEPT
+// there, ours or the host's, can let a lookup past it. Chains of its own,
+// because the hold comes down once the new session's start() has put this up.
+
+/// The guard in the mangle table of both families: what this machine sends...
+const DNS_GUARD_OUT: Hooked = Hooked {
+    hook: "OUTPUT",
+    chain: "BIRDO_DNS_GUARD",
+    cover: "BIRDO_DNS_GUARD_COVER",
+};
+
+/// ...and what it forwards for containers, virtual machines and a hotspot's
+/// guests.
+const DNS_GUARD_FWD: Hooked = Hooked {
+    hook: "FORWARD",
+    chain: "BIRDO_DNS_GUARD_FWD",
+    cover: "BIRDO_DNS_GUARD_FWD_COVER",
+};
+
+/// The containers and virtual machines of this machine. A lookup to one of
+/// them does not leave the machine, so the guard lets it through: a name
+/// server there (a Pi-hole in Docker) goes on answering this machine, its
+/// other guests and, at a published port, the home network. What that server
+/// asks in its turn is a guest's lookup like any other.
+#[derive(Debug, Clone, Default)]
+struct OwnGuests {
+    /// The bridges that lead to them alone ([`guest_bridges`]), as they are
+    /// when the guard goes up.
+    bridges: Vec<String>,
+    /// The link that leads out of the machine.
+    uplink: Option<String>,
+    /// [`bridges_meet_iptables`].
+    bridged: bool,
+}
+
+impl OwnGuests {
+    /// As the kernel has them now; `root` is `/`, but in the tests.
+    fn beside(root: &std::path::Path, uplink: Option<String>) -> Self {
+        Self {
+            bridges: guest_bridges(&root.join("sys/class/net"), uplink.as_deref()),
+            uplink,
+            bridged: bridges_meet_iptables(root),
+        }
+    }
+}
+
+/// The bridges in `links` (the kernel's /sys/class/net) that lead to guests of
+/// this machine and nowhere else. Not `uplink`, and none with a network card
+/// in it, or with a link that stands on another one (a VLAN, a bond).
+fn guest_bridges(links: &std::path::Path, uplink: Option<&str>) -> Vec<String> {
+    let names = |dir: std::path::PathBuf| -> Vec<String> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    };
+    let leads_out = |port: &String| {
+        names(links.join(port))
+            .iter()
+            .any(|entry| entry == "device" || entry.starts_with("lower_"))
+    };
+    let mut bridges = names(links.to_path_buf());
+    bridges.retain(|link| {
+        let at = links.join(link);
+        at.join("bridge").is_dir()
+            && Some(link.as_str()) != uplink
+            && !names(at.join("brif")).iter().any(leads_out)
+    });
+    bridges.sort();
+    bridges
+}
+
+/// Let lookups to `guests` through `chain`; `forwarded` if it is FORWARD's.
+/// Best-effort: a rule that iptables refuses (a kernel without that match)
+/// leaves those lookups held, and the session starts all the same.
+fn let_guests_be_asked(t: Ip6tables<'_>, chain: &str, guests: &OwnGuests, forwarded: bool) {
+    let mut rules: Vec<Vec<&str>> = guests
+        .bridges
+        .iter()
+        .map(|bridge| vec!["-o", bridge.as_str()])
+        .collect();
+    // A published port, whatever link its guest is on: the lookup came to this
+    // machine and was sent on. One that is sent on out of the uplink leaves.
+    if let (true, Some(uplink)) = (forwarded, &guests.uplink) {
+        let sent_on = ["-m", "conntrack", "--ctstate", "DNAT"];
+        rules.push([&["!", "-o", uplink.as_str()][..], &sent_on[..]].concat());
+    }
+    for rule in rules {
+        let args = [&["-A", chain][..], &rule[..], &["-j", "RETURN"][..]].concat();
+        if let Err(e) = t(&args) {
+            tracing::warn!("Lookups to a guest of this machine stay held: {e}");
+        }
+    }
+}
+
+/// Put the guard up through `t` (one family), as the hold's chains
+/// ([`install_covered`]).
+fn install_dns_guard_with(
+    t: Ip6tables<'_>,
+    exempt: &DnsHoldExempt,
+    guests: &OwnGuests,
+    v6: bool,
+) -> Result<(), String> {
+    install_covered(t, DNS_GUARD_OUT, &|t: Ip6tables<'_>, chain: &str| {
+        let_guests_be_asked(&mut *t, chain, guests, false);
+        fill_dns_hold(t, chain, exempt, v6)
+    })?;
+    install_covered(t, DNS_GUARD_FWD, &|t: Ip6tables<'_>, chain: &str| {
+        // What comes in through the tunnel is not a lookup leaving here.
+        t(&["-A", chain, "-i", TUN_DEVICE_NAME, "-j", "RETURN"])?;
+        leave_bridged_alone(&mut *t, chain, guests.bridged);
+        let_guests_be_asked(&mut *t, chain, guests, true);
+        fill_dns_hold(t, chain, exempt, v6)
+    })
+}
+
+/// Lift the guard through `t` (one family): both chains and any cover.
+fn remove_dns_guard_with(t: Ip6tables<'_>) {
+    for at in [DNS_GUARD_OUT, DNS_GUARD_FWD] {
+        remove_hooked(t, at);
+    }
+}
+
+/// From here to the end of the session, DNS, DNS-over-TLS and
+/// DNS-over-QUIC leave through birdo0 or not at all, but for `exempt`. What
+/// goes to `guests` does not leave. An error is for the caller to fail the
+/// start on, as on Windows.
+fn install_dns_guard(exempt: &DnsHoldExempt, guests: &OwnGuests) -> Result<(), String> {
+    let (v4, v6) = (false, true);
+    install_dns_guard_with(&mut |a: &[&str]| mangle("iptables", a), exempt, guests, v4)?;
+    install_dns_guard_with(&mut |a: &[&str]| mangle("ip6tables", a), exempt, guests, v6)?;
+    tracing::info!("DNS kept in the tunnel for this session");
+    Ok(())
+}
+
+/// Lift the session's guard, both families. Best-effort and idempotent: the
+/// chain names are ours alone, so the startup reconcile and the exit cleanup
+/// call it unconditionally. Not part of [`remove_dns_hold`]: the hold's guard
+/// drops AFTER the new session's start(), and would take that session's guard
+/// with it.
+pub(crate) fn remove_dns_guard() {
+    dns_refusal::lift();
+    remove_dns_guard_with(&mut |a: &[&str]| mangle("iptables", a));
+    remove_dns_guard_with(&mut |a: &[&str]| mangle("ip6tables", a));
+}
+
+/// Take down what [`install_covered`] put up, a cover it left included.
+fn remove_hooked(t: Ip6tables<'_>, at: Hooked) {
+    remove_chain(t, at.hook, at.chain);
+    remove_chain(t, at.hook, at.cover);
+}
+
+/// Unhook `chain` from `hook`, then flush and delete it. Best-effort.
 ///
 /// A chain still hooked after the unhook is left whole, never flushed: an
 /// empty chain in OUTPUT blocks nothing, and the next install would take a
 /// hooked cover for a block in force (MR-2128). The next removal or install
 /// unhooks it again.
-fn remove_ipv6_chain(ip6t: Ip6tables<'_>, chain: &str) {
-    unhook_ipv6_chain(ip6t, chain);
-    if ip6t(&["-C", "OUTPUT", "-j", chain]).is_ok() {
+fn remove_chain(t: Ip6tables<'_>, hook: &str, chain: &str) {
+    unhook_chain(t, hook, chain);
+    if t(&["-C", hook, "-j", chain]).is_ok() {
         return;
     }
-    let _ = ip6t(&["-F", chain]);
-    let _ = ip6t(&["-X", chain]);
+    let _ = t(&["-F", chain]);
+    let _ = t(&["-X", chain]);
 }
 
-/// Delete every OUTPUT jump to `chain`. `-D` removes one; loop (bounded, as
+/// Delete every jump to `chain` in `hook`. `-D` removes one; loop (bounded, as
 /// firewall_linux's remove_chain does) so a duplicate left by an install
 /// whose unhook failed cannot survive. The first failure means none is left.
-fn unhook_ipv6_chain(ip6t: Ip6tables<'_>, chain: &str) {
+fn unhook_chain(t: Ip6tables<'_>, hook: &str, chain: &str) {
     for _ in 0..8 {
-        if ip6t(&["-D", "OUTPUT", "-j", chain]).is_err() {
+        if t(&["-D", hook, "-j", chain]).is_err() {
             break;
         }
     }
@@ -646,12 +956,11 @@ impl LinuxTunnel {
         tun_name: &str,
         endpoint_ip: std::net::IpAddr,
     ) -> Result<(), String> {
-        let relay_ip =
-            route_journal::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
+        let relay_ip = super::xray::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
         configure_routes(
             tun_name,
             &relay_ip.to_string(),
-            &self.config.allowed_ips,
+            &super::tunnel_routes(&self.config),
             self.local_network_sharing,
             &self.owned_routes,
         )
@@ -684,6 +993,15 @@ impl LinuxTunnel {
                 ERR_EMERGENCY_CLEANUP_RUNNING
             ));
         }
+
+        // What the crash-recovery record names now is not this session's: it is
+        // a route that an earlier one could not delete. (No tunnel of ours is
+        // up: the manager has stopped the old one, and a dropped one's cleanup
+        // is over.) It goes before anything is sent to the relay. Left in, a
+        // host route to the relay by an old gateway took the handshake with it,
+        // and the adds of configure_routes met "File exists" and left the relay,
+        // or the local network, on that gateway.
+        route_journal::reconcile();
 
         // Snapshot current network config for restoration
         let snapshot = capture_network_snapshot().await?;
@@ -738,6 +1056,24 @@ impl LinuxTunnel {
         if let Err(e) = configure_tun_address(&tun_name, &self.config.client_ip, &self.config.mtu) {
             self.unwind_failed_start().await;
             return Err(e);
+        }
+
+        // DNS only through the tunnel from here on, with the kill
+        // switch on or off. Before any route, as on Windows. A session that
+        // cannot be guarded does not start.
+        let exempt = super::dns_hold::dns_guard_exempt(
+            endpoint_ip,
+            &self.config.dns,
+            self.config.custom_dns,
+            self.local_network_sharing,
+        );
+        let snapshot = self.network_snapshot.read().await;
+        let uplink = snapshot.as_ref().and_then(|s| s.default_interface.clone());
+        drop(snapshot);
+        let guests = OwnGuests::beside(std::path::Path::new(HOST), uplink);
+        if let Err(e) = install_dns_guard(&exempt, &guests) {
+            self.unwind_failed_start().await;
+            return Err(format!("Could not keep DNS inside the tunnel: {}", e));
         }
 
         // Configure routing
@@ -796,8 +1132,19 @@ impl LinuxTunnel {
         // Configure DNS
         let snapshot = self.network_snapshot.read().await;
         let uses_resolved = snapshot.as_ref().is_some_and(|s| s.uses_systemd_resolved);
+        let uplink = snapshot.as_ref().and_then(|s| s.default_interface.clone());
         drop(snapshot);
-        let pinned = match configure_dns(&self.config.dns, &tun_name, uses_resolved).await {
+        if uses_resolved {
+            dns_refusal::refuse(&self.config.dns, &tun_name, &guests.bridges);
+        }
+        let configured = configure_dns(
+            &self.config.dns,
+            self.config.custom_dns,
+            &tun_name,
+            uplink.as_deref(),
+            uses_resolved,
+        );
+        let pinned = match configured.await {
             Ok(pinned) => pinned,
             Err(e) => {
                 // configure_dns can fail AFTER pinning /etc/resolv.conf (the
@@ -929,13 +1276,18 @@ impl LinuxTunnel {
         // the journal for anything it could not verify, so the next start
         // retries.
         if let Some(snapshot) = self.network_snapshot.read().await.as_ref() {
-            crate::vpn::dns_journal::settle(restore_dns(snapshot), crate::vpn::dns_journal::clear);
+            let restored = restore_dns(snapshot).and(general_dns::take_back());
+            crate::vpn::dns_journal::settle(restored, crate::vpn::dns_journal::clear);
         }
 
         // F-001: lift the IPv6 block. Best-effort so it can never fail teardown
         // (a stuck block would leave the host without IPv6 after disconnect).
         // MR-782: unless a server switch holds it for the incoming tunnel.
         lift_ipv6_leak_block_at_stop(&mut ip6t, IPV6_BLOCK_HELD.load(Ordering::SeqCst));
+
+        // And the session's DNS guard, now that the machine's own
+        // resolvers are back. A server switch has its own hold up across this.
+        remove_dns_guard();
 
         // Remove the routes this session added — only those, each qualified
         // exactly as it was added, so a route that merely shares a prefix with
@@ -983,6 +1335,11 @@ impl LinuxTunnel {
         }
     }
 
+    /// The name servers this tunnel was built with.
+    pub fn name_servers(&self) -> &[String] {
+        &self.config.dns
+    }
+
     /// Time since the last completed WireGuard handshake (W1-002). `None` once
     /// the WireGuard session is gone (the tunnel is being stopped).
     pub async fn handshake_age(&self) -> Option<std::time::Duration> {
@@ -991,6 +1348,52 @@ impl LinuxTunnel {
             .await
             .as_ref()
             .map(|session| session.handshake_age())
+    }
+
+    /// Time since the relay last answered an initiation of ours (see
+    /// `WireGuardSession::proof_age`). `None` with no session.
+    pub async fn proof_age(&self) -> Option<std::time::Duration> {
+        self.wg_session
+            .read()
+            .await
+            .as_ref()
+            .map(|session| session.proof_age())
+    }
+
+    /// Is a route this session put into the tunnel gone from the
+    /// kernel's table? The kernel drops them all when birdo0 is set down or
+    /// deleted, and another program can delete one. The relay's own host
+    /// route is not one of them: it is on the physical link, and where that
+    /// link has no gateway (PPPoE, a mobile modem) only its device says so.
+    pub fn lost_a_route(&self) -> bool {
+        !self.routes_gone().is_empty()
+    }
+
+    fn routes_gone(&self) -> Vec<OwnedRoute> {
+        let owned = self.owned_routes.lock().unwrap_or_else(|e| e.into_inner());
+        owned
+            .iter()
+            .filter(|route| route.dev == TUN_DEVICE_NAME)
+            .filter(|route| super::network_events::route_is_gone(&route.dst, &route.dev))
+            .cloned()
+            .collect()
+    }
+
+    /// Put those routes back, for a dead tunnel that is held because
+    /// no block goes up. They never left this session's record, so the add is
+    /// all. A device that is down or deleted takes none. True if none is
+    /// missing any more.
+    pub fn put_routes_back(&self) -> bool {
+        for route in self.routes_gone() {
+            let added = cmd("ip").args(route.ip_args("add")).output_in_place();
+            let why = match added {
+                Ok(o) if o.status.success() => continue,
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!("A route into the tunnel could not be put back: {}", why);
+        }
+        !self.lost_a_route()
     }
 
     /// Start a handshake now unless one is in flight (see
@@ -1643,6 +2046,67 @@ mod tun_read_tests {
     }
 }
 
+#[cfg(test)]
+impl LinuxTunnel {
+    /// A tunnel that is only a live WireGuard session (and that session): no
+    /// device, no routes, no packet loop, so its Drop has nothing to undo.
+    pub(crate) fn over_for_test(
+        session: WireGuardSession,
+    ) -> (Self, Arc<RwLock<Option<WireGuardSession>>>) {
+        let session = Arc::new(RwLock::new(Some(session)));
+        let tunnel = Self {
+            config: VpnConfig {
+                server_id: "node-1".into(),
+                key_id: "k".into(),
+                public_key: "q".into(),
+                server_public_key: "s".into(),
+                preshared_key: None,
+                endpoint: "203.0.113.1:51820".into(),
+                allowed_ips: vec!["0.0.0.0/0".into()],
+                dns: vec!["10.0.0.1".into()],
+                custom_dns: false,
+                client_ip: "10.0.0.2".into(),
+                client_ipv6: None,
+                allowed_ips_v6: vec![],
+                mtu: 1420,
+                persistent_keepalive: 25,
+            },
+            relay_endpoint: "203.0.113.1:51820".into(),
+            running: Arc::new(AtomicBool::new(true)),
+            bytes_sent: Arc::default(),
+            bytes_received: Arc::default(),
+            packets_sent: Arc::default(),
+            packets_received: Arc::default(),
+            wg_session: Arc::clone(&session),
+            shutdown_tx: Arc::default(),
+            tun_name: Arc::default(),
+            tun_fd: Arc::new(RwLock::new(None)),
+            network_snapshot: Arc::default(),
+            local_network_sharing: false,
+            owned_routes: Arc::new(OwnedRoutes::default()),
+            packet_loop: Arc::default(),
+            teardown: TeardownHooks::system(),
+        };
+        (tunnel, session)
+    }
+
+    /// Put a route on this tunnel's record. Drop then has something to undo,
+    /// so its cleanup is one that does nothing, with a counter of its own.
+    pub(crate) fn own_route_for_test(&mut self, dst: &str, via: Option<&str>, dev: &str) {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        self.teardown = TeardownHooks {
+            cleanup: |_| {},
+            in_flight: &IN_FLIGHT,
+            start_wait: Duration::ZERO,
+        };
+        self.owned_routes.lock().unwrap().push(OwnedRoute {
+            dst: dst.to_string(),
+            via: via.map(str::to_string),
+            dev: dev.to_string(),
+        });
+    }
+}
+
 /// LAST-RESORT teardown, mirroring UtunTunnel's Drop (tunnel_macos.rs). start()
 /// now unwinds its own error returns, but the manager wraps create()+start() in
 /// CONNECT_TIMEOUT and DROPS the future on expiry — no error path ever runs,
@@ -1733,13 +2197,23 @@ fn clean_up_after_drop(left: Leftovers) {
     // before running ever became true — the pinned file outlives the device
     // and leaves every lookup on the machine pointing at tunnel resolvers that
     // no longer exist. Restore the backup, but only when the file is provably
-    // ours.
-    if resolv_conf_is_ours() {
-        if let Some(mut snap) = left.snapshot {
+    // ours. The general name servers have a file of their own.
+    let general = general_dns::take_back();
+    match left.snapshot {
+        Some(mut snap) if resolv_conf_is_ours() => {
             snap.resolv_conf_pinned = true;
-            crate::vpn::dns_journal::settle(restore_dns(&snap), crate::vpn::dns_journal::clear);
+            let restored = restore_dns(&snap).and(general);
+            crate::vpn::dns_journal::settle(restored, crate::vpn::dns_journal::clear);
         }
+        _ if general != DnsRestoreOutcome::default() => {
+            crate::vpn::dns_journal::settle(general, || {});
+        }
+        _ => {}
     }
+    // Left up with no tunnel, the guard would drop every lookup of
+    // the machine. No start() runs beside this cleanup (MR-2039), so it is
+    // never a newer session's.
+    remove_dns_guard();
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -2076,6 +2550,10 @@ async fn configure_ipv6(tun_name: &str, config: &VpnConfig) -> Result<(), String
 /// These used to be installed and then NEVER removed — leaving routes pointing
 /// at a gateway that stops existing the moment the user changes network. Each
 /// one that goes in is now an [`OwnedRoute`], removed at teardown.
+///
+/// They are narrower than the two halves into the tunnel, so whatever of the
+/// VPN's own lies inside them needs a route that is narrower still
+/// ([`tunnel_routes`](super::tunnel_routes)).
 const LAN_SHARING_CIDRS: [&str; 4] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -2116,10 +2594,11 @@ fn expand_default_v4(allowed_ips: &[String]) -> Vec<String> {
 /// already owns 0.0.0.0/1 and 128.0.0.0/1: the unwind then deleted both of
 /// ITS routes, and that VPN's traffic fell back to the physical default. Now a
 /// route is recorded only once its add succeeded, and deleted with the same
-/// `via`/`dev` it was added with, so a delete can only ever match a route of
-/// ours. A route that already existed ("File exists") was not added by us and
-/// is not recorded — unless it is the endpoint route exactly as this session
-/// adds it, an earlier session's leftover (MR-2051, `adopt_identical_route`).
+/// `via`/`dev`/`proto` it was added with, so a delete can only ever match a
+/// route of ours. A route that already existed ("File exists") was not added
+/// by us and is not recorded — unless it is the endpoint route exactly as this
+/// session adds it, an earlier session's leftover (MR-2051,
+/// `adopt_identical_route`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnedRoute {
     dst: String,
@@ -2128,20 +2607,27 @@ struct OwnedRoute {
 }
 
 impl OwnedRoute {
-    /// `ip` argv for `route <verb> <dst> [via <gw>] dev <dev>`: the add and the
-    /// delete come from the same place, so they cannot be qualified differently.
+    /// `ip` argv for `route <verb> <dst> [via <gw>] dev <dev> proto boot`: the
+    /// add and the delete come from the same place, so they cannot be
+    /// qualified differently. `boot` is what `ip` gives a route whose add names
+    /// no protocol, so the add is the one it always was. A delete that names
+    /// none takes any route with the same destination, gateway and interface:
+    /// once ours had gone with its link, the one NetworkManager had put there.
     fn ip_args<'a>(&'a self, verb: &'a str) -> Vec<&'a str> {
         let mut args = vec!["route", verb, self.dst.as_str()];
         if let Some(via) = &self.via {
             args.extend(["via", via.as_str()]);
         }
-        args.extend(["dev", self.dev.as_str()]);
+        args.extend(["dev", self.dev.as_str(), "proto", "boot"]);
         args
     }
 
     /// MR-740: this route's crash-recovery record, when it outlives the
     /// tunnel. A route via the physical gateway (the endpoint host route, the
-    /// LAN-sharing routes) does; one through birdo0 dies with the device.
+    /// LAN-sharing routes) does; one through birdo0 dies with the device. An
+    /// endpoint route on a link without a gateway is not recorded either: it
+    /// names the only way that link has, dies with it, and a later start takes
+    /// an identical one as its own (`adopt_identical_route`).
     fn gateway_record(&self) -> Option<GatewayRoute> {
         Some(GatewayRoute {
             dst: self.dst.clone(),
@@ -2165,7 +2651,8 @@ impl OwnedRoute {
 
 /// MR-740: delete a route the crash-recovery record names, with the exact
 /// qualifiers it was added with. `route_journal::reconcile` calls this, at
-/// start-up, where no tunnel of this process is up.
+/// start-up and at the start of a connect, where no tunnel of this process is
+/// up.
 pub(super) fn delete_recorded_route(route: &GatewayRoute) -> RouteDelete {
     let Some(dev) = route.dev.clone() else {
         // Refused by the record's own check before it gets here.
@@ -2220,12 +2707,11 @@ fn record_owned_route(route: OwnedRoute, owned: &OwnedRoutes) {
 /// MR-2051: does `listing` (`ip route show exact <dst>`) hold `route` exactly
 /// as its add would have put it in — the same destination, `via` and `dev`, at
 /// the metric the add collided with (none printed, or 0), and with the
-/// protocol our `ip route add` gives it: none named, so `boot`, which `ip`
-/// does not print? A route an admin, NetworkManager or a routing daemon put
-/// there says so (`proto static`, `proto dhcp`, ...) and is not ours, however
-/// alike. `ip` prints a host route without its `/32`, and leads a non-unicast
-/// route with its type (`blackhole`, `unreachable`), which is then never a
-/// match.
+/// protocol of our routes, `boot`, which `ip` does not print? A route an
+/// admin, NetworkManager or a routing daemon put there says so (`proto static`,
+/// `proto dhcp`, ...) and is not ours, however alike. `ip` prints a host route
+/// without its `/32`, and leads a non-unicast route with its type
+/// (`blackhole`, `unreachable`), which is then never a match.
 fn listing_shows_route(listing: &str, route: &OwnedRoute) -> bool {
     let dst = route.dst.strip_suffix("/32").unwrap_or(&route.dst);
     listing.lines().any(|line| {
@@ -2277,11 +2763,13 @@ async fn configure_routes(
     owned: &OwnedRoutes,
 ) -> Result<(), String> {
     // Get current default gateway for endpoint route
-    let default_gw = get_default_gateway()?;
-    let default_iface = get_default_interface()?;
+    let DefaultRoute {
+        via: default_gw,
+        dev: default_iface,
+    } = get_default_route()?;
     tracing::info!(
         "Default gateway: {} via {}",
-        redact_ip(&default_gw),
+        default_gw.as_deref().map_or("none".into(), redact_ip),
         default_iface
     );
 
@@ -2289,7 +2777,7 @@ async fn configure_routes(
     // so WireGuard UDP packets don't get caught in the VPN tunnel
     let endpoint_route = OwnedRoute {
         dst: format!("{}/32", endpoint_ip),
-        via: Some(default_gw.clone()),
+        via: default_gw.clone(),
         dev: default_iface.clone(),
     };
     if let Err(stderr) = add_owned_route(endpoint_route.clone(), owned) {
@@ -2304,10 +2792,9 @@ async fn configure_routes(
         // MR-2051: an identical route is a leftover of ours and is taken as
         // this session's; any other is not ours, so it is not recorded and
         // teardown leaves it where it was. (A leftover via an OLD gateway
-        // that the crash-recovery record names was removed by the start-up
-        // reconcile before this connect could find it, MR-740; one left by a
-        // build before that record is not provably ours and stays, warned
-        // about below.)
+        // that the crash-recovery record names was removed by start() before
+        // the handshake, MR-740; one left by a build before that record is
+        // not provably ours and stays, warned about below.)
         if adopt_identical_route(endpoint_route, owned) {
             tracing::info!(
                 "The relay's host route was already in place exactly as this session adds it (a \
@@ -2342,8 +2829,11 @@ async fn configure_routes(
         }
     }
 
-    // If local network sharing is enabled, add RFC1918 routes via the real gateway
-    if local_network_sharing {
+    // If local network sharing is enabled, add RFC1918 routes via the real
+    // gateway. A link without one leads to its one other end and to no local
+    // network, so there nothing is added. The networks that this machine is on
+    // itself have routes of their own.
+    if let (true, Some(default_gw)) = (local_network_sharing, default_gw) {
         // 169.254/16 included for mDNS/Bonjour, matching Windows. Without it
         // printer and AirPlay DISCOVERY fails even though the LAN itself is
         // reachable, which reads as "Local Network Sharing is broken".
@@ -2403,10 +2893,12 @@ fn resolv_conf_uses_resolved() -> bool {
 
 /// Returns `Ok(true)` when /etc/resolv.conf was OVERWRITTEN (the caller must
 /// record that so restore_dns knows to put the backup back), `Ok(false)` when
-/// only resolvectl was configured.
+/// only systemd-resolved was configured.
 async fn configure_dns(
     dns_servers: &[String],
+    custom_dns: bool,
     tun_name: &str,
+    uplink: Option<&str>,
     uses_resolved: bool,
 ) -> Result<bool, String> {
     // Deliberately configure BOTH paths rather than choosing one.
@@ -2484,7 +2976,12 @@ async fn configure_dns(
         }
     }
 
-    if uses_resolved {
+    // A home server is not in the tunnel, so it is no server of the TUN
+    // interface.
+    if uses_resolved && general_dns::needed(dns_servers, custom_dns) {
+        general_dns::set(dns_servers, uplink)?;
+        tracing::info!("systemd-resolved asks the typed-in name servers for the whole machine");
+    } else if uses_resolved {
         // systemd-resolved: set DNS for our TUN interface
         let mut args = vec!["dns".to_string(), tun_name.to_string()];
         args.extend(dns_servers.iter().cloned());
@@ -2658,6 +3155,11 @@ fn resolv_conf_from_servers(dns_servers: &[String]) -> String {
 /// Deliberately synchronous (it never awaited anything): it must be callable
 /// from LinuxTunnel's Drop, which cannot await.
 fn restore_dns(snapshot: &NetworkSnapshot) -> DnsRestoreOutcome {
+    restore_dns_at(RESOLV_CONF, snapshot)
+}
+
+/// [`restore_dns`], with `path` for the file.
+fn restore_dns_at(path: &str, snapshot: &NetworkSnapshot) -> DnsRestoreOutcome {
     // Mirror configure_dns: it pins BOTH resolvectl and /etc/resolv.conf on
     // hosts where resolved is running but is not what applications consult, so
     // restore must undo BOTH.
@@ -2723,6 +3225,15 @@ fn restore_dns(snapshot: &NetworkSnapshot) -> DnsRestoreOutcome {
         // Nothing of ours in the file: `settle` drops the stale record.
         return outcome;
     }
+    // MR-3627: a file rewritten during the session is its writer's again, as
+    // the unwind, the drop and the crash path hold it. NetworkManager puts the
+    // name server of a NEW network there; the old network's written over it
+    // left no working DNS after Disconnect. A file that is gone, or cannot be
+    // read, is put back.
+    if std::fs::read(path).is_ok_and(|now| !now.starts_with(RESOLV_CONF_MARKER.as_bytes())) {
+        tracing::info!("{} was rewritten during the session, leaving it", path);
+        return DnsRestoreOutcome::default();
+    }
     // Verified, not attempted. The journal is deleted off this answer, and it
     // is the only thing that still knows the pre-connect resolvers.
     let restored = if let Some(target) = &snapshot.resolv_conf_link {
@@ -2730,11 +3241,8 @@ fn restore_dns(snapshot: &NetworkSnapshot) -> DnsRestoreOutcome {
         // the backup bytes over our pin left a regular file the link's owner
         // never updates again — a later NetworkManager/resolvconf/WSL change
         // no longer reached /etc/resolv.conf.
-        let restored = restore_resolv_conf_link_verified(
-            RESOLV_CONF,
-            target,
-            snapshot.resolv_conf_backup.is_some(),
-        );
+        let restored =
+            restore_resolv_conf_link_verified(path, target, snapshot.resolv_conf_backup.is_some());
         if restored {
             tracing::info!("Restored {} as its original symlink", RESOLV_CONF);
         }
@@ -2747,7 +3255,7 @@ fn restore_dns(snapshot: &NetworkSnapshot) -> DnsRestoreOutcome {
             // snapshot time. Best effort: write back the original DNS servers.
             (resolv_conf_from_servers(&snapshot.dns_servers), "snapshot")
         };
-        let restored = write_resolv_conf_verified(RESOLV_CONF, &contents);
+        let restored = write_resolv_conf_verified(path, &contents);
         if restored {
             tracing::info!("Restored {} from {}", RESOLV_CONF, source);
         }
@@ -3086,8 +3594,10 @@ fn remove_owned_routes(routes: Vec<OwnedRoute>) {
 
 /// Capture current network configuration for later restoration.
 async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
-    let default_gateway = get_default_gateway().ok();
-    let default_interface = get_default_interface().ok();
+    let (default_gateway, default_interface) = match get_default_route() {
+        Ok(route) => (route.via, Some(route.dev)),
+        Err(_) => (None, None),
+    };
 
     // Check if systemd-resolved is active
     let uses_resolved = cmd("systemctl")
@@ -3182,38 +3692,52 @@ async fn capture_network_snapshot() -> Result<NetworkSnapshot, String> {
     })
 }
 
-/// Get the default gateway IP from the routing table.
-fn get_default_gateway() -> Result<String, String> {
-    let output = cmd("ip")
-        .args(["route", "show", "default"])
-        .output_in_place()
-        .map_err(|e| format!("Failed to get default route: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // default via 192.168.1.1 dev eth0
-    stdout
-        .split_whitespace()
-        .skip_while(|&w| w != "via")
-        .nth(1)
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Could not determine default gateway".to_string())
+/// The route the kernel takes where nothing narrower matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DefaultRoute {
+    /// `None` on a link with one other end (PPPoE, many mobile modems): that
+    /// default route names its interface and no gateway.
+    via: Option<String>,
+    dev: String,
 }
 
-/// Get the default network interface name.
-fn get_default_interface() -> Result<String, String> {
+/// The first default route `ip route show default` prints, the one with the
+/// lowest metric. One with several hops prints them on lines of their own
+/// below it (`nexthop via <gw> dev <if> weight 1`); the first is taken. `None`
+/// without a default route, or with a gateway that is no IPv4 address (`via
+/// inet6 ...`).
+fn parse_default_route(listing: &str) -> Option<DefaultRoute> {
+    let mut lines = listing
+        .lines()
+        .skip_while(|line| !line.starts_with("default"));
+    let first = lines.next()?;
+    let hops = lines.take_while(|line| line.starts_with(char::is_whitespace));
+    let words: Vec<&str> = std::iter::once(first)
+        .chain(hops)
+        .flat_map(str::split_whitespace)
+        .collect();
+    let dev = words.iter().position(|word| *word == "dev")?;
+    let via = match words[..dev].iter().position(|word| *word == "via") {
+        Some(at) => {
+            let gateway = words.get(at + 1)?.parse::<Ipv4Addr>().ok()?;
+            Some(gateway.to_string())
+        }
+        None => None,
+    };
+    Some(DefaultRoute {
+        via,
+        dev: words.get(dev + 1)?.to_string(),
+    })
+}
+
+/// The default route, from the routing table.
+fn get_default_route() -> Result<DefaultRoute, String> {
     let output = cmd("ip")
         .args(["route", "show", "default"])
         .output_in_place()
         .map_err(|e| format!("Failed to get default route: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // default via 192.168.1.1 dev eth0
-    stdout
-        .split_whitespace()
-        .skip_while(|&w| w != "dev")
-        .nth(1)
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Could not determine default interface".to_string())
+    parse_default_route(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "Could not determine default gateway".to_string())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3236,19 +3760,36 @@ mod ipv6_leak_block_tests {
     use std::collections::BTreeMap;
     use std::net::Ipv6Addr;
 
+    /// The built-in chains the leak block is hooked into.
+    const HOOKS: [&str; 2] = ["OUTPUT", "FORWARD"];
+
+    /// The install on a machine with br_netfilter, where it has one rule more.
+    fn install_ipv6_leak_block_with(ip6t: Ip6tables<'_>) -> Result<(), String> {
+        super::install_ipv6_leak_block_with(ip6t, true)
+    }
+
     /// ip6tables' filter table as far as the leak block reaches: the jumps in
-    /// OUTPUT, in order, and each user chain's rules (what follows `-A
-    /// <chain>`). It refuses what ip6tables refuses — a chain created twice;
+    /// OUTPUT and in FORWARD, in order, and each user chain's rules (what
+    /// follows `-A <chain>`). It refuses what ip6tables refuses — a chain created twice;
     /// a rule, jump or flush for a chain that does not exist; deleting a
     /// chain still referenced or not empty; deleting a jump that is not there
     /// — and a refused command changes nothing.
     #[derive(Debug, Default)]
     struct Table {
         output: Vec<String>,
+        forward: Vec<String>,
         chains: BTreeMap<String, Vec<Vec<String>>>,
     }
 
     impl Table {
+        fn jumps(&mut self, hook: &str) -> &mut Vec<String> {
+            match hook {
+                "OUTPUT" => &mut self.output,
+                "FORWARD" => &mut self.forward,
+                other => panic!("a jump in {other}"),
+            }
+        }
+
         fn run(&mut self, args: &[&str]) -> Result<(), String> {
             let missing = |chain: &str| format!("No chain/target/match by that name: {chain}");
             match args {
@@ -3264,7 +3805,7 @@ mod ipv6_leak_block_tests {
                     .ok_or_else(|| missing(chain))?
                     .clear(),
                 ["-X", chain] => {
-                    if self.output.iter().any(|jump| jump == chain) {
+                    if self.output.iter().chain(&self.forward).any(|j| j == chain) {
                         return Err("Too many links.".into());
                     }
                     let rules = self.chains.get(*chain).ok_or_else(|| missing(chain))?;
@@ -3278,22 +3819,22 @@ mod ipv6_leak_block_tests {
                     .get_mut(*chain)
                     .ok_or_else(|| missing(chain))?
                     .push(rule.iter().map(|a| a.to_string()).collect()),
-                ["-I", "OUTPUT", "1", "-j", chain] => {
+                ["-I", hook, "1", "-j", chain] => {
                     if !self.chains.contains_key(*chain) {
                         return Err(missing(chain));
                     }
-                    self.output.insert(0, chain.to_string());
+                    self.jumps(hook).insert(0, chain.to_string());
                 }
-                ["-D", "OUTPUT", "-j", chain] => {
-                    let at = self
-                        .output
+                ["-D", hook, "-j", chain] => {
+                    let jumps = self.jumps(hook);
+                    let at = jumps
                         .iter()
                         .position(|jump| jump == chain)
                         .ok_or("Bad rule (does a matching rule exist in that chain?).")?;
-                    self.output.remove(at);
+                    jumps.remove(at);
                 }
-                ["-C", "OUTPUT", "-j", chain] => {
-                    if !self.output.iter().any(|jump| jump == chain) {
+                ["-C", hook, "-j", chain] => {
+                    if !self.jumps(hook).iter().any(|jump| jump == chain) {
                         return Err("Bad rule (does a matching rule exist in that chain?).".into());
                     }
                 }
@@ -3302,10 +3843,15 @@ mod ipv6_leak_block_tests {
             Ok(())
         }
 
-        /// Our part of an `ip6tables -S` listing: the jumps in OUTPUT to our
-        /// chains, and our chains' rules. Other tools' rules are not read.
+        /// Our part of an `ip6tables -S` listing: the jumps to our chains in
+        /// OUTPUT and FORWARD, and our chains' rules. Other tools' rules are not read.
         fn from_listing(listing: &str) -> Self {
-            let ours = [IPV6_BLOCK_CHAIN, IPV6_BLOCK_COVER];
+            let ours = [
+                IPV6_BLOCK_CHAIN,
+                IPV6_BLOCK_COVER,
+                IPV6_BLOCK_FWD_CHAIN,
+                IPV6_BLOCK_FWD_COVER,
+            ];
             let mut table = Table::default();
             for line in listing.lines() {
                 let words: Vec<&str> = line.split_whitespace().collect();
@@ -3313,8 +3859,8 @@ mod ipv6_leak_block_tests {
                     ["-N", chain] if ours.contains(chain) => {
                         table.chains.insert(chain.to_string(), Vec::new());
                     }
-                    ["-A", "OUTPUT", "-j", chain] if ours.contains(chain) => {
-                        table.output.push(chain.to_string())
+                    ["-A", hook, "-j", chain] if HOOKS.contains(hook) && ours.contains(chain) => {
+                        table.jumps(hook).push(chain.to_string())
                     }
                     ["-A", chain, rule @ ..] if ours.contains(chain) => table
                         .chains
@@ -3327,16 +3873,27 @@ mod ipv6_leak_block_tests {
             table
         }
 
-        /// What OUTPUT does with a packet to `dst` leaving through `oif`: the
-        /// target of the first matching rule, chain by chain in jump order;
-        /// ACCEPT (the policy) when none matches.
-        fn verdict(&self, dst: Ipv6Addr, oif: &str) -> String {
-            self.output
+        /// What `hook` does with a packet to `dst` that this machine sends or
+        /// routes out through `oif`: the target of the first matching rule,
+        /// chain by chain in jump order, where a matching RETURN ends that
+        /// chain; ACCEPT (the policy) when none matches.
+        fn verdict(&self, hook: &str, dst: Ipv6Addr, oif: &str) -> String {
+            self.judged(hook, dst, oif, false)
+        }
+
+        /// The same for a packet that the bridge `oif` passes on, if `bridged`.
+        fn judged(&self, hook: &str, dst: Ipv6Addr, oif: &str, bridged: bool) -> String {
+            let jumps = match hook {
+                "OUTPUT" => &self.output,
+                _ => &self.forward,
+            };
+            jumps
                 .iter()
                 .find_map(|chain| {
                     self.chains[chain]
                         .iter()
-                        .find_map(|rule| target_if_matches(rule, dst, oif))
+                        .find_map(|rule| target_if_matches(rule, dst, oif, bridged))
+                        .filter(|target| target != "RETURN")
                 })
                 .unwrap_or_else(|| "ACCEPT".into())
         }
@@ -3345,10 +3902,21 @@ mod ipv6_leak_block_tests {
     /// The target of `rule` for the packet, if the rule matches it. Knows the
     /// options the leak block writes (as written, and as `ip6tables -S` lists
     /// them) and panics on any other.
-    fn target_if_matches(rule: &[String], dst: Ipv6Addr, oif: &str) -> Option<String> {
+    fn target_if_matches(
+        rule: &[String],
+        dst: Ipv6Addr,
+        oif: &str,
+        bridged: bool,
+    ) -> Option<String> {
         let mut target = None;
         let mut words = rule.iter().map(String::as_str);
         while let Some(opt) = words.next() {
+            if opt == "--physdev-is-bridged" {
+                if !bridged {
+                    return None;
+                }
+                continue;
+            }
             let value = words
                 .next()
                 .unwrap_or_else(|| panic!("{opt} without a value in {rule:?}"));
@@ -3356,6 +3924,7 @@ mod ipv6_leak_block_tests {
                 "-o" if value != oif => return None,
                 "-d" if !in_prefix(value, dst) => return None,
                 "-o" | "-d" | "--reject-with" => {}
+                "-m" if value == "physdev" => {}
                 "-j" => target = Some(value.to_string()),
                 other => panic!("the model does not know {other} (in {rule:?})"),
             }
@@ -3375,23 +3944,35 @@ mod ipv6_leak_block_tests {
     const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 
-    /// A routable packet out of the physical NIC is refused: a block is in
-    /// force.
+    /// `hook` refuses a routable packet out of the physical NIC: a block is
+    /// in force there.
+    fn blocks_in(table: &Table, hook: &str) -> bool {
+        let verdict = table.verdict(hook, ROUTABLE, "eth0");
+        matches!(verdict.as_str(), "REJECT" | "DROP")
+    }
+
+    /// A block is in force for what this machine sends and for what it
+    /// forwards.
     fn blocks(table: &Table) -> bool {
-        matches!(table.verdict(ROUTABLE, "eth0").as_str(), "REJECT" | "DROP")
+        HOOKS.iter().all(|hook| blocks_in(table, hook))
     }
 
     /// What the host itself needs still gets out: loopback, link-local and
-    /// link-scoped multicast (NDP, DAD, DHCPv6).
+    /// link-scoped multicast (NDP, DAD, DHCPv6). FORWARD leaves the last two
+    /// to the host's own rules, between the guests of one bridge.
     fn host_traffic_passes(table: &Table) -> bool {
-        table.verdict(Ipv6Addr::LOCALHOST, "lo") == "ACCEPT"
-            && table.verdict(LINK_LOCAL, "eth0") == "ACCEPT"
-            && table.verdict(ALL_NODES, "eth0") == "ACCEPT"
+        table.verdict("OUTPUT", Ipv6Addr::LOCALHOST, "lo") == "ACCEPT"
+            && HOOKS.iter().all(|hook| {
+                [LINK_LOCAL, ALL_NODES]
+                    .iter()
+                    .all(|dst| table.verdict(hook, *dst, "eth0") == "ACCEPT")
+            })
     }
 
     /// Runs `step` (an install or a removal) against `table` and checks it
-    /// after EVERY command: once a block is in force, a routable packet stays
-    /// refused, and link-local traffic is never refused. A command `fail`
+    /// after EVERY command: once a block is in force in OUTPUT or FORWARD, a
+    /// routable packet stays refused there, and link-local traffic is never
+    /// refused. A command `fail`
     /// picks (by index, from 0) is refused without touching the table, as a
     /// failing ip6tables is. Returns what `step` returned and the commands
     /// it ran. For a removal, pass `lifting`: the block may then go.
@@ -3401,7 +3982,7 @@ mod ipv6_leak_block_tests {
         fail: &dyn Fn(usize, &[&str]) -> bool,
         step: impl FnOnce(Ip6tables<'_>) -> R,
     ) -> (R, Vec<String>) {
-        let mut in_force = blocks(table);
+        let mut in_force = HOOKS.map(|hook| blocks_in(table, hook));
         let mut ran: Vec<String> = Vec::new();
         let result = step(&mut |args: &[&str]| {
             let n = ran.len();
@@ -3411,19 +3992,19 @@ mod ipv6_leak_block_tests {
             } else {
                 table.run(args)
             };
-            if blocks(table) {
+            assert!(
+                host_traffic_passes(table),
+                "link-local traffic refused after `ip6tables {}`: {table:?}\nran: {ran:#?}",
+                args.join(" ")
+            );
+            for (hook, in_force) in HOOKS.iter().zip(&mut in_force) {
+                let blocked = blocks_in(table, hook);
                 assert!(
-                    host_traffic_passes(table),
-                    "link-local traffic refused after `ip6tables {}`: {table:?}\nran: {ran:#?}",
+                    blocked || !*in_force || lifting,
+                    "routable IPv6 got past {hook} after `ip6tables {}`: {table:?}\nran: {ran:#?}",
                     args.join(" ")
                 );
-                in_force = true;
-            } else {
-                assert!(
-                    !in_force || lifting,
-                    "routable IPv6 got out after `ip6tables {}`: {table:?}\nran: {ran:#?}",
-                    args.join(" ")
-                );
+                *in_force |= blocked;
             }
             result
         });
@@ -3443,25 +4024,36 @@ mod ipv6_leak_block_tests {
         table
     }
 
-    /// One jump, to the leak block, which holds exactly its four rules; no
-    /// cover left over.
+    /// One jump in OUTPUT and one in FORWARD, each to its own chain, which
+    /// holds exactly its rules, and FORWARD's accepts nothing; no cover left
+    /// over.
     fn assert_installed(table: &Table) {
         assert_eq!(table.output, [IPV6_BLOCK_CHAIN], "{table:?}");
+        assert_eq!(table.forward, [IPV6_BLOCK_FWD_CHAIN], "{table:?}");
         assert_eq!(
             table.chains.keys().collect::<Vec<_>>(),
-            [IPV6_BLOCK_CHAIN],
+            [IPV6_BLOCK_CHAIN, IPV6_BLOCK_FWD_CHAIN],
             "{table:?}"
         );
-        let rules: Vec<String> = table.chains[IPV6_BLOCK_CHAIN]
-            .iter()
-            .map(|rule| rule.join(" "))
-            .collect();
+        let rules = |chain: &str| -> Vec<String> {
+            let rules = table.chains[chain].iter();
+            rules.map(|rule| rule.join(" ")).collect()
+        };
         assert_eq!(
-            rules,
+            rules(IPV6_BLOCK_CHAIN),
             [
                 "-o lo -j ACCEPT",
                 "-d fe80::/10 -j ACCEPT",
                 "-d ff02::/16 -j ACCEPT",
+                "-j REJECT --reject-with icmp6-adm-prohibited",
+            ]
+        );
+        assert_eq!(
+            rules(IPV6_BLOCK_FWD_CHAIN),
+            [
+                "-m physdev --physdev-is-bridged -j RETURN",
+                "-d fe80::/10 -j RETURN",
+                "-d ff02::/16 -j RETURN",
                 "-j REJECT --reject-with icmp6-adm-prohibited",
             ]
         );
@@ -3471,7 +4063,7 @@ mod ipv6_leak_block_tests {
     /// Nothing of ours is left.
     fn assert_removed(table: &Table) {
         assert!(
-            table.output.is_empty() && table.chains.is_empty(),
+            table.output.is_empty() && table.forward.is_empty() && table.chains.is_empty(),
             "{table:?}"
         );
     }
@@ -3494,43 +4086,59 @@ mod ipv6_leak_block_tests {
 
     /// MR-2128: the order, pinned. The cover is built off to the side and
     /// hooked on top first; the chain is unhooked before it is flushed,
-    /// refilled and hooked back on top; only then does the cover go.
+    /// refilled and hooked back on top; only then does the cover go. First
+    /// in OUTPUT, then the same in FORWARD.
     #[test]
     fn a_reinstall_covers_the_block_before_it_rebuilds_it() {
         let mut table = installed();
         let (result, ran) = watched(&mut table, false, &no_failure, install_ipv6_leak_block_with);
         result.expect("the re-install succeeds");
-        let (b, c) = (IPV6_BLOCK_CHAIN, IPV6_BLOCK_COVER);
-        let fill = |chain: &str| {
-            [
-                format!("-A {chain} -o lo -j ACCEPT"),
-                format!("-A {chain} -d fe80::/10 -j ACCEPT"),
-                format!("-A {chain} -d ff02::/16 -j ACCEPT"),
-                format!("-A {chain} -j REJECT --reject-with icmp6-adm-prohibited"),
-            ]
-        };
-        let mut expected = vec![
-            format!("-C OUTPUT -j {c}"),
-            format!("-N {c}"),
-            format!("-F {c}"),
+        let last = "-j REJECT --reject-with icmp6-adm-prohibited";
+        let output = [
+            "-o lo -j ACCEPT",
+            "-d fe80::/10 -j ACCEPT",
+            "-d ff02::/16 -j ACCEPT",
+            last,
         ];
-        expected.extend(fill(c));
-        expected.extend([
-            format!("-I OUTPUT 1 -j {c}"),
-            format!("-D OUTPUT -j {b}"),
-            format!("-D OUTPUT -j {b}"), // refused: no jump left
-            format!("-N {b}"),           // refused: it exists
-            format!("-F {b}"),
-        ]);
-        expected.extend(fill(b));
-        expected.extend([
-            format!("-I OUTPUT 1 -j {b}"),
-            format!("-D OUTPUT -j {c}"),
-            format!("-D OUTPUT -j {c}"), // refused: no jump left
-            format!("-C OUTPUT -j {c}"), // refused: unhooked, so it may go
-            format!("-F {c}"),
-            format!("-X {c}"),
-        ]);
+        let forward = [
+            "-m physdev --physdev-is-bridged -j RETURN",
+            "-d fe80::/10 -j RETURN",
+            "-d ff02::/16 -j RETURN",
+            last,
+        ];
+        let mut expected = Vec::new();
+        for (at, rules) in [
+            (IPV6_BLOCK_OUT, &output[..]),
+            (IPV6_BLOCK_FWD, &forward[..]),
+        ] {
+            let (h, b, c) = (at.hook, at.chain, at.cover);
+            let fill = |chain: &str| -> Vec<String> {
+                let rules = rules.iter();
+                rules.map(|rule| format!("-A {chain} {rule}")).collect()
+            };
+            expected.extend([
+                format!("-C {h} -j {c}"),
+                format!("-N {c}"),
+                format!("-F {c}"),
+            ]);
+            expected.extend(fill(c));
+            expected.extend([
+                format!("-I {h} 1 -j {c}"),
+                format!("-D {h} -j {b}"),
+                format!("-D {h} -j {b}"), // refused: no jump left
+                format!("-N {b}"),        // refused: it exists
+                format!("-F {b}"),
+            ]);
+            expected.extend(fill(b));
+            expected.extend([
+                format!("-I {h} 1 -j {b}"),
+                format!("-D {h} -j {c}"),
+                format!("-D {h} -j {c}"), // refused: no jump left
+                format!("-C {h} -j {c}"), // refused: unhooked, so it may go
+                format!("-F {c}"),
+                format!("-X {c}"),
+            ]);
+        }
         assert_eq!(ran, expected);
     }
 
@@ -3564,6 +4172,50 @@ mod ipv6_leak_block_tests {
         }
     }
 
+    /// A block that cannot be hooked into one of the two never costs the
+    /// other: the install says so, and the removal still takes everything.
+    #[test]
+    fn a_failed_half_leaves_the_other_in_force() {
+        for (broken, other) in [("OUTPUT", "FORWARD"), ("FORWARD", "OUTPUT")] {
+            let fails = move |_: usize, args: &[&str]| args.starts_with(&["-I", broken]);
+            let mut table = Table::default();
+            let (result, _) = watched(&mut table, false, &fails, install_ipv6_leak_block_with);
+            assert!(result.is_err(), "{broken} failed and nothing said so");
+            assert!(blocks_in(&table, other), "{other}: {table:?}");
+            assert!(!blocks_in(&table, broken), "{broken}: {table:?}");
+            let ((), _) = watched(&mut table, true, &no_failure, remove_ipv6_leak_block_with);
+            assert_removed(&table);
+        }
+    }
+
+    /// A virtual machine that is bridged to the network card keeps its IPv6;
+    /// what this machine sends or routes is refused all the same. The match is
+    /// asked for only with br_netfilter in, and refused it costs no block.
+    #[test]
+    fn what_a_bridge_passes_on_keeps_its_ipv6() {
+        let passed_on = |table: &Table| table.judged("FORWARD", ROUTABLE, "br0", true);
+        let table = installed();
+        assert_eq!(passed_on(&table), "ACCEPT", "{table:?}");
+        for hook in HOOKS {
+            assert_eq!(table.verdict(hook, ROUTABLE, "br0"), "REJECT", "{hook}");
+        }
+
+        let refused = |_: usize, args: &[&str]| args.contains(&"physdev");
+        type Fails<'a> = &'a dyn Fn(usize, &[&str]) -> bool;
+        let cases: [(bool, Fails<'_>); 2] = [(false, &no_failure), (true, &refused)];
+        for (bridged, fail) in cases {
+            let mut table = Table::default();
+            let (result, ran) = watched(&mut table, false, fail, |ip6t| {
+                super::install_ipv6_leak_block_with(ip6t, bridged)
+            });
+            result.expect("the block goes up without that rule");
+            let asked = ran.iter().any(|command| command.contains("physdev"));
+            assert_eq!(asked, bridged, "{ran:#?}");
+            assert_eq!(passed_on(&table), "REJECT", "{table:?}");
+            assert!(blocks(&table), "{table:?}");
+        }
+    }
+
     /// A kernel without ip6t_REJECT: the cover and the block both fall back
     /// to DROP, and the block is never off.
     #[test]
@@ -3575,9 +4227,12 @@ mod ipv6_leak_block_tests {
         let (result, ran) = watched(&mut table, false, &no_reject, install_ipv6_leak_block_with);
         result.expect("so does the re-install");
         assert_eq!(table.output, [IPV6_BLOCK_CHAIN]);
-        assert_eq!(table.verdict(ROUTABLE, "eth0"), "DROP");
-        for chain in [IPV6_BLOCK_CHAIN, IPV6_BLOCK_COVER] {
-            assert!(ran.contains(&format!("-A {chain} -j DROP")), "{ran:#?}");
+        assert_eq!(table.forward, [IPV6_BLOCK_FWD_CHAIN]);
+        for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+            assert_eq!(table.verdict(at.hook, ROUTABLE, "eth0"), "DROP");
+            for chain in [at.chain, at.cover] {
+                assert!(ran.contains(&format!("-A {chain} -j DROP")), "{ran:#?}");
+            }
         }
     }
 
@@ -3679,21 +4334,26 @@ mod ipv6_leak_block_tests {
             dump.contains(&format!("-N {IPV6_BLOCK_CHAIN}")),
             "chain was not created:\n{dump}"
         );
-        assert!(
-            dump.contains(&format!("-A OUTPUT -j {IPV6_BLOCK_CHAIN}")),
-            "OUTPUT jump was not installed — the chain would never be evaluated:\n{dump}"
-        );
+        for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+            assert!(
+                dump.contains(&format!("-A {} -j {}", at.hook, at.chain)),
+                "{} jump was not installed — the chain would never be evaluated:\n{dump}",
+                at.hook
+            );
+        }
         // The whole point: routable IPv6 must terminate in a DENY rule. REJECT is
         // preferred over DROP — a silent drop made our OWN dual-stack
         // control-plane requests stall until timeout instead of falling through
         // to IPv4 — but a kernel without ip6t_REJECT falls back to DROP. Either
         // satisfies the default-deny guarantee this test exists to protect, so
         // assert on the guarantee rather than on one specific target.
-        assert!(
-            dump.contains(&format!("-A {IPV6_BLOCK_CHAIN} -j REJECT"))
-                || dump.contains(&format!("-A {IPV6_BLOCK_CHAIN} -j DROP")),
-            "default-deny rule missing — the block would pass everything:\n{dump}"
-        );
+        for chain in [IPV6_BLOCK_CHAIN, IPV6_BLOCK_FWD_CHAIN] {
+            assert!(
+                dump.contains(&format!("-A {chain} -j REJECT"))
+                    || dump.contains(&format!("-A {chain} -j DROP")),
+                "{chain}: default-deny rule missing — the block would pass everything:\n{dump}"
+            );
+        }
         // Link-local must stay permitted or the host's own NDP breaks.
         assert!(
             dump.contains("fe80::/10") && dump.contains("ff02::/16"),
@@ -3706,24 +4366,24 @@ mod ipv6_leak_block_tests {
             "blanket ICMPv6 ACCEPT is back; global ping6 would leak:\n{dump}"
         );
 
-        // Idempotent: installing twice must not stack duplicate OUTPUT jumps.
+        // Idempotent: installing twice must not stack duplicate jumps.
         install_ipv6_leak_block().expect("second install failed");
         let dump2 = chain_dump();
-        let jumps = dump2
-            .lines()
-            .filter(|l| l.trim() == format!("-A OUTPUT -j {IPV6_BLOCK_CHAIN}"))
-            .count();
-        assert_eq!(jumps, 1, "duplicate OUTPUT jumps stacked:\n{dump2}");
-        // ...and leaves no cover (MR-2128) behind.
-        assert!(
-            !dump2.contains(IPV6_BLOCK_COVER),
-            "the re-install left its cover in place:\n{dump2}"
-        );
+        for at in [IPV6_BLOCK_OUT, IPV6_BLOCK_FWD] {
+            let jump = format!("-A {} -j {}", at.hook, at.chain);
+            let jumps = dump2.lines().filter(|l| l.trim() == jump).count();
+            assert_eq!(jumps, 1, "duplicate {} jumps stacked:\n{dump2}", at.hook);
+            // ...and leaves no cover (MR-2128) behind.
+            assert!(
+                !dump2.contains(at.cover),
+                "the re-install left its cover in place:\n{dump2}"
+            );
+        }
 
         remove_ipv6_leak_block();
         let after = chain_dump();
         assert!(
-            !after.contains(IPV6_BLOCK_CHAIN) && !after.contains(IPV6_BLOCK_COVER),
+            !after.contains("BIRDO_IPV6_LEAK"),
             "teardown left state behind — the host would stay without IPv6:\n{after}"
         );
     }
@@ -3749,7 +4409,7 @@ mod ipv6_leak_block_tests {
         );
 
         let mut ran = 0;
-        let result = install_ipv6_leak_block_with(&mut |args: &[&str]| {
+        let mut step = |args: &[&str]| {
             let result = ip6t(args);
             ran += 1;
             let dump = chain_dump();
@@ -3765,16 +4425,18 @@ mod ipv6_leak_block_tests {
                 args.join(" ")
             );
             result
-        });
+        };
+        let result = super::install_ipv6_leak_block_with(&mut step, bridges_meet_iptables(HOST));
         let dump = chain_dump();
         remove_ipv6_leak_block();
         result.expect("the re-install");
         assert!(ran > 0, "the re-install ran no ip6tables command");
-        // One jump, to the block itself; the cover is gone. (Its rules are
-        // checked above; REJECT or DROP, as the kernel has it.)
+        // One jump each, to the block itself; the covers are gone. (The rules
+        // are checked above; REJECT or DROP, as the kernel has it.)
         let kernel = Table::from_listing(&dump);
         assert_eq!(kernel.output, [IPV6_BLOCK_CHAIN], "{dump}");
-        assert!(!kernel.chains.contains_key(IPV6_BLOCK_COVER), "{dump}");
+        assert_eq!(kernel.forward, [IPV6_BLOCK_FWD_CHAIN], "{dump}");
+        assert_eq!(kernel.chains.len(), 2, "{dump}");
     }
 }
 
@@ -3786,8 +4448,8 @@ mod ipv6_leak_block_tests {
 #[cfg(test)]
 mod resolv_conf_restore_tests {
     use super::{
-        resolv_conf_from_servers, resolv_conf_read_back_verified, write_resolv_conf_verified,
-        RESOLV_CONF_MARKER,
+        resolv_conf_from_servers, resolv_conf_read_back_verified, restore_dns_at,
+        write_resolv_conf_verified, NetworkSnapshot, RESOLV_CONF_MARKER,
     };
 
     /// With neither the original bytes nor a recorded server, the restore
@@ -3842,6 +4504,37 @@ mod resolv_conf_restore_tests {
         let verified = write_resolv_conf_verified(path.to_str().unwrap(), backup);
         assert!(verified, "a write that landed must verify");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), backup);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// MR-3627: at Disconnect a file that still is our pin, or is gone, gets
+    /// the text from before the connect. One that NetworkManager rewrote for
+    /// another network keeps its new name server, and nothing is left to
+    /// settle.
+    #[test]
+    fn a_file_rewritten_during_the_session_is_left_alone() {
+        let home = "nameserver 192.168.178.1\n";
+        let elsewhere = "# Generated by NetworkManager\nnameserver 10.20.0.1\n";
+        let snapshot = NetworkSnapshot {
+            dns_servers: Vec::new(),
+            default_gateway: None,
+            default_interface: None,
+            uses_systemd_resolved: false,
+            resolv_conf_backup: Some(home.to_string()),
+            resolv_conf_link: None,
+            resolv_conf_pinned: true,
+        };
+        let path = pinned_file("rewritten");
+        let disconnect = || {
+            let outcome = restore_dns_at(path.to_str().unwrap(), &snapshot);
+            assert_eq!(outcome.unverified, 0, "{:?}", outcome.problems);
+            std::fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(disconnect(), home, "still our pin");
+        std::fs::write(&path, elsewhere).unwrap();
+        assert_eq!(disconnect(), elsewhere, "rewritten for another network");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(disconnect(), home, "gone");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -4095,6 +4788,148 @@ mod resolv_conf_restore_tests {
             "/proc/birdo-review-327-absent/resolv.conf"
         )));
     }
+
+    /// Who may write a file decides whether a link to it is trusted. The
+    /// folder is reached through this process's own handle on it: by its path
+    /// in /tmp, the shared folder above it would answer first.
+    #[test]
+    fn a_path_others_can_write_is_not_the_systems() {
+        use super::only_the_system_writes;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::{Path, PathBuf};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resolv.conf");
+        std::fs::write(&file, "nameserver 10.0.0.9\n").unwrap();
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Sticky counts for root's own folder only.
+        let roots = handle.metadata().unwrap().uid() == 0;
+        for (folder_mode, file_mode, want) in [
+            (0o755, 0o644, [true, true, true]),
+            (0o755, 0o664, [true, false, true]),
+            (0o755, 0o646, [true, false, true]),
+            (0o775, 0o644, [false, false, false]),
+            (0o757, 0o644, [false, false, false]),
+            (0o1777, 0o644, [roots, roots, false]),
+        ] {
+            set(dir.path(), folder_mode);
+            set(&file, file_mode);
+            // The folder, a file in it, and one that is not there yet.
+            let got = [
+                only_the_system_writes(&folder),
+                only_the_system_writes(&folder.join("resolv.conf")),
+                only_the_system_writes(&folder.join("absent")),
+            ];
+            assert_eq!(got, want, "{folder_mode:o} {file_mode:o}");
+        }
+        // Root's own shared folder: nobody else can put another in its place.
+        assert!(only_the_system_writes(Path::new("/tmp")));
+        // Open to everyone and root's, but no folder.
+        assert!(!only_the_system_writes(Path::new("/dev/null")));
+    }
+
+    /// Outside the runtime folders only root's own path will do, sticky or not.
+    #[test]
+    fn a_path_is_roots_only_all_the_way() {
+        use super::root_only_all_the_way;
+        use std::path::Path;
+
+        for path in ["/etc/passwd", "/etc/birdo-absent/resolv.conf"] {
+            assert!(root_only_all_the_way(Path::new(path)), "{path}");
+        }
+        for path in ["/tmp", "/tmp/birdo-absent", "/dev/null"] {
+            assert!(!root_only_all_the_way(Path::new(path)), "{path}");
+        }
+    }
+
+    /// The function `signature` starts, checked for `steps` in this order. They
+    /// write the machine's DNS settings, so they are read, not run.
+    fn in_order(signature: &str, steps: &[&str]) {
+        let source = include_str!("tunnel_linux.rs").replace('\r', "");
+        let body = &source[source.find(signature).expect(signature)..];
+        let mut rest = &body[..body.find("\n}\n").expect("its end")];
+        for step in steps {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+    }
+
+    /// Names are asked for inside the tunnel or the connect fails: the file is
+    /// written with the tunnel's servers, and where that or a step of
+    /// systemd-resolved fails there is no session that sends lookups past the
+    /// tunnel. What stood there before is on record first.
+    #[test]
+    fn dns_that_could_not_be_moved_into_the_tunnel_fails_the_connect() {
+        in_order(
+            "async fn configure_dns(",
+            &[
+                "if !stub_in_use {\n        let mut contents",
+                "for dns in dns_servers {\n            contents.push_str(",
+                "crate::vpn::dns_journal::record_linux(",
+                "std::fs::rename(tmp, RESOLV_CONF)",
+                "pinned_file = true;",
+                "if !uses_resolved {\n                    return Err(",
+                "general_dns::set(dns_servers, uplink)?;",
+                "if uses_resolved {\n        // systemd-resolved",
+                "args.extend(dns_servers.iter().cloned());",
+                "if !output.status.success() {",
+                "return Err(format!(\"resolvectl dns failed: {}\", stderr));",
+                ".args([\"domain\", tun_name, \"~.\"])",
+                "if !output.status.success() {",
+                "return Err(format!(\"resolvectl domain failed: {}\", stderr));",
+                "Ok(pinned_file)",
+            ],
+        );
+    }
+
+    /// A disconnect writes /etc/resolv.conf only where this session had
+    /// written it, and says so when that did not work.
+    #[test]
+    fn only_a_file_this_session_wrote_is_put_back() {
+        in_order(
+            "fn restore_dns_at(",
+            &[
+                "if !snapshot.resolv_conf_pinned {",
+                "return outcome;",
+                "restore_resolv_conf_link_verified(",
+                "snapshot.resolv_conf_backup.is_some());",
+                "write_resolv_conf_verified(path, &contents)",
+                "outcome.note(restored, ||",
+            ],
+        );
+    }
+
+    /// Local Network Sharing leaves the home network's routes at its router.
+    #[test]
+    fn local_network_sharing_adds_the_lans_routes() {
+        in_order(
+            "async fn configure_routes(",
+            &[
+                "if let (true, Some(default_gw)) = (local_network_sharing, default_gw) {",
+                "for cidr in LAN_SHARING_CIDRS {",
+                "via: Some(default_gw.clone()),",
+                "add_owned_route(route, owned)",
+            ],
+        );
+    }
+
+    /// A target that steps back after a folder is not followed: the folder can
+    /// be a link into a place a user writes.
+    #[test]
+    fn a_target_that_steps_back_after_a_folder_is_refused() {
+        use super::resolved_from_etc as resolved;
+        let names = |target| resolved(target).map(|p| p.display().to_string());
+        let run = Some("/run/resolv.conf".to_owned());
+        assert_eq!(names("../run/resolv.conf"), run);
+        assert_eq!(names("/run/./resolv.conf"), run);
+        assert_eq!(names("/run/x/../resolv.conf"), None);
+        assert_eq!(names("../run/x/../resolv.conf"), None);
+    }
 }
 
 /// Bug B: a route is deleted with exactly the qualifiers it was added with.
@@ -4118,12 +4953,12 @@ mod owned_route_tests {
             dev: "birdo0".into(),
         };
         assert_eq!(
-            half.ip_args("add"),
-            ["route", "add", "0.0.0.0/1", "dev", "birdo0"]
+            half.ip_args("add").join(" "),
+            "route add 0.0.0.0/1 dev birdo0 proto boot"
         );
         assert_eq!(
-            half.ip_args("del"),
-            ["route", "del", "0.0.0.0/1", "dev", "birdo0"]
+            half.ip_args("del").join(" "),
+            "route del 0.0.0.0/1 dev birdo0 proto boot"
         );
 
         let endpoint = OwnedRoute {
@@ -4140,7 +4975,9 @@ mod owned_route_tests {
                 "via",
                 "192.168.1.1",
                 "dev",
-                "eth0"
+                "eth0",
+                "proto",
+                "boot"
             ]
         );
     }
@@ -4170,6 +5007,55 @@ mod owned_route_tests {
                 dev: Some("eth0".into()),
             })
         );
+    }
+
+    /// `ip route show default`, as each kind of link prints it.
+    #[test]
+    fn a_default_route_is_read_with_and_without_a_gateway() {
+        use super::{parse_default_route, DefaultRoute};
+        let route = |via: Option<&str>, dev: &str| {
+            Some(DefaultRoute {
+                via: via.map(str::to_string),
+                dev: dev.to_string(),
+            })
+        };
+        assert_eq!(
+            parse_default_route(
+                "default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.20 metric 100 \n\
+                 default via 10.0.0.1 dev wlan0 proto dhcp metric 600 \n"
+            ),
+            route(Some("192.168.1.1"), "eth0")
+        );
+        // PPPoE, a mobile modem. With a second way out below it, the gateway
+        // of that one belongs to that one.
+        assert_eq!(
+            parse_default_route("default dev ppp0 scope link \n"),
+            route(None, "ppp0")
+        );
+        assert_eq!(
+            parse_default_route(
+                "default dev ppp0 proto static scope link metric 50 \n\
+                 default via 192.168.1.1 dev eth0 proto dhcp metric 100 \n"
+            ),
+            route(None, "ppp0")
+        );
+        // Several hops: the first.
+        assert_eq!(
+            parse_default_route(
+                "default proto static metric 100 \n\
+                 \tnexthop via 192.168.1.1 dev eth0 weight 1 \n\
+                 \tnexthop dev ppp0 weight 1 \n"
+            ),
+            route(Some("192.168.1.1"), "eth0")
+        );
+        // No way out, or none this session can name.
+        for none in [
+            "",
+            "unreachable default metric 4278198272 \n",
+            "default via inet6 fe80::1 dev eth0 \n",
+        ] {
+            assert_eq!(parse_default_route(none), None, "{none:?}");
+        }
     }
 
     /// Teardown takes the routes exactly once: stop(), the unwind and Drop
@@ -4226,7 +5112,7 @@ mod owned_route_tests {
             "203.0.113.7 via 192.168.1.1 dev eth0 metric 100 \n",
             "blackhole 203.0.113.7 \n",
             // The same via and dev, put there by an admin, NetworkManager
-            // or a routing daemon (our add names no protocol).
+            // or a routing daemon (ours is `proto boot`).
             "203.0.113.7 via 192.168.1.1 dev eth0 proto static \n",
             "203.0.113.7 via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.20 metric 0 \n",
             // A longer address that merely starts with ours.
@@ -4234,6 +5120,15 @@ mod owned_route_tests {
         ] {
             assert!(!listing_shows_route(listing, &ours), "{listing:?}");
         }
+    }
+
+    /// A route the kernel does not list as ours is not taken over. (The
+    /// address is for documentation: no machine has a route to it.)
+    #[test]
+    fn a_route_that_is_not_listed_is_not_taken_over() {
+        let owned = OwnedRoutes::default();
+        assert!(!super::adopt_identical_route(endpoint(), &owned));
+        assert!(owned.lock().unwrap().is_empty());
     }
 
     // MR-2039: a LinuxTunnel dropped on a runtime worker hands its cleanup
@@ -4363,6 +5258,144 @@ mod owned_route_tests {
             crate::commands::ipc_error::IpcError::from_tunnel_failure(&err).retryable,
             "the refusal must be retryable"
         );
+    }
+
+    // What the server sends is checked before start() changes anything, and a
+    // refused value starts no command.
+
+    /// A config as the server sends it, with IPv6.
+    fn sent() -> VpnConfig {
+        let mut config = config();
+        config.endpoint = "relay-1.example.com:51820".into();
+        config.dns = vec!["10.0.0.1".into()];
+        config.client_ipv6 = Some("fd00:f001::2/128".into());
+        config.allowed_ips_v6 = vec!["::/0".into()];
+        config
+    }
+
+    /// The answer for `sent()` with one thing changed.
+    fn checked(change: impl FnOnce(&mut VpnConfig)) -> Result<(), String> {
+        let mut config = sent();
+        change(&mut config);
+        super::validate_config(&config)
+    }
+
+    #[test]
+    fn an_endpoint_is_an_address_or_a_plain_host_name() {
+        let long = format!("{}.example", "a".repeat(245));
+        assert_eq!(long.len(), 253);
+        for good in ["192.0.2.1", "relay-1.example.com", "relay", long.as_str()] {
+            let endpoint = format!("{good}:51820");
+            assert_eq!(checked(|c| c.endpoint = endpoint), Ok(()), "{good}");
+        }
+        let too_long = format!("a{long}");
+        for bad in [
+            "",
+            "-relay.example.com",
+            "-4",
+            ".example.com",
+            "relay example.com",
+            "relay_1.example.com",
+            "relay.example.com;id",
+            "$(id).example.com",
+            "relay/example.com",
+            "relé.example.com",
+            too_long.as_str(),
+        ] {
+            let endpoint = format!("{bad}:51820");
+            let refused = checked(|c| c.endpoint = endpoint).expect_err(bad);
+            assert!(
+                refused.starts_with("Invalid endpoint hostname"),
+                "{bad}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn addresses_ranges_and_the_mtu_are_checked() {
+        let most = crate::vpn::buffer_pool::MAX_MTU;
+        assert_eq!(checked(|_| {}), Ok(()));
+        for mtu in [576, most] {
+            assert_eq!(checked(|c| c.mtu = mtu), Ok(()), "{mtu}");
+        }
+        let halves = checked(|c| c.allowed_ips = vec!["0.0.0.0/1".into(), "128.0.0.0/1".into()]);
+        assert_eq!(halves, Ok(()));
+
+        let range = |cidr: &str| {
+            let cidr = cidr.to_string();
+            checked(|c| c.allowed_ips.push(cidr)).unwrap_err()
+        };
+        for (refused, want) in [
+            (
+                checked(|c| c.client_ip = "10.0.0".into()).unwrap_err(),
+                "Invalid client_ip",
+            ),
+            (
+                checked(|c| c.dns.push("dns.example".into())).unwrap_err(),
+                "Invalid DNS address",
+            ),
+            (range("10.0.0.0"), "Invalid CIDR format"),
+            (range("10.0.0.0/8/8"), "Invalid CIDR format"),
+            (range("10.0.0/8"), "Invalid network in CIDR"),
+            (range("10.0.0.0/x"), "Invalid prefix in CIDR"),
+            (range("10.0.0.0/33"), "Prefix out of range"),
+            (checked(|c| c.mtu = 575).unwrap_err(), "Invalid MTU"),
+            (checked(|c| c.mtu = most + 1).unwrap_err(), "Invalid MTU"),
+        ] {
+            assert!(refused.starts_with(want), "{want}: {refused}");
+        }
+    }
+
+    /// A tunnel that does not take all traffic is refused here, before
+    /// `configure_ipv6` could go on with an empty list of IPv6 routes.
+    #[test]
+    fn a_partial_tunnel_is_refused() {
+        for refused in [
+            checked(|c| c.allowed_ips = vec!["10.0.0.0/8".into()]),
+            checked(|c| c.allowed_ips.clear()),
+            checked(|c| c.allowed_ips_v6.clear()),
+            checked(|c| c.allowed_ips_v6 = vec!["::/1".into()]),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("do not cover the full"), "{refused}");
+        }
+        // Without an IPv6 address the tunnel has no IPv6 to route.
+        let v4_only = checked(|c| {
+            c.client_ipv6 = None;
+            c.allowed_ips_v6.clear();
+        });
+        assert_eq!(v4_only, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_configuration_makes_no_tunnel() {
+        let mut config = sent();
+        config.mtu = 575;
+        let refused = LinuxTunnel::create(config, false).await.err();
+        assert_eq!(refused, checked(|c| c.mtu = 575).err());
+        assert!(refused.is_some());
+        assert!(LinuxTunnel::create(sent(), false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_odd_device_name_reaches_no_command() {
+        use super::{configure_ipv6, configure_tun_address};
+
+        for name in ["-6", "birdo0;id", "birdo 0", "../birdo0", "birdo.0"] {
+            let refused = configure_ipv6(name, &sent()).await.unwrap_err();
+            assert_eq!(refused, format!("Invalid TUN device name: {name}"));
+            let refused = configure_tun_address(name, "10.0.0.2", &1420).unwrap_err();
+            assert_eq!(refused, format!("Invalid TUN device name: {name}"));
+        }
+        for (address, want) in [
+            (None, "configure_ipv6 called without a client_ipv6"),
+            (Some("fd00::x/128"), "Invalid client IPv6 address: fd00::x"),
+        ] {
+            let mut config = sent();
+            config.client_ipv6 = address.map(String::from);
+            let refused = configure_ipv6("birdo0", &config).await.unwrap_err();
+            assert_eq!(refused, want);
+        }
     }
 }
 
@@ -4603,17 +5636,26 @@ mod dns_hold_tests {
     use std::collections::BTreeMap;
     use std::net::IpAddr;
 
-    /// The mangle table as far as the hold reaches: OUTPUT's jumps in order,
-    /// and each user chain's rules. It refuses what iptables refuses, as
+    /// The mangle table as far as the hold reaches: OUTPUT's and FORWARD's
+    /// jumps in order, and each user chain's rules. It refuses what iptables refuses, as
     /// `ipv6_leak_block_tests::Table` does, and a refused command changes
     /// nothing.
     #[derive(Debug, Default, Clone)]
     struct Table {
         output: Vec<String>,
+        forward: Vec<String>,
         chains: BTreeMap<String, Vec<Vec<String>>>,
     }
 
     impl Table {
+        fn jumps(&mut self, hook: &str) -> &mut Vec<String> {
+            match hook {
+                "OUTPUT" => &mut self.output,
+                "FORWARD" => &mut self.forward,
+                other => panic!("a jump in {other}"),
+            }
+        }
+
         fn run(&mut self, args: &[&str]) -> Result<(), String> {
             let missing = |chain: &str| format!("No chain/target/match by that name: {chain}");
             match args {
@@ -4629,7 +5671,7 @@ mod dns_hold_tests {
                     .ok_or_else(|| missing(chain))?
                     .clear(),
                 ["-X", chain] => {
-                    if self.output.iter().any(|jump| jump == chain) {
+                    if self.output.iter().chain(&self.forward).any(|j| j == chain) {
                         return Err("Too many links.".into());
                     }
                     let rules = self.chains.get(*chain).ok_or_else(|| missing(chain))?;
@@ -4643,22 +5685,22 @@ mod dns_hold_tests {
                     .get_mut(*chain)
                     .ok_or_else(|| missing(chain))?
                     .push(rule.iter().map(|a| a.to_string()).collect()),
-                ["-I", "OUTPUT", "1", "-j", chain] => {
+                ["-I", hook, "1", "-j", chain] => {
                     if !self.chains.contains_key(*chain) {
                         return Err(missing(chain));
                     }
-                    self.output.insert(0, chain.to_string());
+                    self.jumps(hook).insert(0, chain.to_string());
                 }
-                ["-D", "OUTPUT", "-j", chain] => {
-                    let at = self
-                        .output
+                ["-D", hook, "-j", chain] => {
+                    let jumps = self.jumps(hook);
+                    let at = jumps
                         .iter()
                         .position(|jump| jump == chain)
                         .ok_or("Bad rule (does a matching rule exist in that chain?).")?;
-                    self.output.remove(at);
+                    jumps.remove(at);
                 }
-                ["-C", "OUTPUT", "-j", chain] => {
-                    if !self.output.iter().any(|jump| jump == chain) {
+                ["-C", hook, "-j", chain] => {
+                    if !self.jumps(hook).iter().any(|jump| jump == chain) {
                         return Err("Bad rule (does a matching rule exist in that chain?).".into());
                     }
                 }
@@ -4835,6 +5877,388 @@ mod dns_hold_tests {
         );
     }
 
+    // ── The guard of a whole session ───────────────────────────────────
+
+    /// The home router, which is the name server of most homes.
+    const ROUTER: &str = "192.168.1.1";
+
+    /// One family's guard for a session onto 203.0.113.9 whose user typed
+    /// `typed_in` as the name server, with Local Network Sharing on, on a
+    /// machine without guests of its own.
+    fn guarded(typed_in: &str, v6: bool) -> Table {
+        guarded_beside(&OwnGuests::default(), typed_in, v6)
+    }
+
+    /// The same on a machine with `guests`.
+    fn guarded_beside(guests: &OwnGuests, typed_in: &str, v6: bool) -> Table {
+        let relay: IpAddr = "203.0.113.9".parse().expect("an address");
+        let typed_in = [typed_in.to_string()];
+        let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &typed_in, true, true);
+        let mut table = Table::default();
+        install_dns_guard_with(&mut |a: &[&str]| table.run(a), &exempt, guests, v6)
+            .expect("installs");
+        table
+    }
+
+    /// No lookup leaves beside the tunnel, to the home router or anyone else,
+    /// but for the name server the user typed in. The tunnel, a local stub,
+    /// the relay and everything that is not DNS pass, mDNS included.
+    #[test]
+    fn a_sessions_guard_keeps_dns_in_the_tunnel_and_touches_nothing_else() {
+        let t = guarded("192.168.1.2", false);
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                for beside in [ROUTER, RESOLVER] {
+                    assert_eq!(t.verdict(beside, ETH, proto, port), "DROP", "{beside}");
+                    let inside = t.verdict(beside, TUN_DEVICE_NAME, proto, port);
+                    assert_eq!(inside, "ACCEPT", "{beside} through the tunnel");
+                }
+                assert_eq!(t.verdict("192.168.1.2", ETH, proto, port), "ACCEPT");
+                assert_eq!(t.verdict("127.0.0.53", "lo", proto, port), "ACCEPT");
+                assert_eq!(t.verdict("203.0.113.9", ETH, proto, port), "ACCEPT");
+            }
+        }
+        assert_eq!(t.verdict(ROUTER, ETH, "tcp", 443), "ACCEPT");
+        assert_eq!(t.verdict("224.0.0.251", ETH, "udp", 5353), "ACCEPT");
+
+        // An IPv6 router's name server is as a rule at a link-local address,
+        // which the IPv6 leak block accepts.
+        let v6 = guarded("fd00::53", true);
+        assert_eq!(v6.verdict("fe80::1", ETH, "udp", 53), "DROP");
+        assert_eq!(v6.verdict("fd00::53", ETH, "udp", 53), "ACCEPT");
+    }
+
+    /// A guest's lookups too (a container that kept the router's address):
+    /// they pass FORWARD, not OUTPUT. The rest of what a guest sends is left
+    /// to the host's own rules.
+    #[test]
+    fn a_sessions_guard_keeps_a_guests_dns_in_the_tunnel() {
+        let t = guarded("192.168.1.2", false);
+        assert_eq!(t.forward, ["BIRDO_DNS_GUARD_FWD"]);
+        let rules = &t.chains["BIRDO_DNS_GUARD_FWD"];
+        let guest: IpAddr = "172.17.0.2".parse().expect("an address");
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                let hop = |iif: &'static str, oif: &'static str, dst: &str| Packet {
+                    from: Some((iif, guest)),
+                    oif,
+                    ..out(proto, dst, port)
+                };
+                assert_eq!(verdict(rules, &hop("docker0", ETH, ROUTER)), DROPPED);
+                assert_eq!(verdict(rules, &hop("docker0", ETH, "192.168.1.2")), PASSED);
+                let tunnelled = hop("docker0", TUN_DEVICE_NAME, RESOLVER);
+                assert_eq!(verdict(rules, &tunnelled), PASSED);
+                let from_outside = hop(TUN_DEVICE_NAME, "docker0", "172.17.0.2");
+                assert_eq!(verdict(rules, &from_outside), PASSED);
+            }
+        }
+        let web = Packet {
+            from: Some(("docker0", guest)),
+            ..out("tcp", ROUTER, 443)
+        };
+        assert_eq!(verdict(rules, &web), None, "not DNS: the host's own rules");
+    }
+
+    /// Docker's own bridge beside the physical link.
+    fn docker() -> OwnGuests {
+        OwnGuests {
+            bridges: vec!["docker0".to_string()],
+            uplink: Some(ETH.to_string()),
+            bridged: false,
+        }
+    }
+
+    /// Whether the guard `t` lets a forwarded plain DNS query through, from
+    /// `iif` to `dst` out of `oif`; `sent_on` if a published port led it there.
+    /// What a bridge passes on comes in and goes out by that bridge. The shared
+    /// checker does not know these two matches, so they are judged here.
+    fn forwards(t: &Table, (iif, oif): (&str, &str), dst: &str, sent_on: bool) -> bool {
+        let mut rules = t.chains["BIRDO_DNS_GUARD_FWD"].clone();
+        rules.retain_mut(|rule| {
+            let words: Vec<&str> = rule.iter().map(String::as_str).collect();
+            let (hit, judged) = match words.as_slice() {
+                ["!", "-o", out, "-m", "conntrack", "--ctstate", "DNAT", ..] => {
+                    (sent_on && *out != oif, 7)
+                }
+                ["-m", "physdev", "--physdev-is-bridged", ..] => (iif == oif, 3),
+                _ => return true,
+            };
+            rule.drain(..judged);
+            hit
+        });
+        let query = Packet {
+            from: Some((iif, "172.17.0.9".parse().expect("an address"))),
+            oif,
+            ..out("udp", dst, 53)
+        };
+        verdict(&rules, &query) != DROPPED
+    }
+
+    /// A name server in a container of this machine is still asked: by the
+    /// home at a published port, by another container and by this machine.
+    /// The home router is not, by a published port that leads to it neither.
+    #[test]
+    fn a_name_server_in_a_container_of_this_machine_is_still_asked() {
+        const CONTAINER: &str = "172.17.0.2";
+        const BRIDGE: &str = "docker0";
+        let t = guarded_beside(&docker(), "192.168.1.2", false);
+        let without = guarded("192.168.1.2", false);
+        for (hop, dst, sent_on, passes, what) in [
+            ((ETH, BRIDGE), CONTAINER, true, true, "the home"),
+            ((BRIDGE, BRIDGE), CONTAINER, false, true, "a neighbour"),
+            // A bridge made during the session, or a guest without one.
+            ((ETH, "veth7"), CONTAINER, true, true, "a late bridge"),
+            ((ETH, "veth7"), CONTAINER, false, false, "no published port"),
+            ((BRIDGE, ETH), ROUTER, false, false, "the router"),
+            ((BRIDGE, ETH), ROUTER, true, false, "a port to the router"),
+        ] {
+            assert_eq!(forwards(&t, hop, dst, sent_on), passes, "{what}");
+            assert!(!forwards(&without, hop, dst, sent_on), "CONTROL: {what}");
+        }
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                assert_eq!(t.verdict(CONTAINER, BRIDGE, proto, port), "ACCEPT");
+                assert_eq!(without.verdict(CONTAINER, BRIDGE, proto, port), "DROP");
+                assert_eq!(t.verdict(ROUTER, ETH, proto, port), "DROP");
+            }
+        }
+    }
+
+    /// A virtual machine that is bridged to the network card is a computer of
+    /// the home network of its own: the home still asks a name server in it,
+    /// and it asks the router. What this machine sends or routes stays held.
+    /// The match is asked for only where the kernel has it in already.
+    #[test]
+    fn a_virtual_machine_bridged_to_the_network_card_is_left_alone() {
+        const CARD: &str = "br0";
+        const VM: &str = "192.168.1.50";
+        let guard = |bridged: bool| {
+            let guests = OwnGuests {
+                uplink: Some(CARD.to_string()),
+                bridged,
+                ..docker()
+            };
+            guarded_beside(&guests, "192.168.1.2", false)
+        };
+        let (t, without) = (guard(true), guard(false));
+        for (hop, dst, passes, what) in [
+            ((CARD, CARD), VM, true, "home to guest"),
+            ((CARD, CARD), ROUTER, true, "guest to router"),
+            (("docker0", CARD), VM, false, "container to guest"),
+            (("docker0", CARD), ROUTER, false, "container to router"),
+        ] {
+            assert_eq!(forwards(&t, hop, dst, false), passes, "{what}");
+            assert!(!forwards(&without, hop, dst, false), "CONTROL: {what}");
+        }
+        for dst in [VM, ROUTER] {
+            assert_eq!(t.verdict(dst, CARD, "udp", 53), "DROP", "{dst}");
+        }
+        assert!(!format!("{without:?}").contains("physdev"));
+
+        let root = tempfile::tempdir().expect("a folder");
+        let asked_for = || OwnGuests::beside(root.path(), None).bridged;
+        assert!(!asked_for(), "without br_netfilter");
+        let bridge = root.path().join("proc/sys/net/bridge");
+        std::fs::create_dir_all(&bridge).expect("a folder");
+        std::fs::write(bridge.join("bridge-nf-call-iptables"), "0").expect("a file");
+        assert!(asked_for(), "with br_netfilter, switched off");
+    }
+
+    /// An iptables that refuses to let the guests be asked costs no session
+    /// its start and opens nothing.
+    #[test]
+    fn a_refused_way_to_the_guests_leaves_the_guard_up() {
+        let relay: IpAddr = "203.0.113.9".parse().expect("an address");
+        let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &[], false, true);
+        let mut t = Table::default();
+        let mut refused = 0;
+        let up = install_dns_guard_with(
+            &mut |a: &[&str]| {
+                let words = ["docker0", "conntrack", "physdev"];
+                if words.iter().any(|word| a.contains(word)) {
+                    refused += 1;
+                    return Err("injected".into());
+                }
+                t.run(a)
+            },
+            &exempt,
+            &OwnGuests {
+                bridged: true,
+                ..docker()
+            },
+            false,
+        );
+        assert_eq!(up, Ok(()));
+        assert!(refused >= 4, "{refused} refused");
+        assert_eq!(t.verdict(ROUTER, ETH, "udp", 53), "DROP");
+        assert_eq!(t.verdict("172.17.0.2", "docker0", "udp", 53), "DROP");
+        assert!(!forwards(&t, ("docker0", ETH), ROUTER, false));
+    }
+
+    /// Only a bridge that leads to guests alone counts: none with a network
+    /// card in it, by itself or below a VLAN, and never the way out.
+    #[test]
+    fn a_bridge_with_a_way_out_is_no_bridge_to_guests() {
+        let net = tempfile::tempdir().expect("a folder");
+        let make = |dir: &str| std::fs::create_dir_all(net.path().join(dir)).expect("a folder");
+        for dir in [
+            "docker0/bridge",
+            "docker0/brif/veth1",
+            "br-empty/bridge",
+            "br-card/bridge",
+            "br-card/brif/veth2",
+            "br-card/brif/eth1",
+            "br-vlan/bridge",
+            "br-vlan/brif/eth1.5",
+            "br-out/bridge",
+            "br-out/brif/veth3",
+            "veth1",
+            "veth2",
+            "veth3",
+            "eth1/device",
+            "eth1.5/lower_eth1",
+        ] {
+            make(dir);
+        }
+        assert_eq!(
+            guest_bridges(net.path(), Some("br-out")),
+            ["br-empty", "docker0"]
+        );
+        let nowhere = net.path().join("nothing");
+        assert!(guest_bridges(&nowhere, None).is_empty());
+    }
+
+    /// With Local Network Sharing off the name server the user typed in goes on
+    /// answering, this machine and its guests; the router's own, which nobody
+    /// typed in, does not.
+    #[test]
+    fn with_sharing_off_the_typed_in_server_answers_and_the_routers_own_does_not() {
+        let relay: IpAddr = "203.0.113.9".parse().expect("an address");
+        let guest: IpAddr = "172.17.0.2".parse().expect("an address");
+        let guard = |dns: &str, custom_dns: bool| {
+            let dns = [dns.to_string()];
+            let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &dns, custom_dns, false);
+            let mut t = Table::default();
+            let guests = OwnGuests::default();
+            install_dns_guard_with(&mut |a: &[&str]| t.run(a), &exempt, &guests, false)
+                .expect("installs");
+            t
+        };
+        let typed_in = guard("192.168.1.2", true);
+        // A list from the VPN, not the user's: naming the router opens nothing.
+        let nobody = guard(ROUTER, false);
+        for proto in ["udp", "tcp"] {
+            for port in [53, 853] {
+                // Whether a lookup of this machine leaves, and a guest's.
+                let leaves = |t: &Table, dst: &str| {
+                    let hop = Packet {
+                        from: Some(("docker0", guest)),
+                        ..out(proto, dst, port)
+                    };
+                    let forwarded = verdict(&t.chains["BIRDO_DNS_GUARD_FWD"], &hop);
+                    let own = t.verdict(dst, ETH, proto, port);
+                    (own == "ACCEPT", forwarded != DROPPED)
+                };
+                let what = format!("{proto}/{port}");
+                assert_eq!(leaves(&typed_in, "192.168.1.2"), (true, true), "{what}");
+                assert_eq!(leaves(&typed_in, ROUTER), (false, false), "{what}");
+                assert_eq!(leaves(&nobody, ROUTER), (false, false), "{what}");
+            }
+        }
+    }
+
+    /// A server switch: the hold is lifted after the new session's start()
+    /// put its guard up, and must leave it. Then the guard goes too, a second
+    /// jump of a killed run included, and nothing of ours is left.
+    #[test]
+    fn lifting_the_switchs_hold_leaves_the_sessions_guard() {
+        let mut t = guarded("192.168.1.2", false);
+        install_hold_with(&mut |a: &[&str]| t.run(a), &sharing(true), false, true).expect("holds");
+        remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+        assert_eq!(t.output, ["BIRDO_DNS_GUARD"]);
+        assert_eq!(t.forward, ["BIRDO_DNS_GUARD_FWD"]);
+        assert_eq!(t.verdict(ROUTER, ETH, "udp", 53), "DROP");
+
+        t.output.push("BIRDO_DNS_GUARD".to_string());
+        remove_dns_guard_with(&mut |a: &[&str]| t.run(a));
+        assert_lifted(&t);
+    }
+
+    /// A guard that did not go in whole is an error, which fails the start.
+    #[test]
+    fn a_guard_that_is_refused_is_reported() {
+        for hook in ["OUTPUT", "FORWARD"] {
+            let mut t = Table::default();
+            let up = install_dns_guard_with(
+                &mut |a: &[&str]| {
+                    if a.starts_with(&["-I", hook]) {
+                        return Err("injected".into());
+                    }
+                    t.run(a)
+                },
+                &sharing(true),
+                &OwnGuests::default(),
+                false,
+            );
+            assert!(up.is_err(), "{hook} failed and nothing said so");
+            remove_dns_guard_with(&mut |a: &[&str]| t.run(a));
+            assert_lifted(&t);
+        }
+    }
+
+    /// Everything that ends a session without its stop() lifts the guard: a
+    /// failed connect, the exit cleanup, the next start of the app and
+    /// `--reconcile-and-exit`. Left up, it would drop every lookup of the
+    /// machine.
+    #[test]
+    fn every_end_of_a_session_lifts_the_guard() {
+        let lift = "vpn::tunnel_linux::remove_dns_guard();";
+        for (file, source, times) in [
+            ("main.rs", include_str!("../main.rs"), 3),
+            ("manager.rs", include_str!("manager.rs"), 1),
+        ] {
+            assert_eq!(source.matches(lift).count(), times, "{file}");
+        }
+    }
+
+    /// `--reconcile-and-exit` lifts what a killed session holds DNS with, as
+    /// root and beside no other copy, and before it puts the name servers
+    /// back. The program alone has that code, so its text is read.
+    #[test]
+    fn the_command_line_lifts_a_killed_sessions_guard() {
+        let main = include_str!("../main.rs").replace('\r', "");
+        let body = |head: &str| {
+            let (_, body) = main.split_once(head).expect(head);
+            body.split_once("\n}\n").expect("its end").0
+        };
+        let in_order = |text: &str, steps: &[&str]| {
+            let mut rest = text;
+            for step in steps {
+                let (_, after) = rest.split_once(step).unwrap_or_else(|| panic!("{step}"));
+                rest = after;
+            }
+        };
+        in_order(
+            body("\nfn reconcile_and_exit() -> ! {\n"),
+            &[
+                "#[cfg(target_os = \"linux\")]\n    if let Err(why) = lift_last_runs_guard() {",
+                "std::process::exit(RECONCILE_REFUSED_EXIT);",
+                "let restored = vpn::dns_journal::reconcile();",
+            ],
+        );
+        in_order(
+            body("\nfn lift_last_runs_guard() -> Result<(), &'static str> {\n"),
+            &[
+                "if !crate::utils::elevation::is_elevated() {\n        return Err(",
+                "if !crate::utils::running_copy::is_the_only_copy(ENDING_COPY_PATIENCE) {\n        \
+                 return Err(",
+                "vpn::tunnel_linux::remove_dns_hold();",
+                "vpn::tunnel_linux::remove_dns_guard();",
+                "Ok(())",
+            ],
+        );
+    }
+
     #[test]
     fn an_install_hooks_one_chain_on_top_and_leaves_no_cover() {
         let table = installed(&sharing(false), false);
@@ -4919,6 +6343,7 @@ mod dns_hold_tests {
     /// unprivileged process (uid 1000) on an ephemeral port.
     fn out(proto: &'static str, dst: &str, dport: u16) -> Packet<'static> {
         Packet {
+            from: None,
             proto,
             dst: dst.parse().expect("an address"),
             sport: 40000,
@@ -5118,6 +6543,186 @@ mod dns_hold_tests {
         .expect("re-installs");
         assert!(leaked.is_empty(), "IPv4 got out after: {leaked:?}");
         assert_eq!(t.output, vec![DNS_HOLD_CHAIN.to_string()]);
+    }
+
+    // ── what the machine forwards, held with the rest ───────────────────
+
+    /// The whole hold of one family, as [`hold_dns`] puts it up.
+    fn held(exempt: &DnsHoldExempt, v6: bool) -> Table {
+        let mut table = Table::default();
+        install_hold_with(&mut |a: &[&str]| table.run(a), exempt, v6, false).expect("installs");
+        table
+    }
+
+    /// `p` from a guest behind docker0, forwarded out of `oif`.
+    fn guests<'a>(p: Packet<'a>, oif: &'a str) -> Packet<'a> {
+        let guest = if p.dst.is_ipv6() {
+            "fd00:17::2"
+        } else {
+            "172.17.0.2"
+        };
+        Packet {
+            from: Some(("docker0", guest.parse().expect("an address"))),
+            oif,
+            ..p
+        }
+    }
+
+    /// No jump and no chain of the hold is left.
+    fn assert_lifted(t: &Table) {
+        let jumps = t.output.len() + t.forward.len();
+        assert!(jumps == 0 && t.chains.is_empty(), "left: {t:?}");
+    }
+
+    /// Both halves are up, each in its own hook and with no cover left, and
+    /// FORWARD's holds what the kill switch's block-all forwards. So a guest
+    /// gets out through the tunnel, and past it only to the local network,
+    /// with sharing on and without its DNS.
+    #[test]
+    fn the_hold_covers_what_the_machine_forwards() {
+        for (sharing, v6) in [(false, false), (true, false), (false, true), (true, true)] {
+            let t = held(&ipv4_held(sharing), v6);
+            let when = format!("sharing {sharing}, IPv6 {v6}");
+            assert_eq!(t.output, [DNS_HOLD_CHAIN], "{when}");
+            assert_eq!(t.forward, [DNS_HOLD_FWD_CHAIN], "{when}");
+            assert_eq!(t.chains.len(), 2, "{when}: {t:?}");
+            let chain = &t.chains[DNS_HOLD_FWD_CHAIN];
+            let policy = crate::vpn::iptables_policy::switch_hold_forward(sharing, v6);
+            assert_eq!(chain, &policy, "{when}");
+
+            let (public, lan) = if v6 {
+                ("2001:db8::1", "fd00:98::1")
+            } else {
+                ("198.51.100.1", "192.168.1.20")
+            };
+            let shared = if sharing && !v6 { PASSED } else { DROPPED };
+            for (dst, port, around) in [
+                (public, 9, DROPPED),
+                (public, 53, DROPPED),
+                (lan, 9, shared),
+                (lan, 53, DROPPED),
+            ] {
+                let p = out("udp", dst, port);
+                let when = format!("{when}, {dst} port {port}");
+                assert_eq!(verdict(chain, &guests(p, ETH)), around, "{when}");
+                let tunnelled = guests(p, TUN_DEVICE_NAME);
+                assert_eq!(verdict(chain, &tunnelled), PASSED, "{when}, tunnelled");
+            }
+        }
+    }
+
+    /// What a bridge passes on is not this machine's: a virtual machine that
+    /// is bridged to the network card stays online during a switch, in both
+    /// families. It is one rule above the policy's. Without br_netfilter, or
+    /// where iptables refuses that match, FORWARD holds the policy's alone.
+    #[test]
+    fn the_hold_leaves_what_a_bridge_passes_on() {
+        let passed_on = ["-m", "physdev", "--physdev-is-bridged", "-j", "RETURN"];
+        for v6 in [false, true] {
+            for (bridged, refused) in [(true, false), (true, true), (false, false)] {
+                let mut t = Table::default();
+                let mut asked = false;
+                install_hold_with(
+                    &mut |a: &[&str]| {
+                        if a.contains(&"physdev") {
+                            asked = true;
+                            if refused {
+                                return Err("injected".into());
+                            }
+                        }
+                        t.run(a)
+                    },
+                    &ipv4_held(false),
+                    v6,
+                    bridged,
+                )
+                .expect("the hold goes up either way");
+                let mut want = crate::vpn::iptables_policy::switch_hold_forward(false, v6);
+                if bridged && !refused {
+                    want.insert(0, passed_on.map(str::to_string).to_vec());
+                }
+                let when = format!("IPv6 {v6}, bridged {bridged}, refused {refused}");
+                assert_eq!(t.chains[DNS_HOLD_FWD_CHAIN], want, "{when}");
+                assert_eq!(asked, bridged, "{when}");
+                let without = held(&ipv4_held(false), v6);
+                let own = |t: &Table| t.chains[DNS_HOLD_CHAIN].clone();
+                assert_eq!(own(&t), own(&without), "{when}: what this machine sends");
+            }
+        }
+    }
+
+    /// A re-install never lets a guest's packets past a hold in force, not
+    /// for one command.
+    #[test]
+    fn a_reinstall_never_lets_a_guest_out() {
+        let exempt = ipv4_held(false);
+        let mut t = held(&exempt, false);
+        let probe = guests(out("udp", "198.51.100.1", 9), ETH);
+        let mut leaked = Vec::new();
+        install_hold_with(
+            &mut |a: &[&str]| {
+                let r = t.run(a);
+                // The chain on top decides: its DROP is final.
+                let on_top = t.forward.first().map(|chain| &t.chains[chain]);
+                if on_top.is_none_or(|rules| verdict(rules, &probe) != DROPPED) {
+                    leaked.push(a.join(" "));
+                }
+                r
+            },
+            &exempt,
+            false,
+            false,
+        )
+        .expect("re-installs");
+        assert!(leaked.is_empty(), "a guest got out after: {leaked:?}");
+        assert_eq!(t.forward, [DNS_HOLD_FWD_CHAIN]);
+    }
+
+    /// A half that cannot be hooked in is reported and never costs the other
+    /// its hold, and the one removal (the guard's Drop, the startup sweep,
+    /// the exit cleanup) takes both.
+    #[test]
+    fn a_failed_half_leaves_the_other_up_and_the_removal_takes_both() {
+        for (broken, other) in [("OUTPUT", "FORWARD"), ("FORWARD", "OUTPUT")] {
+            for v6 in [false, true] {
+                let mut t = Table::default();
+                let result = install_hold_with(
+                    &mut |a: &[&str]| {
+                        if a.starts_with(&["-I", broken]) {
+                            return Err("injected".into());
+                        }
+                        t.run(a)
+                    },
+                    &ipv4_held(false),
+                    v6,
+                    true,
+                );
+                assert!(result.is_err(), "{broken} failed and nothing said so");
+                assert!(t.jumps(broken).is_empty(), "{broken}, IPv6 {v6}");
+                assert_eq!(t.jumps(other).len(), 1, "{other}, IPv6 {v6}");
+                remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+                assert_lifted(&t);
+            }
+        }
+    }
+
+    /// The removal takes a whole hold, and what an install that died half way
+    /// left on top of it: a cover in each hook and a second jump.
+    #[test]
+    fn the_removal_takes_the_covers_and_a_second_jump_too() {
+        let mut t = held(&ipv4_held(false), false);
+        remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+        assert_lifted(&t);
+
+        let mut t = held(&ipv4_held(false), false);
+        for at in [DNS_HOLD_OUT, DNS_HOLD_FWD] {
+            t.chains.insert(at.cover.to_string(), Vec::new());
+            let jumps = t.jumps(at.hook);
+            jumps.insert(0, at.cover.to_string());
+            jumps.push(at.chain.to_string());
+        }
+        remove_dns_hold_with(&mut |a: &[&str]| t.run(a));
+        assert_lifted(&t);
     }
 }
 
@@ -5459,6 +7064,9 @@ mod netns_teardown_tests {
             before,
             "Drop did not put /etc/resolv.conf back"
         );
+        // Nor the DNS guard, which would drop every lookup.
+        let guard = mangle_rules_of("BIRDO_DNS_GUARD");
+        assert!(guard.is_empty(), "Drop left the DNS guard: {guard:?}");
     }
 
     /// NEGATIVE CONTROL for the probe above: the same cancel, but the tunnel
@@ -5556,6 +7164,75 @@ mod netns_teardown_tests {
         assert_eq!(resolv_conf(), before);
     }
 
+    /// The interface the kernel sends a packet to `address` out of.
+    fn interface_to(address: &str) -> String {
+        let (ok, out) = ip(&["route", "get", address]);
+        assert!(ok, "ip route get {address}: {out}");
+        let mut words = out.split_whitespace().skip_while(|word| *word != "dev");
+        let device = words.nth(1);
+        device
+            .unwrap_or_else(|| panic!("no interface to {address}: {out}"))
+            .to_string()
+    }
+
+    /// A name server of the VPN's own on a private address is asked
+    /// through the tunnel, whatever leads to that address besides: Local
+    /// Network Sharing, a route of the network's own, or the router, which
+    /// then stays the next hop to the home network all the same. One the user
+    /// typed in is asked in the home network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_vpns_own_name_server_is_asked_through_the_tunnel() {
+        /// A route of the network's own over the name server's address.
+        struct Covered;
+        impl Drop for Covered {
+            fn drop(&mut self) {
+                let _ = ip(&["route", "del", "10.66.0.0/16", "dev", "uplink0"]);
+            }
+        }
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+
+        let mut seen = Vec::new();
+        for (when, server, custom_dns, sharing) in [
+            ("sharing on", "10.66.0.53", false, true),
+            ("sharing off, covered", "10.66.0.53", false, false),
+            ("sharing on, the router's", "10.99.0.1", false, true),
+            ("sharing on, typed in", "10.66.0.53", true, true),
+        ] {
+            let _covered = (!sharing).then(|| {
+                ip_ok(&["route", "add", "10.66.0.0/16", "dev", "uplink0"]);
+                Covered
+            });
+            let key = WgPrivateKey::generate();
+            let relay = relay(key.public_key()).await;
+            let mut config = config(&relay);
+            config.dns = vec![server.into()];
+            config.custom_dns = custom_dns;
+            let tunnel = LinuxTunnel::create(config, sharing)
+                .await
+                .expect("create the tunnel");
+            tunnel.start(key).await.expect("start the tunnel");
+            let (server, printer) = (interface_to(server), interface_to("10.20.30.40"));
+            tunnel.stop().await.expect("stop the tunnel");
+            seen.push(format!("{when}: {server}, printer {printer}"));
+        }
+
+        assert_eq!(
+            seen,
+            [
+                "sharing on: birdo0, printer uplink0",
+                "sharing off, covered: birdo0, printer birdo0",
+                "sharing on, the router's: birdo0, printer uplink0",
+                "sharing on, typed in: uplink0, printer uplink0",
+            ]
+        );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
     /// The script's stand-ins play an ACTIVE systemd-resolved while this is
     /// alive: `systemctl is-active` succeeds, and so do the resolvectl verbs
     /// it names; every other verb fails. Removed on drop, so the tests after
@@ -5563,6 +7240,11 @@ mod netns_teardown_tests {
     struct ResolvedStandIn;
 
     const RESOLVED_STAND_IN: &str = "/run/birdo-netns-resolved";
+    /// The general name servers it read at its last restart, and what
+    /// it was told to ask through birdo0.
+    const RESOLVED_GENERAL: &str = "/run/birdo-netns-general";
+    const RESOLVED_LINKS: &str = "/run/birdo-netns-links";
+    const RESOLVED_FILES: &str = "/run/systemd/resolved.conf.d";
 
     impl ResolvedStandIn {
         fn succeeding(verbs: &[&str]) -> Self {
@@ -5570,11 +7252,31 @@ mod netns_teardown_tests {
                 .expect("configure the resolved stand-in");
             ResolvedStandIn
         }
+
+        /// The general name servers it asks now.
+        fn general(&self) -> String {
+            let read = std::fs::read_to_string(RESOLVED_GENERAL).unwrap_or_default();
+            read.trim().to_string()
+        }
+
+        /// It asks what it asked before the session, and at a restart of its
+        /// own it would again.
+        fn assert_as_before(&self, when: &str) {
+            assert_eq!(self.general(), "", "a general name server: {when}");
+            let left: Vec<_> = std::fs::read_dir(RESOLVED_FILES)
+                .into_iter()
+                .flatten()
+                .collect();
+            assert!(left.is_empty(), "{left:?} left: {when}");
+        }
     }
 
     impl Drop for ResolvedStandIn {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(RESOLVED_STAND_IN);
+            for file in [RESOLVED_STAND_IN, RESOLVED_GENERAL, RESOLVED_LINKS] {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir_all(RESOLVED_FILES);
         }
     }
 
@@ -5815,6 +7517,163 @@ mod netns_teardown_tests {
         assert_eq!(resolv_conf(), before);
     }
 
+    /// The link goes and comes back while we are connected. The routes this
+    /// session put on it went with it, and NetworkManager put its own back:
+    /// here 10.0.0.0/8, the network of a company, by the gateway that ours
+    /// used. A delete by destination, gateway and interface alone took that
+    /// one at the disconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_disconnect_leaves_a_route_that_took_the_place_of_ours() {
+        assert_isolated();
+        plain_resolv_conf();
+        const PLACE: [&str; 5] = ["10.0.0.0/8", "via", "10.99.0.1", "dev", "uplink0"];
+        const THEIRS: [&str; 4] = ["proto", "dhcp", "metric", "100"];
+
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let tunnel = LinuxTunnel::create(config(&relay), true)
+            .await
+            .expect("create the tunnel");
+        tunnel
+            .start(key)
+            .await
+            .expect("start() against the namespace's dummy uplink");
+        let ours_went = ip(&[&["route", "del"][..], &PLACE[..]].concat());
+        let theirs_came = ip(&[&["route", "add"][..], &PLACE[..], &THEIRS[..]].concat());
+
+        let stopped = tunnel.stop().await;
+        let left = ip(&["route", "show", PLACE[0]]).1;
+        let _ = ip(&[&["route", "del"][..], &PLACE[..], &THEIRS[..]].concat());
+        assert!(
+            ours_went.0,
+            "precondition: sharing put it in: {ours_went:?}"
+        );
+        assert!(theirs_came.0, "precondition: {theirs_came:?}");
+        stopped.expect("stop()");
+        assert!(
+            left.contains("proto dhcp"),
+            "the disconnect took a route that is not ours: {left:?}"
+        );
+        assert!(net().nothing_of_ours());
+    }
+
+    /// A route whose delete failed stays on the crash record, and the app goes
+    /// on. The next connect removes it before it sends its handshake: a host
+    /// route to the relay by a gateway that answers no more would take the
+    /// handshake with it. The relay is another machine here ([`Upstream`]): RELAY
+    /// is on `lo`, and no route takes that away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_route_a_disconnect_could_not_delete_goes_before_the_next_handshake() {
+        assert_isolated();
+        plain_resolv_conf();
+        let (pair, far_socket) = Upstream::start();
+        far_socket
+            .set_nonblocking(true)
+            .expect("the relay's socket, non-blocking");
+        let far = tokio::net::UdpSocket::from_std(far_socket).expect("the relay's socket");
+        let key = WgPrivateKey::generate();
+        let relay = relay_on(far, key.public_key());
+        let tunnel = LinuxTunnel::create(config(&relay), false)
+            .await
+            .expect("create the tunnel");
+        // Nobody has this gateway's address.
+        let old = OwnedRoute {
+            dst: format!("{UPSTREAM}/32"),
+            via: Some("10.99.0.254".into()),
+            dev: "uplink0".into(),
+        };
+        let old_in = ip(&old.ip_args("add"));
+        let taken = ip(&["route", "get", UPSTREAM]).1;
+        route_journal::remember(&old.gateway_record().expect("it is via a gateway"));
+
+        let started = tunnel.start(key).await;
+        let connected = ip(&["route", "show", UPSTREAM]).1;
+        let stopped = tunnel.stop().await;
+        let after = net();
+        let left = ip(&["route", "show", UPSTREAM]).1;
+        let _ = ip(&old.ip_args("del"));
+        drop(relay);
+        drop(pair);
+        assert!(old_in.0, "precondition: the old route: {old_in:?}");
+        assert!(
+            taken.contains("via 10.99.0.254 dev uplink0"),
+            "precondition: the old route takes what goes to the relay: {taken}"
+        );
+        started.expect("start(): the handshake went to the old gateway");
+        assert!(
+            connected.contains("via 10.99.0.1 dev uplink0"),
+            "the relay is not reached by the gateway of today: {connected}"
+        );
+        stopped.expect("stop()");
+        assert!(
+            after.nothing_of_ours() && left.trim().is_empty(),
+            "{after:?} {left}"
+        );
+        assert!(!Path::new("/run/birdovpn/routes.json").exists());
+    }
+
+    /// PPPoE and many mobile modems give the machine a default route that names
+    /// no gateway. A connect works there too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_default_route_without_a_gateway_is_enough_to_connect() {
+        assert_isolated();
+        plain_resolv_conf();
+        // The script's default route, back on the way out whatever happens.
+        const UPLINK: [&str; 5] = ["default", "via", "10.99.0.1", "dev", "uplink0"];
+        struct Uplink;
+        impl Drop for Uplink {
+            fn drop(&mut self) {
+                let _ = ip(&["link", "del", "second0"]);
+                let _ = ip(&["route", "del", "default"]);
+                let _ = ip(&[&["route", "add"][..], &UPLINK[..]].concat());
+            }
+        }
+        let _uplink = Uplink;
+        // A second card beside that link, on a network of its own.
+        for args in [
+            &["link", "add", "second0", "type", "dummy"][..],
+            &["link", "set", "second0", "up"][..],
+            &["addr", "add", "192.168.77.2/24", "dev", "second0"][..],
+        ] {
+            let made = ip(args);
+            assert!(made.0, "precondition: {args:?}: {made:?}");
+        }
+        let _ = ip(&["route", "del", "default"]);
+        let without = ip(&["route", "add", "default", "dev", "uplink0"]);
+        assert!(without.0, "precondition: {without:?}");
+
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let tunnel = LinuxTunnel::create(config(&relay), true)
+            .await
+            .expect("create the tunnel");
+        tunnel
+            .start(key)
+            .await
+            .expect("start() over a default route without a gateway");
+        let connected = net();
+        let own = ip(&["route", "get", "192.168.77.9"]).1;
+        let elsewhere = ip(&["route", "get", "192.168.78.9"]).1;
+        assert!(
+            connected.relay_routes.contains("dev uplink0")
+                && !connected.relay_routes.contains("via")
+                && connected.halves.contains(TUN_DEVICE_NAME),
+            "{connected:?}"
+        );
+        // Local Network Sharing is on. No local network is behind that link, so
+        // the shared ranges get no route there; the second card's own network
+        // stays on that card.
+        assert!(own.contains("dev second0"), "{own}");
+        assert!(elsewhere.contains(TUN_DEVICE_NAME), "{elsewhere}");
+
+        tunnel.stop().await.expect("stop()");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
     /// read(2)-family syscalls this process has made (`syscr`), what `perf
     /// stat -e syscalls:sys_enter_read` counts.
     fn read_syscalls() -> u64 {
@@ -5968,6 +7827,9 @@ mod netns_teardown_tests {
     /// MR-2135: where the probe's plain DNS goes (UDP 53), a host of its own
     /// so its counter is separate from [`PROBE_V4`]'s.
     const PROBE_DNS_V4: &str = "198.51.100.53";
+    /// The VPN's own name server ([`config`]'s), on a private address: Local
+    /// Network Sharing sends its range to the uplink. Probed on UDP 53 too.
+    const VPN_DNS: &str = "10.66.0.53";
 
     /// IPv6 on the uplink (an address and a default route: the namespace has
     /// none of its own), and for each family a counter in mangle POSTROUTING,
@@ -5982,10 +7844,11 @@ mod netns_teardown_tests {
     struct UplinkCounters;
 
     impl UplinkCounters {
-        const RULES: [(&'static str, &'static str); 3] = [
+        const RULES: [(&'static str, &'static str); 4] = [
             ("ip6tables", PROBE_V6),
             ("iptables", PROBE_V4),
             ("iptables", PROBE_DNS_V4),
+            ("iptables", VPN_DNS),
         ];
         /// The raw OUTPUT counter's match. No target: it only counts.
         const ROUTED: [&'static str; 4] = ["-o", "uplink0", "-d", PROBE_V4];
@@ -6119,6 +7982,7 @@ mod netns_teardown_tests {
                     let _ = v6.send_to(b"birdo-probe", (PROBE_V6, 9));
                     let _ = v4.send_to(b"birdo-probe", (PROBE_V4, 9));
                     let _ = v4.send_to(b"birdo-probe", (PROBE_DNS_V4, 53));
+                    let _ = v4.send_to(b"birdo-probe", (VPN_DNS, 53));
                     std::thread::sleep(Duration::from_micros(500));
                 }
             });
@@ -6135,6 +7999,22 @@ mod netns_teardown_tests {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    /// A relay our own socket reaches.
+    fn direct(endpoint: &str) -> crate::vpn::manager::RelayTarget<'_> {
+        crate::vpn::manager::RelayTarget {
+            endpoint,
+            stealth: false,
+        }
+    }
+
+    fn user_dial(vm: &crate::vpn::manager::VpnManager) -> crate::vpn::manager::DialFor {
+        crate::vpn::manager::DialFor::NewSession {
+            epoch: vm.begin_attempt(),
+            over_session: false,
+            up_by: None,
         }
     }
 
@@ -6186,7 +8066,7 @@ mod netns_teardown_tests {
     }
 
     /// What `ip6tables -S` lists of the leak block (`BIRDO_IPV6_LEAK_*`: the
-    /// chain, its cover, their jumps from OUTPUT). Empty once IPv6 is the
+    /// chains, their covers, the jumps to them). Empty once IPv6 is the
     /// host's again.
     fn ipv6_leak_block_rules() -> Vec<String> {
         let out = cmd("ip6tables")
@@ -6196,7 +8076,7 @@ mod netns_teardown_tests {
         assert!(out.status.success(), "ip6tables -S: {out:?}");
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter(|l| l.contains(IPV6_BLOCK_CHAIN) || l.contains(IPV6_BLOCK_COVER))
+            .filter(|l| l.contains("BIRDO_IPV6_LEAK_"))
             .map(str::to_string)
             .collect()
     }
@@ -6221,6 +8101,7 @@ mod netns_teardown_tests {
                 UplinkCounters::escaped(PROBE_V6) > 0
                     && UplinkCounters::escaped(PROBE_V4) > 0
                     && UplinkCounters::escaped(PROBE_DNS_V4) > 0
+                    && UplinkCounters::escaped(VPN_DNS) > 0
             })
             .await,
             "CONTROL: the probe's packets never reached the uplink"
@@ -6229,9 +8110,14 @@ mod netns_teardown_tests {
     }
 
     /// MR-2135: what `iptables -t mangle -S` and `ip6tables -t mangle -S`
-    /// list of the DNS hold (its chain, its cover, their jumps). Empty once
-    /// DNS is the host's again.
+    /// list of the DNS hold (its chains, their covers, the jumps to them).
+    /// Empty once DNS is the host's again.
     fn dns_hold_rules() -> Vec<String> {
+        mangle_rules_of("BIRDO_DNS_HOLD")
+    }
+
+    /// The lines of both listings that name a chain starting with `ours`.
+    fn mangle_rules_of(ours: &str) -> Vec<String> {
         let mut rules = Vec::new();
         for tool in ["iptables", "ip6tables"] {
             let out = cmd(tool)
@@ -6242,7 +8128,7 @@ mod netns_teardown_tests {
             rules.extend(
                 String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    .filter(|l| l.contains(DNS_HOLD_CHAIN) || l.contains(DNS_HOLD_COVER))
+                    .filter(|l| l.contains(ours))
                     .map(|l| format!("{tool}: {l}")),
             );
         }
@@ -6255,18 +8141,19 @@ mod netns_teardown_tests {
     /// hold afterwards left the uplink from A's session to B's:
     /// `(IPv6, IPv4, plain DNS)` packets, then the IPv4 the kernel routed to
     /// the uplink in that time, held or not ([`UplinkCounters::routed_v4`]).
-    /// Both sessions are `dual_stack`, or neither. Ends disconnected, with no
-    /// leak block and no DNS hold left.
-    async fn switch_while_probing(dual_stack: bool) -> (u64, u64, u64, u64) {
+    /// Both sessions are `dual_stack`, or neither, and both have Local Network
+    /// Sharing on, or neither. Ends disconnected, with no leak block and no
+    /// DNS hold left.
+    async fn switch_while_probing(dual_stack: bool, sharing: bool) -> (u64, u64, u64, u64) {
         let vm = crate::vpn::manager::VpnManager::new();
         let (a, key_a, relay_a) = session(dual_stack).await;
         vm.connect(
             a,
             key_a,
             label("netns-a"),
-            &relay_a.endpoint,
-            false,
-            vm.begin_attempt(),
+            direct(&relay_a.endpoint),
+            sharing,
+            user_dial(&vm),
         )
         .await
         .expect("session A");
@@ -6285,16 +8172,16 @@ mod netns_teardown_tests {
             b,
             key_b,
             label("netns-b"),
-            &relay_b.endpoint,
-            false,
-            vm.begin_attempt(),
+            direct(&relay_b.endpoint),
+            sharing,
+            user_dial(&vm),
         )
         .await
         .expect("the switch onto B");
         let escaped = (
             UplinkCounters::escaped(PROBE_V6),
             UplinkCounters::escaped(PROBE_V4),
-            UplinkCounters::escaped(PROBE_DNS_V4),
+            UplinkCounters::escaped(PROBE_DNS_V4) + UplinkCounters::escaped(VPN_DNS),
             UplinkCounters::routed_v4(),
         );
         let held = dns_hold_rules();
@@ -6302,6 +8189,15 @@ mod netns_teardown_tests {
             held.is_empty(),
             "the switch left its DNS hold in force once B was up: {held:?}"
         );
+        // Lifting the hold must not take the new session's guard.
+        let guard = mangle_rules_of("BIRDO_DNS_GUARD");
+        for jump in [
+            "-A OUTPUT -j BIRDO_DNS_GUARD",
+            "-A FORWARD -j BIRDO_DNS_GUARD_FWD",
+        ] {
+            let hooked = guard.iter().filter(|l| l.ends_with(jump)).count();
+            assert_eq!(hooked, 2, "{jump}, once in each family: {guard:?}");
+        }
         vm.disconnect().await.expect("disconnect");
         let rules = ipv6_leak_block_rules();
         assert!(
@@ -6324,7 +8220,7 @@ mod netns_teardown_tests {
         let before = resolv_conf();
         let (counters, probe) = probing().await;
 
-        let (v6, _, _, _) = switch_while_probing(false).await;
+        let (v6, _, _, _) = switch_while_probing(false, false).await;
         drop(probe);
         drop(counters);
 
@@ -6351,7 +8247,7 @@ mod netns_teardown_tests {
         let before = resolv_conf();
         let (counters, probe) = probing().await;
 
-        let (v6, _, _, _) = switch_while_probing(true).await;
+        let (v6, _, _, _) = switch_while_probing(true, false).await;
         drop(probe);
         drop(counters);
 
@@ -6380,7 +8276,7 @@ mod netns_teardown_tests {
         let (counters, probe) = probing().await;
 
         let armed = crate::commands::killswitch::netns_kill_switch::arm().await;
-        let (v6, v4, dns, _) = switch_while_probing(false).await;
+        let (v6, v4, dns, _) = switch_while_probing(false, false).await;
         let escaped = (v6, v4, dns);
         drop(probe);
         crate::commands::killswitch::disarm()
@@ -6397,6 +8293,181 @@ mod netns_teardown_tests {
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
         assert_eq!(resolv_conf(), before);
+    }
+
+    /// What the kernel does to a live tunnel's routes, and that the
+    /// tunnel says so: birdo0 set down, one route deleted by another program,
+    /// birdo0 deleted. The relay's own route stays each time. The stop and the
+    /// new start of a re-dial work after each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_live_tunnel_says_when_its_routes_are_gone() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        for loss in [
+            &["link", "set", TUN_DEVICE_NAME, "down"][..],
+            &["route", "del", "128.0.0.0/1", "dev", TUN_DEVICE_NAME],
+            &["link", "del", TUN_DEVICE_NAME],
+        ] {
+            let (tunnel, key, _relay) = tunnel().await;
+            tunnel.start(key).await.expect("start the tunnel");
+            assert!(!tunnel.lost_a_route(), "before {loss:?}");
+
+            let (ok, out) = ip(loss);
+            assert!(ok, "ip {loss:?}: {out}");
+            assert!(tunnel.lost_a_route(), "after {loss:?}");
+            let left = net();
+            assert!(left.relay_routes.contains("uplink0"), "{loss:?}: {left:?}");
+
+            tunnel.stop().await.expect("stop the tunnel");
+            let after = net();
+            assert!(after.nothing_of_ours(), "{loss:?}: {after:?}");
+            assert_eq!(resolv_conf(), before, "{loss:?}");
+        }
+    }
+
+    /// A session over `vm` as the reconnect loop dials one. Keep its relay.
+    async fn dialled(vm: &crate::vpn::manager::VpnManager) -> Relay {
+        let (config, key, relay) = session(false).await;
+        let dial = crate::vpn::manager::DialFor::SessionOnRecord {
+            epoch: vm.begin_attempt(),
+        };
+        vm.connect(
+            config,
+            key,
+            label("netns-lost"),
+            direct(&relay.endpoint),
+            false,
+            dial,
+        )
+        .await
+        .expect("the dial");
+        relay
+    }
+
+    /// What another program does to one of birdo0's two routes.
+    const TAKEN: &[&str] = &["route", "del", "128.0.0.0/1", "dev", TUN_DEVICE_NAME];
+
+    /// Another program takes a route of birdo0's away again and again.
+    /// Each look takes the tunnel down and a dial brings the route back, but
+    /// the last loss ends the session in an error, with nothing of ours left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_route_taken_again_and_again_ends_in_an_error() {
+        use crate::commands::ipc_error::IpcErrorCode;
+        use crate::vpn::auto_reconnect::lost_route_tests::Looks;
+        use crate::vpn::manager::{ConnectionState, VpnManager};
+        use crate::vpn::reconnect_policy::LOST_ROUTES;
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let vm = Arc::new(VpnManager::new());
+        let mut looks = Looks::over(Arc::clone(&vm)).await;
+        for loss in 1..=LOST_ROUTES {
+            let _relay = dialled(&vm).await;
+            looks.look().await;
+            let up = vm.get_state().await;
+            assert_eq!(up, ConnectionState::Connected, "before loss {loss}");
+
+            let (ok, out) = ip(TAKEN);
+            assert!(ok, "loss {loss}: {out}");
+            looks.look().await;
+            let down = vm.get_state().await;
+            assert!(
+                matches!(down, ConnectionState::Reconnecting { .. }),
+                "loss {loss}: {down:?}"
+            );
+        }
+        looks.look().await;
+        let end = vm.get_state().await;
+        assert!(
+            matches!(&end, ConnectionState::Error(e) if e.code == IpcErrorCode::Unknown),
+            "{end:?}"
+        );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// With the kill switch on: its block is still there after the third
+    /// loss, and nothing left the uplink from the first loss on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_third_lost_route_leaves_the_block_up() {
+        use crate::commands::killswitch::{disarm, netns_kill_switch, platform_is_blocking};
+        use crate::vpn::auto_reconnect::lost_route_tests::Looks;
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let (counters, probe) = probing().await;
+        let armed = netns_kill_switch::arm().await;
+        let vm = Arc::new(crate::vpn::manager::VpnManager::new());
+        let mut looks = Looks::over(Arc::clone(&vm)).await;
+        for loss in 1..=3 {
+            let _relay = dialled(&vm).await;
+            looks.look().await;
+            if loss == 1 {
+                UplinkCounters::zero();
+            }
+            let (ok, out) = ip(TAKEN);
+            assert!(ok, "loss {loss}: {out}");
+            looks.look().await;
+        }
+        // What follows the third loss: a re-dial, which has no app here and
+        // fails, or the end of the session.
+        looks.look().await;
+        let blocking = platform_is_blocking();
+        let escaped = UplinkCounters::RULES.map(|(_, dst)| UplinkCounters::escaped(dst));
+        let ended = vm.disconnect().await;
+        drop(probe);
+        let lifted = disarm().await;
+        drop(armed);
+        drop(counters);
+
+        assert!(blocking, "the third loss lifted the block");
+        assert_eq!(escaped, [0; 4], "packets to {:?}", UplinkCounters::RULES);
+        assert_eq!((ended, lifted), (Ok(()), Ok(())));
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// No block goes up, so the dead tunnel is held. It reads
+    /// "Reconnecting", with the kill switch's error, and has its missing route
+    /// back, unless birdo0 is down and takes none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_held_tunnel_gets_its_route_back() {
+        use crate::commands::ipc_error::IpcErrorCode;
+        use crate::vpn::auto_reconnect::lost_route_tests::Looks;
+        use crate::vpn::manager::{ConnectionState, VpnManager};
+        assert_isolated();
+        plain_resolv_conf();
+        for (loss, back) in [
+            (TAKEN, true),
+            (&["link", "set", TUN_DEVICE_NAME, "down"][..], false),
+        ] {
+            let vm = Arc::new(VpnManager::new());
+            let mut looks = Looks::over(Arc::clone(&vm)).await;
+            let _relay = dialled(&vm).await;
+            let (ok, out) = ip(loss);
+            assert!(ok, "ip {loss:?}: {out}");
+            assert!(vm.lost_a_route().await, "{loss:?}");
+
+            looks.hold().await;
+            assert_eq!(vm.lost_a_route().await, !back, "{loss:?}");
+            let state = vm.get_state().await;
+            let ConnectionState::Reconnecting { last_error, .. } = &state else {
+                panic!("{loss:?}: {state:?}");
+            };
+            let code = last_error.as_ref().map(|e| e.code);
+            assert_eq!(code, Some(IpcErrorCode::KillswitchFailed), "{loss:?}");
+
+            vm.disconnect().await.expect("disconnect");
+            let after = net();
+            assert!(after.nothing_of_ours(), "{loss:?}: {after:?}");
+        }
     }
 
     /// MR-782, a switch that FAILS, kill switch OFF: the next relay never
@@ -6419,9 +8490,9 @@ mod netns_teardown_tests {
             a,
             key_a,
             label("netns-a"),
-            &relay_a.endpoint,
+            direct(&relay_a.endpoint),
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("session A");
@@ -6436,9 +8507,9 @@ mod netns_teardown_tests {
                 config(&silent),
                 WgPrivateKey::generate(),
                 label("netns-silent"),
-                &silent.endpoint,
+                direct(&silent.endpoint),
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         assert!(
@@ -6464,9 +8535,9 @@ mod netns_teardown_tests {
             c,
             key_c,
             label("netns-c"),
-            &relay_c.endpoint,
+            direct(&relay_c.endpoint),
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("the session after the failed switch");
@@ -6496,6 +8567,10 @@ mod netns_teardown_tests {
     /// MR-2255 the same packets were counted leaving. After the Disconnect
     /// both get out again: the hold did not outlive the switch.
     ///
+    /// The same with Local Network Sharing on, for the VPN's own name
+    /// server too. Its address is in a range that sharing sends to the uplink,
+    /// and the hold let it out as if the user had typed it in.
+    ///
     /// Loopback stays open under the hold, so systemd-resolved's stub still
     /// answers locally while its own upstream query out of the uplink is
     /// dropped. That is the behaviour wanted; this probe, a plain query
@@ -6508,7 +8583,7 @@ mod netns_teardown_tests {
         let before = resolv_conf();
         let (counters, probe) = probing().await;
 
-        let (_, v4, dns, routed) = switch_while_probing(false).await;
+        let (_, v4, dns, routed) = switch_while_probing(false, false).await;
         assert!(
             routed > 0,
             "CONTROL: the kernel never routed the probe's IPv4 to the uplink during the switch, \
@@ -6521,6 +8596,13 @@ mod netns_teardown_tests {
         assert_eq!(
             dns, 0,
             "{dns} plain DNS packets left the uplink during the switch"
+        );
+
+        let (_, v4, dns, _) = switch_while_probing(false, true).await;
+        assert_eq!(
+            (v4, dns),
+            (0, 0),
+            "(IPv4, DNS) packets left the uplink with Local Network Sharing on"
         );
 
         UplinkCounters::zero();
@@ -6715,9 +8797,9 @@ mod netns_teardown_tests {
             a,
             key_a,
             label("netns-a"),
-            &relay_a.endpoint,
+            direct(&relay_a.endpoint),
             false,
-            vm.begin_attempt(),
+            user_dial(&vm),
         )
         .await
         .expect("session A");
@@ -6739,9 +8821,12 @@ mod netns_teardown_tests {
                 b,
                 key_b,
                 label("netns-stealth"),
-                &upstream_endpoint,
+                crate::vpn::manager::RelayTarget {
+                    endpoint: &upstream_endpoint,
+                    stealth: true,
+                },
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         let (v4, routed) = (
@@ -6792,6 +8877,9 @@ mod netns_teardown_tests {
     /// A host behind the relay. What reaches it through the tunnel comes back
     /// from it ([`udp_echo`]).
     const BEYOND: &str = "198.51.100.7:9";
+    /// Another host out there. The kill switch tests give it a route of its own
+    /// past the tunnel, so what goes to it is what leaves BESIDE the tunnel.
+    const OTHER_HOST: &str = "203.0.113.8";
 
     /// This namespace as a computer behind a router: while it lives, the
     /// default route leads through the veth pair to the far namespace, where
@@ -6814,9 +8902,11 @@ mod netns_teardown_tests {
     impl BehindARouter {
         fn start() -> (Self, FarSockets) {
             let (pair, (wireguard, listener, inner)) = Upstream::start_with(|| {
-                let cidr = format!("{FAR_RELAY}/32");
-                let (ok, out) = ip(&["addr", "add", cidr.as_str(), "dev", "lo"]);
-                assert!(ok, "far namespace: the relay's address: {out}");
+                for host in [FAR_RELAY, OTHER_HOST] {
+                    let cidr = format!("{host}/32");
+                    let (ok, out) = ip(&["addr", "add", cidr.as_str(), "dev", "lo"]);
+                    assert!(ok, "far namespace: the address {host}: {out}");
+                }
                 let wireguard = std::net::UdpSocket::bind((FAR_RELAY, UPSTREAM_PORT))
                     .expect("bind the relay's WireGuard port");
                 let listener = std::net::TcpListener::bind((FAR_RELAY, FAR_STEALTH_PORT))
@@ -6997,9 +9087,9 @@ mod netns_teardown_tests {
                 config(&relay),
                 key,
                 label("netns-far"),
-                &relay.endpoint,
+                direct(&relay.endpoint),
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         let route = ip(&["route", "get", FAR_RELAY]).1;
@@ -7048,9 +9138,12 @@ mod netns_teardown_tests {
                 through_xray,
                 key,
                 label("netns-far-stealth"),
-                &format!("{FAR_RELAY}:{FAR_STEALTH_PORT}"),
+                crate::vpn::manager::RelayTarget {
+                    endpoint: &format!("{FAR_RELAY}:{FAR_STEALTH_PORT}"),
+                    stealth: true,
+                },
                 false,
-                vm.begin_attempt(),
+                user_dial(&vm),
             )
             .await;
         let route = ip(&["route", "get", FAR_RELAY]).1;
@@ -7072,6 +9165,168 @@ mod netns_teardown_tests {
         let after = net();
         assert!(after.nothing_of_ours(), "{after:?}");
         assert_eq!(resolv_conf(), before);
+    }
+
+    /// What became of a datagram to OTHER_HOST, which has a route past the
+    /// tunnel.
+    #[derive(Debug, PartialEq, Eq)]
+    enum BesideTheTunnel {
+        /// It arrived: nothing listens there, and the host said so.
+        Arrived,
+        /// This computer's own firewall refused to send it.
+        Refused,
+        /// Neither. No proof of anything.
+        NoAnswer,
+    }
+
+    async fn beside_the_tunnel() -> BesideTheTunnel {
+        use std::io::ErrorKind;
+        let probe = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .expect("a probe socket");
+        probe
+            .connect((OTHER_HOST, 9))
+            .await
+            .expect("point the probe at OTHER_HOST");
+        let mut buf = [0u8; 16];
+        for _ in 0..4 {
+            match probe.send(b"birdo-probe").await.map_err(|e| e.kind()) {
+                Err(ErrorKind::PermissionDenied) => return BesideTheTunnel::Refused,
+                Err(ErrorKind::ConnectionRefused) => return BesideTheTunnel::Arrived,
+                _ => {}
+            }
+            let answer =
+                tokio::time::timeout(Duration::from_millis(500), probe.recv(&mut buf)).await;
+            if matches!(&answer, Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused) {
+                return BesideTheTunnel::Arrived;
+            }
+        }
+        BesideTheTunnel::NoAnswer
+    }
+
+    /// The Stealth session of the test above with the kill switch ON, as it is
+    /// by default. The block-all is up while the session carries data, so it
+    /// has to let out what Xray sends to the relay, and nothing else.
+    ///
+    /// The steps and their order are the app's own: a connect names the relay
+    /// to the block (`apply_relay_permit`), brings the tunnel up, then arms
+    /// (`session::attempt`). With `block_first` the block is up before the
+    /// relay is named, as for a re-dial (`auto_reconnect`), and the handshake
+    /// has to get out through it.
+    ///
+    /// Two CONTROLS. The block is really on: a datagram beside the tunnel
+    /// arrives before it and after it, and is refused while it is up. And the
+    /// session really runs through it: with the relay's permit taken away the
+    /// same session carries nothing.
+    async fn stealth_with_the_kill_switch_on(block_first: bool) {
+        use crate::commands::killswitch;
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let (router, far) = BehindARouter::start();
+        let (ok, out) = ip(&[
+            "route",
+            "add",
+            OTHER_HOST,
+            "via",
+            UPSTREAM,
+            "dev",
+            UPSTREAM_IF,
+        ]);
+        assert!(ok, "the route past the tunnel: {out}");
+        let key = WgPrivateKey::generate();
+        let relay = relay_on(far.wireguard, key.public_key());
+        let wireguard = relay.endpoint.parse().expect("the relay's address");
+        let stealth = StealthOverTcp::start(far.listener, far.inner, wireguard).await;
+        let mut through_xray = config(&relay);
+        through_xray.endpoint = stealth.endpoint.clone();
+        let relay_endpoint = format!("{FAR_RELAY}:{FAR_STEALTH_PORT}");
+        let beside_before = beside_the_tunnel().await;
+
+        let mut armed = None;
+        if block_first {
+            armed = Some(killswitch::netns_kill_switch::arm().await);
+        }
+        let permitted =
+            crate::commands::session::apply_relay_permit(&relay_endpoint, true, false).await;
+        let vm = crate::vpn::manager::VpnManager::new();
+        let connected = vm
+            .connect(
+                through_xray,
+                key,
+                label("netns-far-stealth"),
+                crate::vpn::manager::RelayTarget {
+                    endpoint: &relay_endpoint,
+                    stealth: true,
+                },
+                false,
+                user_dial(&vm),
+            )
+            .await;
+        if !block_first {
+            armed = Some(killswitch::netns_kill_switch::arm().await);
+        }
+        let blocking = killswitch::platform_is_blocking();
+        let route = ip(&["route", "get", FAR_RELAY]).1;
+        let carried = connected.is_ok() && carries_data().await;
+        let beside = beside_the_tunnel().await;
+
+        killswitch::set_vpn_server_ip(None).await;
+        let rearmed = killswitch::rearm_for_relay().await;
+        let carried_without_the_permit = carries_data().await;
+
+        let disconnected = vm.disconnect().await;
+        let lifted = killswitch::disarm().await;
+        drop(armed);
+        let beside_after = beside_the_tunnel().await;
+        let left = ip(&["route", "show", FAR_RELAY]).1;
+        drop(stealth);
+        drop(relay);
+        drop(router);
+
+        permitted.expect("name the relay to the block");
+        connected.expect("a Stealth session with the kill switch on");
+        rearmed.expect("take the relay's permit away");
+        disconnected.expect("disconnect");
+        lifted.expect("lift the block-all, as a Disconnect does");
+        assert!(blocking, "the kill switch's block is not up");
+        assert_eq!(
+            (beside_before, beside, beside_after),
+            (
+                BesideTheTunnel::Arrived,
+                BesideTheTunnel::Refused,
+                BesideTheTunnel::Arrived
+            ),
+            "CONTROL: a datagram beside the tunnel, before the block, under it, and after it"
+        );
+        assert!(
+            carried,
+            "Connected with the kill switch on, and nothing comes back through the tunnel. The \
+             route of the relay that Xray dials: {route}"
+        );
+        assert!(
+            !carried_without_the_permit,
+            "CONTROL: the session carries data without the relay's permit, so it does not run \
+             through the block"
+        );
+        assert!(left.trim().is_empty(), "the relay's route stayed: {left}");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+        assert_eq!(resolv_conf(), before);
+    }
+
+    /// The first connect: the block goes up once the tunnel is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_stealth_session_carries_data_with_the_kill_switch_on() {
+        stealth_with_the_kill_switch_on(false).await;
+    }
+
+    /// A re-dial: the block is up first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_stealth_session_dialled_behind_the_block_carries_data() {
+        stealth_with_the_kill_switch_on(true).await;
     }
 
     /// MR-2135: a run killed mid-switch leaves the hold in the kernel, since
@@ -7117,5 +9372,1306 @@ mod netns_teardown_tests {
         );
         drop(probe);
         drop(counters);
+    }
+
+    // ── No lookup leaves beside the tunnel during a session ───────────
+
+    /// The namespace's home router: the uplink's gateway, on the network the
+    /// uplink is directly connected to, and the name server of [`FIXTURE`].
+    const HOME_ROUTER: &str = "10.99.0.1";
+
+    /// A lookup to [`HOME_ROUTER`] each way there is, and a counter for each
+    /// in mangle POSTROUTING, which a packet reaches only past every OUTPUT
+    /// chain. Removed on drop: every test here shares the namespace.
+    struct RouterLookups;
+
+    impl RouterLookups {
+        /// The last one is no lookup: the router's own page, which Local
+        /// Network Sharing and the directly connected network keep open.
+        const WAYS: [(&'static str, &'static str); 5] = [
+            ("udp", "53"),
+            ("tcp", "53"),
+            ("udp", "853"),
+            ("tcp", "853"),
+            ("tcp", "80"),
+        ];
+
+        fn count(verb: &str, (proto, port): (&str, &str)) -> bool {
+            cmd("iptables")
+                .args(["-w", "-t", "mangle", verb, "POSTROUTING", "-o", "uplink0"])
+                .args(["-d", HOME_ROUTER, "-p", proto, "--dport", port])
+                .args(["-j", "ACCEPT"])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        fn watch() -> Self {
+            let watch = Self;
+            for way in Self::WAYS {
+                assert!(Self::count("-A", way), "a counter for {way:?}");
+            }
+            watch
+        }
+
+        /// Try each way once, and say which left through the uplink.
+        fn leaving(&self) -> Vec<(&'static str, &'static str)> {
+            let zeroed = cmd("iptables")
+                .args(["-w", "-t", "mangle", "-Z", "POSTROUTING"])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(zeroed, "zero the counters");
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("a socket");
+            for (proto, port) in Self::WAYS {
+                let to: std::net::SocketAddr =
+                    format!("{HOME_ROUTER}:{port}").parse().expect("an address");
+                // Nobody answers there. What counts is whether it left.
+                if proto == "udp" {
+                    let _ = socket.send_to(b"birdo-lookup", to);
+                } else {
+                    let wait = Duration::from_millis(100);
+                    let _ = std::net::TcpStream::connect_timeout(&to, wait);
+                }
+            }
+            let out = cmd("iptables")
+                .args(["-w", "-t", "mangle", "-L", "POSTROUTING", "-n", "-v", "-x"])
+                .output()
+                .expect("read the counters");
+            let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+            let packets = |(proto, port): (&str, &str)| {
+                let way = format!("{proto} dpt:{port}");
+                listing
+                    .lines()
+                    .find(|l| l.contains(HOME_ROUTER) && l.contains(&way))
+                    .and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("no counter for {way} in:\n{listing}"))
+            };
+            Self::WAYS
+                .into_iter()
+                .filter(|way| packets(*way) > 0)
+                .collect()
+        }
+    }
+
+    impl Drop for RouterLookups {
+        fn drop(&mut self) {
+            for way in Self::WAYS {
+                Self::count("-D", way);
+            }
+        }
+    }
+
+    /// The kill switch off: during a session no lookup to the home router
+    /// leaves through the uplink, with Local Network Sharing on or off, while
+    /// the router itself stays reachable. Before the session and after its
+    /// stop() they all leave (the CONTROL), and nothing is left in mangle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_lets_no_lookup_out_to_the_home_router() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for sharing in [true, false] {
+            let before = router.leaving();
+            let key = WgPrivateKey::generate();
+            let relay = relay(key.public_key()).await;
+            let tunnel = LinuxTunnel::create(config(&relay), sharing)
+                .await
+                .expect("create the tunnel");
+            tunnel.start(key).await.expect("start the tunnel");
+            let during = router.leaving();
+            tunnel.stop().await.expect("stop the tunnel");
+            let left = mangle_rules_of("BIRDO_DNS_");
+            seen.push((sharing, before, during, router.leaving(), left));
+        }
+        drop(router);
+
+        for (sharing, before, during, after, left) in seen {
+            let when = format!("local network sharing {sharing}");
+            assert_eq!(before, RouterLookups::WAYS, "CONTROL, before: {when}");
+            assert_eq!(during, [("tcp", "80")], "during the session, {when}");
+            assert_eq!(after, RouterLookups::WAYS, "after the stop, {when}");
+            assert!(left.is_empty(), "left in mangle, {when}: {left:?}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// The user's own name server on the home network (a Pi-hole) is still
+    /// asked during the session once it is typed in, with Local Network
+    /// Sharing on or off. The test above is the other half: typed in by
+    /// nobody, the router is not asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_name_server_typed_in_on_the_home_network_is_still_asked() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for sharing in [true, false] {
+            let key = WgPrivateKey::generate();
+            let relay = relay(key.public_key()).await;
+            let mut typed_in = config(&relay);
+            typed_in.dns = vec![HOME_ROUTER.into()];
+            typed_in.custom_dns = true;
+            let tunnel = LinuxTunnel::create(typed_in, sharing)
+                .await
+                .expect("create the tunnel");
+            tunnel.start(key).await.expect("start the tunnel");
+            seen.push((sharing, router.leaving()));
+            tunnel.stop().await.expect("stop the tunnel");
+        }
+        drop(router);
+
+        for (sharing, during) in seen {
+            let when = format!("local network sharing {sharing}");
+            assert_eq!(during, RouterLookups::WAYS, "{when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A tunnel whose user typed in [`HOME_SERVER`], a name server on the home
+    /// network beside the router, and what [`tunnel`] gives with one.
+    async fn tunnel_with_a_home_server(sharing: bool) -> (LinuxTunnel, WgPrivateKey, Relay) {
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let mut typed_in = config(&relay);
+        typed_in.dns = vec![HOME_SERVER.into()];
+        typed_in.custom_dns = true;
+        let tunnel = LinuxTunnel::create(typed_in, sharing)
+            .await
+            .expect("create the tunnel");
+        (tunnel, key, relay)
+    }
+
+    const HOME_SERVER: &str = "10.99.0.53";
+    const RESOLVED_WORKS: [&str; 3] = ["dns", "domain", "revert"];
+
+    /// With systemd-resolved, a home name server the user typed in is
+    /// the machine's general one for the length of the session, and no server
+    /// of birdo0's. After stop() names are asked as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_typed_in_home_server_is_the_general_one_until_the_disconnect() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        tunnel.start(key).await.expect("start the tunnel");
+        let general = resolved.general();
+        tunnel.stop().await.expect("stop the tunnel");
+
+        assert_eq!(general, HOME_SERVER, "during the session");
+        resolved.assert_as_before("after the stop");
+        assert!(
+            !Path::new(RESOLVED_LINKS).exists(),
+            "birdo0 got name servers of its own"
+        );
+        assert_eq!(resolv_conf(), before);
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// With such a server no lookup leaves to the home router either:
+    /// not during the session, with Local Network Sharing on or off, and not
+    /// through the kill switch's block while no tunnel is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn no_lookup_leaves_to_the_home_router_with_a_typed_in_home_server() {
+        use crate::commands::killswitch::{
+            disarm, netns_kill_switch, set_lan_resolvers, set_lan_sharing,
+        };
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let _resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for sharing in [true, false] {
+            let (tunnel, key, _relay) = tunnel_with_a_home_server(sharing).await;
+            tunnel.start(key).await.expect("start the tunnel");
+            let during = router.leaving();
+            tunnel.stop().await.expect("stop the tunnel");
+            let when = format!("a session, local network sharing {sharing}");
+            seen.push((when, during, router.leaving()));
+        }
+        set_lan_sharing(true);
+        set_lan_resolvers(&[HOME_SERVER.to_string()]);
+        let armed = netns_kill_switch::arm().await;
+        let blocked = router.leaving();
+        let lifted = disarm().await;
+        drop(armed);
+        set_lan_resolvers(&[]);
+        set_lan_sharing(false);
+        lifted.expect("lift the block-all, as a Disconnect does");
+        seen.push(("the block".to_string(), blocked, router.leaving()));
+        drop(router);
+
+        for (when, during, after) in seen {
+            assert_eq!(during, [("tcp", "80")], "{when}");
+            assert_eq!(after, RouterLookups::WAYS, "CONTROL, after {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A lookup the guard holds is refused by TCP at once, since
+    /// systemd-resolved waits for it otherwise, with a home server typed in or
+    /// not. The router's own page is not refused, and after stop(), or for a
+    /// killed session at the next start, nothing is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_held_lookup_by_tcp_is_refused_at_once() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_dns_guard();
+        let _resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let refused = || {
+            ["53", "853", "80"].map(|port| {
+                let to: std::net::SocketAddr =
+                    format!("{HOME_ROUTER}:{port}").parse().expect("an address");
+                std::net::TcpStream::connect_timeout(&to, Duration::from_millis(100))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            })
+        };
+        let mut seen = Vec::new();
+        for typed_in in [true, false] {
+            let (tunnel, key, relay) = tunnel_with_a_home_server(true).await;
+            let tunnel = if typed_in {
+                tunnel
+            } else {
+                LinuxTunnel::create(config(&relay), true)
+                    .await
+                    .expect("create the tunnel")
+            };
+            tunnel.start(key).await.expect("start the tunnel");
+            let during = refused();
+            tunnel.stop().await.expect("stop the tunnel");
+            seen.push((typed_in, during, refused()));
+        }
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(true).await;
+        tunnel.start(key).await.expect("start the tunnel");
+        // What the next start of a killed session's app runs.
+        remove_dns_guard();
+        let at_the_next_start = refused();
+        tunnel.stop().await.expect("stop the tunnel");
+
+        for (typed_in, during, after) in seen {
+            assert_eq!(during, [true, true, false], "typed in: {typed_in}");
+            assert_eq!(after, [false; 3], "after the stop, typed in: {typed_in}");
+        }
+        assert_eq!(at_the_next_start, [false; 3], "at the next start");
+        assert!(net().nothing_of_ours());
+    }
+
+    /// A session killed with its general name server set. What the
+    /// next start runs takes it back; it reads only the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_killed_sessions_general_name_server_is_taken_back_at_the_next_start() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        tunnel.start(key).await.expect("start the tunnel");
+        assert_eq!(resolved.general(), HOME_SERVER, "precondition");
+
+        assert!(
+            crate::vpn::dns_journal::reconcile(),
+            "the recovery restored nothing"
+        );
+        let general = resolved.general();
+        let pinned = resolv_conf();
+        // As with a stub resolv.conf, which leaves no journal: the file alone
+        // is enough.
+        general_dns::set(&[HOME_SERVER.into()], None).expect("set once more");
+        let restored = crate::vpn::dns_journal::reconcile();
+        // Cleanup: the disconnect finds nothing more of it.
+        tunnel.stop().await.expect("stop()");
+
+        assert_eq!(general, "", "still asked after the recovery");
+        assert_eq!(pinned, before, "resolv.conf was not put back");
+        assert!(restored, "without a journal, nothing was taken back");
+        resolved.assert_as_before("after the recovery");
+        assert!(net().nothing_of_ours());
+    }
+
+    /// A start() that is dropped with everything in, and one whose
+    /// name server systemd-resolved does not take, leave it as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_failed_start_takes_the_general_name_server_back() {
+        assert_isolated();
+        plain_resolv_conf();
+        let before = resolv_conf();
+        let resolved = ResolvedStandIn::succeeding(&RESOLVED_WORKS);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        let snapshot = Arc::clone(&tunnel.network_snapshot);
+        let (task, guard) = spawn_parked_after_dns_pin(snapshot, async move {
+            let result = tunnel.start(key).await;
+            eprintln!("start() was meant to be cancelled, but returned {result:?}");
+        })
+        .await;
+        let parked = resolved.general();
+        task.abort();
+        let _ = task.await;
+        drop(guard);
+        assert!(super::emergency_teardowns().settled().await);
+        assert_eq!(parked, HOME_SERVER, "precondition: it was set");
+        resolved.assert_as_before("after the dropped start");
+        assert_eq!(resolv_conf(), before);
+        drop(resolved);
+
+        // It cannot be asked what it took.
+        let resolved = ResolvedStandIn::succeeding(&["domain", "revert"]);
+        let (tunnel, key, _relay) = tunnel_with_a_home_server(false).await;
+        let result = tunnel.start(key).await;
+        if result.is_ok() {
+            let _ = tunnel.stop().await;
+        }
+        assert!(result.is_err(), "connected without the typed-in server");
+        resolved.assert_as_before("after the failed start");
+        assert_eq!(resolv_conf(), before);
+        assert!(net().nothing_of_ours());
+    }
+
+    /// The kill switch's block with no tunnel up (the app is reconnecting) and
+    /// Local Network Sharing on: the local network stays reachable, but no
+    /// lookup to the home router leaves, unless the user typed it in as the
+    /// name server. Lifted, everything leaves again (the CONTROL).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_block_lets_no_lookup_out_to_the_home_router_while_reconnecting() {
+        use crate::commands::killswitch::{
+            disarm, netns_kill_switch, set_lan_resolvers, set_lan_sharing,
+        };
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let router = RouterLookups::watch();
+        let mut seen = Vec::new();
+        for typed_in in [Vec::new(), vec![HOME_ROUTER.to_string()]] {
+            set_lan_sharing(true);
+            set_lan_resolvers(&typed_in);
+            let armed = netns_kill_switch::arm().await;
+            let blocked = router.leaving();
+            let lifted = disarm().await;
+            drop(armed);
+            set_lan_resolvers(&[]);
+            set_lan_sharing(false);
+            lifted.expect("lift the block-all, as a Disconnect does");
+            seen.push((blocked, router.leaving()));
+        }
+        drop(router);
+
+        let ways = RouterLookups::WAYS.to_vec();
+        for ((blocked, lifted), (want, when)) in seen.into_iter().zip([
+            (vec![("tcp", "80")], "the router is not the user's choice"),
+            (ways.clone(), "the user typed the router in"),
+        ]) {
+            assert_eq!(blocked, want, "with the block up: {when}");
+            assert_eq!(lifted, ways, "CONTROL, once it is lifted: {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    // ── Packets this machine forwards: containers, virtual machines, hotspot guests ──
+
+    /// Another machine: a network namespace of its own at the far end of a
+    /// veth pair. One thread moves into it and stays there ([`Upstream`] says
+    /// why that moves nothing else), and [`on`](Self::on) runs work on it, so
+    /// a socket opened there is that machine's. Dropping it deletes the pair.
+    struct Machine {
+        near: &'static str,
+        jobs: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        serving: Arc<AtomicBool>,
+        servers: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Machine {
+        /// `near` is this namespace's end, with the addresses `here`; `far` is
+        /// the other one's, with `there` and its default routes `via`.
+        fn start(
+            near: &'static str,
+            here: &[&str],
+            far: &'static str,
+            there: &'static [&'static str],
+            via: &'static [&'static str],
+        ) -> Self {
+            let (jobs, todo) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let thread = std::thread::spawn(move || {
+                // SAFETY: unshare has no memory-safety preconditions; with
+                // CLONE_NEWNET it moves this thread alone.
+                let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+                assert_eq!(
+                    unshared,
+                    0,
+                    "unshare(CLONE_NEWNET): {}",
+                    std::io::Error::last_os_error()
+                );
+                for job in todo {
+                    job();
+                }
+            });
+            let machine = Self {
+                near,
+                jobs: Some(jobs),
+                thread: Some(thread),
+                serving: Arc::new(AtomicBool::new(true)),
+                servers: Vec::new(),
+            };
+            // SAFETY: gettid has no preconditions and cannot fail.
+            let tid = machine
+                .on(|| unsafe { libc::syscall(libc::SYS_gettid) })
+                .to_string();
+            ip_ok(&["link", "add", near, "type", "veth", "peer", "name", far]);
+            ip_ok(&["link", "set", far, "netns", &tid]);
+            Self::address(near, here);
+            machine.on(move || {
+                Self::address(far, there);
+                for gateway in via {
+                    ip_ok(&["route", "add", "default", "via", gateway]);
+                }
+            });
+            machine
+        }
+
+        fn address(dev: &str, addresses: &[&str]) {
+            for address in addresses {
+                let mut args = vec!["addr", "add", address, "dev", dev];
+                if address.contains(':') {
+                    args.push("nodad");
+                }
+                ip_ok(&args);
+            }
+            ip_ok(&["link", "set", dev, "up"]);
+        }
+
+        fn on<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> T {
+            let (done, result) = std::sync::mpsc::channel();
+            let job = Box::new(move || {
+                let _ = done.send(job());
+            });
+            let jobs = self.jobs.as_ref().expect("taken by the drop only");
+            jobs.send(job).expect("the machine's thread runs");
+            result.recv().expect("the machine's thread did the job")
+        }
+
+        /// A UDP socket on this machine, talking to `to`.
+        fn socket(&self, to: &'static str) -> std::net::UdpSocket {
+            self.on(move || socket_to(to))
+        }
+
+        /// Answer every datagram to `at` with the same datagram.
+        fn serve(&mut self, at: &'static str) {
+            let socket = self.on(move || {
+                std::net::UdpSocket::bind(at).unwrap_or_else(|e| panic!("bind {at}: {e}"))
+            });
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("a read timeout");
+            let serving = Arc::clone(&self.serving);
+            self.servers.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                while serving.load(Ordering::SeqCst) {
+                    if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                        let _ = socket.send_to(&buf[..n], from);
+                    }
+                }
+            }));
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            self.serving.store(false, Ordering::SeqCst);
+            drop(self.jobs.take());
+            for thread in self.servers.drain(..).chain(self.thread.take()) {
+                let _ = thread.join();
+            }
+            let _ = ip(&["link", "del", self.near]);
+        }
+    }
+
+    /// A UDP socket where the calling thread is, talking to `to`.
+    fn socket_to(to: &str) -> std::net::UdpSocket {
+        let any = if to.starts_with('[') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = std::net::UdpSocket::bind(any).expect("a socket on the machine");
+        socket.connect(to).expect("a route from the machine");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("a read timeout");
+        socket
+    }
+
+    fn ip_ok(args: &[&str]) {
+        let (ok, out) = ip(args);
+        assert!(ok, "ip {args:?}: {out}");
+    }
+
+    /// This machine forwards, and masquerades what comes from `guest0` as
+    /// Docker and a hotspot do. Undone on drop: every test here shares the
+    /// namespace.
+    struct Forwarding;
+
+    impl Forwarding {
+        const SWITCHES: [&'static str; 2] = [
+            "/proc/sys/net/ipv4/ip_forward",
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+        ];
+
+        fn start() -> Self {
+            let forwarding = Self;
+            for switch in Self::SWITCHES {
+                std::fs::write(switch, "1").unwrap_or_else(|e| panic!("{switch}: {e}"));
+            }
+            assert!(Self::masquerade("-A"), "masquerade the guest");
+            forwarding
+        }
+
+        /// A rule at the top of the host's own FORWARD that lets the guest
+        /// out, as Docker has one, in both families.
+        fn accept(verb: &str) {
+            for tool in ["iptables", "ip6tables"] {
+                let done = cmd(tool)
+                    .args(["-w", verb, "FORWARD", "-i", "guest0", "-j", "ACCEPT"])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(done, "{tool} {verb} FORWARD -i guest0");
+            }
+        }
+
+        fn masquerade(verb: &str) -> bool {
+            cmd("iptables")
+                .args(["-w", "-t", "nat", verb, "POSTROUTING"])
+                .args(["-s", "172.17.0.0/24", "!", "-o", "guest0"])
+                .args(["-j", "MASQUERADE"])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        /// The host's own FORWARD policy, in both families. Docker sets DROP.
+        fn policy(verdict: &str) {
+            for tool in ["iptables", "ip6tables"] {
+                let set = cmd(tool)
+                    .args(["-w", "-P", "FORWARD", verdict])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(set, "{tool}: the FORWARD policy {verdict}");
+            }
+        }
+    }
+
+    impl Drop for Forwarding {
+        fn drop(&mut self) {
+            Self::masquerade("-D");
+            for switch in Self::SWITCHES {
+                let _ = std::fs::write(switch, "0");
+            }
+        }
+    }
+
+    /// Where the guest sends: a public host over IPv4 and IPv6, the home
+    /// router and its DNS, then behind the tunnel a public host, the DNS and a
+    /// public host over IPv6.
+    const GUEST_SENDS_TO: [&str; 7] = [
+        "203.0.113.9:9",
+        "[2001:db8:5::1]:9",
+        "192.168.1.1:9",
+        "192.168.1.1:53",
+        "198.51.100.77:9",
+        "10.66.0.53:53",
+        "[2001:db8:77::77]:9",
+    ];
+
+    /// Whether what `socket` talks to answers. Every datagram is its own, so a
+    /// late answer counts for nothing.
+    fn answers(socket: &std::net::UdpSocket) -> bool {
+        static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let mut buf = [0u8; 64];
+        (0..3).any(|_| {
+            let datagram = SENT.fetch_add(1, Ordering::SeqCst).to_be_bytes();
+            let _ = socket.send(&datagram);
+            while let Ok(n) = socket.recv(&mut buf) {
+                if buf[..n] == datagram {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Which of [`GUEST_SENDS_TO`] answer on `sockets`, one for each, in that
+    /// order.
+    fn answering(sockets: &[std::net::UdpSocket]) -> Vec<&'static str> {
+        GUEST_SENDS_TO
+            .into_iter()
+            .zip(sockets)
+            .filter(|(_, socket)| answers(socket))
+            .map(|(to, _)| to)
+            .collect()
+    }
+
+    /// This machine between a guest of its own, the home network and the far
+    /// end of the tunnel, with everything in [`GUEST_SENDS_TO`] answering.
+    /// `birdo0` is a veth pair here: the rules know the tunnel by its name.
+    struct Neighbours {
+        _tunnel: Machine,
+        _home: Machine,
+        guest: Machine,
+        _forwarding: Forwarding,
+    }
+
+    impl Neighbours {
+        fn start() -> Self {
+            let forwarding = Forwarding::start();
+            let guest = Machine::start(
+                "guest0",
+                &["172.17.0.1/24", "fd00:17::1/64"],
+                "guest1",
+                &["172.17.0.2/24", "fd00:17::2/64"],
+                &["172.17.0.1", "fd00:17::1"],
+            );
+            let mut home = Machine::start(
+                "home0",
+                &["192.168.1.2/24", "2001:db8:98::2/64"],
+                "home1",
+                &[
+                    "192.168.1.1/24",
+                    "203.0.113.9/32",
+                    "2001:db8:98::1/64",
+                    "2001:db8:5::1/128",
+                ],
+                &["192.168.1.2", "2001:db8:98::2"],
+            );
+            let mut tunnel = Machine::start(
+                TUN_DEVICE_NAME,
+                &["10.66.0.2/24", "fd00:66::2/64"],
+                "birdo1",
+                &[
+                    "10.66.0.53/24",
+                    "198.51.100.77/32",
+                    "fd00:66::53/64",
+                    "2001:db8:77::77/128",
+                ],
+                &["10.66.0.2", "fd00:66::2"],
+            );
+            ip_ok(&["route", "add", "203.0.113.9", "via", "192.168.1.1"]);
+            ip_ok(&["route", "add", "2001:db8:5::1", "via", "2001:db8:98::1"]);
+            ip_ok(&["route", "add", "198.51.100.77", "dev", TUN_DEVICE_NAME]);
+            ip_ok(&["route", "add", "2001:db8:77::77", "dev", TUN_DEVICE_NAME]);
+            for at in GUEST_SENDS_TO.into_iter().take(4) {
+                home.serve(at);
+            }
+            for at in GUEST_SENDS_TO.into_iter().skip(4) {
+                tunnel.serve(at);
+            }
+            Self {
+                _tunnel: tunnel,
+                _home: home,
+                guest,
+                _forwarding: forwarding,
+            }
+        }
+
+        /// A new socket of the guest's for each of [`GUEST_SENDS_TO`].
+        fn sockets(&self) -> [std::net::UdpSocket; 7] {
+            GUEST_SENDS_TO.map(|to| self.guest.socket(to))
+        }
+
+        /// New sockets, once every one of them is answered: the CONTROL that
+        /// gives a missing answer later its meaning.
+        async fn all_answering(&self, when: &str) -> [std::net::UdpSocket; 7] {
+            let sockets = self.sockets();
+            assert!(still_answering(&sockets).await, "CONTROL: no answer {when}");
+            sockets
+        }
+    }
+
+    /// Whether everything answers on `sockets`, now or within ten seconds.
+    async fn still_answering(sockets: &[std::net::UdpSocket]) -> bool {
+        wait_until(Duration::from_secs(10), || {
+            answering(sockets) == GUEST_SENDS_TO
+        })
+        .await
+    }
+
+    /// While the block is up, a guest of this machine gets out through the
+    /// tunnel; past it only to a private address, with local network sharing
+    /// on, and never to a DNS server there. That holds for a socket that was
+    /// in use before the block as for a new one, and the block lets nothing
+    /// through that the host's own FORWARD policy drops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_guest_gets_out_through_the_tunnel_while_the_block_is_up() {
+        use crate::commands::killswitch::{disarm, netns_kill_switch, set_lan_sharing};
+        assert_isolated();
+        let neighbours = Neighbours::start();
+
+        let mut seen = Vec::new();
+        for (sharing, policy) in [(false, "ACCEPT"), (true, "ACCEPT"), (true, "DROP")] {
+            let before = neighbours.all_answering("with nothing blocked").await;
+            set_lan_sharing(sharing);
+            let armed = netns_kill_switch::arm().await;
+            Forwarding::policy(policy);
+            seen.push((answering(&before), answering(&neighbours.sockets())));
+            Forwarding::policy("ACCEPT");
+            let lifted = disarm().await;
+            drop(armed);
+            set_lan_sharing(false);
+            lifted.expect("lift the block-all, as a Disconnect does");
+        }
+        drop(neighbours);
+
+        let tunnelled = GUEST_SENDS_TO[4..].to_vec();
+        let shared = [&GUEST_SENDS_TO[2..3], &GUEST_SENDS_TO[4..]].concat();
+        for ((old, new), (want, when)) in seen.into_iter().zip([
+            (tunnelled, "local network sharing off"),
+            (shared, "local network sharing on"),
+            (Vec::new(), "the host's own FORWARD policy is DROP"),
+        ]) {
+            assert_eq!(new, want, "new sockets, {when}");
+            assert_eq!(old, want, "sockets in use before the block, {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// With the kill switch off, the IPv6 leak block holds a guest's IPv6 as
+    /// it holds this machine's own, on a socket in use before it as on a new
+    /// one, and leaves IPv4 alone. Lifted, it leaves nothing behind: the
+    /// guest's IPv6 is answered again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_ipv6_leak_block_holds_a_guests_ipv6_until_it_is_lifted() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let neighbours = Neighbours::start();
+        let before = neighbours.all_answering("with nothing blocked").await;
+
+        install_ipv6_leak_block().expect("the leak block");
+        let old = answering(&before);
+        let new = answering(&neighbours.sockets());
+        remove_ipv6_leak_block();
+        let rules = ipv6_leak_block_rules();
+        let back = still_answering(&before).await;
+        let anew = still_answering(&neighbours.sockets()).await;
+        drop(neighbours);
+
+        let ipv4: Vec<_> = GUEST_SENDS_TO
+            .into_iter()
+            .filter(|to| !to.starts_with('['))
+            .collect();
+        assert_eq!(new, ipv4, "new sockets, with the leak block up");
+        assert_eq!(old, ipv4, "sockets in use before the leak block");
+        assert!(rules.is_empty(), "left in ip6tables: {rules:?}");
+        assert!(back && anew, "a guest's way out stayed shut: {back} {anew}");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A server switch with the kill switch off: its hold lets a guest out
+    /// through the tunnel, and past it only to a private address, with local
+    /// network sharing on and never to a DNS server there, whatever the
+    /// host's own FORWARD rules accept. Lifted, by its guard or by the sweep
+    /// at the next start of the app, it leaves nothing behind: everything the
+    /// guest sends is answered again, its DNS and the rest of IPv4 included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_server_switchs_hold_holds_a_guest_until_it_is_lifted() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let neighbours = Neighbours::start();
+        Forwarding::accept("-I");
+
+        let mut seen = Vec::new();
+        for (sharing, killed) in [(false, false), (true, true)] {
+            let before = neighbours.all_answering("with nothing held").await;
+            let exempt = super::super::dns_hold::dns_hold_exempt("203.0.113.7:51820", &[], sharing)
+                .with_ipv4_hold(Vec::new(), 0);
+            let (hold, up) = hold_dns(&exempt);
+            let old = answering(&before);
+            let new = answering(&neighbours.sockets());
+            if killed {
+                std::mem::forget(hold);
+                remove_dns_hold();
+            } else {
+                drop(hold);
+            }
+            let rules = dns_hold_rules();
+            let back = still_answering(&before).await;
+            let anew = still_answering(&neighbours.sockets()).await;
+            seen.push((up, old, new, rules, back && anew));
+        }
+        Forwarding::accept("-D");
+        drop(neighbours);
+
+        let tunnelled = GUEST_SENDS_TO[4..].to_vec();
+        let shared = [&GUEST_SENDS_TO[2..3], &GUEST_SENDS_TO[4..]].concat();
+        for ((up, old, new, rules, open), (want, when)) in seen.into_iter().zip([
+            (tunnelled, "local network sharing off"),
+            (shared, "local network sharing on"),
+        ]) {
+            up.unwrap_or_else(|e| panic!("the hold, {when}: {e}"));
+            assert_eq!(new, want, "new sockets, {when}");
+            assert_eq!(old, want, "sockets in use before the hold, {when}");
+            assert!(rules.is_empty(), "left in mangle, {when}: {rules:?}");
+            assert!(open, "a guest's way out stayed shut, {when}");
+        }
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// With the kill switch off, a session's DNS guard holds a
+    /// guest's lookup to the home router, on a socket in use before it as on a
+    /// new one, and nothing else the guest sends. Lifted, it leaves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_dns_guard_holds_a_guests_lookup_to_the_home_router() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let neighbours = Neighbours::start();
+        let before = neighbours.all_answering("with nothing guarded").await;
+
+        let relay: std::net::IpAddr = "203.0.113.7".parse().expect("an address");
+        let exempt = crate::vpn::dns_hold::dns_guard_exempt(relay, &[], false, true);
+        let up = install_dns_guard(&exempt, &OwnGuests::default());
+        let old = answering(&before);
+        let new = answering(&neighbours.sockets());
+        remove_dns_guard();
+        let rules = mangle_rules_of("BIRDO_DNS_GUARD");
+        let back = still_answering(&before).await;
+        drop(neighbours);
+
+        up.expect("the guard");
+        let want: Vec<_> = GUEST_SENDS_TO
+            .into_iter()
+            .filter(|to| *to != "192.168.1.1:53")
+            .collect();
+        assert_eq!(new, want, "new sockets, with the guard up");
+        assert_eq!(old, want, "sockets in use before the guard");
+        assert!(rules.is_empty(), "left in mangle: {rules:?}");
+        assert!(back, "a guest's lookups stayed shut");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// A bridge of this machine, as Docker has one for its containers. Deleted
+    /// on drop.
+    struct Bridge(&'static str);
+
+    impl Bridge {
+        fn start(name: &'static str, address: &str) -> Self {
+            ip_ok(&["link", "add", name, "type", "bridge", "forward_delay", "0"]);
+            let bridge = Self(name);
+            Machine::address(name, &[address]);
+            bridge
+        }
+
+        /// A machine on it, with the address `there` and its way out `via`.
+        fn machine(
+            &self,
+            near: &'static str,
+            far: &'static str,
+            there: &'static [&'static str],
+            via: &'static [&'static str],
+        ) -> Machine {
+            let machine = Machine::start(near, &[], far, there, via);
+            ip_ok(&["link", "set", near, "master", self.0]);
+            machine
+        }
+    }
+
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            let _ = ip(&["link", "del", self.0]);
+        }
+    }
+
+    /// Lookups that come in by one link for a port of this machine are sent on
+    /// to `to`, as Docker publishes a container's port. Undone on drop.
+    struct Published {
+        iif: &'static str,
+        port: &'static str,
+        to: &'static str,
+    }
+
+    impl Published {
+        fn start(iif: &'static str, port: &'static str, to: &'static str) -> Self {
+            let published = Self { iif, port, to };
+            assert!(published.rule("-A"), "send {iif}, port {port} on to {to}");
+            published
+        }
+
+        fn rule(&self, verb: &str) -> bool {
+            cmd("iptables")
+                .args(["-w", "-t", "nat", verb, "PREROUTING", "-i", self.iif])
+                .args(["-p", "udp", "--dport", self.port])
+                .args(["-j", "DNAT", "--to-destination", self.to])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    impl Drop for Published {
+        fn drop(&mut self) {
+            self.rule("-D");
+        }
+    }
+
+    /// The default route through the home router beside `dev`. Dropped, it is
+    /// as scripts/ci/linux-netns-tests.sh made it.
+    struct WayOut;
+
+    impl WayOut {
+        fn through_home(dev: &str) -> Self {
+            let way_out = Self;
+            let home = ["default", "via", "192.168.1.1", "dev", dev];
+            ip_ok(&[&["route", "replace"][..], &home[..]].concat());
+            way_out
+        }
+    }
+
+    impl Drop for WayOut {
+        fn drop(&mut self) {
+            let uplink = ["default", "via", "10.99.0.1", "dev", "uplink0"];
+            let _ = ip(&[&["route", "replace"][..], &uplink[..]].concat());
+        }
+    }
+
+    /// Lookups between two machines on a bridge pass iptables only where
+    /// Docker, or anyone, has the kernel's br_netfilter in.
+    fn bridges_pass_iptables() {
+        let shown = ["iptables", "ip6tables"].map(|tool| {
+            std::fs::write(format!("/proc/sys/net/bridge/bridge-nf-call-{tool}"), "1").is_ok()
+        });
+        let filtered = shown == [true; 2];
+        println!("lookups on the bridge pass iptables here: {filtered}");
+    }
+
+    /// Who is answered during a session, by `answered`. Before it and after it
+    /// `everyone` is (the CONTROL), and it leaves no guard behind.
+    async fn answered_in_a_session(
+        everyone: usize,
+        answered: impl Fn() -> Vec<&'static str>,
+    ) -> Vec<&'static str> {
+        let all = || answered().len() == everyone;
+        let before = wait_until(Duration::from_secs(10), all).await;
+        assert!(before, "CONTROL, before the session: only {:?}", answered());
+
+        let key = WgPrivateKey::generate();
+        let relay = relay(key.public_key()).await;
+        let tunnel = LinuxTunnel::create(config(&relay), false)
+            .await
+            .expect("create the tunnel");
+        tunnel.start(key).await.expect("start the tunnel");
+        let during = answered();
+        tunnel.stop().await.expect("stop the tunnel");
+        let left = mangle_rules_of("BIRDO_DNS_");
+        let after = wait_until(Duration::from_secs(10), all).await;
+
+        assert!(after, "CONTROL, after the stop: only {:?}", answered());
+        assert!(left.is_empty(), "left in mangle: {left:?}");
+        during
+    }
+
+    /// With the kill switch off, a name server in a container of this machine
+    /// is asked during a session as before it: by the home at a published
+    /// port, by another container and by this machine. A container's lookup to
+    /// the home router is held, by a published port that leads there as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_lets_a_name_server_in_a_container_be_asked() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let _forwarding = Forwarding::start();
+        bridges_pass_iptables();
+
+        let mut home = Machine::start(
+            "home0",
+            &["192.168.1.2/24"],
+            "home1",
+            &["192.168.1.1/24"],
+            &["192.168.1.2"],
+        );
+        home.serve("192.168.1.1:53");
+        let _way_out = WayOut::through_home("home0");
+        let bridge = Bridge::start("box0", "172.18.0.1/24");
+        let mut server = bridge.machine("box1", "box2", &["172.18.0.2/24"], &["172.18.0.1"]);
+        server.serve("172.18.0.2:53");
+        let neighbour = bridge.machine("box3", "box4", &["172.18.0.3/24"], &["172.18.0.1"]);
+        // A guest on no bridge: only its published port leads to it.
+        let mut guest = Machine::start(
+            "guest0",
+            &["172.17.0.1/24"],
+            "guest1",
+            &["172.17.0.2/24"],
+            &["172.17.0.1"],
+        );
+        guest.serve("172.17.0.2:53");
+        let _published = [
+            Published::start("home0", "53", "172.18.0.2:53"),
+            Published::start("home0", "5300", "172.17.0.2:53"),
+            Published::start("box0", "5300", "192.168.1.1:53"),
+        ];
+
+        // Who is answered, each on a new socket.
+        let answered = || -> Vec<&'static str> {
+            [
+                ("the home", home.socket("192.168.1.2:53")),
+                ("the home, no bridge", home.socket("192.168.1.2:5300")),
+                ("a neighbour", neighbour.socket("172.18.0.2:53")),
+                ("this machine", socket_to("172.18.0.2:53")),
+                ("the router", neighbour.socket("192.168.1.1:53")),
+                ("the router, by a port", neighbour.socket("172.18.0.1:5300")),
+            ]
+            .into_iter()
+            .filter(|(_, socket)| answers(socket))
+            .map(|(who, _)| who)
+            .collect()
+        };
+        let during = answered_in_a_session(6, answered).await;
+
+        assert_eq!(
+            during,
+            [
+                "the home",
+                "the home, no bridge",
+                "a neighbour",
+                "this machine"
+            ],
+            "during the session"
+        );
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// The home of a machine that has its network card in a bridge: `lan0` has
+    /// the way to the home in it, a virtual machine and this machine's own
+    /// address. A container is behind a bridge of its own.
+    struct BridgedCard {
+        container: Machine,
+        _bridge: Bridge,
+        _way_out: WayOut,
+        guest: Machine,
+        home: Machine,
+        _lan: Bridge,
+        _forwarding: Forwarding,
+    }
+
+    impl BridgedCard {
+        /// Who `lan0` passes on, and so stays answered in every hold of ours.
+        const PASSED_ON: [&'static str; 4] = [
+            "home to guest",
+            "guest to router",
+            "home to guest, IPv6",
+            "guest outside, IPv6",
+        ];
+
+        fn start() -> Self {
+            let forwarding = Forwarding::start();
+            bridges_pass_iptables();
+            let lan = Bridge::start("lan0", "192.168.1.2/24");
+            Machine::address("lan0", &["2001:db8:98::2/64"]);
+            let mut home = lan.machine(
+                "home0",
+                "home1",
+                &["192.168.1.1/24", "2001:db8:98::1/64", "2001:db8:5::1/128"],
+                &["192.168.1.2", "2001:db8:98::2"],
+            );
+            home.serve("192.168.1.1:53");
+            home.serve("[2001:db8:5::1]:9");
+            let mut guest = lan.machine(
+                "vm0",
+                "vm1",
+                &["192.168.1.50/24", "2001:db8:98::50/64"],
+                &["192.168.1.1", "2001:db8:98::1"],
+            );
+            guest.serve("192.168.1.50:53");
+            guest.serve("[2001:db8:98::50]:9");
+            let way_out = WayOut::through_home("lan0");
+            ip_ok(&["route", "add", "2001:db8:5::1", "via", "2001:db8:98::1"]);
+            let bridge = Bridge::start("box0", "172.18.0.1/24");
+            Machine::address("box0", &["fd00:18::1/64"]);
+            let container = bridge.machine(
+                "box1",
+                "box2",
+                &["172.18.0.2/24", "fd00:18::2/64"],
+                &["172.18.0.1", "fd00:18::1"],
+            );
+            Self {
+                container,
+                _bridge: bridge,
+                _way_out: way_out,
+                guest,
+                home,
+                _lan: lan,
+                _forwarding: forwarding,
+            }
+        }
+
+        /// Who is answered, each on a new socket.
+        fn answered(&self) -> Vec<&'static str> {
+            let (router, guest) = ("192.168.1.1:53", "192.168.1.50:53");
+            let (outside, guest_v6) = ("[2001:db8:5::1]:9", "[2001:db8:98::50]:9");
+            [
+                ("home to guest", self.home.socket(guest)),
+                ("guest to router", self.guest.socket(router)),
+                ("container to router", self.container.socket(router)),
+                ("this machine to router", socket_to(router)),
+                ("home to guest, IPv6", self.home.socket(guest_v6)),
+                ("guest outside, IPv6", self.guest.socket(outside)),
+                ("container outside, IPv6", self.container.socket(outside)),
+                ("this machine outside, IPv6", socket_to(outside)),
+            ]
+            .into_iter()
+            .filter(|(_, socket)| answers(socket))
+            .map(|(who, _)| who)
+            .collect()
+        }
+    }
+
+    /// With the kill switch off, a virtual machine that is bridged to the
+    /// network card stays as it is during a session without IPv6: the home's
+    /// lookups to a name server in it, its own to the router, and its IPv6. A
+    /// container's, which this machine routes, are held, and this machine's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_session_leaves_a_bridged_virtual_machine_alone() {
+        assert_isolated();
+        plain_resolv_conf();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let card = BridgedCard::start();
+        let during = answered_in_a_session(8, || card.answered()).await;
+        drop(card);
+
+        assert_eq!(during, BridgedCard::PASSED_ON, "during the session");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// The same between the two sessions of a server switch, with the leak
+    /// block and the switch's hold up as the manager puts them up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn a_server_switch_leaves_a_bridged_virtual_machine_alone() {
+        assert_isolated();
+        remove_ipv6_leak_block();
+        remove_dns_hold();
+        let card = BridgedCard::start();
+        let all = || card.answered().len() == 8;
+        let before = wait_until(Duration::from_secs(10), all).await;
+
+        let exempt = super::super::dns_hold::dns_hold_exempt("203.0.113.7:51820", &[], false)
+            .with_ipv4_hold(Vec::new(), 0);
+        let (block, blocked) = hold_ipv6_leak_block();
+        let (hold, held) = hold_dns(&exempt);
+        let during = card.answered();
+        drop(hold);
+        drop(block);
+        remove_ipv6_leak_block();
+        let left = [dns_hold_rules(), ipv6_leak_block_rules()].concat();
+        let after = wait_until(Duration::from_secs(10), all).await;
+        drop(card);
+
+        assert!(before && after, "CONTROL: {before} {after}");
+        blocked.expect("the leak block");
+        held.expect("the hold");
+        assert_eq!(during, BridgedCard::PASSED_ON, "during the switch");
+        assert!(left.is_empty(), "left behind: {left:?}");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
+    }
+
+    /// Two relays beyond the uplink, on a machine of their own. Not on `lo`,
+    /// where [`RELAY`] is: every block lets `lo` through, so a relay there
+    /// cannot show which one it permits.
+    const RELAYS: [&str; 2] = ["10.97.0.2:51820", "10.97.0.3:51820"];
+
+    /// The [`RELAYS`] that answer this machine, each on a new socket.
+    fn relays_answering() -> Vec<&'static str> {
+        let answers = |relay: &str| {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("a socket");
+            socket.connect(relay).expect("a route to the relay");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("a read timeout");
+            let mut buf = [0u8; 64];
+            (0..3).any(|_| {
+                // A block may refuse the datagram here already.
+                let _ = socket.send(b"relay");
+                matches!(socket.recv(&mut buf), Ok(n) if buf[..n] == *b"relay")
+            })
+        };
+        RELAYS.into_iter().filter(|relay| answers(relay)).collect()
+    }
+
+    /// With the kill switch on, this machine reaches the relay the block was
+    /// last given and no other: the one a connect goes to, then the one a
+    /// server switch goes to, and after a switch that keeps the session, the
+    /// relay of the tunnel held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs root in a private net+mount namespace: scripts/ci/linux-netns-tests.sh"]
+    async fn the_block_lets_the_relay_it_was_last_given_through_and_no_other() {
+        use crate::commands::killswitch::{disarm, netns_kill_switch, set_vpn_server_ip};
+        use crate::commands::session::{apply_relay_permit, permit_held_relay};
+        use crate::vpn::manager::PermittedRelay;
+        assert_isolated();
+        let mut far = Machine::start(
+            "relays0",
+            &["10.97.0.1/24"],
+            "relays1",
+            &["10.97.0.2/24", "10.97.0.3/24"],
+            &[],
+        );
+        for relay in RELAYS {
+            far.serve(relay);
+        }
+        assert_eq!(relays_answering(), RELAYS, "with nothing blocked");
+
+        let [held, tried] = RELAYS;
+        let first = apply_relay_permit(held, false, false).await;
+        let armed = netns_kill_switch::arm().await;
+        let connected = relays_answering();
+        let moved = apply_relay_permit(tried, false, false).await;
+        let switching = relays_answering();
+        let back = permit_held_relay(PermittedRelay::of(direct(held)).expect("an address")).await;
+        let kept = relays_answering();
+        let lifted = disarm().await;
+        drop(armed);
+        set_vpn_server_ip(None).await;
+        let after = relays_answering();
+        drop(far);
+
+        assert_eq!(
+            (first, moved, back, lifted),
+            (Ok(()), Ok(()), Ok(()), Ok(()))
+        );
+        assert_eq!(connected, [held], "the relay of the connect");
+        assert_eq!(switching, [tried], "the relay of the switch");
+        assert_eq!(kept, [held], "the relay of the tunnel held");
+        assert_eq!(after, RELAYS, "with the block lifted");
+        let after = net();
+        assert!(after.nothing_of_ours(), "{after:?}");
     }
 }

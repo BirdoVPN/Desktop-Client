@@ -1284,6 +1284,16 @@ pub struct SubscriptionStatus {
     pub credit_days: Option<u32>,
     #[serde(default, deserialize_with = "lenient")]
     pub access_until: Option<String>,
+    /// MR-3307: the App Store or Google Play could not take the last payment
+    /// and is still trying. The plan works until `next_billing_date`, and
+    /// nothing renews it meanwhile. Named as in `/vpn/stats`, which the phone
+    /// apps read.
+    #[serde(default, deserialize_with = "lenient")]
+    pub in_grace_period: Option<bool>,
+    /// Who takes the money for the plan: "WEB", "APPLE_APP_STORE",
+    /// "GOOGLE_PLAY", or "FREE_FLOOR". Read only to name the store above.
+    #[serde(default, deserialize_with = "lenient")]
+    pub source: Option<String>,
 }
 
 fn default_plan() -> String {
@@ -1613,7 +1623,8 @@ pub struct ConnectResponse {
     pub refusal_reason: Option<String>,
     /// With `success:false`, to a request with `rebuild`: why the server did
     /// not rebuild. It has changed nothing then, and the old tunnel works on.
-    /// One value is acted on, [`UNKNOWN_CURRENT_KEY`].
+    /// One value is acted on, [`UNKNOWN_CURRENT_KEY`], and one has words of its
+    /// own, [`SAME_ENTRY_EXIT_CHANGE`].
     #[serde(default)]
     pub rebuild_refused: Option<String>,
     /// With `refusalReason: "account_restricted"`: when new free-plan
@@ -1698,6 +1709,10 @@ pub struct ConnectResponse {
 /// `currentKeyId` it was sent (contract `$defs/ConnectResponse`).
 pub(crate) const UNKNOWN_CURRENT_KEY: &str = "unknown-current-key";
 
+/// `rebuildRefused`, Multi-Hop only: the live route has the same entry and
+/// another exit. Two exits cannot share the entry while the old tunnel is up.
+pub(crate) const SAME_ENTRY_EXIT_CHANGE: &str = "same-entry-exit-change";
+
 /// MR-2417: `pqKeyConfirmTag` as the server sent it. A missing key and JSON
 /// `null` are the same, `Absent`: an older server, so the derivation is not
 /// checked (review L2 of #476; the Mobile decoders read `null` the same way).
@@ -1768,6 +1783,11 @@ pub struct MultiHopConnectRequest {
     pub client_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stealth_mode: Option<bool>,
+    /// ADAPTIVE TRANSPORT — see `ConnectRequest::fallback_reason`. The
+    /// multi-hop zod schema declares the same property and MultiHopService
+    /// forwards it into the same connect() (MR-3520).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantum_protection: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

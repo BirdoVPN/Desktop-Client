@@ -8,25 +8,30 @@
  * nothing said why (W2-008). It now reads the error Rust attaches to the
  * status, or the one the user's own command returned, mapped by code.
  *
- * And a connection without the Stealth Mode that is switched on, because the
- * plan does not include it (`STEALTH_NOT_IN_PLAN_COPY`).
+ * And a saved change that is not in force, which VPN Settings shows too
+ * (`NotInForceBanner`), and a connection without the Stealth Mode that is
+ * switched on, because the plan does not include it
+ * (`STEALTH_NOT_IN_PLAN_COPY`) or did not when it was made
+ * (`STEALTH_AFTER_RECONNECT_COPY`).
  */
 import { useId, useState } from 'react';
 import { CircleAlert, EyeOff, TriangleAlert, ShieldAlert, type LucideIcon } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { giveUpMessage, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
+import { giveUpCopy, vpnErrorCopy, type ErrorAction } from '@/lib/errors';
 import { status } from '@/lib/birdo-theme';
 import { MacAdminNotice } from '@/components/MacAdminNotice';
 import { useAppStore } from '@/store/app-store';
-import { selectStealthNotInPlan } from '@/store/selectors';
+import { selectShownError, selectWithoutStealth } from '@/store/selectors';
 import { persistSettings } from '@/session/settings-persist';
 import { isMacPlatform } from '@/utils/helpers';
+import { retryOwed, useNotInForce } from '@/session/settings-persist';
 
 const ACTION_LABEL: Record<Exclude<ErrorAction, null | 'update' | 'sign_in'>, string> = {
   appeal: 'Ask for a review',
   view_plans: 'View plans',
   open_settings: 'Open Settings',
   choose_server: 'Choose server',
+  turn_off_multi_hop: 'Turn off Multi-Hop',
   connect: 'Connect',
   retry: 'Try again',
   disconnect: 'Disconnect',
@@ -53,35 +58,54 @@ export const STEALTH_NOT_IN_PLAN_COPY =
   "Stealth Mode isn't included in your plan, so this connection isn't disguised.";
 export const TURN_OFF_STEALTH_LABEL = 'Turn off Stealth';
 
+/** The same connection once the plan includes it: the server decides at a connect. */
+export const STEALTH_AFTER_RECONNECT_COPY =
+  "Your plan includes Stealth Mode now, but this connection isn't disguised until you reconnect.";
+export const RECONNECT_LABEL = 'Reconnect';
+
 /**
  * Turn the saved switch off. No reapply: the session this is about already
  * runs without Stealth Mode, so a rebuild would change nothing.
  */
 const turnOffStealth = () => void persistSettings({ stealthMode: false });
 
+/**
+ * A second VPN stands in front of the tunnel's name servers, whichever was
+ * started first. Where those lookups go is not known, so this says "may", and
+ * the way out is the user's: nothing is taken back by force.
+ */
+export const NAMES_ELSEWHERE_COPY =
+  'Something other than BirdoVPN answers website names on this computer, usually a second VPN program. Pages may ' +
+  'not open, and name lookups may go around BirdoVPN. Turn the other program off. If pages still do not open, ' +
+  'disconnect and connect again.';
+
 export function HomeBanners({ onAction }: HomeBannersProps) {
-  const { isAdmin, dnsDegraded, giveUp, blocking, stealthNotInPlan, error } = useAppStore(
+  const { isAdmin, dnsDegraded, giveUp, blocking, withoutStealth, namesElsewhere, error } = useAppStore(
     useShallow((s) => ({
       isAdmin: s.isAdmin,
       dnsDegraded: s.dnsDegraded,
       giveUp: s.giveUp,
-      blocking: s.killSwitchBlocking,
-      stealthNotInPlan: selectStealthNotInPlan(s),
-      error: s.vpnError ?? s.commandError,
+      // Not known while the block of an ended session is being lifted (MR-3622).
+      blocking: s.killSwitchEnding ? null : s.killSwitchBlocking,
+      withoutStealth: selectWithoutStealth(s),
+      namesElsewhere: s.namesElsewhere,
+      error: selectShownError(s),
     })),
   );
+  const lifted = useAppStore((s) => s.killSwitchLifted);
 
   let errorText: string | null = null;
   let action: ErrorAction = null;
   if (giveUp) {
     // Takes priority over the generic error, as on iOS: it is the one message
     // that says reconnecting stopped and whether traffic is still blocked.
-    errorText = giveUpMessage(giveUp.kind, giveUp.attempts, blocking);
-    action = blocking ? null : giveUp.kind === 'never_established' ? 'choose_server' : 'connect';
-  } else if (error && error.code !== 'cancelled') {
+    const copy = giveUpCopy(giveUp, error, blocking);
+    errorText = copy.message;
+    action = copy.action;
+  } else if (error) {
     // A kill-switch failure while traffic is held (the kept tunnel, MR-2111)
     // says so, with Disconnect: Try again would repeat the failure.
-    const copy = vpnErrorCopy(error, blocking);
+    const copy = vpnErrorCopy(error, blocking, lifted);
     errorText = copy.message;
     action = copy.action;
   }
@@ -107,7 +131,7 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
         <BannerRow icon={TriangleAlert} tone="warning" text={DNS_DEGRADED_COPY} details={dnsDegraded} />
       )}
 
-      {stealthNotInPlan && (
+      {withoutStealth === 'plan' && (
         <BannerRow
           icon={EyeOff}
           tone="warning"
@@ -116,6 +140,18 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
           onAction={turnOffStealth}
         />
       )}
+      {/* One rebuild with what is saved. One that fails changes no setting. */}
+      {withoutStealth === 'reconnect' && (
+        <BannerRow
+          icon={EyeOff}
+          tone="warning"
+          text={STEALTH_AFTER_RECONNECT_COPY}
+          actionLabel={RECONNECT_LABEL}
+          onAction={retryOwed}
+        />
+      )}
+
+      {namesElsewhere && <BannerRow icon={TriangleAlert} tone="warning" text={NAMES_ELSEWHERE_COPY} />}
 
       {errorText && (
         <BannerRow
@@ -126,8 +162,22 @@ export function HomeBanners({ onAction }: HomeBannersProps) {
           onAction={action ? () => onAction(action) : undefined}
         />
       )}
+
+      <NotInForceBanner />
     </>
   );
+}
+
+/**
+ * A saved change that could not be applied to this connection, with Retry, for
+ * as long as that is so. The notice raised when it happened lasts 8 seconds.
+ * That notice is also what a screen reader hears, once: this is no live
+ * region, so it is not read out again on every screen that shows it.
+ */
+export function NotInForceBanner() {
+  const text = useNotInForce();
+  if (!text) return null;
+  return <BannerRow icon={TriangleAlert} tone="warning" text={text} actionLabel="Retry" onAction={retryOwed} />;
 }
 
 const BANNER_TONE = {

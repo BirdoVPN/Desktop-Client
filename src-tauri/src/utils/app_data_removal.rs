@@ -15,7 +15,9 @@
 //!   settings.json, its key file and the consent record
 //!   (`<config_dir>/<identifier>`), and the WebView's folders
 //!   (`<identifier>` under the data, local data and cache folders, and
-//!   `~/Library/WebKit/<identifier>` on macOS).
+//!   `~/Library/WebKit/<identifier>` on macOS);
+//! - on Linux the sign-in file and its folder
+//!   (`storage::session_file::SESSION_DIR`, MR-3369), when it is this user's.
 //!
 //! WHO RUNS IT. The user, before deleting the app (macOS, an AppImage up to
 //! 1.4.50), the
@@ -80,6 +82,8 @@ pub(crate) struct Roots {
     pub cache: Option<PathBuf>,
     /// macOS: the home folder, for `~/Library/WebKit`.
     pub home: Option<PathBuf>,
+    /// Linux: the folder of the sign-in file, a system path (MR-3369).
+    pub session: Option<PathBuf>,
 }
 
 impl Roots {
@@ -91,6 +95,10 @@ impl Roots {
             data_local: dirs::data_local_dir(),
             cache: dirs::cache_dir(),
             home: dirs::home_dir(),
+            #[cfg(target_os = "linux")]
+            session: crate::storage::session_file::SessionFile::system().folder(),
+            #[cfg(not(target_os = "linux"))]
+            session: None,
         }
     }
 
@@ -114,6 +122,8 @@ impl Roots {
             under(&self.data, &[APP_IDENTIFIER]),
             under(&self.data_local, &[APP_IDENTIFIER]),
             under(&self.cache, &[APP_IDENTIFIER]),
+            // The sign-in file.
+            self.session.clone(),
         ];
         if cfg!(target_os = "macos") {
             folders.push(under(&self.home, &["Library", "WebKit", APP_IDENTIFIER]));
@@ -205,6 +215,7 @@ mod tests {
             data_local: Some(home.join(".local/share")),
             cache: Some(home.join(".cache")),
             home: Some(home.to_path_buf()),
+            session: Some(home.join("var/lib/birdovpn-session")),
         }
     }
 
@@ -235,6 +246,7 @@ mod tests {
             ".local/share/BirdoVPN/logs/birdo.log.1",
             ".local/share/Birdo VPN/crashes/crash_1.txt",
             ".local/share/uk.birdo.vpn.desktop/storage/localstorage",
+            "var/lib/birdovpn-session/session",
         ];
         for rel in ours {
             write(&home.join(rel), "fake");
@@ -272,6 +284,7 @@ mod tests {
             ".local/share/Birdo VPN",
             ".local/share/uk.birdo.vpn.desktop",
             ".cache/uk.birdo.vpn.desktop",
+            "var/lib/birdovpn-session",
         ] {
             assert!(
                 fs::symlink_metadata(home.join(rel)).is_err(),
@@ -293,7 +306,7 @@ mod tests {
         assert_eq!(
             done,
             Removed {
-                folders: 6,
+                folders: 7,
                 keystore_entries: 1,
                 failed: 0
             }
@@ -315,6 +328,26 @@ mod tests {
         assert_eq!(done.failed, KEYSTORE_ENTRIES.len() as u32);
         assert_eq!(done.folders, 1);
         assert!(!home.join(".config/BirdoVPN").exists());
+    }
+
+    /// A folder that cannot be looked at is reported, not taken for one that
+    /// is not there. The others still go, a file in a folder's place too.
+    #[test]
+    fn a_folder_that_cannot_be_removed_is_reported() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        // No folder can be under it: the config folder's two.
+        write(&home.join(".config"), "a file");
+        write(&home.join(".cache").join(APP_IDENTIFIER), "a file");
+        let done = remove_app_data_with(&roots_in(home), |_| Ok(false));
+        assert_eq!(
+            done,
+            Removed {
+                folders: 1,
+                keystore_entries: 0,
+                failed: 2
+            }
+        );
     }
 
     /// The four entries are the ones the Windows uninstaller deletes from
@@ -357,6 +390,12 @@ mod tests {
         assert!(swept(&settings), "{}", settings.display());
         let pq = dirs::config_local_dir().unwrap().join("BirdoVPN");
         assert!(folders.contains(&pq));
+        // The WebView's storage in the home folder is macOS's.
+        let web_kit = dirs::home_dir().unwrap().join("Library/WebKit");
+        assert_eq!(
+            folders.contains(&web_kit.join(APP_IDENTIFIER)),
+            cfg!(target_os = "macos")
+        );
         assert!(include_str!("../vpn/birdo_pq.rs").contains("OwnedDir::new(base, &[\"BirdoVPN\"])"));
     }
 
@@ -367,7 +406,8 @@ mod tests {
         let script = include_str!("../../linux/postrm.sh");
         let home = Path::new("$home");
         let linux = Roots {
-            home: None, // ~/Library/WebKit is macOS only
+            home: None,    // ~/Library/WebKit is macOS only
+            session: None, // not under home: session_file's own test
             ..roots_in(home)
         };
         let folders = linux.folders();

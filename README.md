@@ -49,7 +49,27 @@ Download from the [latest release](https://github.com/BirdoVPN/Desktop-Client/re
   sudo apt install ./BirdoVPN_<version>_Linux_amd64.deb
   ```
   Upgrade by installing the next release's `.deb` the same way. The tunnel needs
-  root: start BirdoVPN as root, for example `sudo -E birdo-vpn-desktop`.
+  root, so start BirdoVPN in a terminal:
+  ```bash
+  sudo birdo-vpn-desktop
+  ```
+  If you have started it with `sudo -E` so far, BirdoVPN kept its settings in
+  your own home folder. Without `-E` it uses root's folder, so it starts like new
+  once: sign in and choose your settings again. Ubuntu 26.04 ignores `-E`, so
+  there this happens after the upgrade.
+
+  Closing the window does not quit BirdoVPN, and while it runs, a second start with
+  `sudo` ends by itself. To quit it, use the menu of its tray icon. Where there is no
+  tray icon, see [the other ways to quit it](docs/UNINSTALL.md#before-you-start).
+
+  The old folders in your home still belong to root. If you open BirdoVPN without
+  `sudo`, it cannot save anything there. To give them back to yourself, quit
+  BirdoVPN and run:
+  ```bash
+  sudo chown -R "$USER": ~/.config/BirdoVPN ~/.config/uk.birdo.vpn.desktop ~/.local/share/BirdoVPN ~/.local/share/uk.birdo.vpn.desktop
+  ```
+  If one of the folders does not exist, the command says so and does the others.
+  A start with `sudo -E` makes them root's again.
 
 **No AppImage any more.** Owner decision 2026-10-28: the AppImage carried its own
 copies of about 100 Ubuntu libraries, with the licence duties that brings, so Linux
@@ -87,12 +107,19 @@ artefact is PGP-signed.
 
 **Kill switch limit.** The kill switch only protects while the app is running. On
 macOS and Linux, Quit, closing the Terminal that BirdoVPN was started from and a plain
-`kill` remove the block. If the app is ended by force (Force Quit, `kill -9`), the
+`kill` remove the block. On a Mac the restart into an update does too, and the text
+beside its button says so. If the app is ended by force (Force Quit, `kill -9`), the
 block stays: nothing leaves outside the VPN, and the computer has no internet. To get
 it back, start BirdoVPN again as an administrator, or restart the computer
-([step by step](docs/UNINSTALL.md#no-internet-after-birdovpn-was-ended-by-force-macos-linux)). On
-Windows the block is a dynamic WFP session: Windows removes it if the app is closed
-or crashes, and it does not exist before the app starts.
+([step by step](docs/UNINSTALL.md#no-internet-after-birdovpn-was-ended-by-force-macos-linux)).
+On a Mac that start keeps the block, also after a crash that had removed it, and asks:
+connect again, or turn the internet back on. If another program has rules in the Mac's
+packet filter (`pf`) by then, or `pf` cannot be read, BirdoVPN leaves it alone: it puts
+no block back and does not ask. On Linux the start removes the block. With the kill
+switch off, websites may not open on Linux either after the app was ended by force
+during a connection: start it once, or restart the computer. On Windows the
+block is a dynamic WFP session: Windows removes it if the app is closed or crashes,
+and it does not exist before the app starts.
 
 From 1.4.57 the app sends **no crash or error reports**. A crash file and the
 diagnostic log stay on your device, and Settings › Privacy & Security › Delete Logs Now

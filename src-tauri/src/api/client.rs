@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use super::connections::{PathClient, NETWORK_PATH};
 use super::endpoints;
-use super::error::{ApiError, StepUpKind};
+use super::error::{ApiError, SignedOutReason, StepUpKind};
 use super::types::*;
 
 // H-1: erased_serde is used for the generic retry interceptor
@@ -216,10 +216,6 @@ pub(crate) const UNREADABLE_DELETION: &str =
 pub(crate) const DELETION_NOT_SENT_AGAIN: &str =
     "the sign-in changed meanwhile, so the request was not sent again; nothing was deleted";
 
-/// Why the answer to a deletion, or to the request to hold one, is not acted
-/// on: it came after another sign-in ([`BirdoApi::send_deletion`]).
-const DELETION_ANSWERED_LATE: &str = "the answer came after another sign-in, which is kept";
-
 /// MR-2483: the sentence birdo-web `GdprController.deleteData` answers (401)
 /// when it finds no account to check the request against. Its guard admitted
 /// the token, so the access token was not the problem: the account was.
@@ -272,6 +268,13 @@ pub(crate) fn api_error_message(body: &str, status: u16) -> Option<String> {
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
+}
+
+/// MR-3300: why the server ended the session, from a refresh's 401 `body`
+/// ([`SignedOutReason::from_code`] on its `error`); None when it names none.
+fn signed_out_reason(body: &str) -> Option<SignedOutReason> {
+    let body: super::types::ApiErrorBody = serde_json::from_str(body).ok()?;
+    SignedOutReason::from_code(body.error.as_deref()?)
 }
 
 /// What a deletion that ended the account came to (`delete_account`).
@@ -394,6 +397,7 @@ pub(crate) fn build_multi_hop_request(
     device_name: &str,
     client_public_key: &str,
     stealth_mode: bool,
+    fallback_reason: Option<&str>,
     quantum_protection: bool,
     pq_client_public_key: Option<String>,
     dns_filtering: bool,
@@ -408,6 +412,7 @@ pub(crate) fn build_multi_hop_request(
         device_id: Some(crate::utils::get_device_id()),
         client_public_key: Some(client_public_key.to_string()),
         stealth_mode: Some(stealth_mode),
+        fallback_reason: fallback_reason.map(str::to_string),
         quantum_protection: Some(quantum_protection),
         pq_client_public_key,
         pq_client_can_decapsulate,
@@ -460,9 +465,14 @@ pub struct BirdoApi {
     /// [`BirdoApi::begin_sign_out`]; cleared by the next sign-in
     /// (`begin_session`).
     signing_out: Arc<AtomicBool>,
-    /// How many sign-ins there have been (`begin_session`). What must not
-    /// carry over to the next one notes it and compares.
+    /// How many sign-ins there have been (`begin_session`). A request notes it
+    /// when it is made: sent again after a 401, it goes out only with that
+    /// sign-in's token ([`BirdoApi::token_in`]), and an answer that changes
+    /// the session changes only its own.
     sign_ins: Arc<AtomicU64>,
+    /// Where a test's own server listens ([`scripted`]).
+    #[cfg(test)]
+    test_server: Option<String>,
 }
 
 /// The ONE builder every control-plane client starts from, so a second client
@@ -475,7 +485,7 @@ pub struct BirdoApi {
 /// the Android client and surviving leaf rotations. TLS 1.2 minimum + versions
 /// are set by the rustls config itself.
 fn hardened_client_builder() -> reqwest::ClientBuilder {
-    Client::builder()
+    let builder = Client::builder()
         .timeout(Duration::from_secs(30))
         // Bound the TCP handshake separately from the overall request budget.
         // Without this, ONE unreachable address (e.g. an IPv6 candidate that
@@ -493,8 +503,8 @@ fn hardened_client_builder() -> reqwest::ClientBuilder {
         // login — matching the Android client. See super::doh_resolver.
         .dns_resolver(std::sync::Arc::new(
             super::doh_resolver::DohApiResolver::new(),
-        ))
-        .use_preconfigured_tls(super::cert_pin::rustls_config())
+        ));
+    super::key_exchange::with_tls(builder, super::cert_pin::rustls_config())
 }
 
 /// A one-off hardened client whose connections are bound to `local`, the
@@ -635,7 +645,18 @@ impl BirdoApi {
             deletion_unconfirmed: Arc::default(),
             signing_out: Arc::default(),
             sign_ins: Arc::default(),
+            #[cfg(test)]
+            test_server: None,
         }
+    }
+
+    /// The address of one API route.
+    fn api_url(&self, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(server) = &self.test_server {
+            return format!("{server}{path}");
+        }
+        format!("{API_BASE_URL}{path}")
     }
 
     /// This API on a client that keeps no idle connection, so every request
@@ -666,22 +687,34 @@ impl BirdoApi {
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
             signing_out: Arc::clone(&self.signing_out),
             sign_ins: Arc::clone(&self.sign_ins),
+            #[cfg(test)]
+            test_server: self.test_server.clone(),
         })
     }
 
     /// Set authentication tokens
     pub async fn set_tokens(&self, access: String, refresh: String) {
-        *self.access_token.write().await = Some(Zeroizing::new(access));
+        self.put_tokens(access, refresh, false).await;
+    }
+
+    /// [`Self::set_tokens`], and whether they are a sign-in's: that counts
+    /// itself under the token's lock ([`Self::token_in`]).
+    async fn put_tokens(&self, access: String, refresh: String, sign_in: bool) {
+        let mut access_slot = self.access_token.write().await;
+        if sign_in {
+            self.sign_ins.fetch_add(1, Ordering::SeqCst);
+        }
+        *access_slot = Some(Zeroizing::new(access));
         *self.refresh_token.write().await = Some(Zeroizing::new(refresh));
         // MR-2483: a new session; the last one's unconfirmed deletion is not its.
         self.deletion_unconfirmed.store(false, Ordering::SeqCst);
     }
 
-    /// A sign-in's pair (password, SSO, 2FA, anonymous, a new account, a
-    /// number rotation): a NEW session, so the refresh owes nothing from
-    /// before it (MR-2500 / MR-1771; L1 of the Mobile #653 review). The last
-    /// session's refresh hold, its backoff step and the retry it left owed
-    /// go (`RetryGate::session_started`); a sign-out already forgot them
+    /// A sign-in's pair (password, SSO, 2FA, anonymous, a new account): a NEW
+    /// session, so the refresh owes nothing from before it (MR-2500 / MR-1771;
+    /// L1 of the Mobile #653 review). The last session's refresh hold, its
+    /// backoff step and the retry it left owed go
+    /// (`RetryGate::session_started`); a sign-out already forgot them
     /// (`forget_session`), and this covers a session that started without one.
     ///
     /// Under the refresh lock, as a restore is: a refresh of the last session
@@ -694,12 +727,69 @@ impl BirdoApi {
     /// under the same lock, so a refresh or a restore that waited on it sees
     /// the new session.
     async fn begin_session(&self, access: String, refresh: String) {
+        self.begin_session_if(access, refresh, || true).await;
+    }
+
+    /// [`Self::begin_session`], if it is still `wanted`: asked under the
+    /// refresh lock, so no other sign-in comes between the answer and this
+    /// one. Returns whether the session has begun; if not, nothing changed.
+    async fn begin_session_if(
+        &self,
+        access: String,
+        refresh: String,
+        wanted: impl FnOnce() -> bool + Send,
+    ) -> bool {
         let _refreshing = self.refresh_lock.lock().await;
+        if !wanted() {
+            return false;
+        }
         self.signing_out.store(false, Ordering::SeqCst);
         self.retry_gate.session_started();
-        // Before its tokens are on file (`token_of`).
-        self.sign_ins.fetch_add(1, Ordering::SeqCst);
-        self.set_tokens(access, refresh).await;
+        self.put_tokens(access, refresh, true).await;
+        true
+    }
+
+    /// End the session that came with sign-in number `sign_in`
+    /// ([`Self::sign_ins`]), if it is still the one on file: that sign-in was
+    /// cancelled after its session had begun (`commands::oauth`). As after a
+    /// Sign Out, nothing refreshes or restores it from here
+    /// ([`Self::begin_sign_out`]), and the server is told. Returns whether
+    /// there was one to end.
+    ///
+    /// `forget` clears the keystore, also when the session itself has ended
+    /// before: its tokens may have been stored since. It runs under the refresh
+    /// lock, which a sign-in takes to begin, so what the next one stores comes
+    /// after it.
+    pub(crate) async fn end_sign_in(
+        &self,
+        sign_in: u64,
+        forget: impl std::future::Future<Output = ()> + Send,
+    ) -> bool {
+        let revoke = |refresh| self.revoke_late_rotation(refresh);
+        self.end_sign_in_with(sign_in, revoke, forget).await
+    }
+
+    /// [`Self::end_sign_in`] with `revoke` telling the server (given, so a test
+    /// sends nothing).
+    async fn end_sign_in_with(
+        &self,
+        sign_in: u64,
+        revoke: impl FnOnce(Zeroizing<String>) + Send,
+        forget: impl std::future::Future<Output = ()> + Send,
+    ) -> bool {
+        let _refreshing = self.refresh_lock.lock().await;
+        if self.sign_ins() != sign_in {
+            return false;
+        }
+        let refresh = self.refresh_token.read().await.clone();
+        let ended = refresh.is_some();
+        if let Some(refresh) = refresh {
+            self.begin_sign_out();
+            self.clear_tokens().await;
+            revoke(refresh);
+        }
+        forget.await;
+        ended
     }
 
     /// How many sign-ins there have been ([`Self::sign_ins`], the field).
@@ -707,15 +797,16 @@ impl BirdoApi {
         self.sign_ins.load(Ordering::SeqCst)
     }
 
-    /// The access token on file, unless somebody has signed in since `sign_ins`
-    /// was read. Compared under the token's lock, and a sign-in counts itself
-    /// before it takes that lock: the token returned is never the next one's.
-    async fn token_of(&self, sign_ins: u64) -> Option<Zeroizing<String>> {
+    /// The access token on file, for a request made when there had been
+    /// `sign_ins` sign-ins. Compared under the token's lock, where a sign-in
+    /// counts itself: `SessionReplaced` when somebody has signed in since, as
+    /// the token on file is theirs, `NotAuthenticated` when there is none.
+    async fn token_in(&self, sign_ins: u64) -> Result<Zeroizing<String>, ApiError> {
         let access = self.access_token.read().await;
         if self.sign_ins() != sign_ins {
-            return None;
+            return Err(ApiError::SessionReplaced);
         }
-        access.clone()
+        access.clone().ok_or(ApiError::NotAuthenticated)
     }
 
     /// MR-2613 (D-2; review of #475 and Mobile #666, "a process-wide signing
@@ -899,6 +990,7 @@ impl BirdoApi {
         code: &str,
         code_verifier: &str,
         device_id: &str,
+        wanted: impl FnOnce() -> bool + Send,
     ) -> Result<LoginResult, ApiError> {
         let payload = NativeExchangeRequest {
             code: code.to_string(),
@@ -911,8 +1003,18 @@ impl BirdoApi {
             .await?;
 
         if let LoginResult::Success { ref tokens, .. } = result {
-            self.begin_session(tokens.access_token.clone(), tokens.refresh_token.clone())
+            let begun = self
+                .begin_session_if(
+                    tokens.access_token.clone(),
+                    tokens.refresh_token.clone(),
+                    wanted,
+                )
                 .await;
+            if !begun {
+                tracing::info!("A browser sign-in was answered after it was over; not taken");
+                self.revoke_late_rotation(Zeroizing::new(tokens.refresh_token.clone()));
+                return Err(ApiError::SessionReplaced);
+            }
         }
 
         Ok(result)
@@ -1103,7 +1205,8 @@ impl BirdoApi {
         if !usable {
             return Err(ApiError::NotAuthenticated);
         }
-        self.do_request::<T>(&method, path, body, true).await
+        self.do_request::<T>(&method, path, body, Some(self.sign_ins()))
+            .await
     }
 
     /// The Sign Out's release of the session's WireGuard peer
@@ -1130,7 +1233,7 @@ impl BirdoApi {
                     &post,
                     endpoints::auth::LOGOUT,
                     Some(&EmptyBody {}),
-                    true,
+                    Some(self.sign_ins()),
                 )
                 .await
                 .map(|_| ()),
@@ -1143,7 +1246,7 @@ impl BirdoApi {
                     &post,
                     endpoints::auth::LOGOUT,
                     Some(&payload),
-                    false,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -1236,19 +1339,17 @@ impl BirdoApi {
     {
         let not_again = || ApiError::Unknown(DELETION_NOT_SENT_AGAIN.into());
         let sign_ins = self.sign_ins();
-        let token = self
-            .token_of(sign_ins)
-            .await
-            .ok_or(ApiError::NotAuthenticated)?;
+        let token = self.token_in(sign_ins).await?;
         let mut outcome = send(token.clone()).await?;
         if let GdprDeleteOutcome::SessionExpired { from_api } = outcome {
             let lock = Arc::clone(&self.refresh_lock).lock_owned().await;
-            if self.token_of(sign_ins).await.as_ref() != Some(&token) {
+            if self.token_in(sign_ins).await.ok().as_ref() != Some(&token) {
                 return Err(not_again());
             }
             outcome = match renew(lock).await {
                 Ok(()) => {
-                    let renewed = self.token_of(sign_ins).await.ok_or_else(not_again)?;
+                    let renewed = self.token_in(sign_ins).await;
+                    let renewed = renewed.map_err(|_| not_again())?;
                     send(renewed).await?
                 }
                 // MR-2483: the session went with the account. The session gate
@@ -1267,7 +1368,7 @@ impl BirdoApi {
         }
         if self.sign_ins() != sign_ins {
             tracing::info!("A deletion was answered after another sign-in, which is kept");
-            return Err(ApiError::Unknown(DELETION_ANSWERED_LATE.into()));
+            return Err(ApiError::SessionReplaced);
         }
         Ok(outcome)
     }
@@ -1367,6 +1468,9 @@ impl BirdoApi {
     /// any other 401 (an empty body, an HTML page, another responder's JSON)
     /// stays the bare `Unauthorized`: it still ends the session (the session
     /// gate reads both alike), but it says nothing about the account.
+    ///
+    /// MR-3300: nor does a 401 that names another reason (`SignedOut`): the
+    /// session went for that reason, not with the account.
     pub(crate) fn refresh_says_gone(refused: &ApiError) -> bool {
         matches!(refused, ApiError::Rejected { status: 401, .. })
     }
@@ -1547,14 +1651,11 @@ impl BirdoApi {
         access_token: &str,
         body: &DeleteAccountBody<'_>,
     ) -> Result<reqwest::RequestBuilder, ApiError> {
-        Ok(Self::gdpr_delete_request_on(
-            &self.http_client()?,
-            access_token,
-            body,
-        ))
+        Ok(self.gdpr_delete_request_on(&self.http_client()?, access_token, body))
     }
 
     fn gdpr_delete_request_on(
+        &self,
         client: &Client,
         access_token: &str,
         body: &DeleteAccountBody<'_>,
@@ -1562,7 +1663,7 @@ impl BirdoApi {
         client
             .request(
                 reqwest::Method::DELETE,
-                format!("{}{}", API_BASE_URL, endpoints::auth::GDPR_DELETE),
+                self.api_url(endpoints::auth::GDPR_DELETE),
             )
             .header("X-Desktop-Client", DESKTOP_CLIENT_HEADER)
             .bearer_auth(access_token)
@@ -1592,7 +1693,8 @@ impl BirdoApi {
         });
         let sent = match around {
             Some(around) => {
-                match Self::gdpr_delete_request_on(&around, token.as_str(), body)
+                match self
+                    .gdpr_delete_request_on(&around, token.as_str(), body)
                     .send()
                     .await
                 {
@@ -1811,7 +1913,11 @@ impl BirdoApi {
         body: &RotatePrepareBody,
     ) -> Result<RotatePrepareResponse, ApiError> {
         let text = self
-            .post_proof_checked(endpoints::auth::ROTATE_NUMBER_PREPARE, body)
+            .post_proof_checked(
+                self.sign_ins(),
+                endpoints::auth::ROTATE_NUMBER_PREPARE,
+                body,
+            )
             .await?;
         serde_json::from_str(&text).map_err(|e| ApiError::Parse(e.to_string()))
     }
@@ -1823,11 +1929,12 @@ impl BirdoApi {
     /// surfaced with no refresh and no second request.
     async fn post_proof_checked<B: Serialize + Sync>(
         &self,
+        sign_ins: u64,
         path: &str,
         body: &B,
     ) -> Result<String, ApiError> {
         let token_before = self.access_token_value().await;
-        let mut outcome = self.send_proof_post(path, body).await?;
+        let mut outcome = self.send_proof_post(sign_ins, path, body).await?;
         if matches!(outcome, ProofPostOutcome::SessionExpired) {
             {
                 // Same serialisation as request_with_retry: only refresh if
@@ -1839,7 +1946,7 @@ impl BirdoApi {
                         .map_err(super::session_gate::error_after_failed_refresh)?;
                 }
             }
-            outcome = self.send_proof_post(path, body).await?;
+            outcome = self.send_proof_post(sign_ins, path, body).await?;
         }
         match outcome {
             ProofPostOutcome::Done(text) => Ok(text),
@@ -1850,18 +1957,14 @@ impl BirdoApi {
 
     async fn send_proof_post<B: Serialize + Sync>(
         &self,
+        sign_ins: u64,
         path: &str,
         body: &B,
     ) -> Result<ProofPostOutcome, ApiError> {
-        let token = self
-            .access_token
-            .read()
-            .await
-            .clone()
-            .ok_or(ApiError::NotAuthenticated)?;
+        let token = self.token_in(sign_ins).await?;
         let response = self
             .http_client()?
-            .post(format!("{}{}", API_BASE_URL, path))
+            .post(self.api_url(path))
             .header("X-Desktop-Client", DESKTOP_CLIENT_HEADER)
             .bearer_auth(token.as_str())
             .json(body)
@@ -1930,21 +2033,82 @@ impl BirdoApi {
 
     /// MR-1707: step 2. On success the old number is dead, every other
     /// session is signed out, and the answer carries this session's fresh
-    /// tokens, which are adopted here (the caller persists them).
+    /// tokens, which are adopted and persisted here
+    /// ([`Self::adopt_rotated_number`]). Answered as [`Self::token_in`] is
+    /// when the session ended while the answer was on its way.
     pub async fn rotate_number_confirm(
         &self,
         body: &RotateConfirmBody,
     ) -> Result<RotateConfirmResponse, ApiError> {
+        let sign_ins = self.sign_ins();
         let text = self
-            .post_proof_checked(endpoints::auth::ROTATE_NUMBER_CONFIRM, body)
+            .post_proof_checked(sign_ins, endpoints::auth::ROTATE_NUMBER_CONFIRM, body)
             .await?;
         let response: RotateConfirmResponse =
             serde_json::from_str(&text).map_err(|e| ApiError::Parse(e.to_string()))?;
         if let Some(ref tokens) = response.tokens {
-            self.begin_session(tokens.access_token.clone(), tokens.refresh_token.clone())
+            let adopted = self
+                .adopt_rotated_number(
+                    sign_ins,
+                    tokens.access_token.clone(),
+                    tokens.refresh_token.clone(),
+                    |access, refresh| {
+                        use crate::storage::credentials::{CredentialKey, CredentialStore};
+                        let keep = |key, token| {
+                            if let Err(e) = CredentialStore::store(key, token) {
+                                tracing::warn!(
+                                    "Could not persist a token after a replacement: {e}"
+                                );
+                            }
+                        };
+                        // The refresh token first, as `refresh_token_internal`
+                        // writes a renewed pair.
+                        if let Some(refresh) = refresh {
+                            keep(CredentialKey::RefreshToken, refresh);
+                        }
+                        keep(CredentialKey::AccessToken, access);
+                    },
+                )
                 .await;
+            if !adopted {
+                tracing::info!(
+                    "The session ended while its number changed; its tokens are dropped"
+                );
+                self.revoke_late_rotation(Zeroizing::new(tokens.refresh_token.clone()));
+                let over = self.token_in(sign_ins).await.err();
+                return Err(over.unwrap_or(ApiError::NotAuthenticated));
+            }
         }
         Ok(response)
+    }
+
+    /// The fresh pair of a number change, for the session that asked for it
+    /// and no other: a Sign Out that has begun, the end of that session and
+    /// another sign-in each leave it aside. The same account goes on with it,
+    /// so requests in flight are still this session's.
+    ///
+    /// Under the refresh lock, and with the refresh started over, as a
+    /// sign-in is ([`Self::begin_session`]); persisted under the token locks,
+    /// as a refresh is ([`Self::adopt_refreshed`]), so a Sign Out clears the
+    /// keystore after it. Returns whether the pair was taken.
+    async fn adopt_rotated_number(
+        &self,
+        sign_ins: u64,
+        access: String,
+        refresh: String,
+        persist: impl FnOnce(&str, Option<&str>) + Send + 'static,
+    ) -> bool {
+        let _refreshing = self.refresh_lock.lock().await;
+        let ours = |on_file: Option<&str>| {
+            let same = on_file.is_some() && self.sign_ins() == sign_ins;
+            let ours = same && !self.signing_out();
+            if ours {
+                self.retry_gate.session_started();
+                self.deletion_unconfirmed.store(false, Ordering::SeqCst);
+            }
+            ours
+        };
+        self.adopt_if(ours, access, Some(refresh), persist).await
     }
 
     // ========================================================================
@@ -2323,8 +2487,8 @@ impl BirdoApi {
         self.get(endpoints::vpn::MULTI_HOP_ROUTES, true).await
     }
 
-    /// Connect via multi-hop (entry + exit nodes). `riding` as in
-    /// [`Self::connect_vpn`].
+    /// Connect via multi-hop (entry + exit nodes). `fallback_reason` and
+    /// `riding` as in [`Self::connect_vpn`].
     #[allow(clippy::too_many_arguments)] // mirrors the backend endpoint's parameter surface 1:1
     pub async fn connect_multi_hop(
         &self,
@@ -2333,6 +2497,7 @@ impl BirdoApi {
         device_name: &str,
         client_public_key: &str,
         stealth_mode: bool,
+        fallback_reason: Option<&str>,
         quantum_protection: bool,
         pq_client_public_key: Option<String>,
         dns_filtering: bool,
@@ -2345,6 +2510,7 @@ impl BirdoApi {
             device_name,
             client_public_key,
             stealth_mode,
+            fallback_reason,
             quantum_protection,
             pq_client_public_key,
             dns_filtering,
@@ -2420,12 +2586,13 @@ impl BirdoApi {
         // we waited — and only then re-send the original request. Blindly
         // re-sending first tripled request volume at the exact moment every
         // session's 1 h access token expired.
+        let sign_ins = auth.then(|| self.sign_ins());
         let token_before = if auth {
             self.access_token_value().await
         } else {
             None
         };
-        let result = self.do_request::<T>(&method, path, body, auth).await;
+        let result = self.do_request::<T>(&method, path, body, sign_ins).await;
 
         // If we got a 401 and we have a refresh token, try refreshing
         if matches!(&result, Err(ApiError::Unauthorized)) && auth {
@@ -2449,7 +2616,7 @@ impl BirdoApi {
                 // pre-refresh retry worth a round-trip; otherwise go straight to
                 // the refresh instead of re-sending a request that will 401.
                 if self.access_token_value().await != token_before {
-                    let retry_first = self.do_request::<T>(&method, path, body, auth).await;
+                    let retry_first = self.do_request::<T>(&method, path, body, sign_ins).await;
                     if !matches!(&retry_first, Err(ApiError::Unauthorized)) {
                         return retry_first;
                     }
@@ -2459,7 +2626,7 @@ impl BirdoApi {
                     Ok(_) => {
                         tracing::info!("Token refreshed successfully, retrying request");
                         // Retry the original request with the new token
-                        return self.do_request::<T>(&method, path, body, auth).await;
+                        return self.do_request::<T>(&method, path, body, sign_ins).await;
                     }
                     Err(e) => {
                         tracing::warn!("Token refresh failed: {}", e);
@@ -2475,15 +2642,16 @@ impl BirdoApi {
         result
     }
 
-    /// Internal: perform a single HTTP request (no retry)
+    /// Internal: perform a single HTTP request (no retry), with the token of
+    /// the sign-in it is made in ([`Self::token_in`]), or with none.
     async fn do_request<T: DeserializeOwned>(
         &self,
         method: &reqwest::Method,
         path: &str,
         body: Option<&(dyn erased_serde::Serialize + Sync)>,
-        auth: bool,
+        sign_ins: Option<u64>,
     ) -> Result<T, ApiError> {
-        let url = format!("{}{}", API_BASE_URL, path);
+        let url = self.api_url(path);
         // MR-1808: a request the server asked to hold is answered here
         // (`ApiError::Held`, nothing sent), with the wait that is left, until
         // that wait is over. Never logged: a heartbeat's path carries the
@@ -2491,11 +2659,9 @@ impl BirdoApi {
         // the credential routes is shared (`retry_gate::hold_key`).
         let held = super::retry_gate::hold_key(method, path);
         self.retry_gate.check(&held, std::time::Instant::now())?;
-        let token = if auth {
-            let token = self.access_token.read().await.clone();
-            Some(token.ok_or(ApiError::NotAuthenticated)?)
-        } else {
-            None
+        let token = match sign_ins {
+            Some(sign_ins) => Some(self.token_in(sign_ins).await?),
+            None => None,
         };
         // Nothing is awaited from here to the send (`http_client`).
         let mut request = self.http_client()?.request(method.clone(), &url);
@@ -2516,9 +2682,13 @@ impl BirdoApi {
 
         let response = request.send().await.map_err(send_failed)?;
         // MR-2533: the refresh's refusals keep whether its 401 was the API's
-        // own (`classify_refresh_error_after`); every other route as before.
+        // own (`classify_refresh_error_after`). MR-3654: a connect's keep the
+        // sentence of its own limits (`classify_connect_error_after`). Every
+        // other route as before.
         let classify: Classify = if path == endpoints::auth::REFRESH {
             Self::classify_refresh_error_after
+        } else if path == endpoints::vpn::CONNECT || path == endpoints::vpn::MULTI_HOP_CONNECT {
+            Self::classify_connect_error_after
         } else {
             Self::classify_error_response_after
         };
@@ -2753,7 +2923,7 @@ impl BirdoApi {
             &post,
             endpoints::auth::REFRESH,
             Some(&payload),
-            false,
+            None,
         ))
         .await
     }
@@ -2850,12 +3020,17 @@ impl BirdoApi {
     /// is the API's own (MR-2533, [`Self::refresh_says_gone`]). That is the
     /// heartbeat's (or any request's) twin of the deletion retry's
     /// `AlreadyDeleted` (MR-2483): the erasure deletes every session, so the
-    /// first refresh after it is refused.
+    /// first refresh after it is refused. MR-3300: and why, where the 401
+    /// names it.
     async fn ended_by(&self, error: &ApiError) -> super::session_gate::EndedSession {
         super::session_gate::EndedSession {
             expired: self.access_token.read().await.clone(),
             stored: super::session_gate::stored_session_after(error),
             account_deleted: self.deletion_unconfirmed() && Self::refresh_says_gone(error),
+            reason: match error {
+                ApiError::SignedOut(reason) => Some(*reason),
+                _ => None,
+            },
         }
     }
 
@@ -2881,9 +3056,24 @@ impl BirdoApi {
         rotated: Option<String>,
         persist: impl FnOnce(&str, Option<&str>) + Send + 'static,
     ) -> bool {
+        let ours = |on_file: Option<&str>| on_file == Some(presented);
+        self.adopt_if(ours, access, rotated, persist).await
+    }
+
+    /// The one write of a pair a session is carried on with, for
+    /// [`Self::adopt_refreshed`] and [`Self::adopt_rotated_number`]: only if
+    /// `ours`, given the refresh token on file, says under both token locks
+    /// that the pair is this session's.
+    async fn adopt_if(
+        &self,
+        ours: impl FnOnce(Option<&str>) -> bool + Send,
+        access: String,
+        rotated: Option<String>,
+        persist: impl FnOnce(&str, Option<&str>) + Send + 'static,
+    ) -> bool {
         let mut access_slot = self.access_token.write().await;
         let mut refresh_slot = self.refresh_token.write().await;
-        if refresh_slot.as_ref().map(|t| t.as_str()) != Some(presented) {
+        if !ours(refresh_slot.as_ref().map(|t| t.as_str())) {
             return false;
         }
         let access = Zeroizing::new(access);
@@ -2983,6 +3173,10 @@ impl BirdoApi {
     /// (`session_gate::refresh_rejected`), and both reach a caller as
     /// `Unauthorized` (`session_gate::error_after_failed_refresh`). Only
     /// [`Self::refresh_says_gone`] reads the difference.
+    ///
+    /// MR-3300: and where that JSON names why the session was ended
+    /// ([`signed_out_reason`]), it is `SignedOut`, the same refusal with the
+    /// reason, for Login's banner ([`Self::ended_by`]).
     pub(crate) fn classify_refresh_error_after(
         status: StatusCode,
         error_text: &str,
@@ -2990,6 +3184,9 @@ impl BirdoApi {
     ) -> ApiError {
         if status == StatusCode::UNAUTHORIZED {
             if let Some(message) = api_error_message(error_text, 401) {
+                if let Some(reason) = signed_out_reason(error_text) {
+                    return ApiError::SignedOut(reason);
+                }
                 return ApiError::Rejected {
                     status: 401,
                     message,
@@ -2997,6 +3194,35 @@ impl BirdoApi {
             }
         }
         Self::classify_error_response_after(status, error_text, retry_after)
+    }
+
+    /// The refusals of the two connects (`do_request` on `/vpn/connect` and
+    /// `/vpn/multi-hop/connect`): [`Self::classify_error_response_after`],
+    /// except that a 429 with a sentence of its own is `ConnectLimited`
+    /// (MR-3654). The connect limits count an account's connects and a
+    /// server's, and only the sentence says which one was reached. The limits
+    /// in front of the route answer 429 as well, and always name a wait: they
+    /// stay `RateLimited`, like a 429 with a `details.code` or one that is not
+    /// the API's own JSON ([`api_error_message`]). The sentence is shown,
+    /// never read.
+    pub(crate) fn classify_connect_error_after(
+        status: StatusCode,
+        error_text: &str,
+        retry_after: Option<u64>,
+    ) -> ApiError {
+        let error = Self::classify_error_response_after(status, error_text, retry_after);
+        let names_no_wait = matches!(
+            error,
+            ApiError::RateLimited {
+                retry_after_secs: None
+            }
+        );
+        let has_code = serde_json::from_str::<serde_json::Value>(error_text)
+            .is_ok_and(|body| body.pointer("/details/code").is_some());
+        match api_error_message(error_text, 429) {
+            Some(sentence) if names_no_wait && !has_code => ApiError::ConnectLimited(sentence),
+            _ => error,
+        }
     }
 
     /// [`Self::classify_error_response`], told the response's `Retry-After`
@@ -3209,10 +3435,9 @@ impl BirdoApi {
         // MR-3169: the API writes `statusCode: 403` and a sentence on each of
         // its own 403s ([`api_error_message`]). One without them (a block or
         // challenge page of the network in front of the API, an empty body,
-        // another responder's JSON) is not the API's answer. With a `message`
-        // it used to be `Rejected`, and like the bare one it read as "your
-        // plan does not include this", which ended auto-reconnect at once.
-        // The typed codes above are the API's whatever else the body has.
+        // another responder's JSON) is not the API's answer, with a `message`
+        // or without one, and says nothing about the plan: auto-reconnect goes
+        // on. The typed codes above are the API's whatever else the body has.
         if status == StatusCode::FORBIDDEN && api_error_message(error_text, 403).is_none() {
             return ApiError::Forbidden;
         }
@@ -3240,7 +3465,7 @@ impl BirdoApi {
     }
 
     /// Control-plane responses, read as `do_request` reads every route but
-    /// the token refresh. The tests' way in.
+    /// the token refresh and the two connects. The tests' way in.
     #[cfg(test)]
     async fn handle_response<T: DeserializeOwned>(
         &self,
@@ -3263,8 +3488,9 @@ impl BirdoApi {
     /// `upgrade_gate::Origin`.
     ///
     /// `classify` maps a refusal: [`Self::classify_error_response_after`],
-    /// or for the token refresh [`Self::classify_refresh_error_after`]
-    /// (MR-2533; chosen in `do_request`).
+    /// for the token refresh [`Self::classify_refresh_error_after`]
+    /// (MR-2533), or for a connect [`Self::classify_connect_error_after`]
+    /// (MR-3654). `do_request` chooses.
     async fn handle_response_from<T: DeserializeOwned>(
         &self,
         response: reqwest::Response,
@@ -3332,6 +3558,8 @@ impl Clone for BirdoApi {
             deletion_unconfirmed: Arc::clone(&self.deletion_unconfirmed),
             signing_out: Arc::clone(&self.signing_out),
             sign_ins: Arc::clone(&self.sign_ins),
+            #[cfg(test)]
+            test_server: self.test_server.clone(),
         }
     }
 }
@@ -3465,6 +3693,28 @@ mod around_the_tunnel_tests {
         let taken = &request[request.find("self.http_client()?").unwrap()..];
         let taken = &taken[..taken.find(".send()").unwrap()];
         assert!(!taken.contains(".await"), "{taken}");
+    }
+
+    /// A deletion that cannot leave around the tunnel goes through it, and the
+    /// refusal of one that waits keeps the server's sentence. Read from the
+    /// source: the client around the tunnel speaks https only, and a test's own
+    /// server does not.
+    #[test]
+    fn a_deletion_that_never_left_goes_through_the_tunnel() {
+        let source = include_str!("client.rs").replace('\r', "");
+        let mut rest = &source[source.find("async fn send_gdpr_delete(").unwrap()..];
+        rest = &rest[..rest.find("\n    }\n").unwrap()];
+        for step in [
+            ".gdpr_delete_request_on(&around, token.as_str(), body)",
+            "Err(e) if never_left(&e) => {",
+            "self.gdpr_delete_request(token.as_str(), body)?.send().await",
+            "other => other,",
+            "if body.step_up_method.is_some() {",
+            "Self::hold_refusal_keeps_its_sentence(outcome, &text)",
+        ] {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
     }
 
     /// The client around the tunnel is the hardened one, only bound.
@@ -3712,10 +3962,11 @@ mod send_failed_tests {
 
 #[cfg(test)]
 mod token_restore_tests {
-    use super::BirdoApi;
+    use super::{ApiError, BirdoApi};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+    use zeroize::Zeroizing;
 
     async fn refresh_in_memory(api: &BirdoApi) -> Option<String> {
         api.refresh_token
@@ -3984,6 +4235,335 @@ mod token_restore_tests {
             answered.load(Ordering::SeqCst),
             "the keystore held the async worker, or the token lock was let go before it answered"
         );
+    }
+
+    /// A request is sent with the token of the sign-in it was made in, a
+    /// renewed one included, and never with the next one's.
+    #[tokio::test]
+    async fn a_request_takes_only_its_own_sign_ins_token() {
+        let api = BirdoApi::new();
+        let token = |asked| {
+            let api = api.clone();
+            async move { api.token_in(asked).await.map(|t| t.to_string()) }
+        };
+        api.begin_session("a1".into(), "a-refresh-1".into()).await;
+        let asked = api.sign_ins();
+        assert_eq!(token(asked).await.unwrap(), "a1");
+
+        // A refresh carries the session on.
+        assert!(
+            api.adopt_refreshed("a-refresh-1", "a2".into(), None, |_, _| {})
+                .await
+        );
+        assert_eq!(token(asked).await.unwrap(), "a2");
+
+        // Its end, by either way, leaves no token; what the keystore still
+        // held of it is the same sign-in's.
+        assert!(api.clear_tokens_if(Some("a2")).await);
+        assert!(matches!(
+            token(asked).await,
+            Err(ApiError::NotAuthenticated)
+        ));
+        assert!(
+            api.restore_tokens_if_absent("a2".into(), "a-refresh-1".into())
+                .await
+        );
+        assert_eq!(token(asked).await.unwrap(), "a2");
+        api.clear_tokens().await;
+        assert!(matches!(
+            token(asked).await,
+            Err(ApiError::NotAuthenticated)
+        ));
+
+        // Another sign-in, after the end or straight over it.
+        for next in ["b1", "c1"] {
+            let asked = api.sign_ins();
+            api.begin_session(next.into(), "refresh".into()).await;
+            assert!(matches!(token(asked).await, Err(ApiError::SessionReplaced)));
+            assert_eq!(token(api.sign_ins()).await.unwrap(), next);
+        }
+    }
+
+    /// The wiring of it: every authenticated send takes its token through
+    /// `token_in`, and what sends again after a 401 names the sign-in it
+    /// noted before its first send.
+    #[test]
+    fn a_request_sent_again_names_the_sign_in_it_was_made_in() {
+        const SOURCE: &str = include_str!("client.rs");
+        let fn_body = |signature: &str| {
+            let start = SOURCE.find(signature).expect(signature);
+            let rest = &SOURCE[start..];
+            &rest[..rest.find("\n    }").expect("end of fn")]
+        };
+        for signature in ["async fn do_request<", "async fn send_proof_post<"] {
+            let body = fn_body(signature);
+            assert_eq!(
+                body.matches("self.token_in(sign_ins).await?").count(),
+                1,
+                "{signature}"
+            );
+            assert!(!body.contains("self.access_token"), "{signature}");
+            assert!(!body.contains("self.sign_ins()"), "{signature}");
+        }
+        for (signature, noted, send, again) in [
+            (
+                "async fn request_with_retry<",
+                "let sign_ins = auth.then(|| self.sign_ins());",
+                "do_request::<T>(&method, path, body, sign_ins)",
+                3,
+            ),
+            (
+                "async fn post_proof_checked<",
+                "sign_ins: u64,",
+                "send_proof_post(sign_ins, path, body)",
+                2,
+            ),
+        ] {
+            let body = fn_body(signature);
+            assert_eq!(body.matches(send).count(), again, "{signature}");
+            let noted = body.find(noted).expect(signature);
+            assert!(noted < body.find(send).expect(signature), "{signature}");
+            let sends =
+                body.matches("do_request::<").count() + body.matches("send_proof_post(").count();
+            assert_eq!(sends, again, "{signature} sends without its sign-in");
+            assert!(
+                body.matches("self.sign_ins()").count() <= 1,
+                "{signature} notes the sign-in again"
+            );
+        }
+    }
+
+    /// A number change's fresh pair is taken, and stored, only by the session
+    /// that asked for it. A renewal since is that session still; a Sign Out,
+    /// the session's end and another sign-in are not.
+    #[tokio::test]
+    async fn a_number_changes_tokens_go_only_to_the_session_that_asked() {
+        type Stored = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+        async fn answered(api: &BirdoApi, asked: u64, stored: &Stored) -> bool {
+            let stored = Arc::clone(stored);
+            api.adopt_rotated_number(asked, "new".into(), "new-refresh".into(), move |a, r| {
+                let pair = (a.to_owned(), r.map(str::to_owned));
+                stored.lock().unwrap().push(pair);
+            })
+            .await
+        }
+        async fn signed_in() -> (BirdoApi, u64) {
+            let api = BirdoApi::new();
+            api.begin_session("a1".into(), "a-refresh-1".into()).await;
+            let asked = api.sign_ins();
+            (api, asked)
+        }
+        let stored = Stored::default();
+
+        // A Sign Out has begun; then it is done.
+        let (api, asked) = signed_in().await;
+        api.begin_sign_out();
+        assert!(!answered(&api, asked, &stored).await, "during a Sign Out");
+        api.clear_tokens().await;
+        assert!(!answered(&api, asked, &stored).await, "after a Sign Out");
+        assert!(!api.is_authenticated().await);
+        assert!(api.signing_out(), "the Sign Out was called off");
+
+        // Another sign-in since.
+        api.begin_session("b1".into(), "b-refresh".into()).await;
+        assert!(!answered(&api, asked, &stored).await, "another sign-in");
+        assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+        assert_eq!(refresh_in_memory(&api).await.as_deref(), Some("b-refresh"));
+
+        // The account was deleted: no Sign Out, and nobody signed in.
+        let (api, asked) = signed_in().await;
+        api.clear_tokens().await;
+        assert!(!answered(&api, asked, &stored).await, "after a deletion");
+        assert!(!api.is_authenticated().await);
+
+        // The session expired.
+        let (api, asked) = signed_in().await;
+        assert!(api.clear_tokens_if(Some("a1")).await);
+        assert!(!answered(&api, asked, &stored).await, "after its end");
+        assert!(!api.is_authenticated().await);
+        assert!(stored.lock().unwrap().is_empty(), "stored all the same");
+
+        // The session that asked, renewed on the way. It goes on: what it has
+        // in flight is still its own.
+        let (api, asked) = signed_in().await;
+        assert!(
+            api.adopt_refreshed("a-refresh-1", "a2".into(), None, |_, _| {})
+                .await
+        );
+        api.deletion_unconfirmed.store(true, Ordering::SeqCst);
+        assert!(answered(&api, asked, &stored).await);
+        assert_eq!(
+            api.token_in(asked).await.ok().map(|t| t.to_string()),
+            Some("new".to_owned())
+        );
+        assert_eq!(
+            refresh_in_memory(&api).await.as_deref(),
+            Some("new-refresh")
+        );
+        assert!(!api.deletion_unconfirmed());
+        assert_eq!(
+            *stored.lock().unwrap(),
+            vec![("new".to_owned(), Some("new-refresh".to_owned()))]
+        );
+    }
+
+    /// The wiring of it: the session is noted before the request, a pair that
+    /// was not taken is answered as no session and revoked (unless a session is
+    /// on file, `revoke_late_rotation_with`), and the command stores nothing
+    /// beside the token locks.
+    #[test]
+    fn a_number_change_stores_its_tokens_in_one_place() {
+        const SOURCE: &str = include_str!("client.rs");
+        let start = SOURCE
+            .find("pub async fn rotate_number_confirm(")
+            .expect("the confirm");
+        let confirm = &SOURCE[start..];
+        let confirm = &confirm[..confirm.find("\n    }").expect("end of fn")];
+        let squashed: String = confirm.split_whitespace().collect();
+        let noted = squashed
+            .find("letsign_ins=self.sign_ins();")
+            .expect("the sign-in is noted");
+        let sent = squashed
+            .find(".post_proof_checked(sign_ins,")
+            .expect("the request");
+        let adopted = squashed
+            .find(".adopt_rotated_number(sign_ins,")
+            .expect("the adopt");
+        let refused = squashed
+            .find("if!adopted{")
+            .expect("a pair that was not taken");
+        assert!(noted < sent && sent < adopted && adopted < refused);
+        let refused = &squashed[refused..];
+        assert!(refused.contains(
+            "self.revoke_late_rotation(Zeroizing::new(tokens.refresh_token.clone()));letover=self.token_in(sign_ins).await.err();returnErr(over.unwrap_or(ApiError::NotAuthenticated));"
+        ));
+        assert!(!confirm.contains("begin_session("));
+
+        const COMMANDS: &str = include_str!("../commands/auth.rs");
+        let start = COMMANDS
+            .find("pub async fn rotate_anonymous_number_confirm(")
+            .expect("the command");
+        let command = &COMMANDS[start..];
+        let command = &command[..command.find("\n}").expect("end of fn")];
+        assert!(command.contains("api.rotate_number_confirm(&body).await"));
+        assert!(!command.contains("store_tokens("));
+    }
+
+    /// A sign-in that is no longer wanted when its turn comes changes nothing:
+    /// not the session on file, not a Sign Out, not the count.
+    #[tokio::test]
+    async fn a_sign_in_that_is_over_takes_no_session() {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh-1".into()).await;
+        api.begin_sign_out();
+        let sign_ins = api.sign_ins();
+        // It waits for the refresh lock, and is over by then.
+        let wanted = Arc::new(AtomicBool::new(true));
+        let lock = Arc::clone(&api.refresh_lock).lock_owned().await;
+        let late = tokio::spawn({
+            let (api, wanted) = (api.clone(), Arc::clone(&wanted));
+            async move {
+                api.begin_session_if("late".into(), "late-refresh".into(), move || {
+                    wanted.load(Ordering::SeqCst)
+                })
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        wanted.store(false, Ordering::SeqCst);
+        drop(lock);
+        assert!(!late.await.unwrap());
+        assert_eq!(api.access_token_value().await.as_deref(), Some("a1"));
+        assert_eq!(api.sign_ins(), sign_ins);
+        assert!(api.signing_out());
+
+        assert!(
+            api.begin_session_if("b1".into(), "b-refresh".into(), || true)
+                .await
+        );
+        assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+        // The next number: `commands::oauth` names its session by it.
+        assert_eq!(api.sign_ins(), sign_ins + 1);
+    }
+
+    /// A sign-in cancelled after its session had begun: that session ends, in
+    /// memory, in the keystore and on the server, and what a command had read
+    /// from the keystore before does not bring it back.
+    #[tokio::test]
+    async fn a_sign_in_cancelled_after_it_began_ends_its_session() {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh-1".into()).await;
+        // Renewed meanwhile: the token on file is the one the server ends.
+        api.set_tokens("a2".into(), "a-refresh-2".into()).await;
+        let revoked = std::sync::Mutex::new(Vec::new());
+        let revoke = |refresh: Zeroizing<String>| revoked.lock().unwrap().push(refresh.to_string());
+        let begins_meanwhile = AtomicBool::new(true);
+        let forget = async {
+            begins_meanwhile.store(api.refresh_lock.try_lock().is_ok(), Ordering::SeqCst);
+        };
+        assert!(
+            api.end_sign_in_with(api.sign_ins(), revoke, forget).await,
+            "it goes on"
+        );
+        assert!(!api.is_authenticated().await);
+        assert_eq!(*revoked.lock().unwrap(), ["a-refresh-2"]);
+        assert!(
+            !begins_meanwhile.load(Ordering::SeqCst),
+            "the keystore is not cleared, or while the next sign-in begins"
+        );
+        assert!(
+            !api.restore_tokens_if_absent("a1".into(), "a-refresh-1".into())
+                .await
+        );
+
+        // Nothing is on file any more, so nothing ends a second time. What was
+        // stored since is cleared: the keystore answered after the Cancel.
+        let again = |_| panic!("revoked again");
+        let cleared = AtomicBool::new(false);
+        let forget = async { cleared.store(true, Ordering::SeqCst) };
+        assert!(!api.end_sign_in_with(api.sign_ins(), again, forget).await);
+        assert!(cleared.load(Ordering::SeqCst), "the stored tokens stay");
+    }
+
+    /// The session of somebody who has signed in since is not the cancelled
+    /// one: it goes on, and so does its keystore entry.
+    #[tokio::test]
+    async fn a_cancelled_sign_in_leaves_the_next_session_alone() {
+        let api = BirdoApi::new();
+        api.begin_session("a1".into(), "a-refresh".into()).await;
+        let cancelled = api.sign_ins();
+        api.begin_session("b1".into(), "b-refresh".into()).await;
+        let cleared = AtomicBool::new(false);
+        let forget = async { cleared.store(true, Ordering::SeqCst) };
+        let revoke = |_| panic!("the next session is revoked");
+        assert!(!api.end_sign_in_with(cancelled, revoke, forget).await);
+        assert!(!cleared.load(Ordering::SeqCst), "the next one's tokens");
+        assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
+        assert!(!api.signing_out());
+    }
+
+    /// The wiring: a browser sign-in's session is taken only if it is still
+    /// wanted; if not, it is answered as no sign-in, and revoked unless
+    /// somebody is signed in (`revoke_late_rotation_with`).
+    #[test]
+    fn a_browser_sign_ins_session_is_taken_only_if_it_is_still_wanted() {
+        const SOURCE: &str = include_str!("client.rs");
+        let start = SOURCE
+            .find("pub async fn native_exchange(")
+            .expect("the exchange");
+        let body = &SOURCE[start..];
+        let body: String = body[..body.find("\n    }").expect("end of fn")]
+            .split_whitespace()
+            .collect();
+        let taken = body
+            .find(".begin_session_if(tokens.access_token.clone(),tokens.refresh_token.clone(),wanted,)")
+            .expect("asked before it is taken");
+        let refused = &body[taken..];
+        assert!(refused.contains("if!begun{"));
+        assert!(refused.contains(
+            "self.revoke_late_rotation(Zeroizing::new(tokens.refresh_token.clone()));returnErr(ApiError::SessionReplaced);}"
+        ));
+        assert!(!body.contains("self.begin_session("));
     }
 
     #[tokio::test]
@@ -4917,25 +5497,42 @@ mod retry_after_tests {
             "pub async fn login(",
             "pub async fn native_exchange(",
             "pub async fn verify_2fa(",
-            "pub async fn rotate_number_confirm(",
             "pub async fn login_anonymous(",
             "pub async fn register_anonymous(",
         ] {
             let body = fn_body(signature);
-            assert!(body.contains("self.begin_session("), "{signature}");
+            assert!(body.contains(".begin_session"), "{signature}");
             assert!(!body.contains("self.set_tokens("), "{signature}");
         }
-        let begin = fn_body("async fn begin_session(");
+        assert!(fn_body("async fn begin_session(").contains("self.begin_session_if("));
+        let begin = fn_body("async fn begin_session_if(");
         assert!(begin.contains("self.refresh_lock.lock().await"));
         assert!(begin.contains("self.retry_gate.session_started();"));
         assert!(fn_body("pub async fn restore_tokens_if_absent(")
             .contains("self.retry_gate.session_started();"));
+        // A number change carries the session on with a fresh pair.
+        let rotated = fn_body("async fn adopt_rotated_number(");
+        assert!(rotated.contains("self.refresh_lock.lock().await"));
+        assert!(rotated.contains("self.retry_gate.session_started();"));
         let code = &SOURCE[..SOURCE.find("mod empty_body_tests").unwrap()];
         assert_eq!(
             code.matches("self.set_tokens(").count(),
-            2,
-            "a pair installed past begin_session and the restore"
+            1,
+            "a pair installed past the restore"
         );
+        assert_eq!(
+            code.matches("self.put_tokens(").count(),
+            2,
+            "a pair installed past begin_session_if and set_tokens"
+        );
+        // A sign-in counts itself, and nothing else does, under the token's lock.
+        assert!(begin.contains("self.put_tokens(access, refresh, true).await;"));
+        assert!(fn_body("pub async fn set_tokens(").contains("(access, refresh, false).await;"));
+        let put = fn_body("async fn put_tokens(");
+        let locked = put.find("self.access_token.write().await").expect("lock");
+        let counted = put.find("if sign_in {").expect("counted");
+        assert!(locked < counted && counted < put.find("*access_slot =").expect("the token"));
+        assert_eq!(code.matches("self.sign_ins.fetch_add(").count(), 1);
     }
 
     /// The one timing table (lead 2026-11-19 21:39Z): the refresh's answer
@@ -5584,7 +6181,7 @@ mod retry_after_tests {
             restore.contains("ifself.signing_out()||"),
             "a restore during a Sign Out"
         );
-        let begin = flat("async fn begin_session(");
+        let begin = flat("async fn begin_session_if(");
         assert!(
             begin.contains("self.signing_out.store(false,Ordering::SeqCst);"),
             "a sign-in leaves the latch set"
@@ -5860,6 +6457,61 @@ mod retry_after_tests {
             holds_in_memory(&api, "b1", "s1").await,
             "the new session was cleared"
         );
+    }
+
+    /// MR-3300: a refusal that names why reports it, for Login's banner, and
+    /// is never read as a deleted account, a lost deletion before it or not.
+    /// Any other 401 reports no reason, and Login says the session expired.
+    #[tokio::test]
+    async fn a_refused_refresh_reports_why_the_server_ended_the_session() {
+        use crate::api::session_gate::{reported, StoredSession};
+        const LIMIT: &str =
+            r#"{"statusCode":401,"message":"m","error":"signed_out_session_limit"}"#;
+        const CONFLICT: &str =
+            r#"{"statusCode":401,"message":"m","error":"signed_out_device_conflict"}"#;
+        for (case, body, unconfirmed, reason) in [
+            ("limit", LIMIT, false, Some(SignedOutReason::SessionLimit)),
+            (
+                "limit after a lost deletion",
+                LIMIT,
+                true,
+                Some(SignedOutReason::SessionLimit),
+            ),
+            (
+                "conflict",
+                CONFLICT,
+                false,
+                Some(SignedOutReason::DeviceConflict),
+            ),
+            ("an ordinary 401", API_401, false, None),
+            ("a bare 401", "", false, None),
+        ] {
+            let _ = reported::take();
+            let api = BirdoApi::new();
+            api.set_tokens("a1".into(), "r1".into()).await;
+            if unconfirmed {
+                let lost = BirdoApi::classify_gdpr_delete_response(StatusCode::OK, "");
+                let _ = api.conclude_gdpr_delete(false, lost).await;
+                assert!(api.deletion_unconfirmed(), "{case}");
+            }
+            let server = Arc::new(ScriptedRefresh::default());
+            let keystore = Arc::new(Keystore::default());
+            let result = startup_refresh(
+                &api,
+                &server,
+                &keystore,
+                refresh_refused(401, body),
+                answered_now(),
+            )
+            .await;
+            assert!(result.is_err(), "{case}");
+            let reports = reported::take();
+            assert_eq!(reports.len(), 1, "{case}");
+            assert_eq!(reports[0].reason, reason, "{case}");
+            assert!(!reports[0].account_deleted, "{case}");
+            assert!(reports[0].expired.as_deref() == Some("a1"), "{case}");
+            assert!(reports[0].stored == StoredSession::Discard, "{case}");
+        }
     }
 
     /// MR-2517: a refresh refused after a deletion whose 2xx could not be read
@@ -6428,7 +7080,9 @@ mod sign_out_tests {
         let flat: String = once.split_whitespace().collect();
         assert!(flat.contains("access_token_usable(token.as_str(),unix_now())"));
         assert!(flat.contains("if!usable{returnErr(ApiError::NotAuthenticated);}"));
-        assert!(flat.contains("self.do_request::<T>(&method,path,body,true).await"));
+        assert!(
+            flat.contains("self.do_request::<T>(&method,path,body,Some(self.sign_ins())).await")
+        );
         for signature in [
             "async fn sign_out_request<",
             "pub async fn release_peer_for_sign_out(",
@@ -6495,7 +7149,7 @@ mod sign_out_tests {
         let flat = send.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains("refresh_token: std::mem::take(&mut *refresh_token),"));
         assert!(
-            flat.contains("Some(&payload), false,"),
+            flat.contains("Some(&payload), None,"),
             "the refresh token goes without a bearer"
         );
     }
@@ -6507,8 +7161,7 @@ mod sign_out_tests {
 #[cfg(test)]
 mod send_deletion_tests {
     use super::{
-        ApiError, BirdoApi, DeleteAccountResponse, GdprDeleteOutcome, DELETION_ANSWERED_LATE,
-        DELETION_NOT_SENT_AGAIN,
+        ApiError, BirdoApi, DeleteAccountResponse, GdprDeleteOutcome, DELETION_NOT_SENT_AGAIN,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
@@ -6726,7 +7379,7 @@ mod send_deletion_tests {
                 |lock| renew(&api, lock),
             )
             .await;
-        assert_eq!(told(outcome), DELETION_ANSWERED_LATE);
+        assert!(matches!(outcome, Err(ApiError::SessionReplaced)));
         assert_eq!(api.access_token_value().await.as_deref(), Some("b1"));
 
         let api = signed_in().await;
@@ -6768,11 +7421,443 @@ mod send_deletion_tests {
         }
         assert_eq!(code.matches(".send_gdpr_delete(").count(), 2);
         assert!(!fn_body("async fn send_gdpr_delete(").contains("access_token.read()"));
-        let begin = fn_body("async fn begin_session(");
-        let counted = begin
-            .find("self.sign_ins.fetch_add(1, Ordering::SeqCst);")
-            .expect("a sign-in counts itself");
-        let on_file = begin.find("self.set_tokens(").expect("its tokens");
-        assert!(counted < on_file);
+    }
+}
+
+/// The client against a server on 127.0.0.1 that answers from a script and
+/// writes down what it was sent. Nothing here reaches beyond this machine, and
+/// no answer of a script renews a session, so nothing reaches the keystore.
+#[cfg(test)]
+pub(crate) mod scripted {
+    use super::*;
+    use crate::api::connections::{counting::plain, NetworkPath};
+    pub(crate) use crate::api::sign_out::{test_jwt, unix_now};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// `METHOD /path` of one request, and the bearer token it carried.
+    pub(crate) type Sent = (String, Option<String>);
+
+    pub(crate) struct Server {
+        pub(crate) api: BirdoApi,
+        sent: Arc<Mutex<Vec<Sent>>>,
+    }
+
+    /// The client with `server`, a test's own on 127.0.0.1, in place of ours.
+    pub(crate) fn api_at(server: String) -> BirdoApi {
+        static PATH: NetworkPath = NetworkPath::new();
+        let mut api = BirdoApi::new();
+        api.client = HttpClient::Shared(PathClient::on(&PATH, plain));
+        api.test_server = Some(server);
+        api
+    }
+
+    impl Server {
+        /// Answers the first request with the first of `answers`, a status and
+        /// a body, and so on. One more than there are answers gets a 500.
+        pub(crate) async fn start(answers: &'static [(u16, &'static str)]) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = api_at(format!("http://{}", listener.local_addr().unwrap()));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&sent);
+            tokio::spawn(async move {
+                let mut answers = answers.iter();
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let Some(request) = read(&mut socket).await else {
+                        continue;
+                    };
+                    log.lock().unwrap().push(request);
+                    let (status, body) = answers.next().unwrap_or(&(500, ""));
+                    let answer = format!(
+                        "HTTP/1.1 {status} x\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            });
+            Self { api, sent }
+        }
+
+        pub(crate) fn sent(&self) -> Vec<Sent> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        /// Waits until `wanted` requests have arrived.
+        pub(crate) async fn is_asked(&self, wanted: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.sent().len() < wanted {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{:?}, not {wanted}", self.sent()));
+        }
+
+        /// Somebody signs in, and `access` is their token.
+        pub(crate) async fn is_signed_in_to(&self, access: &str) {
+            let refresh = format!("{access}-refresh");
+            self.api.put_tokens(access.into(), refresh, true).await;
+        }
+
+        /// What comes of `asked`, a request of the session `first`, when
+        /// `next` signs in before the app has acted on the answer to it.
+        pub(crate) async fn while_next_signs_in<T>(
+            &self,
+            asked: impl std::future::Future<Output = T>,
+        ) -> T {
+            let api = &self.api;
+            api.set_tokens("first".into(), "first-refresh".into()).await;
+            // A 401 waits for this lock before anything is made of it.
+            let renewing = api.refresh_lock.lock().await;
+            let next = async {
+                self.is_asked(1).await;
+                self.is_signed_in_to("next").await;
+                drop(renewing);
+            };
+            tokio::join!(asked, next).0
+        }
+    }
+
+    /// One whole request, its body included.
+    async fn read(socket: &mut TcpStream) -> Option<Sent> {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = socket.read(&mut chunk).await.ok().filter(|n| *n > 0)?;
+            request.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&request);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let header = |name: &str| {
+                head.lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.to_owned())
+            };
+            let length = header("content-length").map_or(0, |n| n.parse().unwrap());
+            if body.len() < length {
+                continue;
+            }
+            let line = head.lines().next()?.trim_end_matches(" HTTP/1.1");
+            let bearer = header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer ").map(str::to_owned));
+            return Some((line.to_owned(), bearer));
+        }
+    }
+
+    fn sent(line: &str, bearer: Option<&str>) -> Sent {
+        (line.to_owned(), bearer.map(str::to_owned))
+    }
+
+    /// The JWT guard's own answer to an access token that has run out.
+    pub(crate) const EXPIRED: (u16, &str) = (401, r#"{"statusCode":401,"message":"Unauthorized"}"#);
+
+    const WRONG_PASSWORD: (u16, &str) = (
+        401,
+        r#"{"statusCode":401,"message":"Invalid email or password"}"#,
+    );
+
+    /// An access token lasts an hour. The 401 after it asks for a new one with
+    /// the refresh token; only the server's refusal of THAT ends the session.
+    /// Here the refresh is answered with a 503: the session survives it.
+    #[tokio::test]
+    async fn a_401_asks_for_a_new_access_token() {
+        let server = Server::start(&[EXPIRED, (503, "")]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let failed = api.disconnect_vpn("key-1").await.unwrap_err();
+        assert!(!matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("DELETE /vpn/connections/key-1", Some("access")),
+                sent("POST /auth/refresh", None),
+            ]
+        );
+        assert!(api.refresh_token.read().await.is_some());
+    }
+
+    /// Without a refresh token the 401 is the answer, and nothing more is sent.
+    #[tokio::test]
+    async fn a_401_with_nothing_to_renew_it_with_is_the_answer() {
+        let server = Server::start(&[EXPIRED]).await;
+        let api = &server.api;
+        *api.access_token.write().await = Some(Zeroizing::new("access".into()));
+        let failed = api.disconnect_vpn("key-1").await.unwrap_err();
+        assert!(matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(server.sent().len(), 1);
+    }
+
+    /// The server takes a refresh token used twice for a stolen one and ends
+    /// every session of the account. So a request that waited while another
+    /// one renewed the session goes again with the new access token, and does
+    /// not renew it a second time.
+    #[tokio::test]
+    async fn a_renewal_that_another_request_made_is_not_made_again() {
+        let server = Server::start(&[EXPIRED, (200, "done")]).await;
+        let api = server.api.clone();
+        api.set_tokens("old".into(), "old-refresh".into()).await;
+        let renewing = api.refresh_lock.lock().await;
+        let asked = tokio::spawn({
+            let api = api.clone();
+            async move {
+                api.post_proof_checked(api.sign_ins(), "/proof", &serde_json::json!({}))
+                    .await
+            }
+        });
+        server.is_asked(1).await;
+        api.set_tokens("new".into(), "new-refresh".into()).await;
+        drop(renewing);
+        assert_eq!(asked.await.unwrap().unwrap(), "done");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /proof", Some("old")),
+                sent("POST /proof", Some("new")),
+            ]
+        );
+    }
+
+    /// Somebody else has signed in by the time a request's 401 is answered.
+    /// Their token does not send it again: it was not theirs.
+    #[tokio::test]
+    async fn a_request_does_not_go_again_for_the_next_sign_in() {
+        let server = Server::start(&[EXPIRED, (200, "{}")]).await;
+        let asked = server.api.disconnect_vpn("key-1");
+        let failed = server.while_next_signs_in(asked).await.unwrap_err();
+        assert!(matches!(failed, ApiError::SessionReplaced), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [sent("DELETE /vpn/connections/key-1", Some("first"))]
+        );
+    }
+
+    /// The new access token can be refused as well: then this request renews
+    /// the session in its turn.
+    #[tokio::test]
+    async fn a_token_that_another_request_renewed_can_run_out_too() {
+        let server = Server::start(&[EXPIRED, EXPIRED, (503, "")]).await;
+        let api = server.api.clone();
+        api.set_tokens("old".into(), "old-refresh".into()).await;
+        let renewing = api.refresh_lock.lock().await;
+        let asked = tokio::spawn({
+            let api = api.clone();
+            async move { api.disconnect_vpn("key-1").await }
+        });
+        server.is_asked(1).await;
+        api.set_tokens("new".into(), "new-refresh".into()).await;
+        drop(renewing);
+        let failed = asked.await.unwrap().unwrap_err();
+        assert!(!matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("DELETE /vpn/connections/key-1", Some("old")),
+                sent("DELETE /vpn/connections/key-1", Some("new")),
+                sent("POST /auth/refresh", None),
+            ]
+        );
+    }
+
+    /// A request that carries a proof renews the session as any other does.
+    #[tokio::test]
+    async fn a_proof_sent_with_an_old_token_asks_for_a_new_one() {
+        let server = Server::start(&[EXPIRED, (503, "")]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let failed = api
+            .post_proof_checked(api.sign_ins(), "/proof", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(!matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /proof", Some("access")),
+                sent("POST /auth/refresh", None),
+            ]
+        );
+    }
+
+    /// What belongs to an account is asked for with its token. A release that
+    /// went without one left the device's slot taken.
+    #[tokio::test]
+    async fn what_belongs_to_the_account_carries_its_token() {
+        let server = Server::start(&[(200, "{}"), (200, "{}")]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        api.disconnect_vpn("key-1").await.unwrap();
+        api.delete_port_forward("forward-1").await.unwrap();
+        assert_eq!(
+            server.sent(),
+            [
+                sent("DELETE /vpn/connections/key-1", Some("access")),
+                sent("DELETE /vpn/port-forwards/forward-1", Some("access")),
+            ]
+        );
+    }
+
+    /// The connect limit of one server, as the API answers it.
+    const BUSY_SERVER: (u16, &str) = (
+        429,
+        r#"{"statusCode":429,"message":"This server is busy. Please try again shortly or pick another location.","error":"TOO_MANY_REQUESTS","timestamp":"2026-12-24T09:00:00.000Z","path":"/vpn/connect"}"#,
+    );
+
+    /// MR-3654: only the server's sentence says that another location would
+    /// work at once. Both connects keep it, and the next one is not held back. The same
+    /// answer to any other request reads as before.
+    #[tokio::test]
+    async fn both_connects_keep_the_sentence_of_their_own_limits() {
+        let server = Server::start(&[BUSY_SERVER; 4]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let told = |error: ApiError| {
+            serde_json::to_value(crate::commands::ipc_error::IpcError::from_api(&error)).unwrap()
+        };
+        let one = build_connect_request("a", "d", None, None, None, None, None, false, None);
+        let pair =
+            build_multi_hop_request("a", "b", "d", "k", false, None, false, None, false, None);
+        for refused in [
+            api.post_connect_request(&one).await.map(drop),
+            api.post_connect_request(&one).await.map(drop),
+            api.post_multi_hop_request(&pair).await.map(drop),
+        ] {
+            let told = told(refused.unwrap_err());
+            let sentence =
+                "This server is busy. Please try again shortly or pick another location.";
+            assert_eq!(told["message"], sentence);
+            assert_eq!(told["server_sentence"], sentence);
+            assert_eq!(told["code"], "rate_limited");
+        }
+        let told = told(api.disconnect_vpn("key-1").await.unwrap_err());
+        assert_eq!(told["message"], "Too many attempts. Please wait a moment.");
+        assert!(told.get("server_sentence").is_none(), "{told}");
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /vpn/connect", Some("access")),
+                sent("POST /vpn/connect", Some("access")),
+                sent("POST /vpn/multi-hop/connect", Some("access")),
+                sent("DELETE /vpn/connections/key-1", Some("access")),
+            ]
+        );
+    }
+
+    /// The same for all that the app reads for the account, and for a connect
+    /// over two servers. What comes back does not matter here.
+    #[tokio::test]
+    async fn every_read_for_the_account_carries_its_token() {
+        let server = Server::start(&[(200, "{}"); 9]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let _ = api.get_profile().await;
+        let _ = api.get_subscription().await;
+        let _ = api.get_usage_stats().await;
+        let _ = api.get_servers().await;
+        let _ = api.get_multi_hop_routes().await;
+        let _ = api.get_port_forwards().await;
+        let _ = api.deletion_preflight().await;
+        let _ = api.export_user_data().await;
+        let _ = api
+            .connect_multi_hop(
+                "entry", "exit", "device", "key", false, None, false, None, false, None,
+            )
+            .await;
+        let sent = server.sent();
+        assert!(sent.len() >= 9, "{sent:?}");
+        for (line, bearer) in &sent {
+            assert_eq!(bearer.as_deref(), Some("access"), "{line}");
+        }
+    }
+
+    /// A deletion with a wrong password: the server's refusal is the answer.
+    /// It is sent once, nothing is renewed, and the user stays signed in, so
+    /// the right password can follow. The command ends the VPN session only
+    /// after an `Ok` from here
+    /// (`deletion_disconnects_only_after_the_server_confirmed`).
+    #[tokio::test]
+    async fn a_wrong_password_deletes_nothing_and_ends_nothing() {
+        const REFUSED: (u16, &str) = (
+            401,
+            r#"{"statusCode":401,"message":"Incorrect password","error":"Unauthorized","details":{"stepUp":["password"]}}"#,
+        );
+        let server = Server::start(&[REFUSED, (200, r#"{"success":true}"#)]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        let refused = api.delete_account("wrong", None, None, None, None).await;
+        assert!(
+            matches!(&refused, Err(ApiError::Rejected { status: 401, message })
+                if message == "Incorrect password"),
+            "{refused:?}"
+        );
+        let deletion = sent("DELETE /api/v1/gdpr/delete", Some("access"));
+        assert_eq!(server.sent(), std::slice::from_ref(&deletion));
+        assert!(api.is_authenticated().await);
+        assert!(api.refresh_token.read().await.is_some());
+
+        let deleted = api.delete_account("right", None, None, None, None).await;
+        assert!(
+            matches!(&deleted, Ok(AccountDeletion::Deleted(_))),
+            "{deleted:?}"
+        );
+        assert_eq!(server.sent(), [deletion.clone(), deletion]);
+        assert!(!api.is_authenticated().await);
+    }
+
+    /// A sign-in has no token yet: it is sent without one, once.
+    #[tokio::test]
+    async fn a_sign_in_needs_no_token() {
+        let server = Server::start(&[WRONG_PASSWORD, WRONG_PASSWORD]).await;
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let quiet = || Arc::new(|_: u32, _: u64| {});
+        let failed = server
+            .api
+            .login("u@example.com", "wrong", cancel(), quiet())
+            .await
+            .unwrap_err();
+        assert!(matches!(failed, ApiError::Unauthorized), "{failed:?}");
+        server
+            .api
+            .login_anonymous("0", None, "device", cancel(), quiet())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            server.sent(),
+            [
+                sent("POST /auth/login/desktop", None),
+                sent("POST /auth/login/anonymous", None),
+            ]
+        );
+    }
+
+    /// MR-2335: a pending deletion or change of the account can be taken back
+    /// for a day. The answer says whether it was still there, and an id that
+    /// cannot be one is not sent.
+    #[tokio::test]
+    async fn a_pending_change_can_be_taken_back() {
+        const GONE: (u16, &str) = (404, r#"{"error":"pending_change_not_found"}"#);
+        let server = Server::start(&[(200, "{}"), GONE]).await;
+        let api = &server.api;
+        api.set_tokens("access".into(), "refresh".into()).await;
+        assert!(api.cancel_pending_change("own-1").await.unwrap());
+        assert!(!api.cancel_pending_change("own-1").await.unwrap());
+        api.cancel_pending_change("../me").await.unwrap_err();
+        let cancelled = sent("POST /auth/pending-changes/own-1/cancel", Some("access"));
+        assert_eq!(server.sent(), [cancelled.clone(), cancelled]);
+    }
+
+    /// MR-2613 (D-6): the session a refresh renewed after its Sign Out is
+    /// ended on the server, by a task nobody waits for.
+    #[tokio::test]
+    async fn a_session_renewed_after_its_sign_out_is_ended() {
+        let server = Server::start(&[(200, "{}")]).await;
+        server
+            .api
+            .revoke_late_rotation(Zeroizing::new("late".to_owned()));
+        server.is_asked(1).await;
+        assert_eq!(server.sent(), [sent("POST /auth/logout", None)]);
     }
 }

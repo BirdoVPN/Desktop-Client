@@ -323,6 +323,63 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked --no-fail-fast --lib --test privacy_pins
 
+      # A session's routes, set on this host by the app's own code. Both tests
+      # need an administrator, which the runner is. This starts the test
+      # program that the step above has built: one more cargo call would
+      # compile the crate again (see there). Two tests, both required: an
+      # --ignored filter that matches nothing still exits 0.
+      - name: Session-route tests (Windows, administrator)
+        working-directory: src-tauri
+        run: |
+          $test = (Get-Item target/debug/deps/birdo_vpn_desktop_lib-*.exe).FullName
+          $out = & $test endpoint_route_tests --ignored --nocapture --test-threads=1 2>&1 | Out-String
+          $rc = $LASTEXITCODE
+          Write-Host $out
+          if ($rc -ne 0 -or $out -notmatch 'test result: ok\. 2 passed') {
+            Write-Host "::error::the Windows session-route tests failed or did not both run (exit $rc)"
+            exit 1
+          }
+
+      # MR-3225: the packet path on the REAL Wintun driver. This runner is a
+      # throw-away Windows machine whose user is an administrator, so the
+      # tests can create an adapter of their own and disable it. No route,
+      # address or DNS server is set on it. The unit tests above have no
+      # adapter at all.
+      - name: Fetch wintun.dll at release.yml's pin
+        run: |
+          $rel = (Get-Content -Raw -LiteralPath .github/workflows/release.yml) -replace "`r", ''
+          function Pin([string]$pattern, [string]$what) {
+            $m = [regex]::Matches($rel, $pattern, 'Multiline')
+            if ($m.Count -ne 1) { throw "release.yml: expected one $what, found $($m.Count)" }
+            return $m[0].Groups[1].Value
+          }
+          $url = Pin '^\s*\$wintunUrl = "(https://[^"]+\.zip)"$' 'Wintun URL'
+          $sha = Pin '^\s*\$expectedSha = "([0-9a-f]{64})"$' 'Wintun SHA-256'
+          $zip = "$env:RUNNER_TEMP\wintun.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRetryCount 4 -RetryIntervalSec 10
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sha) { throw "SHA-256 mismatch for ${url}: expected $sha, got $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\wintun"
+          $dll = "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll"
+          if (-not (Test-Path -LiteralPath $dll)) { throw "no amd64 wintun.dll in the archive" }
+          "BIRDO_TEST_WINTUN_DLL=$dll" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # The test program that the unit test step just built, started directly:
+      # one more cargo call would compile the crate again (see above).
+      - name: Lose a real tunnel adapter (MR-3225)
+        working-directory: src-tauri
+        run: |
+          $exe = Get-ChildItem target/debug/deps/birdo_vpn_desktop_lib-*.exe |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+          if (-not $exe) { throw "the unit test program is not there" }
+          & $exe.FullName real_adapter_ --ignored --nocapture --test-threads=1 |
+            Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 0) { throw "the adapter tests exited $LASTEXITCODE" }
+          # Two tests, both required: a filter that matches nothing exits 0.
+          if (-not ($out -match 'test result: ok\. 2 passed')) {
+            throw "the two adapter tests did not both run"
+          }
+
   # Cross-platform compile guard. The Windows jobs above only compile the
   # Windows cfg branches, so Linux/macOS-only code (`#[cfg(target_os = ...)]`
   # blocks, and shared code that calls Windows-only modules like vpn::wfp) was
@@ -577,14 +634,31 @@ jobs:
           # on that same aarch64 path. The Linux leg is x86_64, as Windows is.
           # AUD-DESK-08: and hostname_relay_tests (session.rs), whose
           # apply_relay_permit has a macOS/Linux half the Windows job compiles
-          # out: a host-name relay is refused before the permit moves.
+          # out: a host-name relay is refused before the permit moves. And
+          # held_relay_tests beside it: the permit a kept session goes by.
           # MR-688: and macOS only, network_events' macos_route_tests (the
           # default route read from the routing table is the one
           # `route -n get default` reports, and reads as online), a
           # #[cfg(all(test, target_os = "macos"))] module no other job builds.
+          # MR-3329: and block_record and running_copy, compiled on Linux and
+          # macOS only: the kill switch's record and the running copy's lock.
+          # And on Linux general_dns::tests: a typed-in home name server as the
+          # machine's general one. And dns_refusal::tests: what the
+          # DNS guard holds is refused at once.
+          # And name_watch_tests: the watch for another program that answers
+          # website names, which reads another list on each system.
+          # And on Linux manager::tests: the test that counts the
+          # connections before and after a connect is compiled there only.
+          # MR-3661: and update_resume, for its #[cfg(unix)] tests: a record of
+          # root's that a run as the user leaves alone when it quits.
+          # kept_tunnel_tests and lost_route_tests, Linux only, over a real
+          # WireGuard session, and network_events::tests, for the reading of
+          # Linux's own route table: no other job builds those.
+          # And os_events, killswitch's switch_tests, settings and auto_reconnect:
+          # each has tests that Windows does not compile.
           # Space-separated: libtest
           # runs every test matching ANY of the filters after `--`.
-          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests macos_route_tests' || 'resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests log_retention::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests' }}
+          FILTER: ${{ matrix.os == 'macos' && 'dns_journal_restore_tests endpoint_route_tests owned_route_tests utun_fd_tests utun_write_tests log_retention::tests update_resume::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests birdo_pq::acvp hostname_relay_tests held_relay_tests macos_route_tests block_record::tests running_copy::tests name_watch_tests' || 'manager::tests resolv_conf_restore_tests tun_read_tests owned_route_tests dns_hold_tests general_dns::tests dns_refusal::tests log_retention::tests update_resume::tests file_log::tests safe_fs::tests xray::tests app_permission_tests navigation_guard::tests route_journal::tests root_write_tests app_data_removal::tests quit_signals::tests clipboard::tests webview2::tests birdo_pq::tests hostname_relay_tests held_relay_tests block_record::tests running_copy::tests name_watch_tests kept_tunnel_tests lost_route_tests network_events::tests os_events::tests switch_tests settings::tests auto_reconnect::tests tray::tests accessibility_bus::tests' }}
           # The cfg-gated file those tests live in.
           SRC: ${{ matrix.os == 'macos' && 'src/vpn/tunnel_macos.rs' || 'src/vpn/tunnel_linux.rs' }}
           # Every test module in $SRC that some step of THIS job executes -
@@ -688,7 +762,8 @@ jobs:
           # fifth parses the IPv6 leak block with every shape of the server
           # switch's DNS hold in it (the full ruleset loading this runner's
           # real com.apple anchor file) and checks pf's printout puts the
-          # hold ahead of every filter anchor and every pass. Five tests,
+          # hold ahead of every filter anchor and every pass; a sixth does so
+          # for the line that leaves website names to the tunnel. Six tests,
           # all required: an --ignored filter that matches nothing still exits 0.
           echo "── pfctl -nv: the generated kill-switch block-all"
           out=$(sudo -E "$(command -v cargo)" test --lib pfctl_parse_tests -- --ignored --nocapture --test-threads=1) || {
@@ -699,8 +774,8 @@ jobs:
           echo "$out"
           # A here-string, not `echo | grep -q`: under pipefail grep -q's early
           # exit can SIGPIPE the writer and turn a pass into a failure.
-          if ! grep -qE 'test result: ok\. 5 passed' <<<"$out"; then
-            echo "::error::pfctl_parse_tests did not run all five tests"
+          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
+            echo "::error::pfctl_parse_tests did not run all six tests"
             exit 1
           fi
 
@@ -726,10 +801,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Ten tests, all required: a filter that matches nothing still
+          # Twelve tests, all required: a filter that matches nothing still
           # exits 0.
-          if ! grep -qE 'test result: ok\. 10 passed' <<<"$out"; then
-            echo "::error::ipv6_leak_block_tests did not run all ten tests"
+          if ! grep -qE 'test result: ok\. 12 passed' <<<"$out"; then
+            echo "::error::ipv6_leak_block_tests did not run all twelve tests"
             exit 1
           fi
 
@@ -787,7 +862,9 @@ jobs:
       # prefixes (TEST-NET-2 through a second utun) and its unwind removes the
       # endpoint route it pinned, and a dropped tunnel removes it too. A Stealth
       # session, whose WireGuard endpoint is a local proxy, keeps the relay that
-      # the proxy dials outside its own routes. Six tests, all required.
+      # the proxy dials outside its own routes. The VPN's own private name server
+      # stays in the tunnel with Local Network Sharing on. Seven tests, all
+      # required.
       - name: Endpoint-route + route-ownership tests (macOS, root)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
         working-directory: src-tauri
@@ -799,8 +876,70 @@ jobs:
             exit 1
           }
           echo "$out"
-          if ! grep -qE 'test result: ok\. 6 passed' <<<"$out"; then
+          if ! grep -qE 'test result: ok\. 7 passed' <<<"$out"; then
             echo "::error::the macOS endpoint-route root tests did not all run"
+            exit 1
+          fi
+
+      # pf itself with a session's rules in it, for a few seconds: the name
+      # server of this runner's own network no longer answers, because nobody
+      # has entered it. It answers once the user has, and after the session.
+      # One test, required.
+      - name: Website names only through the tunnel (macOS, root)
+        if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib pf_names_tests -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::pf_names_tests failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
+            echo "::error::pf_names_tests did not run"
+            exit 1
+          fi
+
+      # The kill switch's block itself, for a second or two: a connection that
+      # was open before it goes on, both one on this runner and one to the
+      # address that stands for the relay. The runner's own connections wait that
+      # long. Afterwards the network has to be back. One test, required.
+      - name: Open connections under the kill switch (macOS, root)
+        if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'macos'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib pf_open_connection_tests -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::pf_open_connection_tests failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
+            echo "::error::pf_open_connection_tests did not run"
+            exit 1
+          fi
+
+      # The watch for another program that answers website names, on the
+      # runner's own name service: a second one is added the way another VPN
+      # does it (macOS: a name service for every name; Linux: a tunnel that
+      # claims every name in systemd-resolved) and taken away again, and the
+      # watch says so both times. The Windows job does the same with a name
+      # resolution policy rule, in its `cargo test`. One test, required.
+      - name: Another program that answers website names is seen (Linux + macOS, root)
+        if: (success() || failure()) && steps.clippy.outcome == 'success'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          out=$(sudo -E "$(command -v cargo)" test --locked --lib name_watch_tests -- --ignored --nocapture --test-threads=1) || {
+            echo "$out"
+            echo "::error::name_watch_tests failed"
+            exit 1
+          }
+          echo "$out"
+          if ! grep -qE 'test result: ok\. 1 passed' <<<"$out"; then
+            echo "::error::the root test of name_watch_tests did not run"
             exit 1
           fi
 
@@ -845,12 +984,18 @@ jobs:
       # everything installed, or one that fails, leaves no birdo0 and no route
       # of ours - with a control that suppresses Drop to prove the probe sees
       # a leaked device. Bug B: a start that fails because another VPN owns
-      # 0.0.0.0/1 + 128.0.0.0/1 leaves that VPN's routes alone. MR-2018: a
+      # 0.0.0.0/1 + 128.0.0.0/1 leaves that VPN's routes alone. The
+      # VPN's own name server on a private address is asked through birdo0,
+      # whatever else leads there: Local Network Sharing, a route of the
+      # network's own, or the router. MR-2018: a
       # symlinked /etc/resolv.conf is the same symlink after a disconnect and
       # after the journal-driven crash recovery. MR-740: the endpoint route a
       # killed session left via the uplink is removed by the next start's
       # recovery. MR-2051: an endpoint route an earlier session left exactly
-      # as a start adds it is taken as ours and removed at the disconnect.
+      # as a start adds it is taken as ours and removed at the disconnect. A
+      # route that NetworkManager put in the place of ours stays there, and one
+      # that a disconnect could not delete goes before the next handshake. A
+      # default route without a gateway (PPPoE) is enough to connect.
       # MR-2040: an idle tunnel reads birdo0 under 10 times a second and does
       # not wake in a loop (the old loop: ~200 reads, ~712 wakeups a second),
       # and a packet the relay sends down the tunnel is decrypted onto birdo0.
@@ -867,15 +1012,32 @@ jobs:
       # was routed there), and a Stealth switch, whose WireGuard endpoint is a
       # local proxy, reaches its upstream relay through the hold (the
       # upstream sits behind a veth pair in a namespace of its own, so the
-      # hold judges it as a real relay). A session, with Stealth and without,
-      # carries data there and back to a relay that only the default route
-      # leads to, as every real relay. The tests refuse to run outside that
-      # namespace.
+      # hold judges it as a real relay). With the kill switch's block-all up, a
+      # guest of the machine (a container, a virtual machine, a hotspot's
+      # client: a namespace behind a veth pair) gets out through birdo0, and
+      # past it only to the local network, without its DNS and with sharing on.
+      # With the kill switch off, the IPv6 leak block and a server switch's
+      # hold reach the guest's packets as they do the machine's own, and the
+      # guest is back on every way out once they are lifted. With it on, the
+      # relay the block was last given answers and the one before it does not.
+      # A session, with Stealth and without, carries data there and back to a
+      # relay that only the default route leads to, as every real relay.
+      # With the kill switch off, no lookup to the uplink's own router
+      # leaves during a session, this machine's or a guest's, except to a name
+      # server the user typed in there; with it on, none leaves through the
+      # block while no tunnel is up, Local Network Sharing on.
+      # With systemd-resolved, that typed-in server is the machine's
+      # general one during the session, and no longer after a disconnect, a
+      # failed start or a killed session.
+      # The tests refuse to run outside that namespace.
       - name: Tunnel teardown tests (Linux, root, private net+mount namespace)
         if: (success() || failure()) && steps.clippy.outcome == 'success' && matrix.os == 'linux'
         working-directory: src-tauri
         run: |
           set -euo pipefail
+          # As on a machine with Docker, where lookups between two containers
+          # pass iptables: a name server in one is still asked in a session.
+          sudo modprobe br_netfilter || true
           out=$(sudo -E unshare --net --mount --fork --propagation private \
             bash ../scripts/ci/linux-netns-tests.sh "$(command -v cargo)") || {
             echo "$out"
@@ -883,10 +1045,10 @@ jobs:
             exit 1
           }
           echo "$out"
-          # Nineteen tests, all required: an --ignored filter that matches
+          # Forty-five tests, all required: an --ignored filter that matches
           # nothing still exits 0.
-          if ! grep -qE 'test result: ok\. 19 passed' <<<"$out"; then
-            echo "::error::netns_teardown_tests did not run all nineteen tests"
+          if ! grep -qE 'test result: ok\. 45 passed' <<<"$out"; then
+            echo "::error::netns_teardown_tests did not run all forty-five tests"
             exit 1
           fi
 

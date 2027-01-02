@@ -13,7 +13,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import type { Server } from '@/store/app-store';
-import { nextServer, type SelectionOrigin } from './server-choice';
+import { nextServer, pairFault, type SelectionOrigin } from './server-choice';
 
 const node = (id: string, extra: Partial<Server> = {}): Server => ({
   id,
@@ -45,6 +45,21 @@ const FLEET = [
   node('tyo', { countryCode: 'JP', city: 'Tokyo', load: 50 }),
   node('yyz', { countryCode: 'CA', city: 'Toronto', load: 55 }),
 ];
+
+describe('a Multi-Hop pair is two servers in two countries', () => {
+  const at = (id: string, countryCode: string) => node(id, { countryCode });
+  it.each([
+    ['two countries', at('ams', 'NL'), at('lon', 'GB'), null],
+    ['one country', at('nyc', 'US'), at('lax', 'US'), 'same-country'],
+    ['one country, written in two ways', at('nyc', 'US'), at('lax', 'us '), 'same-country'],
+    ['one server twice', at('ams', 'NL'), at('ams', 'NL'), 'same-server'],
+    ['two servers without a country', at('x', ''), at('y', ' '), null],
+    ['one of them without a country', at('x', ''), at('nyc', 'US'), null],
+  ])('%s', (_name, one, other, fault) => {
+    expect(pairFault(one, other)).toBe(fault);
+    expect(pairFault(other, one)).toBe(fault);
+  });
+});
 
 describe('the same city first, whoever chose', () => {
   it.each(ORIGINS)('%s: the least-loaded usable server in the same city', (origin) => {

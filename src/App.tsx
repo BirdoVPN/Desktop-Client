@@ -5,6 +5,7 @@ import { ConsentScreen } from '@/components/ConsentScreen';
 import { Login } from '@/components/Login';
 import { AppShell } from '@/components/AppShell';
 import { OfflineBanner } from '@/components/OfflineBanner';
+import { HeldBlock } from '@/components/HeldBlock';
 import { LinuxUpdateNotice } from '@/components/LinuxUpdateNotice';
 import { PixelCanvas } from '@/components/PixelCanvas';
 import { TitleBar } from '@/components/TitleBar';
@@ -14,9 +15,11 @@ import { NoticeHost } from '@/components/NoticeHost';
 import { OldVersionLeftDialog } from '@/components/OldVersionLeftDialog';
 import { MODAL_ROOT_ID } from '@/components/birdo/Dialog';
 import { UpdateRequired, type RequiredUpdate } from '@/components/UpdateRequired';
-import { VpnSessionController } from '@/session/controller';
+import { SessionEndListener, VpnSessionController } from '@/session/controller';
 import { endSession } from '@/session/session';
 import { checkForUpdates } from '@/session/updater';
+import { watchVpnEndedWithSignIn } from '@/session/vpn-ended';
+import { askingSession } from '@/lib/asking-session';
 import { applyWindowPlacement } from '@/lib/window-placement';
 import { installBrowserShortcutGuard } from '@/lib/keyboard';
 import { motion as motionTokens } from '@/lib/birdo-theme';
@@ -90,6 +93,10 @@ function App() {
       unlisten.then((fn) => fn()).catch(() => {});
     };
   }, []);
+
+  // Here and not in the session controller, which is gone when the
+  // window has gone to Login before Rust is done (`expireSession`).
+  useEffect(() => watchVpnEndedWithSignIn(), []);
 
   // Hide App Contents (the biometric cover). It covers the SCREEN only: the
   // session controller below keeps running behind it, so the VPN — including
@@ -263,8 +270,10 @@ function App() {
     if (!isAuthenticated || accountEmail || identityAttempt >= 3) return;
     const delayMs = 4000 * 2 ** identityAttempt;
     const timer = setTimeout(async () => {
+      const stillSignedIn = askingSession();
       try {
         const st = await invoke<AuthStateIdentity>('get_auth_state');
+        if (!stillSignedIn()) return;
         if (st && st.is_authenticated === false) {
           endSession('expired');
           return;
@@ -445,6 +454,10 @@ function App() {
             the frameless window's only controls with it (W2-044). */}
         <TitleBar />
 
+        {/* Why a session ended, whether or not anybody is signed in by the
+            time Rust says so (MR-3300). */}
+        <SessionEndListener />
+
         {/* The session controller runs for the whole signed-in session —
             under the biometric cover and the version wall too — so the VPN
             is watched and driven whatever the screen shows (W2-001). */}
@@ -455,6 +468,14 @@ function App() {
             bottom navigation out of the window (W2-021). */}
         <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
           <OfflineBanner />
+          {/* Over every screen, the biometric cover included: a block the last
+              run left keeps this Mac offline whichever is up (MR-3329). */}
+          <HeldBlock
+            signedIn={isAuthenticated && hasAcceptedConsent}
+            canConnect={
+              isAuthenticated && hasAcceptedConsent && !initializing && bioLock === 'open' && !requiredUpdate
+            }
+          />
           {/* A-M50: Linux has no updater feed; Rust asks GitHub Releases. Not before consent. */}
           {hasAcceptedConsent && !requiredUpdate && <LinuxUpdateNotice />}
           <div className="relative min-h-0 flex-1">
@@ -476,7 +497,7 @@ function App() {
               </AnimatePresence>
             </ErrorBoundary>
           </div>
-          <NoticeHost />
+          <NoticeHost held={bioLock !== 'open'} />
           {/* MR-3065: the installer could not remove an older version. Once,
               on every screen: it is about the install, not the session. Not
               over the biometric cover, which nothing may show through. */}

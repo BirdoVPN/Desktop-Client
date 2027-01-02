@@ -34,16 +34,19 @@ import { UpdateChecker } from '@/components/UpdateChecker';
 import { defaultSettings, useAppStore } from '@/store/app-store';
 import {
   cancelUpdateWait,
+  checkForUpdates,
   heldUpdateStep,
   installUpdate,
   resetUpdater,
+  UPDATE_BLOCKED_HINT,
+  UPDATE_CHECK_FAILED_COPY,
   UPDATE_DOWNLOAD_FAILED_COPY,
   UPDATE_INSTALL_FAILED_COPY,
   UPDATE_WAITING_COPY,
   useUpdater,
 } from '@/session/updater';
 import { loadSubscription, resetSessionData } from '@/session/session-data';
-import { planDateLine, type PlanDates } from '@/screens/profile/ProfileCards';
+import { failedPaymentNote, planDateLine, type PlanDates } from '@/screens/profile/ProfileCards';
 
 vi.mock('@tauri-apps/api/core');
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
@@ -401,6 +404,8 @@ describe('Profile', () => {
       ['an older server without renews', { nextBillingDate: NEXT }, 'Renews Jan 31, 2099'],
       ['a plan set to end', { nextBillingDate: END, cancelAtPeriodEnd: true, renews: false }, 'Access until Feb 10, 2099'],
       ['a voucher, referral, grant or crypto plan', { nextBillingDate: END, renews: false }, 'Access until Feb 10, 2099'],
+      ['a store plan whose payment failed (MR-3307)', { nextBillingDate: END, renews: false, inGracePeriod: true }, 'Access until Feb 10, 2099'],
+      ['the same without a word about renewing (MR-3307)', { nextBillingDate: END, inGracePeriod: true }, 'Access until Feb 10, 2099'],
       ['a plan that neither renews nor is set to end', { accountStatus: 'unknown', nextBillingDate: END }, 'Expires Feb 10, 2099'],
       ['a server older than web #1185: expiresAt', {}, 'Renews Feb 10, 2099'],
       ['a server older than web #1185, a plan not active: as before', { accountStatus: 'unknown' }, 'Access until Feb 10, 2099'],
@@ -422,6 +427,74 @@ describe('Profile', () => {
       expect(line({ creditDays: 0 })).toBeNull();
       expect(line({ creditDays: null })).toBeNull();
       expect(line({ plan: 'RECON', creditDays: 10 })).toBeNull();
+    });
+  });
+
+  // MR-3307: a store that could not take the payment goes on trying; the plan
+  // works until its date. It does not say "Renews", and "Access until" comes
+  // with the reason.
+  describe('a store payment that failed (MR-3307)', () => {
+    const END = '2099-02-10T12:00:00.000Z';
+    const answer = (over: Record<string, unknown>) =>
+      mockedInvoke.mockImplementation(async (cmd: string) =>
+        cmd === 'get_subscription_status'
+          ? {
+              plan: 'operative',
+              status: 'active',
+              expiresAt: END,
+              nextBillingDate: END,
+              cancelAtPeriodEnd: false,
+              renews: false,
+              creditDays: null,
+              accessUntil: null,
+              devicesUsed: 1,
+              devicesLimit: 5,
+              bandwidthLimit: null,
+              ...over,
+            }
+          : undefined,
+      );
+
+    it.each([
+      ['GOOGLE_PLAY', /^Payment failed\. Google Play will try again\. .* in the Play Store under /],
+      ['APPLE_APP_STORE', /^Payment failed\. Apple will try again\. .* Apple Account /],
+    ])('from %s is named, with the date and what to do', async (source, note) => {
+      answer({ inGracePeriod: true, source });
+      await loadSubscription(true);
+      render(<Profile />);
+      expect(screen.getByText('Access until Feb 10, 2099')).toBeInTheDocument();
+      expect(screen.getByText(note)).toBeInTheDocument();
+      expect(screen.getAllByText(/Payment failed/)).toHaveLength(1);
+      expect(document.body.textContent).not.toMatch(/Renews/);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['the store took the payment', { inGracePeriod: false, source: 'GOOGLE_PLAY', renews: true }],
+      ['an older server says nothing about it', {}],
+      ['the server names no store', { inGracePeriod: true }],
+      ['the plan was bought on the website', { inGracePeriod: true, source: 'WEB' }],
+    ])('nothing is said when %s', async (_name, over) => {
+      answer(over);
+      await loadSubscription(true);
+      render(<Profile />);
+      expect(screen.getByText(/^(Renews|Access until) Feb 10, 2099$/)).toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(/Payment failed/);
+    });
+
+    it('is not told any more once its date has passed, or for a plan that is over', () => {
+      const failed: PlanDates = {
+        plan: 'OPERATIVE',
+        accountStatus: 'active',
+        expiresAt: END,
+        nextBillingDate: END,
+        renews: false,
+        inGracePeriod: true,
+        planSource: 'GOOGLE_PLAY',
+      };
+      expect(failedPaymentNote(failed, Date.parse('2099-02-09T00:00:00.000Z'))).toMatch(/^Payment failed/);
+      expect(failedPaymentNote(failed, Date.parse('2099-02-11T00:00:00.000Z'))).toBeNull();
+      expect(failedPaymentNote({ ...failed, accountStatus: 'expired' }, Date.parse('2099-02-09T00:00:00.000Z'))).toBeNull();
+      expect(failedPaymentNote({ ...failed, nextBillingDate: null }, Date.parse('2099-02-09T00:00:00.000Z'))).toBeNull();
     });
   });
 
@@ -750,10 +823,70 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
     await waitFor(() => expect(callsTo('disconnect_vpn')).toHaveLength(1));
   });
 
-  it('with no tunnel, there is nothing to disconnect', () => {
+  it('with no tunnel it says so, and there is nothing to disconnect', () => {
     render(<UpdateRequired info={{}} />);
+    expect(screen.getByText("You're not connected")).toBeInTheDocument();
     expect(screen.queryByText("You're still connected")).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Disconnect' })).not.toBeInTheDocument();
     expect(screen.getByText('This version of BirdoVPN is no longer supported. Update to keep connecting.')).toBeInTheDocument();
+  });
+
+  it('a block or a re-dial is called that, and can still be ended', async () => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true });
+    useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
+    render(<UpdateRequired info={{}} />);
+    const says = (heading: string, detail: string) => {
+      expect(screen.getByText(heading)).toBeInTheDocument();
+      expect(screen.getByText(detail)).toBeInTheDocument();
+    };
+    says("You're not connected", 'Kill Switch — all traffic blocked. Installing the update lifts the block.');
+    expect(screen.queryByText("You're still connected")).not.toBeInTheDocument();
+
+    act(() => useAppStore.setState({ connectionState: 'reconnecting', killSwitchBlocking: false }));
+    const endsSession = 'Installing the update disconnects the VPN and lifts any Kill Switch block.';
+    says("You're not connected", `Reconnecting… ${endsSession}`);
+    // The block stays up behind a tunnel on macOS and Linux.
+    act(() => useAppStore.setState({ connectionState: 'connected', killSwitchBlocking: true }));
+    says("You're still connected", `Protected. ${endsSession}`);
+
+    act(() => useAppStore.setState({ connectionState: 'error' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
+    await waitFor(() => expect(callsTo('disconnect_vpn')).toHaveLength(1));
+  });
+
+  it('asks before installing while only the block is up, and says the block goes', async () => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true });
+    useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === 'check_for_updates' ? { version: '9.9.9', currentVersion: '1.0.0' } : undefined,
+    );
+    render(<UpdateChecker />);
+    await userEvent.click(await screen.findByRole('button', { name: /Download|Install and restart/ }));
+    expect(screen.getByText('Installing will lift the Kill Switch block and restart BirdoVPN.')).toBeInTheDocument();
+    expect(callsTo('install_update')).toHaveLength(0);
+  });
+
+  it('a check or a download that fails behind a block says what to do', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'check_for_updates') throw 'Update check failed';
+      if (cmd === 'install_update') throw { code: 'download_failed', message: 'x', reconnect: 'none' };
+      return undefined;
+    });
+    const errors = async () => {
+      await checkForUpdates(true);
+      const check = useUpdater.getState().error;
+      await installUpdate();
+      return [check, useUpdater.getState().error];
+    };
+    useAppStore.setState({ connectionState: 'error', killSwitchBlocking: true });
+    expect(await errors()).toEqual([
+      UPDATE_CHECK_FAILED_COPY + UPDATE_BLOCKED_HINT,
+      UPDATE_DOWNLOAD_FAILED_COPY + UPDATE_BLOCKED_HINT,
+    ]);
+    useAppStore.setState({ connectionState: 'connected' });
+    expect(await errors()).toEqual([UPDATE_CHECK_FAILED_COPY, UPDATE_DOWNLOAD_FAILED_COPY]);
+    useAppStore.setState({ connectionState: 'disconnected', killSwitchBlocking: false });
+    expect(await errors()).toEqual([UPDATE_CHECK_FAILED_COPY, UPDATE_DOWNLOAD_FAILED_COPY]);
   });
 
   it('an install in progress survives leaving Settings: coming back re-offers nothing', async () => {
@@ -767,13 +900,16 @@ describe('Update wall (W2-025) and updater (W2-024)', () => {
   });
 
   it('asks before installing while connected (installing ends the session)', async () => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true });
     useAppStore.setState({ connectionState: 'connected' });
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === 'check_for_updates' ? { version: '9.9.9', currentVersion: '1.0.0' } : undefined,
     );
     render(<UpdateChecker />);
     await userEvent.click(await screen.findByRole('button', { name: /Download|Install and restart/ }));
-    expect(screen.getByText('Installing will disconnect the VPN and restart BirdoVPN.')).toBeInTheDocument();
+    expect(
+      screen.getByText('Installing will disconnect the VPN, lift any Kill Switch block and restart BirdoVPN.'),
+    ).toBeInTheDocument();
     expect(callsTo('install_update')).toHaveLength(0);
   });
 
@@ -886,10 +1022,14 @@ describe('Update held by the kill switch (MR-1824)', () => {
     expect(useUpdater.getState().phase).toBe('available');
     expect(callsTo('install_update')).toHaveLength(1);
 
-    // The next click goes through the confirm: installing ends the session.
+    // The next click goes through the confirm: installing ends the session. On
+    // a Mac: Windows never holds the download.
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Macintosh; Intel Mac OS X 10_15_7', configurable: true });
     render(<UpdateChecker />);
     await userEvent.click(await screen.findByRole('button', { name: /Download|Install and restart/ }));
-    expect(screen.getByText('Installing will disconnect the VPN and restart BirdoVPN.')).toBeInTheDocument();
+    expect(
+      screen.getByText(/^Installing will disconnect the VPN and lift any Kill Switch block\./),
+    ).toBeInTheDocument();
     expect(callsTo('install_update')).toHaveLength(1);
 
     // And a later drop and recovery does not pick the old wait back up.
@@ -973,7 +1113,10 @@ describe('Update held by the kill switch (MR-1824)', () => {
     rustHolds(1);
     await installUpdate();
     render(<UpdateRequired info={{}} />);
-    expect(screen.getByText(UPDATE_WAITING_COPY)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'The Kill Switch stopped the download. Press Disconnect first. That lifts the block, and the update then starts by itself.',
+    );
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
     const button = screen.getByRole('button', { name: /Update now|Install and restart/ });
     expect(button).toBeEnabled();
     await userEvent.click(button);

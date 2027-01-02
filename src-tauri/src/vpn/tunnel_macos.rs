@@ -294,12 +294,11 @@ impl UtunTunnel {
         utun_name: &str,
         endpoint_ip: std::net::IpAddr,
     ) -> Result<(), String> {
-        let relay_ip =
-            route_journal::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
+        let relay_ip = super::xray::address_outside_the_tunnel(endpoint_ip, &self.relay_endpoint)?;
         configure_routes(
             utun_name,
             &relay_ip.to_string(),
-            &self.config.allowed_ips,
+            &super::tunnel_routes(&self.config),
             self.local_network_sharing,
             &self.owned_routes,
         )
@@ -319,8 +318,17 @@ impl UtunTunnel {
             tracing::warn!("Tunnel requires root privileges for utun/route configuration");
         }
 
+        // What the crash-recovery record names now is not this session's: it is
+        // a route that an earlier one could not delete. (No tunnel of ours is
+        // up: the manager has stopped the old one, and one that was dropped
+        // deleted its routes as it went.) It goes before anything is sent to the
+        // relay. Left in, a host route to the relay by an old gateway took the
+        // handshake with it, and the adds of configure_routes met "File exists"
+        // and left the relay, or the local network, on that gateway.
+        route_journal::reconcile();
+
         // Snapshot current network config for restoration
-        let snapshot = capture_network_snapshot(&self.config.dns).await?;
+        let snapshot = capture_network_snapshot(&self.config).await?;
         tracing::info!(
             "Captured network snapshot: service={}",
             snapshot.service_name
@@ -343,7 +351,11 @@ impl UtunTunnel {
         // `block drop all`, so the start FAILS — it used to log and carry on,
         // and an automatic reconnect reached Connected with nothing getting
         // through.
-        if let Err(e) = crate::commands::killswitch::tunnel_interface_up(&utun_name).await {
+        //
+        // With it goes what this session may ask for names beside the tunnel:
+        // that block and the leak block below leave the rest to this interface.
+        let names = crate::vpn::pf_policy::SessionNames::of(&self.config);
+        if let Err(e) = crate::commands::killswitch::tunnel_interface_up(&utun_name, names).await {
             self.abandon_utun(&utun_name).await;
             return Err(format!(
                 "{}: the kill switch could not let the new tunnel through: {e}",
@@ -641,6 +653,11 @@ impl UtunTunnel {
         }
     }
 
+    /// The name servers this tunnel was built with.
+    pub fn name_servers(&self) -> &[String] {
+        &self.config.dns
+    }
+
     /// Time since the last completed WireGuard handshake (W1-002). `None` once
     /// the WireGuard session is gone (the tunnel is being stopped).
     pub async fn handshake_age(&self) -> Option<std::time::Duration> {
@@ -649,6 +666,53 @@ impl UtunTunnel {
             .await
             .as_ref()
             .map(|session| session.handshake_age())
+    }
+
+    /// Time since the relay last answered an initiation of ours (see
+    /// `WireGuardSession::proof_age`). `None` with no session.
+    pub async fn proof_age(&self) -> Option<std::time::Duration> {
+        self.wg_session
+            .read()
+            .await
+            .as_ref()
+            .map(|session| session.proof_age())
+    }
+
+    /// Is a route this session put into the utun gone from the
+    /// kernel's table? Setting the utun down can take them, and another
+    /// program can delete one. The relay's own host route, on the physical
+    /// link, is not one of them. The Linux twin is tunnel_linux.rs's
+    /// `lost_a_route`.
+    pub fn lost_a_route(&self) -> bool {
+        !self.routes_gone().is_empty()
+    }
+
+    fn routes_gone(&self) -> Vec<OwnedRoute> {
+        let owned = self.owned_routes.lock().unwrap_or_else(|e| e.into_inner());
+        owned
+            .iter()
+            .filter(|route| match &route.via {
+                RouteVia::Interface(utun) => super::network_events::route_is_gone(&route.dst, utun),
+                RouteVia::Gateway(_) => false,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Put those routes back, for a dead tunnel that is held because
+    /// no block goes up. They never left this session's record, so the add is
+    /// all. A utun that is gone takes none. True if none is missing any more.
+    pub fn put_routes_back(&self) -> bool {
+        for route in self.routes_gone() {
+            let added = route.route_args("add").map(|args| run_route_args(&args));
+            if let Some(Ok((false, why)) | Err(why)) = added {
+                tracing::warn!(
+                    "A route into the tunnel could not be put back: {}",
+                    why.trim()
+                );
+            }
+        }
+        !self.lost_a_route()
     }
 
     /// Start a handshake now unless one is in flight (see
@@ -1103,6 +1167,10 @@ fn configure_utun_address(utun_name: &str, client_ip: &str, mtu: &u16) -> Result
 /// macOS installs its own link-local route on the primary interface, our add
 /// fails with "File exists", and teardown leaves the OS's route alone
 /// (deleting it would break mDNS/Bonjour for every other app on the machine).
+///
+/// They are narrower than the two halves into the tunnel, so whatever of the
+/// VPN's own lies inside them needs a route that is narrower still
+/// ([`tunnel_routes`](super::tunnel_routes)).
 const LAN_SHARING_CIDRS: [&str; 4] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -1325,7 +1393,8 @@ impl OwnedRoute {
 /// teardown deletes one of ours: only while `route -n get` still shows this
 /// destination (and mask) via the recorded gateway; a route someone else has
 /// put there since is left alone. `route_journal::reconcile` calls this, at
-/// start-up, where no tunnel of this process is up.
+/// start-up and at the start of a connect, where no tunnel of this process is
+/// up.
 pub(super) fn delete_recorded_route(route: &GatewayRoute) -> RouteDelete {
     OwnedRoute {
         dst: route.dst.clone(),
@@ -1509,6 +1578,18 @@ async fn configure_routes(
     // Get current default gateway for endpoint route
     let default_gw = get_default_gateway()?;
     tracing::info!("Default gateway: {}", redact_ip(&default_gw));
+
+    // A route to the router's own address into the tunnel would cut off the
+    // relay, which is reached through that router. So a VPN name server on the
+    // same address cannot be had here, and to connect without it would send
+    // the names to the router.
+    if allowed_ips.contains(&format!("{default_gw}/32")) {
+        return Err(
+            "This network's router has the same address as BirdoVPN's name server, so website \
+             names cannot go through the VPN here. Connect from another network"
+                .to_string(),
+        );
+    }
 
     pin_endpoint_route(endpoint_ip, &default_gw, owned)?;
 
@@ -1894,10 +1975,9 @@ fn restore_services_pass(
 
 /// Capture current network configuration for later restoration.
 ///
-/// `tunnel_dns` is what `configure_dns` is about to install; it is needed here to
-/// recognise — and refuse — a baseline left behind by a previous session that did
-/// not restore DNS.
-async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapshot, String> {
+/// `config` is the session about to start: `configure_dns` installs its name
+/// servers, and a list left behind by an earlier session is no baseline.
+async fn capture_network_snapshot(config: &VpnConfig) -> Result<NetworkSnapshot, String> {
     let service = get_primary_network_service()?;
 
     // Get current DNS servers
@@ -1920,32 +2000,18 @@ async fn capture_network_snapshot(tunnel_dns: &[String]) -> Result<NetworkSnapsh
     // A previous session that exited dirty is reconciled at startup and by the
     // panic hook (vpn::dns_journal), so by the time a connect reaches here the
     // services hold the user's own configuration again. If that reconcile could
-    // not run — the record was lost, or the write failed — the live state may
-    // still be a dead tunnel's resolvers, and capturing THAT as "the original"
-    // latches it forever: every later disconnect faithfully restores resolvers
-    // belonging to a tunnel that no longer exists, and every new connect
-    // re-captures the same poisoned baseline, so the damage never self-heals.
-    // Refuse the resolvers we are about to install as a baseline and say so — a
-    // filtered service IS the signal that a previous session did not shut down
-    // cleanly. This mirrors the marker check tunnel_linux.rs's capture already
-    // performs; recording DHCP instead is the same fallback restore_dns uses and
-    // always yields working DNS.
-    let all_dns: Vec<(String, Vec<String>)> = list_network_services()
+    // not finish, the live state may still be a dead tunnel's resolvers, and
+    // capturing THAT as "the original" latches it forever: every later
+    // disconnect faithfully restores resolvers belonging to a tunnel that no
+    // longer exists. `own_before_connect` tells the two apart.
+    let live: Vec<(String, Vec<String>)> = list_network_services()
         .into_iter()
         .map(|s| {
-            let mut servers = dns_servers_for(&s);
-            if !servers.is_empty() && servers.as_slice() == tunnel_dns {
-                tracing::warn!(
-                    "'{}' still points at the tunnel resolvers at capture time — a previous \
-                     session exited without restoring DNS. Recording it as DHCP rather than \
-                     making those resolvers permanent.",
-                    s
-                );
-                servers = Vec::new();
-            }
+            let servers = dns_servers_for(&s);
             (s, servers)
         })
         .collect();
+    let all_dns = crate::vpn::dns_journal::own_before_connect(&live, config);
 
     Ok(NetworkSnapshot {
         service_name: service,
@@ -2517,6 +2583,63 @@ mod endpoint_route_tests {
         );
     }
 
+    /// The router's own address is never routed into the tunnel: the relay is
+    /// reached through it. Nothing is changed before that is known.
+    #[tokio::test]
+    async fn a_name_server_on_the_routers_address_ends_the_start() {
+        let gw = match get_default_gateway() {
+            Ok(g) => g,
+            Err(e) => panic!("no default gateway on this runner: {e}"),
+        };
+        let owned = OwnedRoutes::default();
+        let routes = ["198.51.100.0/24".to_string(), format!("{gw}/32")];
+        let err = configure_routes("utun99", "192.0.2.122", &routes, false, &owned)
+            .await
+            .expect_err("the router's address must not go into the tunnel");
+        assert!(err.contains("same address"), "{err}");
+        assert!(take_owned_routes(&owned).is_empty(), "a route was added");
+    }
+
+    /// The interface the table sends `dest` to.
+    fn interface_to(dest: &str) -> Option<String> {
+        let out = cmd("route").args(["-n", "get", dest]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim() == "interface")
+            .map(|(_, v)| v.trim().to_string())
+    }
+
+    /// Local Network Sharing sends 10.0.0.0/8 to the home router; the VPN's own
+    /// name server in that range stays in the tunnel, and its route goes with
+    /// the session.
+    ///
+    /// Root-only: it creates a utun, routes TEST-NET-2, one private address and
+    /// the sharing ranges, pins a TEST-NET-1 host and removes it all again.
+    #[tokio::test]
+    #[ignore = "mutates host routing; run as root via --ignored (CI does)"]
+    async fn the_vpns_name_server_stays_in_the_tunnel_with_local_network_sharing_on() {
+        const SERVER: &str = "10.66.0.53";
+        let (ours, fd) = create_utun_device().expect("a utun (root)");
+        configure_utun_address(&ours, "198.18.0.4", &1420).expect("our address");
+        let mut config = drop_test_config();
+        config.allowed_ips = vec!["198.51.100.0/24".into()];
+        config.dns = vec![SERVER.into()];
+        let owned = OwnedRoutes::default();
+        let routes = crate::vpn::tunnel_routes(&config);
+        let started = configure_routes(&ours, "192.0.2.121", &routes, true, &owned).await;
+        let server = interface_to(SERVER);
+        let printer = interface_to("10.20.30.40");
+        remove_owned_routes(take_owned_routes(&owned));
+        let after = interface_to(SERVER);
+        drop(fd);
+        started.expect("the routes go in");
+        assert_eq!(server.as_deref(), Some(ours.as_str()));
+        assert!(printer.is_some(), "the home network is reached");
+        assert_ne!(printer.as_deref(), Some(ours.as_str()));
+        assert_ne!(after.as_deref(), Some(ours.as_str()), "left behind");
+    }
+
     fn drop_test_config() -> VpnConfig {
         VpnConfig {
             server_id: "test".into(),
@@ -2541,8 +2664,11 @@ mod endpoint_route_tests {
     /// route it pinned. Closing the utun withdraws only the routes INTO it,
     /// and that was all the old Drop did.
     ///
-    /// Root-only — it creates a utun, routes TEST-NET-2 into it, pins a
-    /// TEST-NET-1 host and drops the tunnel.
+    /// Until then the tunnel misses none of its routes, misses one that another
+    /// program deletes, a network's or a host's, and puts it back.
+    ///
+    /// Root-only — it creates a utun, routes TEST-NET-2 and one private address
+    /// into it, pins a TEST-NET-1 host and drops the tunnel.
     #[tokio::test]
     #[ignore = "mutates host routing; run as root via --ignored (CI does)"]
     async fn a_dropped_tunnel_removes_the_endpoint_route_it_pinned() {
@@ -2552,6 +2678,7 @@ mod endpoint_route_tests {
         };
         const ENDPOINT: &str = "192.0.2.127"; // RFC 5737 TEST-NET-1
         const NET: &str = "198.51.100.0/24"; // RFC 5737 TEST-NET-2
+        const SERVER: &str = "10.66.0.53/32"; // as the VPN's own name server
 
         let tunnel = UtunTunnel::create(drop_test_config(), false)
             .await
@@ -2566,12 +2693,18 @@ mod endpoint_route_tests {
         let routed = configure_routes(
             &ours,
             ENDPOINT,
-            &[NET.to_string()],
+            &[NET.to_string(), SERVER.to_string()],
             false,
             &tunnel.owned_routes,
         )
         .await;
         let pinned = host_route_via(ENDPOINT, &gw);
+        let none_missed = !tunnel.lost_a_route();
+        let deleted = [NET, SERVER].map(|dst| {
+            let target = route_target(dst).expect("a prefix");
+            let gone = run_route("delete", &target).is_ok_and(|(ok, _)| ok);
+            (gone, tunnel.lost_a_route(), tunnel.put_routes_back())
+        });
         drop(tunnel);
         let left = host_route_via(ENDPOINT, &gw);
 
@@ -2580,6 +2713,8 @@ mod endpoint_route_tests {
             .output();
         routed.expect("the routes went in");
         assert!(pinned, "precondition: the endpoint route is in");
+        assert!(none_missed, "a route that is there was missed");
+        assert_eq!(deleted, [(true, true, true); 2], "(gone, missed, back)");
         assert!(!left, "a dropped tunnel left its endpoint route behind");
     }
 

@@ -23,6 +23,9 @@
 #   fail  the hook's restart after a failed update (MR-3026) is not the
 #         template's: another command, other arguments, a second start, none,
 #         or the template's own call has changed
+#   fail  the hook moves other files aside than the setup writes (MR-3479): the
+#         generated script writes one more, one fewer, or one in a form the check
+#         cannot read; the hook names a wrong one, or counts wrong
 #
 # Usage, from the repo root after the build:
 #   check-generated-nsis.tests.sh [nsis-dir] [hook] [bundle-dir]   (defaults as the check's)
@@ -204,6 +207,35 @@ expect() {
     's/nsis_tauri_utils::RunAsUser "\$INSTDIR\\\${MAINBINARYNAME}\.exe" "\$R0"/nsis_tauri_utils::RunAsDesktopUser "$INSTDIR\\${MAINBINARYNAME}.exe" "$R0"/' \
     'RunAsDesktopUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"'
   expect fail restart-template-changed 'no longer restarts the app'
+
+  # MR-3479: the old files that step aside are exactly the files the setup writes.
+  fixture sixth-file
+  mutate "$work/sixth-file/x64/installer.nsi" \
+    '/^[[:space:]]*File "\${MAINBINARYSRCPATH}"/a\  File /a "/oname=resources\\sixth.dll" "C:\\sixth.dll"' \
+    'File /a "/oname=resources\sixth.dll"'
+  expect fail sixth-file 'does not name exactly the files the setup writes'
+
+  fixture file-no-longer-written
+  sed -i '/^[[:space:]]*File \/a "\/oname=resources\\wintun\.dll"/d' "$work/file-no-longer-written/x64/installer.nsi"
+  expect fail file-no-longer-written 'does not name exactly the files the setup writes'
+
+  fixture file-line-of-another-form
+  mutate "$work/file-line-of-another-form/x64/installer.nsi" \
+    's/File \/a "\/oname=resources\\xray\.exe"/File \/nonfatal \/a "\/oname=resources\\xray.exe"/' \
+    'File /nonfatal /a "/oname=resources\xray.exe"'
+  expect fail file-line-of-another-form 'this check can read'
+
+  fixture aside-wrong-name
+  mutate "$work/aside-wrong-name/nsis-hooks.nsh" \
+    's/StrCpy \$0 "resources\\wintun\.dll"/StrCpy $0 "resources\\wintun2.dll"/' \
+    'StrCpy $0 "resources\wintun2.dll"'
+  expect fail aside-wrong-name 'does not name exactly the files the setup writes'
+
+  fixture aside-count
+  mutate "$work/aside-count/nsis-hooks.nsh" \
+    's/^!define BIRDO_OUR_FILES 5/!define BIRDO_OUR_FILES 4/' \
+    '!define BIRDO_OUR_FILES 4'
+  expect fail aside-count 'BIRDO_OUR_FILES in'
 }
 
 if [ "$failures" -ne 0 ]; then

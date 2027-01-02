@@ -9,6 +9,7 @@ pub(crate) mod connections;
 pub mod doh_resolver;
 pub mod endpoints;
 pub mod error;
+pub(crate) mod key_exchange;
 pub mod pow;
 mod refresh_policy;
 mod retry_gate;

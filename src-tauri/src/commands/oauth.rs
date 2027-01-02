@@ -22,14 +22,16 @@ use crate::storage::CredentialStore;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 use super::auth::{LoginResponse, UserInfo};
+use super::session::{end_session, EndReason};
 
 /// Web origin hosting the `/native/oauth/*` broker routes (the Next.js app host,
 /// NOT the API host — the exchange goes to api.birdo.app via the reqwest client).
@@ -258,9 +260,119 @@ async fn serve_callback(
     outcome
 }
 
-/// The number of the browser sign-in started last. An earlier one that comes
-/// back after it gives way.
-static LAST_STARTED: AtomicU64 = AtomicU64::new(0);
+/// The browser sign-in started last.
+#[derive(Default)]
+struct Latest {
+    /// Its number. The next one and a Cancel count on from it, and the one
+    /// before is over.
+    number: u64,
+    /// The session it has begun.
+    session: Option<Begun>,
+}
+
+/// The session that a browser sign-in has begun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Begun {
+    /// The sign-in it came with ([`BirdoApi::sign_ins`]).
+    sign_in: u64,
+    /// Its tokens are stored. The keystore may ask the user first (MR-3074),
+    /// and that question can stay open for as long as the user likes.
+    stored: bool,
+}
+
+static LATEST: LazyLock<watch::Sender<Latest>> =
+    LazyLock::new(|| watch::channel(Latest::default()).0);
+
+/// Whatever browser sign-in there is, is over. Answers the next number, and
+/// the session that the one before has begun.
+fn count_on(latest: &watch::Sender<Latest>) -> (u64, Option<Begun>) {
+    let mut before = (0, None);
+    latest.send_modify(|last| {
+        last.number += 1;
+        before = (last.number, last.session.take());
+    });
+    before
+}
+
+/// One browser sign-in, until it is over (`LATEST`).
+struct BrowserSignIn {
+    number: u64,
+    latest: watch::Receiver<Latest>,
+}
+
+impl BrowserSignIn {
+    fn begin(latest: &watch::Sender<Latest>) -> Self {
+        Self {
+            number: count_on(latest).0,
+            latest: latest.subscribe(),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.latest.borrow().number != self.number
+    }
+
+    /// Its session has begun, or is stored now: from here a Cancel ends it.
+    /// False if it was over by now, and the command has to end the session.
+    fn keeps(&self, latest: &watch::Sender<Latest>, session: Begun) -> bool {
+        latest.send_if_modified(|last| {
+            let goes_on = last.number == self.number;
+            if goes_on {
+                last.session = Some(session);
+            }
+            goes_on
+        })
+    }
+
+    /// Answers once it is over.
+    async fn over(&self) {
+        let _ = self
+            .latest
+            .clone()
+            .wait_for(|last| last.number != self.number)
+            .await;
+    }
+}
+
+/// Cancel on the sign-in page: the browser sign-in under way is over. Its
+/// listener is closed, a session the server is just making for it is not
+/// taken, and one that has begun is ended: the page can still be asking who
+/// has signed in.
+#[tauri::command]
+pub fn cancel_native_oauth(app: tauri::AppHandle) {
+    if let (_, Some(session)) = count_on(&LATEST) {
+        tauri::async_runtime::spawn(async move { end_cancelled(&app, session).await });
+    }
+}
+
+/// End the session that a cancelled browser sign-in has begun, the stored
+/// tokens included. Those that are not `stored` yet are the command's to clear
+/// once the keystore has answered: waiting for that here would keep the
+/// session usable, or the next sign-in waiting.
+async fn end_cancelled(app: &tauri::AppHandle, session: Begun) {
+    let forget = async {
+        if !session.stored {
+            return;
+        }
+        if let Err(e) = app.state::<CredentialStore>().clear_tokens().await {
+            tracing::error!(
+                "Could not clear the tokens of a cancelled sign-in: {}",
+                crate::utils::redact::sanitize_error(&e)
+            );
+        }
+    };
+    let api = app.state::<BirdoApi>();
+    if api.end_sign_in(session.sign_in, forget).await {
+        tracing::info!("A browser sign-in was cancelled after its session had begun; it is ended");
+        // And a connection that the tray has made with it.
+        end_session(app, EndReason::SessionExpired).await;
+    }
+}
+
+/// What a browser sign-in that is over answers.
+fn given_way() -> IpcError {
+    IpcError::new(IpcErrorCode::Cancelled, "This sign-in was cancelled.")
+}
 
 /// Start native SSO for `provider` (one of [`SSO_PROVIDERS`]). Blocks (async)
 /// until the browser flow completes, times out, or fails.
@@ -277,8 +389,11 @@ pub async fn native_oauth_login(
     if !SSO_PROVIDERS.contains(&provider.as_str()) {
         return Err(IpcError::unknown("Unsupported sign-in provider"));
     }
-    let this_one = LAST_STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+    let this_one = BrowserSignIn::begin(&LATEST);
     let sign_ins = api.sign_ins();
+    // Not cancelled, still the browser sign-in started last, and nobody has
+    // signed in another way since it began.
+    let wanted = || !this_one.is_over() && api.sign_ins() == sign_ins;
 
     // 1. Loopback listener on a random free port, for this sign-in only.
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -304,9 +419,10 @@ pub async fn native_oauth_login(
     // 4. Wait for the loopback redirect carrying the handoff code. Every
     //    connection is served on its own task with its own I/O budget, so a
     //    connection that sends nothing (or a flood of them) cannot hold up
-    //    the real redirect (W1-042); only a request with our state ends it.
+    //    the real redirect (W1-042); only a request with our state ends it,
+    //    or a Cancel.
     let (outcomes, mut outcome) = tokio::sync::mpsc::channel::<Result<String, String>>(1);
-    let code = tokio::time::timeout(OAUTH_TIMEOUT, async {
+    let answer = tokio::time::timeout(OAUTH_TIMEOUT, async {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -324,8 +440,11 @@ pub async fn native_oauth_login(
                 Some(result) = outcome.recv() => return result,
             }
         }
-    })
-    .await
+    });
+    let code = tokio::select! {
+        code = answer => code,
+        () = this_one.over() => return Err(given_way()),
+    }
     .map_err(|_| IpcError::unknown("Sign-in timed out. Please try again."))?
     .map_err(IpcError::unknown)?;
 
@@ -337,21 +456,30 @@ pub async fn native_oauth_login(
         let _ = window.set_focus();
     }
 
-    // The code is used only if this is still the browser sign-in started last
-    // and nobody has signed in another way since it began. Unused, the code
-    // expires.
-    if LAST_STARTED.load(Ordering::SeqCst) != this_one || api.sign_ins() != sign_ins {
-        tracing::info!("A browser sign-in ended after a later sign-in, which counts");
-        return Err(IpcError::new(
-            IpcErrorCode::Cancelled,
-            "A later sign-in took its place.",
-        ));
+    // Unused, the code expires.
+    if !wanted() {
+        tracing::info!("A browser sign-in ended after it was over; its code is not used");
+        return Err(given_way());
     }
 
     // 6. Exchange the handoff code (+ our verifier) for real tokens.
     let device_id = crate::utils::get_device_id();
-    match api.native_exchange(&code, &verifier, &device_id).await {
+    match api
+        .native_exchange(&code, &verifier, &device_id, wanted)
+        .await
+    {
         Ok(LoginResult::Success { tokens, .. }) => {
+            // The sign-in after those noted: `wanted` was asked as it began.
+            // Kept before it is stored, so that a Cancel ends it at once, and
+            // again after that: what was stored behind a Cancel goes too.
+            let mut session = Begun {
+                sign_in: sign_ins + 1,
+                stored: false,
+            };
+            if !this_one.keeps(&LATEST, session) {
+                end_cancelled(&app, session).await;
+                return Err(given_way());
+            }
             if let Err(e) = credentials
                 .store_tokens(&tokens.access_token, &tokens.refresh_token)
                 .await
@@ -366,6 +494,11 @@ pub async fn native_oauth_login(
                     "SSO succeeded but credentials could NOT be persisted to the OS keystore \
                      ({e}) — the user will have to sign in again after restarting"
                 );
+            }
+            session.stored = true;
+            if !this_one.keeps(&LATEST, session) {
+                end_cancelled(&app, session).await;
+                return Err(given_way());
             }
             tracing::info!("Native SSO login successful via {provider}");
             Ok(LoginResponse {
@@ -408,7 +541,10 @@ pub async fn native_oauth_login(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_callback, urldecode, CallbackVerdict, SSO_PROVIDERS};
+    use super::{
+        classify_callback, count_on, given_way, urldecode, Begun, BrowserSignIn, CallbackVerdict,
+        IpcErrorCode, Latest, SSO_PROVIDERS,
+    };
 
     const STATE: &str = "s3cr3t-state";
 
@@ -510,28 +646,125 @@ mod tests {
         assert_eq!(urldecode("done%2"), "done%2");
     }
 
-    /// The browser's code is exchanged only for the browser sign-in started
-    /// last, and only if nobody has signed in since it began: both noted before
-    /// the browser opens, compared after its answer and before the exchange.
-    /// Read from the source: the command needs a browser.
+    /// The next browser sign-in and a Cancel each end the one before, whoever
+    /// waits for it included, and nothing else does.
+    #[tokio::test]
+    async fn a_browser_sign_in_is_over_with_the_next_one_or_a_cancel() {
+        let latest = tokio::sync::watch::channel(Latest::default()).0;
+        let first = BrowserSignIn::begin(&latest);
+        assert!(!first.is_over());
+        let within = |ms| std::time::Duration::from_millis(ms);
+        let waiting = tokio::time::timeout(within(20), first.over());
+        assert!(waiting.await.is_err(), "over by itself");
+
+        let waiting = tokio::time::timeout(within(5_000), first.over());
+        let (second, told) = tokio::join!(async { BrowserSignIn::begin(&latest) }, waiting);
+        assert!(told.is_ok(), "it waits on");
+        assert!(first.is_over());
+        assert!(!second.is_over());
+
+        // What `cancel_native_oauth` does.
+        assert_eq!(count_on(&latest).1, None);
+        let waiting = tokio::time::timeout(within(5_000), second.over());
+        assert!(waiting.await.is_ok(), "it waits on");
+        assert!(second.is_over());
+        assert!(!BrowserSignIn::begin(&latest).is_over());
+    }
+
+    /// A session that has begun: a Cancel before that leaves it to the command,
+    /// a later one gets it, once. If it was not stored yet, the command is told
+    /// too when it is, to clear what it has stored.
+    #[test]
+    fn a_cancel_or_the_command_ends_a_session_that_has_begun() {
+        let latest = tokio::sync::watch::channel(Latest::default()).0;
+        let cancelled = BrowserSignIn::begin(&latest);
+        assert_eq!(count_on(&latest).1, None);
+        let begun = |sign_in, stored| Begun { sign_in, stored };
+        assert!(
+            !cancelled.keeps(&latest, begun(7, false)),
+            "the command keeps it"
+        );
+        assert_eq!(count_on(&latest).1, None);
+
+        // The keystore still asks the user.
+        let storing = BrowserSignIn::begin(&latest);
+        assert!(storing.keeps(&latest, begun(8, false)));
+        assert_eq!(count_on(&latest).1, Some(begun(8, false)));
+        assert_eq!(count_on(&latest).1, None);
+        assert!(
+            !storing.keeps(&latest, begun(8, true)),
+            "what it has stored stays"
+        );
+        assert_eq!(count_on(&latest).1, None);
+
+        let signed_in = BrowserSignIn::begin(&latest);
+        assert!(signed_in.keeps(&latest, begun(9, false)));
+        assert!(signed_in.keeps(&latest, begun(9, true)));
+        assert!(!signed_in.is_over());
+        assert_eq!(count_on(&latest).1, Some(begun(9, true)));
+        assert_eq!(count_on(&latest).1, None);
+
+        // The page is done with a session once the next sign-in starts.
+        let done = BrowserSignIn::begin(&latest);
+        assert!(done.keeps(&latest, begun(10, true)));
+        let _next = BrowserSignIn::begin(&latest);
+        assert_eq!(count_on(&latest).1, None);
+    }
+
+    /// The command: its number and the sign-ins are noted before the browser
+    /// opens, a Cancel ends the wait, and both are asked again before the
+    /// exchange and, by `native_exchange`, before its session is taken. That is
+    /// kept or ended before it is stored, and again after. Read from the
+    /// source: the command needs a browser.
     #[test]
     fn a_browser_sign_in_gives_way_to_a_later_sign_in() {
         const SOURCE: &str = include_str!("oauth.rs");
         let command = &SOURCE[SOURCE
             .find("pub async fn native_oauth_login(")
             .expect("the command")..];
-        let command = &command[..command.find("\n}").expect("end of fn")];
+        let command: String = command[..command.find("\n}").expect("end of fn")]
+            .split_whitespace()
+            .collect();
         let at = |what: &str| command.find(what).unwrap_or_else(|| panic!("{what}"));
-        let opened = at("open_in_browser(&app, start_url)");
-        let compared = at(
-            "if LAST_STARTED.load(Ordering::SeqCst) != this_one || api.sign_ins() != sign_ins {",
+        let opened = at("open_in_browser(&app,start_url)");
+        assert!(at("letthis_one=BrowserSignIn::begin(&LATEST);") < opened);
+        assert!(at("letsign_ins=api.sign_ins();") < opened);
+        assert!(at("letwanted=||!this_one.is_over()&&api.sign_ins()==sign_ins;") < opened);
+        let ended = at("()=this_one.over()=>returnErr(given_way()),");
+        let asked = at("if!wanted(){");
+        let exchanged = at(".native_exchange(&code,&verifier,&device_id,wanted)");
+        assert!(opened < ended && ended < asked && asked < exchanged);
+        assert!(command[asked..exchanged].contains("returnErr(given_way());}"));
+        assert_eq!(given_way().code, IpcErrorCode::Cancelled);
+
+        let stored = at(".store_tokens(&tokens.access_token,&tokens.refresh_token)");
+        let keeps = concat!(
+            "if!this_one.keeps(&LATEST,session){",
+            "end_cancelled(&app,session).await;returnErr(given_way());}"
         );
-        let exchanged = at("api.native_exchange(");
-        assert!(at("let this_one = LAST_STARTED.fetch_add(1, Ordering::SeqCst) + 1;") < opened);
-        assert!(at("let sign_ins = api.sign_ins();") < opened);
-        assert!(at("outcome.recv()") < compared && compared < exchanged);
-        let given_way = &command[compared..exchanged];
-        assert!(given_way.contains("return Err(IpcError::new("));
-        assert!(given_way.contains("IpcErrorCode::Cancelled"));
+        let begun = at("letmutsession=Begun{sign_in:sign_ins+1,stored:false,};");
+        let again = at("session.stored=true;");
+        let answered = at("Ok(LoginResponse{success:true,");
+        assert!(exchanged < begun && stored < again);
+        assert!(command[begun..stored].contains(keeps));
+        assert!(command[again..answered].contains(keeps));
+
+        let squashed = |signature: &str| -> String {
+            let body = &SOURCE[SOURCE.find(signature).expect(signature)..];
+            body[..body.find("\n}").expect("end of fn")]
+                .split_whitespace()
+                .collect()
+        };
+        let cancel = squashed("pub fn cancel_native_oauth(");
+        assert!(cancel.contains("iflet(_,Some(session))=count_on(&LATEST){"));
+        assert!(cancel.contains("end_cancelled(&app,session).await"));
+        let ended = squashed("async fn end_cancelled(");
+        assert!(ended.contains(concat!(
+            "letforget=async{if!session.stored{return;}",
+            "ifletErr(e)=app.state::<CredentialStore>().clear_tokens().await{"
+        )));
+        let session = "ifapi.end_sign_in(session.sign_in,forget).await{";
+        let session = &ended[ended.find(session).expect(session)..];
+        assert!(session.contains("end_session(app,EndReason::SessionExpired).await;"));
     }
 }

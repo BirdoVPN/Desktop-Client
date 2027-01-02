@@ -1,11 +1,14 @@
 //! Utility modules
 
+#[cfg(target_os = "linux")]
+pub mod accessibility_bus;
 // MR-654: macOS/Linux "delete the application data" (--with-app-data).
 #[cfg(unix)]
 pub mod app_data_removal;
 pub mod console_log;
 pub mod device_id;
 pub mod elevation;
+pub mod environment;
 pub mod file_log;
 pub mod log_policy;
 pub mod log_retention;
@@ -18,6 +21,10 @@ pub mod quit_signals;
 pub mod redact;
 #[cfg(unix)]
 pub mod root_state;
+// MR-3329: whether a copy of the app is running, for `--reconcile-and-exit` on
+// macOS and for every start on Linux.
+#[cfg(unix)]
+pub mod running_copy;
 pub mod safe_fs;
 pub mod webview2;
 #[cfg(windows)]
@@ -66,7 +73,7 @@ pub(crate) use assert_not_impl_any;
 /// CMD window to the user. `CREATE_NO_WINDOW` (0x0800_0000) suppresses this.
 ///
 /// On non-Windows platforms, this returns a plain `Command`.
-pub fn hidden_cmd(program: &str) -> std::process::Command {
+pub fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
@@ -274,28 +281,83 @@ pub fn tear_down_unless_started(
     Some(run_on_helper_for("birdo-exit-teardown", limit, teardown))
 }
 
+/// `work` within `limit`, and if that runs out, `last` within `last_limit`:
+/// the one step of `work` that must not be missing, whatever held `work` up.
+/// Apart from `main.rs` so a test can drive it. Returns whether `work` was done
+/// in time; `last` does not run then.
+pub async fn cut_short(
+    limit: std::time::Duration,
+    work: impl std::future::Future<Output = ()>,
+    last_limit: std::time::Duration,
+    last: impl std::future::Future<Output = ()>,
+) -> bool {
+    if tokio::time::timeout(limit, work).await.is_ok() {
+        return true;
+    }
+    // Before the log line: the log can be what held `work` up.
+    let taken = tokio::time::timeout(last_limit, last).await.is_ok();
+    tracing::error!("Exit teardown timed out — exiting anyway (last step done: {taken})");
+    false
+}
+
+/// Where the exit stands when the run ends ([`end_of_run`]).
+pub struct ExitFlags<'a> {
+    /// Its teardown was begun, by an exit that is held open for it (Quit).
+    pub started: &'a std::sync::atomic::AtomicBool,
+    /// And that teardown is over.
+    pub done: &'a std::sync::atomic::AtomicBool,
+    /// It is a restart.
+    pub restarting: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Wait at most `limit` for a teardown that another exit began, until it is
+/// `done`. `None` when it is already, else whether it was in time.
+fn wait_until_done(
+    done: &std::sync::atomic::AtomicBool,
+    limit: std::time::Duration,
+) -> Option<bool> {
+    let over = || done.load(std::sync::atomic::Ordering::SeqCst);
+    if over() {
+        return None;
+    }
+    let begun = std::time::Instant::now();
+    while !over() && begun.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Some(over())
+}
+
 /// The end of the run (`RunEvent::Exit`), in its order, apart from `main.rs`
 /// so a test can drive it with fakes (MA-DESK-013): first `record` whether
 /// the exit teardown had `started` (MR-1861: an exit that kept the session
 /// leaves it for the next version to resume), read BEFORE the teardown below
-/// claims the flag; then, when `tears_down` (not on Windows) and no restart
-/// was let through (`restarting`), the teardown for an exit that never asked
-/// first ([`tear_down_unless_started`], at most `limit`); and last `clear`
-/// (MR-2013: the clipboard), which runs whatever the teardown did, however
-/// long it took. Returns what [`tear_down_unless_started`] returned, `None`
-/// when it was not run.
+/// claims the flag; then, when `tears_down` (not on Windows), the teardown for
+/// an exit that never asked first, or that asked and cannot be held open: a
+/// restart (MR-3350 / MR-3170), and `teardown` is told whether it is one, as
+/// `restarting` says ([`tear_down_unless_started`], at most `limit`); and last
+/// `clear` (MR-2013: the clipboard), which runs whatever the teardown did,
+/// however long it took.
+///
+/// A Quit is held open for its teardown, but a restart or macOS's Cmd+Q can end
+/// the run before that is `done`. It is waited for then, as long as an own one
+/// would be: ending the process under it would leave the rest of the session in
+/// the system.
+///
+/// Returns whether the teardown it ran or waited for was in time, `None` when
+/// there was none.
 pub fn end_of_run(
-    started: &std::sync::atomic::AtomicBool,
-    restarting: &std::sync::atomic::AtomicBool,
+    exit: ExitFlags<'_>,
     tears_down: bool,
     limit: std::time::Duration,
     record: impl FnOnce(bool),
-    teardown: impl FnOnce() + Send + 'static,
+    teardown: impl FnOnce(bool) + Send + 'static,
     clear: impl FnOnce(),
 ) -> Option<bool> {
-    record(started.load(std::sync::atomic::Ordering::SeqCst));
-    let ran = if tears_down && !restarting.load(std::sync::atomic::Ordering::SeqCst) {
-        tear_down_unless_started(started, limit, teardown)
+    record(exit.started.load(std::sync::atomic::Ordering::SeqCst));
+    let restarting = exit.restarting.load(std::sync::atomic::Ordering::SeqCst);
+    let ran = if tears_down {
+        tear_down_unless_started(exit.started, limit, move || teardown(restarting))
+            .or_else(|| wait_until_done(exit.done, limit))
     } else {
         None
     };
@@ -681,11 +743,50 @@ mod bounded_process_tests {
         drop(held);
     }
 
+    /// A teardown held up past its limit, by a re-dial that missed the cancel
+    /// say, is given up, and its one step that must not be missing still runs:
+    /// on macOS and Linux the kill switch's block outlives the process. That
+    /// step has a limit too, so quitting never hangs. Driven with fakes on
+    /// paused time through the function `main.rs` calls.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_that_runs_out_of_time_still_takes_its_last_step() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let secs = Duration::from_secs;
+        for (teardown_takes, lift_takes, in_time, steps, over_after) in [
+            (14, 1, true, vec!["teardown"], 14),
+            (35, 1, false, vec!["lift"], 16),
+            (35, 35, false, vec![], 18),
+        ] {
+            let log = Mutex::new(Vec::<&str>::new());
+            let step = |name, takes| {
+                let log = &log;
+                async move {
+                    tokio::time::sleep(secs(takes)).await;
+                    log.lock().unwrap().push(name);
+                }
+            };
+            let begun = tokio::time::Instant::now();
+            let done = super::cut_short(
+                secs(15),
+                step("teardown", teardown_takes),
+                secs(3),
+                step("lift", lift_takes),
+            )
+            .await;
+            assert_eq!(done, in_time);
+            assert_eq!(*log.lock().unwrap(), steps);
+            assert_eq!(begun.elapsed().as_secs(), over_after);
+        }
+    }
+
     /// MR-1934 / MR-1861 / MR-2013 (MA-DESK-013): the end of the run records
     /// whether the exit had already started, THEN runs the teardown (once,
-    /// unless it started, a restart was let through, or this is Windows), and
-    /// clears the clipboard last, whatever the teardown did. Driven with fakes
-    /// through the function `main.rs` calls.
+    /// unless it started, or this is Windows), and clears the clipboard last,
+    /// whatever the teardown did. MR-3350 / MR-3170: a restart is torn down
+    /// too, and the teardown is told that it is one. Driven with fakes through
+    /// the function `main.rs` calls.
     #[test]
     fn the_end_of_the_run_records_then_tears_down_then_clears() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -693,6 +794,7 @@ mod bounded_process_tests {
         use std::time::Duration;
 
         let run = |started: bool, restarting: bool, tears_down: bool, wedged: bool| {
+            let done = AtomicBool::new(started);
             let started = AtomicBool::new(started);
             let restarting = AtomicBool::new(restarting);
             let log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -702,13 +804,21 @@ mod bounded_process_tests {
             let held = wedge.lock().unwrap();
             let wanted = Arc::clone(&wedge);
             let ran = super::end_of_run(
-                &started,
-                &restarting,
+                super::ExitFlags {
+                    started: &started,
+                    done: &done,
+                    restarting: &restarting,
+                },
                 tears_down,
                 Duration::from_millis(if wedged { 100 } else { 5_000 }),
                 move |kept| record_log.lock().unwrap().push(format!("record({kept})")),
-                move || {
-                    teardown_log.lock().unwrap().push("teardown".into());
+                move |restart| {
+                    let step = if restart {
+                        "teardown(restart)"
+                    } else {
+                        "teardown"
+                    };
+                    teardown_log.lock().unwrap().push(step.into());
                     if wedged {
                         let _stuck = wanted.lock();
                     }
@@ -733,22 +843,70 @@ mod bounded_process_tests {
         assert_eq!(ran, None);
         assert_eq!(log, ["record(true)", "clear"]);
 
-        // A restart was let through without the teardown, by design.
+        // A restart: nothing of its session may outlive the app.
         let (ran, log, claimed) = run(false, true, true, false);
-        assert_eq!(ran, None);
-        assert_eq!(log, ["record(false)", "clear"]);
-        assert!(!claimed, "a restart claimed the teardown");
+        assert_eq!(ran, Some(true));
+        assert_eq!(log, ["record(false)", "teardown(restart)", "clear"]);
+        assert!(claimed);
 
-        // Windows: the exit keeps the session for the next version.
-        let (ran, log, claimed) = run(false, false, false, false);
-        assert_eq!(ran, None);
-        assert_eq!(log, ["record(false)", "clear"]);
-        assert!(!claimed);
+        // Windows: the exit keeps the session for the next version, and a
+        // restart is no exception.
+        for restarting in [false, true] {
+            let (ran, log, claimed) = run(false, restarting, false, false);
+            assert_eq!(ran, None);
+            assert_eq!(log, ["record(false)", "clear"]);
+            assert!(!claimed);
+        }
 
         // A wedged teardown costs the limit; the clear still runs after it.
         let (ran, log, _) = run(false, false, true, true);
         assert_eq!(ran, Some(false));
         assert_eq!(log, ["record(false)", "teardown", "clear"]);
+    }
+
+    /// A restart, or macOS's Cmd+Q, that comes while a Quit is still tearing
+    /// down: the process must not end under that teardown. The end of the run
+    /// waits for it, starts no second one, and gives it up at the limit.
+    #[test]
+    fn the_end_of_the_run_waits_for_a_teardown_that_is_under_way() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        for in_time in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::<&str>::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let quit = in_time.then(|| {
+                let (log, done) = (Arc::clone(&log), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    log.lock().unwrap().push("the Quit is torn down");
+                    done.store(true, Ordering::SeqCst);
+                })
+            });
+            let second = Arc::clone(&log);
+            let ran = super::end_of_run(
+                super::ExitFlags {
+                    started: &AtomicBool::new(true),
+                    done: &done,
+                    restarting: &AtomicBool::new(true),
+                },
+                true,
+                Duration::from_millis(if in_time { 20_000 } else { 100 }),
+                |_| {},
+                move |_| second.lock().unwrap().push("a second teardown"),
+                || log.lock().unwrap().push("clear"),
+            );
+            let mut wanted = vec!["the Quit is torn down", "clear"];
+            if !in_time {
+                wanted.remove(0);
+            }
+            assert_eq!(*log.lock().unwrap(), wanted);
+            assert_eq!(ran, Some(in_time));
+            if let Some(quit) = quit {
+                quit.join().unwrap();
+            }
+        }
     }
 }
 

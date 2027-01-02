@@ -3,9 +3,10 @@
 //! Uses Cloudflare's boringtun for proper WireGuard Noise protocol handling.
 //!
 //! # Security Notes (MEM-003)
-//! - All cryptographic key material is zeroized on drop
+//! - The decoded keys we hold are zeroized once boringtun has its copies
+//! - Of boringtun's copies only the private key wipes itself, the preshared
+//!   key does not (see [`WireGuardSession`])
 //! - Uses `zeroize` crate with `ZeroizeOnDrop` derive for automatic cleanup
-//! - Explicit zeroization in Drop impl as defense-in-depth
 //!
 //! # Two ways to drive a session
 //!
@@ -43,7 +44,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::buffer_pool::{MAX_PACKET_SIZE, WIREGUARD_OVERHEAD};
 
@@ -391,6 +392,41 @@ pub(crate) const ERR_HANDSHAKE_NO_RESPONSE: &str = "Handshake timeout - no respo
 /// transport was actively refused rather than silently dropped.
 pub(crate) const ERR_HANDSHAKE_RECV: &str = "Failed to receive handshake response";
 
+tokio::task_local! {
+    /// Whether the last whole attempt of the establish-time handshake ended
+    /// without a word from the relay. For a tunnel build that is cut short:
+    /// the error that would have said so ([`ERR_HANDSHAKE_NO_RESPONSE`]) goes
+    /// with it.
+    pub(crate) static RELAY_SILENT: Arc<AtomicBool>;
+}
+/// This computer refused to send the handshake: a firewall or a policy forbids
+/// UDP to the relay. No answer can come.
+pub(crate) const ERR_HANDSHAKE_BLOCKED: &str = "This computer blocked the handshake";
+/// This computer has no route to the relay, so nothing was sent either.
+pub(crate) const ERR_HANDSHAKE_NO_ROUTE: &str = "This computer has no route for the handshake";
+/// As [`ERR_HANDSHAKE_NO_ROUTE`], whose text it starts with, but on macOS, where
+/// pf can be the cause: a send that pf drops ends in EHOSTUNREACH there, as one
+/// without a route does (XNU, `pf_inet_hook`).
+pub(crate) const ERR_HANDSHAKE_NO_ROUTE_OR_PF: &str =
+    "This computer has no route for the handshake, or pf dropped it";
+
+/// The text for a failed `connect()` or `send()` towards the relay, with the
+/// marker for its cause in front when this computer did not send it:
+/// [`ERR_HANDSHAKE_BLOCKED`] for WSAEACCES (EACCES and EPERM elsewhere),
+/// [`ERR_HANDSHAKE_NO_ROUTE`] for WSAENETUNREACH and WSAEHOSTUNREACH
+/// (ENETUNREACH and EHOSTUNREACH elsewhere), the latter as
+/// [`ERR_HANDSHAKE_NO_ROUTE_OR_PF`] on macOS.
+fn towards_relay_failed(what: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable, PermissionDenied};
+    let marker = match e.kind() {
+        PermissionDenied => ERR_HANDSHAKE_BLOCKED,
+        HostUnreachable if cfg!(target_os = "macos") => ERR_HANDSHAKE_NO_ROUTE_OR_PF,
+        NetworkUnreachable | HostUnreachable => ERR_HANDSHAKE_NO_ROUTE,
+        _ => return format!("{what}: {e}"),
+    };
+    format!("{marker}: {what}: {e}")
+}
+
 /// What one `encapsulate` means for the send path (W1-002).
 #[derive(Debug)]
 pub(crate) enum Outbound<'a> {
@@ -512,6 +548,13 @@ impl SensitiveKey {
     }
 }
 
+// `WireGuardSession::new` wipes the preshared key by dropping it; stop the
+// build if the derive goes.
+const _: fn() = || {
+    fn wipes_itself_on_drop<T: ZeroizeOnDrop>() {}
+    wipes_itself_on_drop::<SensitiveKey>();
+};
+
 /// MR-822: the client's WireGuard private key, from the moment it is
 /// generated to the moment boringtun takes it.
 ///
@@ -533,8 +576,9 @@ impl SensitiveKey {
 ///   that fails anywhere on the way frees nothing readable. It is never
 ///   encoded as base64 or copied into a byte buffer. The only other copies
 ///   are short synchronous stack temporaries: in `os_rng` as the secret is
-///   made, as `Box::new` moves it to the heap, and the clone handed to
-///   `Tunn::new` (which keeps and wipes its own).
+///   made, as `Box::new` moves it to the heap, and the clone on its way
+///   through `Tunn::new` into the session's `Arc`, where boringtun keeps and
+///   wipes its own.
 /// - It is not `Serialize` or `Deserialize` (asserted below). Nothing can
 ///   write it anywhere, and nothing, a server response included, can be read
 ///   into one. The only way to make one is [`WgPrivateKey::generate`], from
@@ -630,7 +674,7 @@ async fn connected_socket(endpoint: SocketAddr) -> Result<UdpSocket, String> {
     socket
         .connect(&endpoint)
         .await
-        .map_err(|e| format!("Failed to connect to endpoint: {}", e))?;
+        .map_err(|e| towards_relay_failed("Failed to connect to endpoint", &e))?;
     // `socket.local_addr()` is deliberately not logged: after connect() it is
     // the PHYSICAL NIC the tunnel rides, i.e. the user's real network address.
     Ok(socket)
@@ -642,8 +686,10 @@ async fn connected_socket(endpoint: SocketAddr) -> Result<UdpSocket, String> {
 /// in async contexts (no priority inversion, smaller size, faster operations)
 ///
 /// # Security (MEM-003)
-/// This struct implements Drop with explicit zeroization of any retained key material.
-/// The boringtun Tunn struct handles its own internal key zeroization.
+/// The keys of a running session are in the boringtun `Tunn`, and nowhere else
+/// in this struct. The private key in there wipes itself on drop. The
+/// preshared key does not: boringtun keeps it as a plain array for the whole
+/// session and frees it as it is.
 pub struct WireGuardSession {
     tunnel: Arc<FastMutex<Tunn>>,
     /// The socket to the relay. A watch rather than a plain field because a
@@ -701,8 +747,9 @@ impl WireGuardSession {
     /// wiped on drop. An error return drops it. On success the `Tunn` gets a
     /// clone (a short synchronous stack temporary on the way in; boringtun
     /// keeps and wipes its own), and the heap copy is dropped, and so wiped,
-    /// at once. The other key material is zeroized after being copied into
-    /// the `Tunn`.
+    /// at once. The preshared key is decoded into a heap copy of the same
+    /// kind, handed over and wiped the same way, but boringtun does not wipe
+    /// the one it keeps. The base64 text stays the caller's.
     pub async fn new(
         private_key: WgPrivateKey,
         server_public_key_b64: &str,
@@ -730,20 +777,22 @@ impl WireGuardSession {
         temp_server_bytes.zeroize();
 
         // Decode preshared key if provided with zeroization
-        let psk: Option<SensitiveKey> = if let Some(psk_b64) = preshared_key_b64 {
+        // On the heap and filled in place, like the private key (MR-822): held
+        // inline, every move (`drop` is one) would leave a copy behind.
+        let psk: Option<Box<SensitiveKey>> = if let Some(psk_b64) = preshared_key_b64 {
             if psk_b64.is_empty() {
                 None
             } else {
-                let psk_bytes = BASE64
-                    .decode(psk_b64)
+                // Wiped on every way out: a refused text can be most of a key.
+                let mut psk_bytes = Zeroizing::new(Vec::<u8>::new());
+                BASE64
+                    .decode_vec(psk_b64, &mut psk_bytes)
                     .map_err(|e| format!("Invalid preshared key: {}", e))?;
                 if psk_bytes.len() != 32 {
                     return Err(format!("Invalid preshared key length: {}", psk_bytes.len()));
                 }
-                let mut psk_key = SensitiveKey::new();
+                let mut psk_key = Box::new(SensitiveKey::new());
                 psk_key.as_mut_slice().copy_from_slice(&psk_bytes);
-                let mut temp_psk_bytes = psk_bytes;
-                temp_psk_bytes.zeroize();
                 Some(psk_key)
             }
         } else {
@@ -797,19 +846,13 @@ impl WireGuardSession {
         tracing::info!("Resolved endpoint to server");
 
         // Create boringtun tunnel
-        // MEM-003: Extract raw arrays and let SensitiveKey wrappers zeroize
+        // MEM-003: Extract the raw array and let the SensitiveKey wrapper zeroize
         let server_key_arr = {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(server_public_key.as_slice());
             server_public_key.zeroize();
             arr
         };
-
-        let psk_arr = psk.as_ref().map(|p| {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(p.as_slice());
-            arr
-        });
 
         // The server-provided keepalive was previously computed, plumbed through
         // ReconnectInfo, and then DROPPED — Tunn::new got a hardcoded 25s. Honour
@@ -829,27 +872,28 @@ impl WireGuardSession {
         // keeps and wipes its own), and the Box is dropped at once, which
         // wipes the one heap copy. NOT `*private_key.0`: moving the secret out
         // of the Box would free the heap copy without running its wipe.
-        let tunnel = Tunn::new(
+        // The preshared key goes in by value too. No binding for the array: it
+        // is `Copy`, and each binding would be one more copy to wipe.
+        // Into its Arc in the same step: a `Tunn` that lives across an `.await`
+        // is part of the future, and a move out of there leaves its keys behind.
+        let tunnel = Arc::new(FastMutex::new(Tunn::new(
             StaticSecret::clone(&private_key.0),
             PublicKey::from(server_key_arr),
-            psk_arr,                // Preshared key for additional security
-            keepalive,              // Persistent keepalive (seconds); None = disabled
-            random_session_index(), // MR-2114: never a fixed index
-            None,                   // Rate limiter
-        );
+            psk.as_deref().map(|p| p.0), // Preshared key for additional security
+            keepalive,                   // Persistent keepalive (seconds); None = disabled
+            random_session_index(),      // MR-2114: never a fixed index
+            None,                        // Rate limiter
+        )));
         drop(private_key);
 
         // MEM-003: Zeroize our copies of keys after tunnel creation
-        // The keys have been moved into the Tunn struct
+        // The Tunn struct has its own
         let mut server_key_arr = server_key_arr;
         server_key_arr.zeroize();
         // psk SensitiveKey wrapper auto-zeroizes on drop via ZeroizeOnDrop
         drop(psk);
-        if let Some(mut psk_arr) = psk_arr {
-            psk_arr.zeroize();
-        }
 
-        tracing::trace!("Key material zeroized after tunnel creation");
+        tracing::trace!("Our decoded copies of the keys are wiped");
 
         let socket = connected_socket(endpoint_addr).await?;
         tracing::debug!(
@@ -858,7 +902,7 @@ impl WireGuardSession {
         );
 
         let session = Self {
-            tunnel: Arc::new(FastMutex::new(tunnel)),
+            tunnel,
             socket: watch::Sender::new(Arc::new(socket)),
             endpoint: endpoint_addr,
             closed: AtomicBool::new(false),
@@ -910,7 +954,11 @@ impl WireGuardSession {
     /// Internal handshake retry logic
     async fn do_handshake_with_retry_internal(&self) -> Result<(), String> {
         for attempt in 1..=Self::MAX_HANDSHAKE_RETRIES {
-            match self.handshake().await {
+            let tried = self.handshake().await;
+            let silent = matches!(&tried, Err(e) if e == ERR_HANDSHAKE_NO_RESPONSE);
+            // `Err`: no build is asking.
+            let _ = RELAY_SILENT.try_with(|mark| mark.store(silent, Ordering::SeqCst));
+            match tried {
                 Ok(_) => {
                     // Record successful handshake time
                     *self.last_handshake.lock() = Some(Instant::now());
@@ -966,7 +1014,7 @@ impl WireGuardSession {
         socket
             .send(&dst[..initiation])
             .await
-            .map_err(|e| format!("Failed to send handshake: {}", e))?;
+            .map_err(|e| towards_relay_failed("Failed to send handshake", &e))?;
         Ok(())
     }
 
@@ -1444,7 +1492,6 @@ impl WireGuardSession {
     /// it RESPONDED to as established before its answer has left. On a path
     /// that still delivers but no longer sends (the interface-loss outage),
     /// the age kept reading fresh and closed every re-prove window.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn proof_age(&self) -> Duration {
         self.responses
             .lock()
@@ -1494,16 +1541,13 @@ impl WireGuardSession {
     }
 }
 
-/// Implement Drop to ensure secure cleanup of cryptographic material
-/// MEM-003: CRITICAL - Prevents key material retention after session ends
-///
-/// This is defense-in-depth: boringtun's Tunn also implements zeroization,
-/// but we ensure the Arc wrapper doesn't leave stale data.
+/// MEM-003: logs whether the `Tunn`, and the keys in it, go with this session.
+/// It wipes nothing itself; the struct docs say what boringtun wipes.
 impl Drop for WireGuardSession {
     fn drop(&mut self) {
         tracing::debug!(
             session_duration_secs = self.created_at.elapsed().as_secs(),
-            "Dropping WireGuardSession - ensuring secure cleanup"
+            "Dropping WireGuardSession"
         );
 
         // Log the Arc reference count for debugging
@@ -1511,21 +1555,20 @@ impl Drop for WireGuardSession {
 
         if strong_count == 1 {
             // We have the only reference - tunnel will be dropped after this
-            // boringtun's Tunn handles its own internal key zeroization
-            tracing::trace!("WireGuard tunnel will be securely dropped (sole owner)");
+            tracing::trace!("WireGuard tunnel will be dropped (sole owner)");
         } else {
             // Arc has other references - log warning for debugging
             // The tunnel will be cleaned up when last reference drops
             tracing::warn!(
                 strong_count,
                 "WireGuard session dropped but tunnel has {} references - \
-                 keys will be zeroized when last reference drops",
+                 its keys stay until the last reference drops",
                 strong_count
             );
         }
 
         // The Arc<FastMutex<Tunn>> will be dropped automatically after this,
-        // which will trigger boringtun's internal zeroization when refcount hits 0
+        // which drops the Tunn when refcount hits 0
 
         tracing::trace!("WireGuardSession drop complete");
     }
@@ -1689,6 +1732,23 @@ mod response_watch_tests {
         assert!(!is_initiation(&data));
         assert!(!is_initiation(&init[..32]));
     }
+
+    /// A relay that answered and then went silent again is dead by
+    /// its second run alone. Counted from the first one, the answer in between
+    /// would hide the second for good, and the app would say Protected until
+    /// the 180 s rule.
+    #[test]
+    fn a_relay_that_goes_silent_again_is_dead_again() {
+        let t0 = Instant::now();
+        let mut w = dead_path(t0);
+        w.answered(t0 + s(31));
+        w.outbound(t0 + s(40));
+        for retry in 0..4u64 {
+            w.initiation_sent(t0 + s(50) + s(5 * retry));
+        }
+        assert!(!peer_unresponsive(&w, t0 + s(64)));
+        assert!(peer_unresponsive(&w, t0 + s(65)));
+    }
 }
 
 /// Interface loss (device test, 2026-10-07): which send errors mean the
@@ -1789,16 +1849,18 @@ mod send_health_tests {
 /// The establish-time handshake against a real in-process responder on
 /// loopback — boringtun on both ends, no mocks.
 #[cfg(test)]
-mod handshake_tests {
+pub(crate) mod handshake_tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    use crate::vpn::data_plane::{Counters, DataPlane};
     use boringtun::noise::rate_limiter::RateLimiter;
     use std::sync::atomic::AtomicUsize;
 
-    struct Responder {
+    pub(crate) struct Responder {
         endpoint: String,
         server_public_b64: String,
         client_secret: StaticSecret,
-        initiations_seen: Arc<AtomicUsize>,
+        pub(crate) initiations_seen: Arc<AtomicUsize>,
         /// The sender index of every initiation, as it crossed the wire
         /// (bytes 4..8, little-endian).
         sender_indices: Arc<FastMutex<Vec<u32>>>,
@@ -1807,7 +1869,7 @@ mod handshake_tests {
     /// A WireGuard responder on 127.0.0.1. `under_load` makes it demand a
     /// cookie (rate-limit limit 0) — the path W1-033 is about. `ignore_first`
     /// drops that many initiations unanswered — a lossy or filtering network.
-    async fn responder(under_load: bool, ignore_first: usize) -> Responder {
+    pub(crate) async fn responder(under_load: bool, ignore_first: usize) -> Responder {
         let server_secret = crate::utils::os_rng::x25519_static_secret();
         let server_public = PublicKey::from(&server_secret);
         let client_secret = crate::utils::os_rng::x25519_static_secret();
@@ -1851,7 +1913,7 @@ mod handshake_tests {
         }
     }
 
-    async fn connect(r: &Responder) -> Result<WireGuardSession, String> {
+    pub(crate) async fn connect(r: &Responder) -> Result<WireGuardSession, String> {
         WireGuardSession::new(
             WgPrivateKey(Box::new(r.client_secret.clone())),
             &r.server_public_b64,
@@ -1862,11 +1924,58 @@ mod handshake_tests {
         .await
     }
 
+    /// A session with the relay it shook hands with. The relay is run by hand
+    /// from there on: it reads and says nothing unless the test makes it.
+    /// Its one caller, `over_a_real_session` in auto_reconnect.rs, is Linux's.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn a_session_and_its_relay_by_hand() -> (WireGuardSession, Tunn, UdpSocket) {
+        let server_secret = crate::utils::os_rng::x25519_static_secret();
+        let server_public = PublicKey::from(&server_secret);
+        let client_secret = crate::utils::os_rng::x25519_static_secret();
+        let client_public = PublicKey::from(&client_secret);
+        let mut relay = Tunn::new(server_secret, client_public, None, None, 1, None);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = socket.local_addr().unwrap().to_string();
+        let public_b64 = BASE64.encode(server_public.as_bytes());
+        let private_key = WgPrivateKey(Box::new(client_secret));
+
+        let connecting = WireGuardSession::new(private_key, &public_b64, &endpoint, None, 0);
+        let answering = async {
+            let (mut buf, mut out) = ([0u8; 2048], [0u8; 2048]);
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            match relay.decapsulate(Some(from.ip()), &buf[..n], &mut out) {
+                TunnResult::WriteToNetwork(answer) => socket.send_to(answer, from).await.unwrap(),
+                _ => panic!("the relay did not answer"),
+            }
+        };
+        let (session, _) = tokio::join!(connecting, answering);
+        (session.expect("handshake"), relay, socket)
+    }
+
     #[tokio::test]
     async fn a_session_exists_when_the_handshake_reports_success() {
         let r = responder(false, 0).await;
         let session = connect(&r).await.expect("handshake");
         assert!(session.tunnel.lock().time_since_last_handshake().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_key_of_another_length_is_refused_before_anything_is_sent() {
+        let r = responder(false, 0).await;
+        let good = r.server_public_b64.as_str();
+        for len in [1, 31, 33, 64] {
+            let odd = BASE64.encode(vec![7u8; len]);
+            for (server, preshared, whose) in [
+                (good, Some(odd.as_str()), "preshared"),
+                (odd.as_str(), None, "server"),
+            ] {
+                let key = WgPrivateKey::generate();
+                let refused = WireGuardSession::new(key, server, &r.endpoint, preshared, 0).await;
+                let want = format!("Invalid {whose} key length: {len}");
+                assert_eq!(refused.err(), Some(want));
+            }
+        }
+        assert_eq!(r.initiations_seen.load(Ordering::SeqCst), 0);
     }
 
     /// MR-2114: a session's first initiation carries a sender index of its
@@ -1888,6 +1997,60 @@ mod handshake_tests {
         );
         // Two random 24-bit indices collide with probability 2^-24.
         assert_ne!(first[0], first[1], "two sessions, one sender index");
+    }
+
+    /// boringtun gets the preshared key as it was given, before our copy is
+    /// wiped: the relay's answer opens only with the key the relay holds. An
+    /// empty text is no key.
+    #[tokio::test]
+    async fn a_session_runs_on_the_preshared_key_it_is_given() {
+        let key = [0x5Au8; 32];
+        let text = BASE64.encode(key);
+        for (relays, ours) in [(Some(key), text.as_str()), (None, "")] {
+            let server_secret = crate::utils::os_rng::x25519_static_secret();
+            let server_public = PublicKey::from(&server_secret);
+            let private_key = WgPrivateKey::generate();
+            let client_public = private_key.public_key();
+            let tunn = Tunn::new(server_secret, client_public, relays, None, 1, None);
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = socket.local_addr().unwrap().to_string();
+            let _relay = relay(tunn, socket, 1);
+            let session = WireGuardSession::new(
+                private_key,
+                &BASE64.encode(server_public.as_bytes()),
+                &endpoint,
+                Some(ours),
+                0,
+            )
+            .await
+            .expect("handshake");
+            assert!(session.tunnel.lock().time_since_last_handshake().is_some());
+        }
+    }
+
+    /// A text with one wrong character, or a key of another length, is
+    /// refused with its reason before anything is sent.
+    #[tokio::test]
+    async fn a_text_that_is_no_preshared_key_is_refused() {
+        let r = responder(false, 0).await;
+        let key = |length: usize| BASE64.encode(vec![0x5Au8; length]);
+        for (text, refusal) in [
+            (key(32).replace('=', "!"), "Invalid preshared key: "),
+            (key(31), "Invalid preshared key length: 31"),
+            (key(33), "Invalid preshared key length: 33"),
+        ] {
+            let refused = WireGuardSession::new(
+                WgPrivateKey::generate(),
+                &r.server_public_b64,
+                &r.endpoint,
+                Some(text.as_str()),
+                0,
+            )
+            .await;
+            let err = refused.err().expect("refused");
+            assert!(err.starts_with(refusal), "{err}");
+        }
+        assert_eq!(r.initiations_seen.load(Ordering::SeqCst), 0);
     }
 
     /// W1-033: a relay under load answers the first initiation with a cookie
@@ -1930,6 +2093,40 @@ mod handshake_tests {
             r.initiations_seen.load(Ordering::SeqCst),
             WireGuardSession::MAX_HANDSHAKE_RETRIES as usize
         );
+    }
+
+    /// A build cut short knows whether the relay was silent: after one whole
+    /// attempt without an answer it does, inside the first it does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_cut_short_knows_that_the_relay_was_silent() {
+        for (limit, silent) in [
+            (HANDSHAKE_RESPONSE_TIMEOUT / 2, false),
+            (
+                HANDSHAKE_RESPONSE_TIMEOUT + Duration::from_millis(100),
+                true,
+            ),
+        ] {
+            let r = responder(false, usize::MAX).await;
+            let mark = Arc::new(AtomicBool::new(false));
+            let build = tokio::time::timeout(limit, connect(&r));
+            let built = RELAY_SILENT.scope(Arc::clone(&mark), build).await;
+            assert!(built.is_err(), "not cut short after {limit:?}");
+            assert_eq!(mark.load(Ordering::SeqCst), silent, "after {limit:?}");
+        }
+    }
+
+    /// A relay that answers a later attempt is not silent: what takes long
+    /// after its handshake is the setup.
+    #[tokio::test]
+    async fn an_answer_takes_the_silence_back() {
+        let r = responder(false, 1).await;
+        let mark = Arc::new(AtomicBool::new(false));
+        RELAY_SILENT
+            .scope(Arc::clone(&mark), connect(&r))
+            .await
+            .expect("second attempt answered");
+        assert_eq!(r.initiations_seen.load(Ordering::SeqCst), 2);
+        assert!(!mark.load(Ordering::SeqCst));
     }
 
     /// A relay run by hand: it answers handshakes and hands back the IP
@@ -2124,6 +2321,80 @@ mod handshake_tests {
             session.adapter_lost(),
             "a rebuilt socket forgot the lost adapter"
         );
+    }
+
+    /// A running packet path on an adapter of its own: the real Wintun driver
+    /// below it, a WireGuard responder on 127.0.0.1 above it. No route, address
+    /// or DNS server is set, so no traffic of the machine goes through it.
+    #[cfg(target_os = "windows")]
+    async fn plane_on(name: &str) -> (DataPlane, Arc<WireGuardSession>, Responder) {
+        let dll = std::env::var("BIRDO_TEST_WINTUN_DLL")
+            .expect("BIRDO_TEST_WINTUN_DLL: the full path of the pinned wintun.dll");
+        // SAFETY: the caller names a wintun.dll whose archive it checked
+        // against the pin (tests.yml's step does).
+        let wintun = unsafe { wintun::load_from_path(&dll) }.expect("load wintun.dll");
+        let adapter = wintun::Adapter::create(&wintun, name, "BirdoTest", None)
+            .expect("create a Wintun adapter (needs an administrator)");
+        let ring = adapter
+            .start_session(wintun::MAX_RING_CAPACITY)
+            .expect("start a Wintun session");
+        let relay = responder(false, 0).await;
+        let session = Arc::new(connect(&relay).await.expect("handshake"));
+        let counters = Counters {
+            bytes_sent: Arc::default(),
+            bytes_received: Arc::default(),
+            packets_sent: Arc::default(),
+            packets_received: Arc::default(),
+        };
+        let plane = DataPlane::start(Arc::new(ring), Arc::clone(&session), counters)
+            .expect("start the data plane");
+        (plane, session, relay)
+    }
+
+    /// MR-3225 on the real driver: an adapter that is disabled under a running
+    /// packet path is reported, and the reconnect loop is woken, within seconds
+    /// and without one received packet.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an administrator and the Wintun driver: run by tests.yml's adapter step"]
+    async fn real_adapter_disabled_is_reported() {
+        const NAME: &str = "BirdoTest loss";
+        let (plane, session, _relay) = plane_on(NAME).await;
+        let mut wakes = crate::vpn::network_events::subscribe();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!session.adapter_lost(), "lost before it was disabled");
+        let before = *wakes.borrow_and_update();
+
+        // By its name: ours and no other.
+        let out = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("Disable-NetAdapter -Name '{NAME}' -Confirm:$false"))
+            .output()
+            .await
+            .expect("run Disable-NetAdapter");
+        assert!(out.status.success(), "Disable-NetAdapter failed: {out:?}");
+
+        let disabled = Instant::now();
+        while !session.adapter_lost() && disabled.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (lost, after) = (session.adapter_lost(), disabled.elapsed());
+        let now = *wakes.borrow_and_update();
+        plane.stop().await;
+        assert!(lost, "the adapter is gone and nothing reported it");
+        assert_ne!(now, before, "the loss did not wake the reconnect loop");
+        println!("adapter loss reported {after:?} after the disable returned");
+    }
+
+    /// The control: our own stop on the same kind of adapter is not a loss.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an administrator and the Wintun driver: run by tests.yml's adapter step"]
+    async fn real_adapter_stopped_by_us_is_not_a_loss() {
+        let (plane, session, _relay) = plane_on("BirdoTest stop").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        plane.stop().await;
+        assert!(!session.adapter_lost(), "a clean stop read as a loss");
     }
 
     fn refused(code: i32) -> Result<(), SendError> {
@@ -2391,6 +2662,65 @@ mod handshake_tests {
         assert!(watch.observe(Some(last), last + PACKET_PATH_STALL + s(5)));
     }
 
+    /// Linux refuses to connect a UDP socket to the broadcast address (no
+    /// permission for it, or no route), so this needs no network. macOS may
+    /// refuse only the send, which this test does not make. Windows connects it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_relay_this_computer_refuses_to_reach_ends_in_the_transport_marker() {
+        let err = connected_socket("255.255.255.255:51820".parse().unwrap())
+            .await
+            .expect_err("a broadcast address is refused");
+        assert!(
+            err.starts_with(ERR_HANDSHAKE_BLOCKED) || err.starts_with(ERR_HANDSHAKE_NO_ROUTE),
+            "{err}"
+        );
+        assert!(err.contains(": Failed to connect to endpoint: "), "{err}");
+    }
+
+    #[test]
+    fn only_a_handshake_this_computer_did_not_send_gets_a_marker() {
+        use std::io::{Error, ErrorKind};
+        let text = |e: Error| towards_relay_failed("Failed to send handshake", &e);
+        for (kind, marker) in [
+            (ErrorKind::PermissionDenied, ERR_HANDSHAKE_BLOCKED),
+            (ErrorKind::NetworkUnreachable, ERR_HANDSHAKE_NO_ROUTE),
+            (ErrorKind::HostUnreachable, ERR_HANDSHAKE_NO_ROUTE),
+        ] {
+            let text = text(Error::from(kind));
+            assert!(text.starts_with(marker), "{text}");
+            assert!(text.contains(": Failed to send handshake: "), "{text}");
+            assert_eq!(
+                text.starts_with(ERR_HANDSHAKE_NO_ROUTE_OR_PF),
+                cfg!(target_os = "macos") && kind == ErrorKind::HostUnreachable,
+                "{text}"
+            );
+        }
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::NotConnected,
+        ] {
+            let text = text(Error::from(kind));
+            assert!(text.starts_with("Failed to send handshake: "), "{text}");
+        }
+        #[cfg(windows)]
+        for (code, marker) in [
+            (10013, ERR_HANDSHAKE_BLOCKED),
+            (10051, ERR_HANDSHAKE_NO_ROUTE),
+            (10065, ERR_HANDSHAKE_NO_ROUTE),
+        ] {
+            let text = text(Error::from_raw_os_error(code));
+            assert!(text.starts_with(marker), "{code}: {text}");
+        }
+        // The send of the handshake itself: no socket refuses it on demand.
+        let source = include_str!("wireguard_new.rs");
+        let body = &source[source.find("async fn send_initiation(").expect("fn")..];
+        let body = &body[..body.find("\n    }").expect("end of fn")];
+        assert!(body.contains("towards_relay_failed(\"Failed to send handshake\", &e)"));
+    }
+
     /// WIN3-013: the sends off the packet path are capped like the ones on
     /// it (`data_plane`'s pin covers the receive loop). A forced handshake,
     /// a rebind or a timer tick whose UDP send waited unbounded held up the
@@ -2497,6 +2827,120 @@ mod handshake_tests {
             HandshakeReply::Established { confirm: None }
         ));
     }
+
+    /// A message boringtun wants sent ends the handshake only with a session
+    /// behind it: without one the connect would report a tunnel it has not.
+    #[test]
+    fn a_message_for_the_relay_is_not_a_session() {
+        let mut message = [2u8; 92];
+        assert!(matches!(
+            handshake_reply(TunnResult::WriteToNetwork(&mut message), false),
+            HandshakeReply::Respond(_)
+        ));
+        assert!(matches!(
+            handshake_reply(TunnResult::WriteToNetwork(&mut message), true),
+            HandshakeReply::Established { confirm: Some(_) }
+        ));
+    }
+
+    /// The fast dead-path rule counts our initiations until the relay answers
+    /// one: the first, which a packet opens, and those boringtun's timer sends
+    /// after it. Uncounted, a relay that is gone reads healthy for three
+    /// minutes. A packet queued behind one is none, and a nudge sends no
+    /// second one while the first is on its way: the relay's answer to that
+    /// would fit neither.
+    #[tokio::test]
+    async fn every_unanswered_initiation_counts_and_nothing_else() {
+        let (session, _relay) = a_session_without_keys(1).await;
+        let count = || session.responses.lock().unanswered;
+        let (mut dst, before) = ([0u8; 2048], Instant::now());
+        assert_eq!(count(), 0);
+
+        let opened = session.seal(&ipv4_packet(1), &mut dst);
+        assert!(matches!(opened, Outbound::Send(data) if is_initiation(data)));
+        let queued = session.seal(&ipv4_packet(2), &mut dst);
+        assert!(matches!(queued, Outbound::Queued));
+        session.force_handshake().await;
+        assert_eq!(count(), 1);
+        let watch = *session.responses.lock();
+        assert!(watch.first_unanswered >= Some(before) && watch.last_tx >= Some(before));
+
+        // boringtun's REKEY_TIMEOUT, on a clock of its own.
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        let again = session.tick_timers(&mut dst).expect("no error");
+        assert!(again.is_some_and(is_initiation));
+        assert_eq!(count(), 2);
+    }
+
+    /// With keys a packet is traffic, not an initiation: counted as one, a
+    /// few packets the relay need not answer would read as a dead relay, and
+    /// a healthy tunnel would be torn down.
+    #[tokio::test]
+    async fn a_packet_sent_with_keys_is_no_initiation() {
+        let r = responder(false, 0).await;
+        let session = connect(&r).await.expect("handshake");
+        let (mut dst, before) = ([0u8; 2048], Instant::now());
+        for tag in 0..4 {
+            let sent = session.seal(&ipv4_packet(tag), &mut dst);
+            assert!(matches!(sent, Outbound::Send(_)));
+        }
+        let watch = *session.responses.lock();
+        assert_eq!((watch.unanswered, watch.first_unanswered), (0, None));
+        assert!(watch.last_tx >= Some(before));
+    }
+
+    /// Each timer tick is the packet path's sign of life, which the stall
+    /// rule reads. A path that never showed one would never count as stalled.
+    #[tokio::test]
+    async fn a_timer_tick_is_the_packet_paths_sign_of_life() {
+        let r = responder(false, 0).await;
+        let session = connect(&r).await.expect("handshake");
+        assert_eq!(session.last_progress(), None, "still starting");
+        let before = Instant::now();
+        let mut dst = [0u8; WIREGUARD_OVERHEAD];
+        session.tick_timers(&mut dst).expect("no error");
+        assert!(session.last_progress() >= Some(before));
+    }
+
+    /// A network that answers with something else is not one that swallows
+    /// the handshake: only silence is what the Stealth Mode retry is for.
+    #[tokio::test]
+    async fn an_answer_that_is_no_handshake_is_not_silence() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = socket.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+                let _ = socket.send_to(b"not WireGuard", from).await;
+            }
+        });
+        let relay = BASE64.encode([9u8; 32]);
+        let key = WgPrivateKey::generate();
+        let refused = WireGuardSession::new(key, &relay, &endpoint, None, 0).await;
+        let error = refused.err().expect("no handshake");
+        assert!(!error.contains(ERR_HANDSHAKE_NO_RESPONSE), "{error}");
+        assert!(error.contains("Handshake failed: "), "{error}");
+    }
+
+    /// The relay's endpoint comes from the server. One that is none is an
+    /// error that says what is wrong with it, before anything is looked up: a
+    /// port alone used as if a host stood in front of it would end the app
+    /// (`panic = "abort"`).
+    #[tokio::test]
+    async fn an_endpoint_that_is_none_is_an_error() {
+        let relay = BASE64.encode([9u8; 32]);
+        for (endpoint, wrong) in [
+            ("51820", "Invalid endpoint format"),
+            ("relay", "Invalid endpoint format"),
+            ("relay:port", "Invalid port in endpoint"),
+            ("[2001:db8::1]:port", "Invalid port in endpoint"),
+        ] {
+            let key = WgPrivateKey::generate();
+            let refused = WireGuardSession::new(key, &relay, endpoint, None, 0).await;
+            let error = refused.err().expect(endpoint);
+            assert!(error.starts_with(wrong), "{endpoint}: {error}");
+        }
+    }
 }
 
 /// MR-822. The type-level half (no `Clone`, `Copy`, `Serialize` or
@@ -2563,5 +3007,81 @@ mod private_key_tests {
         // has alignment 1 and no invalid bit patterns.
         let left: [u8; 32] = unsafe { std::ptr::read(slot.as_ptr().cast::<[u8; 32]>()) };
         assert_eq!(left, [0u8; 32]);
+    }
+}
+
+/// That [`SensitiveKey`] wipes itself on drop is asserted at compile time
+/// beside it. Whether every copy we make of the preshared key is in something
+/// that does, no test can see after the fact, so the shape is pinned here, the
+/// way `birdo_pq` pins the wipe of its PRK (MR-2112).
+#[cfg(test)]
+mod preshared_key_tests {
+    /// The code of `WireGuardSession::new`, without its comment lines.
+    fn code_of_new() -> String {
+        let source = include_str!("wireguard_new.rs").replace('\r', "");
+        let body = &source[source.find("pub async fn new(").expect("fn")..];
+        let body = &body[..body.find("\n    }").expect("end of fn")];
+        body.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// We hold one decoded copy, on the heap, and it is gone before the next
+    /// `.await`. boringtun gets the bytes straight from there: a plain array
+    /// in between would be a copy of its own.
+    #[test]
+    fn our_preshared_key_is_one_heap_copy_gone_before_the_next_await() {
+        let new = code_of_new();
+        // Its bytes are read once, by value, as an argument.
+        let reads: Vec<&str> = new.lines().filter(|l| l.contains("psk.")).collect();
+        assert_eq!(reads.len(), 1, "{reads:#?}");
+        assert!(
+            reads[0]
+                .trim_start()
+                .starts_with("psk.as_deref().map(|p| p.0),"),
+            "the key is copied into something that is not wiped: {}",
+            reads[0]
+        );
+        assert!(
+            new.contains("let psk: Option<Box<SensitiveKey>> = "),
+            "held inline, the key is left behind by every move: {new}"
+        );
+        let handed_over = new.find("Tunn::new(").expect("boringtun's tunnel");
+        let wiped = new.find("drop(psk);").expect("our copy is dropped");
+        let next_await = new[handed_over..].find(".await").expect("the socket") + handed_over;
+        assert!(handed_over < wiped && wiped < next_await, "{new}");
+    }
+
+    /// boringtun's copies of both keys are made in the `Arc` they stay in. As
+    /// a local across an `.await`, the `Tunn` would be part of the future, and
+    /// its move into the `Arc` would leave the keys behind there.
+    #[test]
+    fn the_tunnel_is_built_in_its_arc() {
+        let new = code_of_new();
+        assert!(
+            new.contains("let tunnel = Arc::new(FastMutex::new(Tunn::new("),
+            "the tunnel, with both keys, is a local first: {new}"
+        );
+        assert_eq!(new.matches("Tunn::new(").count(), 1, "{new}");
+    }
+
+    /// The decode buffer wipes itself on every way out, a refusal included: a
+    /// text refused for its length, or for one wrong character, can hold most
+    /// of a key.
+    #[test]
+    fn a_refused_preshared_key_is_wiped_too() {
+        let new = code_of_new();
+        assert!(
+            !new.contains(".decode(psk_b64)"),
+            "`decode` frees its own buffer unwiped when it refuses: {new}"
+        );
+        let buffer = new
+            .find("let mut psk_bytes = Zeroizing::new(Vec::<u8>::new());")
+            .expect("a buffer that wipes itself");
+        let decoded = new
+            .find(".decode_vec(psk_b64, &mut psk_bytes)")
+            .expect("decoded into that buffer");
+        assert!(buffer < decoded, "{new}");
     }
 }

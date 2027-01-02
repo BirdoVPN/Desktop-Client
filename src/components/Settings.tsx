@@ -69,10 +69,20 @@ import {
   SettingsSectionHeader,
   SettingsToggle,
 } from './settings/SettingsRows';
+import { SignInFileNote } from './settings/SignInFileNote';
 import { AdminOwnedSettingsNote } from './settings/AdminOwnedSettingsNote';
+import { ApplyNote } from './settings/ApplyNote';
+import { NotInForceBanner } from './home/HomeBanners';
 import { UpdateChecker } from './UpdateChecker';
 import { brand, status as statusTokens, white } from '@/lib/birdo-theme';
-import { persistSettings, setKillSwitch, showSaveFailure } from '@/session/settings-persist';
+import {
+  persistSettings,
+  setAlwaysOn,
+  setKillSwitch,
+  showSaveFailure,
+  useNotInForce,
+  useReapplyWaits,
+} from '@/session/settings-persist';
 import { loadAppVersion, useUpdater } from '@/session/updater';
 import { DASHBOARD_URL, PRIVACY_URL, TERMS_URL } from '@/lib/links';
 import { customDnsAvailable, lowestPlanWith, planHasFeature, planName } from '@/lib/plan';
@@ -149,6 +159,44 @@ export function deleteLogsNotice(result: DeleteLogsResult): Omit<Notice, 'id'> {
   }
   if (result.deleted === 0) return { text: 'There were no logs to delete.', tone: 'info' };
   return { text: `Deleted ${files(result.deleted)}.`, tone: 'info' };
+}
+
+/** Shown while the session still has the mode that was turned off. */
+export const ALWAYS_ON_OFF_NEXT_COPY = 'Off from your next connection';
+
+/**
+ * The always-on switch shows what is saved. While the session that runs has the
+ * other mode, the row says so, and what becomes of it: an OFF waits for the
+ * next connection, an ON costs a brief reconnect (`ApplyNote`, shown before the
+ * click too), and an ON that could not be had leaves its line standing, with
+ * Retry (`NotInForceBanner`).
+ */
+function AlwaysOnRow() {
+  const { on, has, live, held, reapplying } = useAppStore(
+    useShallow((s) => ({
+      on: s.settings.lockdownMode,
+      has: s.killSwitchAlwaysOn === true,
+      live: s.connectionState === 'connected' || s.connectionState === 'reconnecting',
+      held: s.killSwitchBlocking,
+      reapplying: s.reapplying,
+    })),
+  );
+  const waits = useReapplyWaits();
+  const notInForce = useNotInForce();
+  return (
+    <>
+      <SettingsToggle
+        icon={ShieldPlus}
+        iconColor={brand.accent}
+        title="Always-on Kill Switch"
+        status={!on && has && (live || held) ? ALWAYS_ON_OFF_NEXT_COPY : undefined}
+        checked={on}
+        onCheckedChange={(v) => void setAlwaysOn(v)}
+      />
+      <NotInForceBanner />
+      {(reapplying || waits || (live && !has && !notInForce)) && <ApplyNote />}
+    </>
+  );
 }
 
 export function Settings() {
@@ -288,6 +336,7 @@ export function Settings() {
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-3 px-5 pb-8 pt-4">
           <AdminOwnedSettingsNote />
+          <SignInFileNote />
           {/* ── APPEARANCE ─────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Appearance" />
           <SettingsCard padding="14px">
@@ -328,18 +377,12 @@ export function Settings() {
             }}
           />
           {/* LOCKDOWN (D-21). Windows-only (the flag is hard false elsewhere)
-              and only meaningful with the kill switch on. Persisted WITHOUT a
-              live reapply: it takes effect from the next connection, so a
-              toggle can never rebuild a live session's firewall state. */}
-          {isWindowsPlatform() && settings.killSwitchEnabled && (
-            <SettingsToggle
-              icon={ShieldPlus}
-              iconColor={brand.accent}
-              title="Always-on Kill Switch"
-              checked={settings.lockdownMode}
-              onCheckedChange={(v) => void persistSettings({ lockdownMode: v })}
-            />
-          )}
+              and only meaningful with the kill switch on. ON is applied like
+              Quantum Protection: a live session is rebuilt through the normal
+              connect path, behind the block, so the toggle never edits a live
+              session's firewall state in place. OFF is saved for the next
+              connection (`setAlwaysOn`). */}
+          {isWindowsPlatform() && settings.killSwitchEnabled && <AlwaysOnRow />}
           {/* macOS blocks ALL IPv6 for the whole connection, kill switch on
               or off (MR-1124). Not a description of a setting: a platform
               limit, shown as a note like mobile's VPN Settings note. */}
@@ -710,15 +753,28 @@ function CustomDnsFields() {
         errorText={errors.secondary}
       />
       {/* REVIEW-WIN2-006: a resolver on the user's own network is reached
-          outside the tunnel, and only with Local Network Sharing on. Shown
-          only for an address the user typed, like a validation message. */}
+          outside the tunnel. Shown only for an address the user typed, like a
+          validation message. */}
       {[primary, secondary].some((v) => isPrivateDnsAddress(v.trim())) && (
         <p className="px-1 text-xs" style={{ color: white.w60 }}>
-          {lanSharing
-            ? 'A DNS server on your own network is reached directly, outside the VPN tunnel.'
-            : 'A DNS server on your own network can be reached only with Local Network Sharing on.'}
+          {ownNetworkDnsNote(lanSharing)}
         </p>
       )}
     </div>
   );
+}
+
+/**
+ * How a DNS server on the user's own network is reached. Local Network Sharing
+ * sends that whole network past the tunnel. Without it Windows does not ask the
+ * server at all. macOS and Linux do, but one behind the router is not reached,
+ * and none while the kill switch holds the network.
+ */
+function ownNetworkDnsNote(lanSharing: boolean): string {
+  if (lanSharing) {
+    return 'A DNS server on your own network is reached directly, outside the VPN tunnel.';
+  }
+  return isWindowsPlatform()
+    ? 'A DNS server on your own network can be reached only with Local Network Sharing on.'
+    : 'A DNS server on your own network may be reached outside the VPN tunnel, or not at all.';
 }

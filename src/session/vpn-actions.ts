@@ -22,12 +22,17 @@ import {
   type IpcError,
   type UpdateResume,
 } from '@/lib/ipc';
-import { isSilentError, vpnErrorCopy } from '@/lib/errors';
+import { askingSession } from '@/lib/asking-session';
+import { isSilentError, MULTI_HOP_SAME_COUNTRY_COPY, vpnErrorCopy } from '@/lib/errors';
 import { serverTitle } from '@/lib/vpn-display';
 import { nextServer, type SelectionOrigin } from '@/lib/server-choice';
+import { useUpdater } from '@/session/updater';
 import { command } from '@/session/command';
+import { expireSession } from '@/session/session';
+import { windowVisible } from '@/session/window-visible';
 import { useAppStore, type PendingAction, type Server } from '@/store/app-store';
-import { selectDisplayState, selectTunnelActive } from '@/store/selectors';
+import { selectDisplayState, selectPairFault, selectTunnelActive } from '@/store/selectors';
+import { notifyServerNotChanged } from '@/utils/notifications';
 
 /** Re-read Rust's state now. A failed read changes nothing. */
 export async function resyncStatus(): Promise<void> {
@@ -59,18 +64,26 @@ const SWITCH_UNANSWERED_COPY =
  * again, which clears `commandError`, so the card went back to the old server
  * and nothing said why. The notice says it, with the server the traffic still
  * goes through. An ended session has its own words on Login.
+ *
+ * With the window in the tray the notice is over before anybody looks, and no
+ * other word comes: the same sentence goes out as a system notification
+ * (MR-3616).
  */
 function noticeKeptSession(err: IpcError): void {
   const s = useAppStore.getState();
   if (s.connectionState !== 'connected' || err.code === 'session_expired') return;
+  const say = (text: string) => {
+    s.showNotice({ text, tone: 'danger' });
+    if (!windowVisible()) notifyServerNotChanged(text);
+  };
   if (err.code === 'network_offline') {
-    s.showNotice({ text: SWITCH_UNANSWERED_COPY, tone: 'danger' });
+    say(SWITCH_UNANSWERED_COPY);
     return;
   }
   const live = findLiveServer(s.servers, s.liveServerId, s.liveServerName);
   const name = live ? serverTitle(live) : s.liveServerName;
   const kept = name && !s.liveMultiHop ? `You're still connected to ${name}.` : "You're still connected.";
-  s.showNotice({ text: `${vpnErrorCopy(err, s.killSwitchBlocking).message} ${kept}`, tone: 'danger' });
+  say(`${vpnErrorCopy(err, s.killSwitchBlocking).message} ${kept}`);
 }
 
 async function run(
@@ -79,6 +92,7 @@ async function run(
   args?: Record<string, unknown>,
 ): Promise<boolean> {
   const token = ++pendingToken;
+  const stillSignedIn = askingSession();
   let failed: IpcError | null = null;
   const s = useAppStore.getState();
   s.setPendingAction(pending);
@@ -89,7 +103,9 @@ async function run(
   } catch (e) {
     const err = toIpcError(e);
     // `cancelled` is the user's own Disconnect landing on an in-flight connect.
-    if (!isSilentError(err)) {
+    // An error that ended the session is said on Login (`command`): kept here,
+    // it stood on Home after the next sign-in (MR-3618).
+    if (!isSilentError(err) && stillSignedIn()) {
       useAppStore.getState().setCommandError(err);
       failed = err;
     }
@@ -167,9 +183,12 @@ export async function connectToServer(server: Server, origin: SelectionOrigin = 
  * A live switch (W2-032): Rust tears the tunnel down and brings up a fresh
  * session on the new node with the kill switch held across the gap. Shown as
  * "Switching server…", and a failure puts the card back on the node the tunnel
- * is really on instead of blanking it.
+ * is really on instead of blanking it. In `error` there is no tunnel any more:
+ * the card keeps the server the user picked, and Try again dials that one
+ * (MR-3617). Rust's status still names the old server then.
  */
 export async function switchToServer(server: Server): Promise<boolean> {
+  const stillSignedIn = askingSession();
   const before = useAppStore.getState().currentServer;
   useAppStore.getState().setCurrentServer(server);
   // A server picked on a live session is the user's.
@@ -179,14 +198,21 @@ export async function switchToServer(server: Server): Promise<boolean> {
     // Rust may retry a switch within the user's country (MR-2514): record
     // where it landed, as every connect path does (review L1b of #470).
     recordConnected(server.id, 'user');
-  } else {
+  } else if (stillSignedIn() && s.connectionState !== 'error') {
     s.setCurrentServer(findLiveServer(s.servers, s.liveServerId, s.liveServerName) ?? before);
   }
   return ok;
 }
 
+/**
+ * On a live session a switch, like `switchToServer`: the old tunnel stays up
+ * until the new one is, and through a refusal. Marked as a connect, the refusal
+ * sent "Protected via" the old server.
+ */
 export function connectMultiHop(entryNodeId: string, exitNodeId: string): Promise<boolean> {
-  return run('connecting', 'connect_multi_hop', { entryNodeId, exitNodeId });
+  const d = selectDisplayState(useAppStore.getState());
+  const pending = d === 'connected' || d === 'reconnecting' ? 'switching' : 'connecting';
+  return run(pending, 'connect_multi_hop', { entryNodeId, exitNodeId });
 }
 
 /** Valid in every state (contract §3.1): cancels a connect, stops a reconnect loop, releases the block. */
@@ -199,9 +225,8 @@ export function readyMultiHopPair(): { entry: string; exit: string } | null {
   const { settings, servers } = useAppStore.getState();
   const { multiHopEnabled, multiHopEntryNodeId: entry, multiHopExitNodeId: exit } = settings;
   if (!multiHopEnabled || !entry || !exit || entry === exit) return null;
-  if (servers.length > 0 && !(servers.some((s) => s.id === entry) && servers.some((s) => s.id === exit))) {
-    return null;
-  }
+  // An empty list (the fetch failed) says nothing against the pair.
+  if (servers.length > 0 && selectPairFault({ settings, servers }) !== null) return null;
   return { entry, exit };
 }
 
@@ -295,6 +320,12 @@ export const AUTO_CONNECT_HELD_COPY =
 
 const NO_SERVERS_COPY = 'No accessible online servers are available for this account.';
 
+const ROUTE_INCOMPLETE_COPY = 'Choose your Multi-Hop entry and exit servers first.';
+
+/** Why the armed route is not one to dial (`readyMultiHopPair`). */
+const routeNotReadyCopy = (s: Parameters<typeof selectPairFault>[0]) =>
+  selectPairFault(s) === 'same-country' ? MULTI_HOP_SAME_COUNTRY_COPY : ROUTE_INCOMPLETE_COPY;
+
 /**
  * Connect the way the user has set things up. A Multi-Hop route that is armed
  * but incomplete is NOT silently replaced by a single hop: the user paid for,
@@ -306,7 +337,7 @@ export async function connectPreferred({ unattended = false } = {}): Promise<boo
   if (s.settings.multiHopEnabled) {
     const pair = readyMultiHopPair();
     if (!pair) {
-      s.showNotice({ text: 'Choose your Multi-Hop entry and exit servers first.', tone: 'info' });
+      s.showNotice({ text: routeNotReadyCopy(s), tone: 'info' });
       return false;
     }
     return connectMultiHop(pair.entry, pair.exit);
@@ -321,6 +352,32 @@ export async function connectPreferred({ unattended = false } = {}): Promise<boo
   // The list has not loaded (offline start, slow backend): Rust has its own
   // copy and applies the same best-server rule.
   return run('connecting', 'quick_connect');
+}
+
+/** Rust's event for a tray Quick Connect that was refused, with its error (main.rs). */
+export const QUICK_CONNECT_REFUSED_EVENT = 'quick-connect-refused';
+
+/**
+ * The tray's Quick Connect was refused. Rust dialled it, so no command of this
+ * window has the error: it came up and said nothing (MR-3620). Home says it, in
+ * the words a Connect pressed here gets.
+ */
+export function showQuickConnectRefusal(payload: unknown): void {
+  const err = toIpcError(payload);
+  // Want of consent has an event and a notice of its own (`onConsentRequired`).
+  if (isSilentError(err) || err.code === 'consent_required') return;
+  if (err.code === 'session_expired') {
+    expireSession();
+    return;
+  }
+  const s = useAppStore.getState();
+  s.setTab('home');
+  // Rust can refuse a route that is not ready without a code of its own.
+  if (err.code === 'unknown' && s.settings.multiHopEnabled && !readyMultiHopPair()) {
+    s.showNotice({ text: routeNotReadyCopy(s), tone: 'info' });
+    return;
+  }
+  s.setCommandError(err);
 }
 
 async function connectUnattended(): Promise<boolean> {
@@ -356,10 +413,17 @@ export const RESUME_AFTER_FAILED_UPDATE_COPY = "The update wasn't installed. Rec
 export const UPDATE_NOT_INSTALLED_COPY =
   "The update wasn't installed. You can try again in Settings.";
 
-/** MR-3026: once per run at most; a failed read says nothing. */
+/**
+ * MR-3026: once per run at most; a failed read says nothing. The answer is
+ * also kept for the "Update required" page, which stands where the notice's
+ * "in Settings" cannot be reached. That page asks too: signed out there is no
+ * session controller to do it.
+ */
 export async function takeFailedUpdate(): Promise<boolean> {
   try {
-    return (await invoke('take_failed_update')) === true;
+    const failed = (await invoke('take_failed_update')) === true;
+    if (failed) useUpdater.setState({ notInstalled: true });
+    return failed;
   } catch {
     return false;
   }

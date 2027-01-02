@@ -16,10 +16,10 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { useShallow } from 'zustand/react/shallow';
 import { Gift, LogOut, Trash, Download, CreditCard } from 'lucide-react';
 import { useAppStore } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
 import { BirdoCard, BirdoSectionHeader, BirdoNavRow } from '@/components/birdo';
 import { SignOutDialog } from '@/components/home/SignOutDialog';
 import { brand, status as statusTokens } from '@/lib/birdo-theme';
+import { askingSession } from '@/lib/asking-session';
 import { planRank } from '@/lib/plan';
 import { BILLING_URL } from '@/lib/links';
 import { displayableEmail, resolveAnonymousAccount } from '@/utils/helpers';
@@ -46,14 +46,13 @@ export {
 } from './profile/DeleteAccountDialog';
 
 export function Profile() {
-  const { account, planStatus, userEmail, logout, pushRoute, tunnelActive } = useAppStore(
+  const { account, planStatus, userEmail, logout, pushRoute } = useAppStore(
     useShallow((s) => ({
       account: s.account,
       planStatus: s.planStatus,
       userEmail: s.userEmail,
       logout: s.logout,
       pushRoute: s.pushRoute,
-      tunnelActive: selectTunnelActive(s),
     })),
   );
   // Unknown (null) is not free: offer "View plans" only when the plan is KNOWN
@@ -105,8 +104,10 @@ export function Profile() {
   const handleExportData = useCallback(async () => {
     if (exportState === 'working') return;
     setExportState('working');
+    const stillSignedIn = askingSession();
     try {
       const data = await invoke<unknown>('export_user_data');
+      if (!stillSignedIn()) return;
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -155,6 +156,8 @@ export function Profile() {
           renews={account.renews}
           creditDays={account.creditDays}
           accessUntil={account.accessUntil}
+          inGracePeriod={account.inGracePeriod}
+          planSource={account.planSource}
           maxDevices={account.maxDevices}
           bandwidthLimit={account.bandwidthLimit}
           onRetry={() => void loadSubscription(true)}
@@ -234,11 +237,7 @@ export function Profile() {
           onDismiss={() => setShowReplaceDialog(false)}
         />
       )}
-      <SignOutDialog
-        open={confirmSignOut}
-        stillConnected={tunnelActive}
-        onClose={() => setConfirmSignOut(false)}
-      />
+      <SignOutDialog open={confirmSignOut} onClose={() => setConfirmSignOut(false)} />
       {showDeleteDialog && (
         <DeleteAccountDialog
           open
@@ -247,12 +246,9 @@ export function Profile() {
           // still has one, and the backend will demand it.
           hasPassword={account.hasPassword}
           onDismiss={() => setShowDeleteDialog(false)}
-          onDeleted={async () => {
-            try {
-              await invoke('logout');
-            } catch {
-              /* best effort — the account is already gone server-side */
-            }
+          onDeleted={() => {
+            // Rust has ended the session and cleared everything. At once: a
+            // request sent now would be told that the session has expired.
             clearHeldDeletion();
             logout();
           }}

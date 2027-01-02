@@ -23,22 +23,23 @@
  */
 import { useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { EyeOff, Shield, Network, Router, SlidersHorizontal, Info } from 'lucide-react';
+import { EyeOff, Shield, Network, Router, SlidersHorizontal } from 'lucide-react';
 import { BirdoTopBar, BirdoTextField } from '@/components/birdo';
 import {
   SettingsCard,
   SettingsCheckRow,
-  SettingsNote,
   SettingsSectionHeader,
   SettingsToggle,
   SettingsValueRow,
 } from '@/components/settings/SettingsRows';
 import { AdminOwnedSettingsNote } from '@/components/settings/AdminOwnedSettingsNote';
+import { ApplyNote } from '@/components/settings/ApplyNote';
 import { useAppStore } from '@/store/app-store';
 import { isValidMtu } from '@/utils/helpers';
 import { white, status, brand } from '@/lib/birdo-theme';
 import { lowestPlanWith, planHasFeature, planName } from '@/lib/plan';
 import { persistSettings } from '@/session/settings-persist';
+import { NotInForceBanner } from '@/components/home/HomeBanners';
 import { loadSubscription } from '@/session/session-data';
 
 /** The one line Local Network Sharing keeps (owner, 2026-11-07; mobile's text). */
@@ -48,21 +49,22 @@ export const LOCAL_NETWORK_SHARING_WARNING = 'While on, devices on your local ne
 export const STEALTH_NO_EFFECT_COPY = "Stealth Mode isn't included in your plan, so this setting has no effect.";
 
 export function VpnSettings() {
-  const { settings, popRoute, pushRoute, plan, planGates, connectionState, dnsFilteringAvailable, reapplying } =
-    useAppStore(
+  const { settings, popRoute, pushRoute, plan, planGates, dnsFilteringAvailable, noStealthToEnd } = useAppStore(
     useShallow((s) => ({
       settings: s.settings,
       popRoute: s.popRoute,
       pushRoute: s.pushRoute,
       plan: s.account.plan,
       planGates: s.planGates,
-      connectionState: s.connectionState,
       dnsFilteringAvailable: s.dnsFilteringAvailable,
-      reapplying: s.reapplying,
+      noStealthToEnd: s.connectionState === 'connected' && s.stealthNotInPlan === true,
     })),
   );
-  const connected = connectionState === 'connected';
   const save = (patch: Parameters<typeof persistSettings>[0]) => void persistSettings(patch, { reapply: true });
+  // Turned off in a session that already runs without it (the plan), there is
+  // nothing to rebuild: Home's button does the same.
+  const saveStealth = (on: boolean) =>
+    void persistSettings({ stealthMode: on }, { reapply: on || !noStealthToEnd });
 
   // Stealth Mode is OPERATIVE+ (enforced server-side too). `null` = the plan is
   // not known yet: the row waits instead of showing a paying user a lock.
@@ -128,6 +130,7 @@ export function VpnSettings() {
       <div className="flex-1 overflow-y-auto">
         <div className="flex flex-col gap-1 px-4 pb-8 pt-2">
           <AdminOwnedSettingsNote />
+          <NotInForceBanner />
           {/* ── SECURITY ──────────────────────────────────────────────── */}
           <SettingsSectionHeader title="Security" />
 
@@ -148,7 +151,7 @@ export function VpnSettings() {
                   : undefined
             }
             checked={settings.stealthMode}
-            onCheckedChange={(v) => save({ stealthMode: v })}
+            onCheckedChange={saveStealth}
             enabled={!stealthWaits}
             locked={
               !settings.stealthMode && stealthUnlocked === false
@@ -250,13 +253,7 @@ export function VpnSettings() {
 
           {/* ── Info note ─────────────────────────────────────────────── */}
           <div className="h-2" />
-          <SettingsNote icon={Info} live>
-            {reapplying
-              ? 'Applying settings — reconnecting…'
-              : connected
-                ? 'Changes apply to your current connection automatically (brief reconnect).'
-                : 'Changes take effect on the next connection.'}
-          </SettingsNote>
+          <ApplyNote />
         </div>
       </div>
     </div>

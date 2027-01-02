@@ -100,8 +100,11 @@ exactly what the block exists to stop. What users are told:
 **Routes.** The endpoint `/32` and the LAN-sharing routes go via the physical
 gateway. They are written to `%ProgramData%\BirdoVPN\dns-restore.json`
 (admin-only: only an elevated process can read or write it) with the boot
-time, and a start after a crash in the same boot deletes exactly those rows. The tunnel address is `/32`, and every tunnel resolver gets an on-link
-`/32` route on `Birdo VPN`.
+time and the process that wrote them (its id and start time), and a start after
+a crash in the same boot deletes exactly those rows. While that process still
+runs, as when another Windows user starts BirdoVPN beside it, a start leaves
+the rows and the file alone. The tunnel address is `/32`, and every tunnel
+resolver gets an on-link `/32` route on `Birdo VPN`.
 
 **Roaming.** When the default route moves to another gateway or interface,
 the client moves its gateway routes to the new path, rebinds the WireGuard
@@ -400,8 +403,9 @@ Get-Content $Jrnl
 The relay `/32` host route MAY still be listed. With LAN sharing, the
 `10.0.0.0`, `172.16.0.0`, `192.168.0.0` and `169.254.0.0` routes via the
 gateway may also remain. The journal lists them under `routes`, with a `boot`
-value. Record whether the `Birdo VPN` adapter is still present: Wintun 0.14
-should remove it with the process, but this has never been observed.
+and a `writer` value. Record whether the `Birdo VPN` adapter is still present:
+Wintun 0.14 should remove it with the process, but this has never been
+observed.
 
 Then start BirdoVPN again (do not connect) and run:
 
@@ -555,7 +559,9 @@ the fallback; xray owns its relay connection.
 ### B9. Uninstall and the heal of older builds (W1-008)
 
 **Part 1: an older build's park, healed by `--reconcile-and-exit`** (the step
-the uninstaller runs). Do this while not connected.
+the uninstaller runs). Quit BirdoVPN first: like an older build's, the planted
+record does not say which process wrote it, and such a record is left alone
+while a copy of BirdoVPN runs.
 
 The record is planted where this build reads it: `$Jrnl`, in the admin-only
 folder. That folder exists once the app has started elevated (any earlier step
@@ -814,9 +820,8 @@ Resolve-DnsName example.com -DnsOnly -Server 8.8.8.8 -QuickTimeout
 - `Find-NetRoute` resolves the stealth relay to `$Phys`, not `Birdo VPN`:
   xray's connection, and the probe after it, leave on the physical adapter.
   If it names `Birdo VPN`, record FAIL and file it against MR-1628 (the
-  stealth path): no code pins a route for the stealth relay, because
-  `configure_routes` pins only the WireGuard endpoint, which in a Stealth
-  session is xray's `127.0.0.1`.
+  stealth path): the host route that `configure_routes` sets for the relay
+  xray dials is missing.
 - `TcpTestSucceeded` is `False`. The port is open (xray holds a connection to
   it), so this is the stealth permit's app scoping: only xray.exe may reach
   the relay. This counts only if `Find-NetRoute` named `$Phys`. If it named

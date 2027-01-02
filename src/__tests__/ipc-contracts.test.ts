@@ -28,7 +28,14 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { parseServers, parseSessionExpired, parseVpnStats, parseVpnStatus, toIpcError } from '@/lib/ipc';
+import {
+  parseServers,
+  parseSessionExpired,
+  parseVpnEnded,
+  parseVpnStats,
+  parseVpnStatus,
+  toIpcError,
+} from '@/lib/ipc';
 import { connectMultiHop, connectToServer, disconnectVpn } from '@/session/vpn-actions';
 import { persistSettings } from '@/session/settings-persist';
 import { useAppStore, type Server } from '@/store/app-store';
@@ -54,6 +61,10 @@ const V2_STATUS_SNAKE = {
   reconnect_attempt: 3,
   reconnect_max: 10,
   kill_switch_blocking: true,
+  kill_switch_ending: true,
+  kill_switch_lifted: true,
+  kill_switch_always_on: true,
+  kill_switch_held_over: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
   server_id: 'de-fra-1',
   server_origin: 'user',
@@ -68,6 +79,7 @@ const V2_STATUS_SNAKE = {
   quantum_active: true,
   pq_mode: 'bilateral',
   dns_degraded: ['Ethernet: 192.0.2.53 still set'],
+  names_elsewhere: true,
 };
 
 /** The same, as it arrives if Rust keeps `rename_all = "camelCase"`. */
@@ -77,6 +89,10 @@ const V2_STATUS_CAMEL = {
   reconnectAttempt: 3,
   reconnectMax: 10,
   killSwitchBlocking: true,
+  killSwitchEnding: true,
+  killSwitchLifted: true,
+  killSwitchAlwaysOn: true,
+  killSwitchHeldOver: true,
   error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retryAfterSecs: null },
   serverId: 'de-fra-1',
   serverOrigin: 'user',
@@ -91,6 +107,7 @@ const V2_STATUS_CAMEL = {
   quantumActive: true,
   pqMode: 'bilateral',
   dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
+  namesElsewhere: true,
 };
 
 describe('VpnStatus (contract §1) → parseVpnStatus', () => {
@@ -104,6 +121,10 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       reconnectAttempt: 3,
       reconnectMax: 10,
       killSwitchBlocking: true,
+      killSwitchEnding: true,
+      killSwitchLifted: true,
+      killSwitchAlwaysOn: true,
+      killSwitchHeldOver: true,
       error: { code: 'server_unreachable', message: 'Handshake timed out', retryable: true, retry_after_secs: null },
       serverId: 'de-fra-1',
       serverOrigin: 'user',
@@ -117,6 +138,7 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
       stealthNotInPlan: true,
       quantumActive: true,
       dnsDegraded: ['Ethernet: 192.0.2.53 still set'],
+      namesElsewhere: true,
       gaveUp: null,
     });
   });
@@ -158,6 +180,11 @@ describe('VpnStatus (contract §1) → parseVpnStatus', () => {
     expect(st.error).toBeUndefined();
     expect(st.dnsDegraded).toBeUndefined();
     expect(st.killSwitchBlocking).toBe(false);
+    expect(st.killSwitchEnding).toBe(false);
+    expect(st.killSwitchLifted).toBe(false);
+    expect(st.killSwitchAlwaysOn).toBeNull();
+    expect(st.killSwitchHeldOver).toBe(false);
+    expect(st.namesElsewhere).toBe(false);
   });
 
   it('rejects what is not a status instead of throwing or guessing', () => {
@@ -223,7 +250,22 @@ describe('session-expired (contract §3.3)', () => {
     // MR-2517: a refresh refused after a deletion whose answer was lost.
     expect(parseSessionExpired({ reason: 'deleted' })).toBe('deleted');
     expect(parseSessionExpired({ reason: 'Deleted' })).toBe('expired');
+    // MR-3300: the server's own codes for a sign-in it ended.
+    expect(parseSessionExpired({ reason: 'signed_out_session_limit' })).toBe('signed_out_session_limit');
+    expect(parseSessionExpired({ reason: 'signed_out_device_conflict' })).toBe('signed_out_device_conflict');
+    expect(parseSessionExpired({ reason: 'signed_out_something_new' })).toBe('expired');
     expect(parseSessionExpired({ reason: 42 })).toBe('expired');
+  });
+
+  it('says that the VPN ended with it only when Rust says exactly that', () => {
+    expect(parseVpnEnded({ vpnEnded: true, killSwitchEnded: true })).toBe('vpn_and_kill_switch');
+    for (const killSwitchEnded of [false, undefined, 'true']) {
+      expect(parseVpnEnded({ vpnEnded: true, killSwitchEnded })).toBe('vpn');
+    }
+    for (const vpnEnded of [false, undefined, 'true']) {
+      expect(parseVpnEnded({ reason: 'expired', vpnEnded, killSwitchEnded: true })).toBeNull();
+    }
+    for (const raw of [null, 1]) expect(parseVpnEnded(raw)).toBeNull();
   });
 });
 
@@ -413,8 +455,11 @@ const FRONTEND_COMMANDS = [
   'rotate_anonymous_number_confirm',
   'cancel_signup_proof',
   'native_oauth_login',
+  'cancel_native_oauth',
   'logout',
   'get_auth_state',
+  // MR-3369: the sign-in in a file (Linux without a keyring)
+  'is_sign_in_in_file',
   'verify_2fa',
   'delete_account',
   'deletion_preflight',
@@ -451,12 +496,16 @@ const FRONTEND_COMMANDS = [
   'set_killswitch_live',
   // Rust's intent, checked after every dial (round 5 of the review of #222)
   'get_killswitch_status',
+  // The question about a block the last run left is on the screen (MR-3329)
+  'kill_switch_hold_shown',
   // Kill Switch Exceptions
   'list_installed_apps',
   // Updater (pinned Rust client — commands/updater.rs)
   'get_app_version',
   'check_for_updates',
   'install_update',
+  // The restart into the installed update, after the teardown (macOS)
+  'restart_into_update',
   'get_required_update',
   // The session an update ended, resumed once (MR-1861)
   'take_update_resume',
@@ -553,7 +602,7 @@ function scannedCommands(): string[] {
   const found = new Set<string>();
   const patterns = [
     /\b(?:invoke|command)(?:<[^>]*>)?\(\s*'([a-z_][a-z0-9_]*)'/g,
-    /\brun\(\s*'[a-z]+',\s*'([a-z_][a-z0-9_]*)'/g,
+    /\brun\(\s*(?:'[a-z]+'|pending),\s*'([a-z_][a-z0-9_]*)'/g,
   ];
   for (const file of sourceFiles(findUp('src'))) {
     const text = readFileSync(file, 'utf8');
@@ -621,6 +670,15 @@ describe('IPC Contract: command registry cross-check (frontend ↔ Rust)', () =>
         remote: undefined,
       });
     }
+  });
+
+  // A restart that does not go through restart_into_update would skip its order:
+  // the session ends first, and the new version starts only once it is gone.
+  it('the window can quit the app, but not restart it past Rust', () => {
+    const granted = loadCapabilities().flatMap(({ cap }) =>
+      (cap.permissions as unknown[]).map((p) => (typeof p === 'string' ? p : (p as { identifier: string }).identifier)),
+    );
+    expect(granted.filter((id) => id.startsWith('process:'))).toEqual(['process:allow-exit']);
   });
 
   it('every registered command is either invoked by the UI or listed as not granted, with a reason (MR-2011)', () => {

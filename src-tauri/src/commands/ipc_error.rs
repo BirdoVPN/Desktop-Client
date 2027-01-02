@@ -37,11 +37,35 @@ pub enum IpcErrorCode {
     /// the other device back); its own code so the UI can say what happened
     /// instead of "Connection has been revoked".
     Evicted,
+    /// The server has no record of this session and gives no reason
+    /// (heartbeat `not_found`, or a reply without a `reason`), or its
+    /// housekeeping released the key again with the quiet rebuild spent
+    /// (`reaped`). The session is over and is not re-dialled by itself, like
+    /// `revoked`. Nobody is known to have ended it: the UI says only that the
+    /// connection has ended, and the always-on kill switch keeps its block
+    /// (`reconnect_policy::server_ended`).
+    SessionLost,
     /// The Free plan's monthly allowance is used up and the server ended the
     /// session (heartbeat `reason: "quota_exceeded"`, birdo-web #590).
     QuotaExceeded,
     DeviceLimit,
     SubscriptionRequired,
+    /// MR-3510: a Multi-Hop connect refused over the plan
+    /// (`refusalReason: "plan"`): the plan has no Multi-Hop, or not one of the
+    /// two servers. Its own code because upgrading is not the only way out:
+    /// with Multi-Hop off the app connects to one server. A hard refusal, like
+    /// `subscription_required`.
+    MultiHopNotInPlan,
+    /// A Multi-Hop connect whose two servers are in one country. The
+    /// server gives no reason for that refusal, only a sentence, which nothing
+    /// here reads: the app knows it from the server list
+    /// ([`IpcError::multi_hop_refused`]).
+    MultiHopSameCountry,
+    /// A change of only the exit of a live Multi-Hop route
+    /// (`rebuildRefused: "same-entry-exit-change"`). The server has changed
+    /// nothing and the old route works on; it takes the new one after a
+    /// Disconnect.
+    MultiHopExitChange,
     UpgradeRequired,
     RateLimited,
     InvalidCredentials,
@@ -76,9 +100,9 @@ pub enum IpcErrorCode {
     /// secure connections. Retryable: it can pass on another network.
     TlsIntercepted,
     /// MR-3169: a 403 the API did not write (`ApiError::Forbidden`): the
-    /// network in front of it refused the request. It used to read as
-    /// `subscription_required`, "Upgrade to unlock". Retryable: it passes by
-    /// itself or on another network, so auto-reconnect goes on.
+    /// network in front of it refused the request. It says nothing about the
+    /// plan. Retryable: it passes by itself or on another network, so
+    /// auto-reconnect goes on.
     RequestBlocked,
     /// MR-3169: the API blocks this network's address for a while after a
     /// flood (403 `details.code: "address_blocked"`). Everybody behind a
@@ -140,6 +164,12 @@ pub enum IpcErrorCode {
     /// as `server_unavailable`, "try another location". Not retryable, except
     /// a subscription that changed (its `retryable` says so).
     VoucherRefused,
+    /// This computer would not send the handshake: a firewall, a security
+    /// program or a policy here forbids UDP to the relay. Never said of a block
+    /// of our own ([`IpcError::from_tunnel_failure_under`]). Its own code because
+    /// "try another location" cannot help, and neither can a reinstall.
+    /// Retryable: it can pass once BirdoVPN is allowed there.
+    ConnectionBlocked,
     Unknown,
 }
 
@@ -153,9 +183,13 @@ impl IpcErrorCode {
             IpcErrorCode::SessionExpired
                 | IpcErrorCode::Revoked
                 | IpcErrorCode::Evicted
+                | IpcErrorCode::SessionLost
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
+                | IpcErrorCode::MultiHopNotInPlan
+                | IpcErrorCode::MultiHopSameCountry
+                | IpcErrorCode::MultiHopExitChange
                 | IpcErrorCode::UpgradeRequired
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::InvalidCredentials
@@ -183,9 +217,13 @@ impl IpcErrorCode {
             IpcErrorCode::SessionExpired
                 | IpcErrorCode::Revoked
                 | IpcErrorCode::Evicted
+                | IpcErrorCode::SessionLost
                 | IpcErrorCode::QuotaExceeded
                 | IpcErrorCode::DeviceLimit
                 | IpcErrorCode::SubscriptionRequired
+                | IpcErrorCode::MultiHopNotInPlan
+                | IpcErrorCode::MultiHopSameCountry
+                | IpcErrorCode::MultiHopExitChange
                 | IpcErrorCode::UpgradeRequired
                 | IpcErrorCode::ClientAttestationRequired
                 | IpcErrorCode::NotElevated
@@ -203,6 +241,9 @@ pub enum TransportFailure {
     NoResponse,
     /// The receive itself failed (ICMP unreachable, reset): actively refused.
     Refused,
+    /// This computer refused to send it: a firewall or a policy here, or no
+    /// route. The transport is blocked, but not by the server.
+    NotSent,
 }
 
 /// `{ code, message, retryable, retry_after_secs }` on the wire.
@@ -233,6 +274,12 @@ pub struct IpcError {
     /// otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restriction: Option<Restriction>,
+    /// `rate_limited` only, for a connect over a limit of its own (MR-3654):
+    /// the server's sentence, which the UI shows in place of its own words.
+    /// Not `message` alone: that one is on every rate limit, and a give-up
+    /// puts words in front of it. Absent from the wire otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_sentence: Option<String>,
 }
 
 /// What the UI is shown beside an `account_restricted` refusal.
@@ -296,6 +343,7 @@ impl IpcError {
             transport: None,
             stealth_not_granted: false,
             restriction: None,
+            server_sentence: None,
         }
     }
 
@@ -363,7 +411,14 @@ impl IpcError {
                 IpcErrorCode::NetworkOffline,
                 "Couldn't reach BirdoVPN. Check your internet connection.",
             ),
-            ApiError::NotAuthenticated | ApiError::Unauthorized => Self::session_expired(),
+            // `SignedOut` is a refresh's answer and reaches a caller as
+            // `Unauthorized`; the reason travels with `session-expired`.
+            ApiError::NotAuthenticated | ApiError::Unauthorized | ApiError::SignedOut(_) => {
+                Self::session_expired()
+            }
+            // Said to nobody, and it ends no session: the one that asked is
+            // over, and the one signed in now did not ask.
+            ApiError::SessionReplaced => Self::new(IpcErrorCode::Cancelled, error.to_string()),
             // MR-3169: not the API's answer, so nothing about the plan.
             ApiError::Forbidden => Self::new(
                 IpcErrorCode::RequestBlocked,
@@ -393,6 +448,20 @@ impl IpcError {
                     Some(secs) => err.with_retry_after(*secs),
                     None => err,
                 }
+            }
+            // MR-3654: the server's own words, whole or not at all. One that
+            // `new` cut or cleaned (a host, a link, an address, a tag), or one
+            // with a control character, is not shown: then it reads as every
+            // other rate limit.
+            ApiError::ConnectLimited(sentence) => {
+                let mut err = Self::new(IpcErrorCode::RateLimited, sentence);
+                if err.message != *sentence || sentence.chars().any(char::is_control) {
+                    return Self::from_api(&ApiError::RateLimited {
+                        retry_after_secs: None,
+                    });
+                }
+                err.server_sentence = Some(sentence.clone());
+                err
             }
             ApiError::UpgradeRequired(_) => {
                 Self::new(IpcErrorCode::UpgradeRequired, error.to_string())
@@ -672,9 +741,56 @@ impl IpcError {
         error
     }
 
+    /// `/vpn/multi-hop/connect` refused the route from `entry_id` to `exit_id`:
+    /// [`Self::connect_refused_with`], except for what is about the route. That
+    /// has codes of its own, by the server's fields and never by its wording:
+    ///   * "plan" (MR-3510);
+    ///   * a rebuild with another exit behind the same entry;
+    ///   * two servers in one country. The server names no reason for
+    ///     it, so this goes by the lists the app has fetched
+    ///     (`relay_retry::same_country`). A server that is offline, gone or
+    ///     full is named as such, and stays so.
+    pub fn multi_hop_refused(
+        response: &crate::api::types::ConnectResponse,
+        entry_id: &str,
+        exit_id: &str,
+    ) -> Self {
+        let error = Self::connect_refused_with(
+            response
+                .message
+                .as_deref()
+                .unwrap_or("Multi-hop connection failed"),
+            response.quota_exceeded,
+            response.refusal_reason.as_deref(),
+            response.account_restriction.as_ref(),
+        );
+        let code = match error.code {
+            IpcErrorCode::SubscriptionRequired => IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::ServerUnavailable => {
+                let rebuild = response.rebuild_refused.as_deref();
+                let named = matches!(
+                    response.refusal_reason.as_deref(),
+                    Some("server_capacity" | "server_unavailable")
+                );
+                if rebuild == Some(crate::api::types::SAME_ENTRY_EXIT_CHANGE) {
+                    IpcErrorCode::MultiHopExitChange
+                } else if rebuild.is_none()
+                    && !named
+                    && crate::vpn::relay_retry::same_country(entry_id, exit_id)
+                {
+                    IpcErrorCode::MultiHopSameCountry
+                } else {
+                    return error;
+                }
+            }
+            _ => return error,
+        };
+        Self::new(code, &error.message)
+    }
+
     /// The tunnel stage failed (`VpnManager::connect`). The only distinction
     /// the error text is trusted for is the establish-time handshake, whose
-    /// two markers are load-bearing constants in `wireguard_new.rs`; every
+    /// four markers are load-bearing constants in `wireguard_new.rs`; every
     /// other failure at this stage is adapter, route or DNS setup.
     pub fn from_tunnel_failure(error: &str) -> Self {
         // P3-5: pf refusing to enforce our rules is the kill switch failing,
@@ -694,10 +810,27 @@ impl IpcError {
             Some(TransportFailure::NoResponse)
         } else if error.contains(crate::vpn::ERR_HANDSHAKE_RECV) {
             Some(TransportFailure::Refused)
+        } else if error.contains(crate::vpn::ERR_HANDSHAKE_BLOCKED)
+            || error.contains(crate::vpn::ERR_HANDSHAKE_NO_ROUTE)
+        {
+            Some(TransportFailure::NotSent)
         } else {
             None
         };
         let mut err = match transport {
+            // Nothing left this computer, so nothing is said about the server.
+            Some(TransportFailure::NotSent)
+                if error.contains(crate::vpn::ERR_HANDSHAKE_NO_ROUTE) =>
+            {
+                Self::new(
+                    IpcErrorCode::NetworkOffline,
+                    "There is no network route to this server. Check your internet connection.",
+                )
+            }
+            Some(TransportFailure::NotSent) => Self::new(
+                IpcErrorCode::ConnectionBlocked,
+                "A firewall or security program on this computer blocked the connection.",
+            ),
             Some(_) => Self::new(
                 IpcErrorCode::ServerUnreachable,
                 "Couldn't establish a secure tunnel to this server. Try another location.",
@@ -709,6 +842,27 @@ impl IpcError {
         };
         err.transport = transport;
         err
+    }
+
+    /// [`Self::from_tunnel_failure`], for a tunnel built while a block of our
+    /// own was in force or not (`our_block`: the kill switch's, or the hold of a
+    /// server switch). With one in force, a handshake that a firewall here kept
+    /// from leaving can have met ours, and the user must never be sent to look
+    /// for somebody else's: it reads as the kill switch, as pf's refusal above
+    /// does. The transport outcome stays, so the one Stealth Mode try is the same.
+    pub fn from_tunnel_failure_under(error: &str, our_block: bool) -> Self {
+        let err = Self::from_tunnel_failure(error);
+        let firewall_here = error.contains(crate::vpn::ERR_HANDSHAKE_BLOCKED)
+            || error.contains(crate::vpn::ERR_HANDSHAKE_NO_ROUTE_OR_PF);
+        if !(our_block && firewall_here) {
+            return err;
+        }
+        let mut ours = Self::new(
+            IpcErrorCode::KillswitchFailed,
+            "The kill switch did not let the new connection through.",
+        );
+        ours.transport = err.transport;
+        ours
     }
 }
 
@@ -767,9 +921,13 @@ mod tests {
             (IpcErrorCode::SessionExpired, "session_expired"),
             (IpcErrorCode::Revoked, "revoked"),
             (IpcErrorCode::Evicted, "evicted"),
+            (IpcErrorCode::SessionLost, "session_lost"),
             (IpcErrorCode::QuotaExceeded, "quota_exceeded"),
             (IpcErrorCode::DeviceLimit, "device_limit"),
             (IpcErrorCode::SubscriptionRequired, "subscription_required"),
+            (IpcErrorCode::MultiHopNotInPlan, "multi_hop_not_in_plan"),
+            (IpcErrorCode::MultiHopSameCountry, "multi_hop_same_country"),
+            (IpcErrorCode::MultiHopExitChange, "multi_hop_exit_change"),
             (IpcErrorCode::UpgradeRequired, "upgrade_required"),
             (IpcErrorCode::RateLimited, "rate_limited"),
             (IpcErrorCode::InvalidCredentials, "invalid_credentials"),
@@ -812,6 +970,7 @@ mod tests {
             ),
             (IpcErrorCode::EmailNotVerified, "email_not_verified"),
             (IpcErrorCode::VoucherRefused, "voucher_refused"),
+            (IpcErrorCode::ConnectionBlocked, "connection_blocked"),
             (IpcErrorCode::Unknown, "unknown"),
         ];
         for (code, wire) in pairs {
@@ -830,7 +989,12 @@ mod tests {
         let cases = [
             (ApiError::Network("x".into()), IpcErrorCode::NetworkOffline),
             (ApiError::Unauthorized, IpcErrorCode::SessionExpired),
+            (
+                ApiError::SignedOut(crate::api::error::SignedOutReason::SessionLimit),
+                IpcErrorCode::SessionExpired,
+            ),
             (ApiError::NotAuthenticated, IpcErrorCode::SessionExpired),
+            (ApiError::SessionReplaced, IpcErrorCode::Cancelled),
             (ApiError::Forbidden, IpcErrorCode::RequestBlocked),
             (ApiError::AddressBlocked, IpcErrorCode::AddressBlocked),
             (
@@ -1088,6 +1252,61 @@ mod tests {
         ));
         assert_eq!(refused.code, IpcErrorCode::ServerUnreachable);
         assert_eq!(refused.transport, Some(TransportFailure::Refused));
+
+        // Not sent by this computer: the code names the cause, not the server.
+        for (marker, code) in [
+            (
+                crate::vpn::ERR_HANDSHAKE_BLOCKED,
+                IpcErrorCode::ConnectionBlocked,
+            ),
+            (
+                crate::vpn::ERR_HANDSHAKE_NO_ROUTE,
+                IpcErrorCode::NetworkOffline,
+            ),
+        ] {
+            let not_sent = IpcError::from_tunnel_failure(&format!(
+                "Failed to start tunnel: {marker}: Failed to connect to endpoint: (os error 1)"
+            ));
+            assert_eq!(not_sent.code, code);
+            assert_eq!(not_sent.transport, Some(TransportFailure::NotSent));
+            assert!(not_sent.retryable && !not_sent.code.is_hard_refusal());
+        }
+    }
+
+    /// While a block of our own is in force, a handshake that a firewall here
+    /// kept from leaving is never blamed on another program: it is the kill
+    /// switch. Every other failure reads the same with and without one.
+    #[test]
+    fn a_block_of_our_own_is_never_called_another_firewall() {
+        let under = |cause: &str, our_block| {
+            let text = format!("Failed to start tunnel: {cause}: Failed to send handshake: x");
+            IpcError::from_tunnel_failure_under(&text, our_block)
+        };
+        for (marker, without) in [
+            (
+                crate::vpn::ERR_HANDSHAKE_BLOCKED,
+                IpcErrorCode::ConnectionBlocked,
+            ),
+            (
+                crate::vpn::ERR_HANDSHAKE_NO_ROUTE_OR_PF,
+                IpcErrorCode::NetworkOffline,
+            ),
+        ] {
+            assert_eq!(under(marker, false).code, without);
+            let ours = under(marker, true);
+            assert_eq!(ours.code, IpcErrorCode::KillswitchFailed);
+            assert_eq!(ours.transport, Some(TransportFailure::NotSent));
+            assert!(ours.retryable && !ours.code.is_hard_refusal());
+        }
+        for cause in [
+            crate::vpn::ERR_HANDSHAKE_NO_ROUTE,
+            crate::vpn::ERR_HANDSHAKE_NO_RESPONSE,
+            crate::vpn::ERR_HANDSHAKE_RECV,
+            crate::vpn::ERR_FIREWALL_NOT_ENFORCED,
+            "Failed to create utun device: errno 1",
+        ] {
+            assert_eq!(under(cause, true), under(cause, false), "{cause}");
+        }
     }
 
     /// P3-5: macOS connects now fail when pf cannot be enforced (the IPv6
@@ -1118,9 +1337,13 @@ mod tests {
             IpcErrorCode::SessionExpired,
             IpcErrorCode::Revoked,
             IpcErrorCode::Evicted,
+            IpcErrorCode::SessionLost,
             IpcErrorCode::QuotaExceeded,
             IpcErrorCode::DeviceLimit,
             IpcErrorCode::SubscriptionRequired,
+            IpcErrorCode::MultiHopNotInPlan,
+            IpcErrorCode::MultiHopSameCountry,
+            IpcErrorCode::MultiHopExitChange,
             IpcErrorCode::UpgradeRequired,
             IpcErrorCode::ClientAttestationRequired,
             IpcErrorCode::NotElevated,
@@ -1551,6 +1774,130 @@ mod tests {
         );
     }
 
+    /// MR-3510: a Multi-Hop refusal over the plan has its own code, for both of
+    /// the server's plan refusals (`multi-hop.service.ts`: no Multi-Hop in the
+    /// plan, or not one of the two servers) and whatever the wording. Every
+    /// other refusal of that route reads as it does for one server.
+    #[test]
+    fn a_multi_hop_refusal_over_the_plan_has_its_own_code() {
+        use crate::api::types::{ConnectResponse, MultiHopConnectResponse};
+        let answered = |body: serde_json::Value| {
+            ConnectResponse::from(serde_json::from_value::<MultiHopConnectResponse>(body).unwrap())
+        };
+        for message in [
+            "Multi-Hop routing requires a SOVEREIGN subscription",
+            "Selected server is not included in your SOVEREIGN plan. Upgrade to access more \
+             locations.",
+            "Reworded.",
+        ] {
+            let refusal = answered(serde_json::json!({
+                "success": false, "refusalReason": "plan", "message": message
+            }));
+            let err = IpcError::multi_hop_refused(&refusal, "a", "b");
+            assert_eq!(err.code, IpcErrorCode::MultiHopNotInPlan, "{message}");
+            assert_eq!(err.message, message);
+            assert!(err.code.is_hard_refusal() && !err.retryable, "{message}");
+        }
+        for (reason, code) in [
+            (Some("device_limit"), IpcErrorCode::DeviceLimit),
+            (Some("quota_exceeded"), IpcErrorCode::QuotaExceeded),
+            (Some("account_restricted"), IpcErrorCode::AccountRestricted),
+            (Some("server_capacity"), IpcErrorCode::ServerUnavailable),
+            (Some("server_unavailable"), IpcErrorCode::ServerUnavailable),
+            (Some("some_future_reason"), IpcErrorCode::ServerUnavailable),
+            (None, IpcErrorCode::ServerUnavailable),
+        ] {
+            let mut body = serde_json::json!({ "success": false, "message": "No." });
+            if let Some(reason) = reason {
+                body["refusalReason"] = reason.into();
+            }
+            let response = answered(body);
+            let err = IpcError::multi_hop_refused(&response, "a", "b");
+            assert_eq!(err.code, code, "{reason:?}");
+            assert_eq!(
+                err,
+                IpcError::connect_refused_with(
+                    "No.",
+                    false,
+                    reason,
+                    response.account_restriction.as_ref()
+                ),
+                "{reason:?}"
+            );
+        }
+        // The allowance flag wins over the reason, as for one server.
+        let used_up = answered(serde_json::json!({
+            "success": false, "quotaExceeded": true, "refusalReason": "plan", "message": "x"
+        }));
+        let used_up = IpcError::multi_hop_refused(&used_up, "a", "b");
+        assert_eq!(used_up.code, IpcErrorCode::QuotaExceeded);
+    }
+
+    /// What `multi-hop.service.ts` answers about the pair
+    /// itself, each with a code of its own, so that the app can say
+    /// what to do.
+    #[test]
+    fn a_multi_hop_refusal_of_the_pair_has_its_own_code() {
+        use crate::api::types::{ConnectResponse, MultiHopConnectResponse, VpnServer};
+        const US: [&str; 2] = ["mr3525-nyc", "mr3525-lax"];
+        const ABROAD: &str = "mr3525-ams";
+        let listed: Vec<VpnServer> = serde_json::from_value(serde_json::json!([
+            { "id": US[0], "name": "x", "country": "United States", "countryCode": "US" },
+            { "id": US[1], "name": "x", "country": "United States", "countryCode": "US" },
+            { "id": ABROAD, "name": "x", "country": "Netherlands", "countryCode": "NL" },
+        ]))
+        .unwrap();
+        crate::vpn::relay_retry::remember(&listed);
+        let refused = |fields: serde_json::Value, exit: &str| {
+            let mut body = serde_json::json!({
+                "success": false,
+                "message": "Entry and exit servers must be in different countries for Multi-Hop \
+                            to provide meaningful privacy"
+            });
+            let fields = fields.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(fields);
+            let response: MultiHopConnectResponse = serde_json::from_value(body).unwrap();
+            IpcError::multi_hop_refused(&ConnectResponse::from(response), US[0], exit)
+        };
+
+        let none = serde_json::json!({});
+        let same = refused(none.clone(), US[1]);
+        assert_eq!(same.code, IpcErrorCode::MultiHopSameCountry);
+        assert!(same.code.is_hard_refusal() && !same.retryable);
+        // A reason newer than this build is as good as none.
+        let newer = refused(serde_json::json!({ "refusalReason": "newer" }), US[1]);
+        assert_eq!(newer.code, IpcErrorCode::MultiHopSameCountry);
+
+        // Not by the sentence: the servers are in two countries, or no list
+        // has said where one of them is.
+        for exit in [ABROAD, "mr3525-unlisted"] {
+            let other = refused(none.clone(), exit);
+            assert_eq!(other.code, IpcErrorCode::ServerUnavailable, "{exit}");
+        }
+        // Nor over a reason that the server names.
+        for (reason, code) in [
+            ("server_unavailable", IpcErrorCode::ServerUnavailable),
+            ("server_capacity", IpcErrorCode::ServerUnavailable),
+            ("plan", IpcErrorCode::MultiHopNotInPlan),
+            ("device_limit", IpcErrorCode::DeviceLimit),
+        ] {
+            let named = refused(serde_json::json!({ "refusalReason": reason }), US[1]);
+            assert_eq!(named.code, code, "{reason}");
+        }
+
+        for (rebuild, code) in [
+            ("same-entry-exit-change", IpcErrorCode::MultiHopExitChange),
+            ("lookup-failed", IpcErrorCode::ServerUnavailable),
+        ] {
+            for exit in [ABROAD, US[1]] {
+                let err = refused(serde_json::json!({ "rebuildRefused": rebuild }), exit);
+                assert_eq!(err.code, code, "{rebuild}, {exit}");
+            }
+        }
+        let change = IpcErrorCode::MultiHopExitChange;
+        assert!(change.is_hard_refusal() && !change.retryable());
+    }
+
     /// REVIEW-WIN2-002: birdo-web #590's connect gate, as the backend sends it
     /// (`{success:false, quotaExceeded:true, message}`, HTTP 200), single-hop
     /// and Multi-Hop, read through the real response types. A hard refusal
@@ -1740,6 +2087,140 @@ mod tests {
             BirdoApi::classify_error_response_after(StatusCode::UNAUTHORIZED, "", Some(42)),
             ApiError::Unauthorized
         ));
+    }
+
+    /// What the window is told of a 429 that a connect was answered with.
+    fn connect_429(body: &str, retry_after: Option<u64>) -> IpcError {
+        IpcError::from_api(&crate::api::BirdoApi::classify_connect_error_after(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body,
+            retry_after,
+        ))
+    }
+
+    /// The API's own 429 with `sentence`, as its error filter writes it.
+    fn api_429(sentence: &str) -> serde_json::Value {
+        serde_json::json!({
+            "statusCode": 429,
+            "message": sentence,
+            "error": "TOO_MANY_REQUESTS",
+            "timestamp": "2026-12-24T09:00:00.000Z",
+            "path": "/vpn/connect",
+        })
+    }
+
+    /// MR-3654: a connect over a limit of its own keeps the server's sentence,
+    /// also the one that says another location would work. In every other way it
+    /// is the rate limit it was: the same code, worth another try, no wait, and
+    /// nothing in it that makes the app try Stealth Mode or another server by
+    /// itself.
+    #[test]
+    fn a_connect_limit_keeps_its_sentence_and_is_a_rate_limit_otherwise() {
+        let longest = "busy ".repeat(40);
+        for sentence in [
+            "Too many connection attempts. Please wait a moment and try again.",
+            "This server is busy. Please try again shortly or pick another location.",
+            // Shown, never read: any other words will do.
+            "Trop de connexions à ce serveur.",
+            longest.trim(),
+        ] {
+            let told = connect_429(&api_429(sentence).to_string(), None);
+            assert_eq!(
+                serde_json::to_value(&told).unwrap(),
+                serde_json::json!({
+                    "code": "rate_limited",
+                    "message": sentence,
+                    "retryable": true,
+                    "retry_after_secs": null,
+                    "server_sentence": sentence,
+                })
+            );
+            assert!(!told.code.is_hard_refusal());
+            assert_eq!(told.retry_wait(), None);
+            assert_eq!(told.server_asked_to_wait(), None);
+            assert_eq!(told.transport, None);
+            assert!(!told.stealth_not_granted);
+        }
+    }
+
+    /// Every other 429 of a connect reads as before, with its wait: the limits
+    /// in front of the route name one, and a sentence that cannot be shown
+    /// whole is not shown.
+    #[test]
+    fn every_other_429_of_a_connect_keeps_the_apps_words_and_the_wait() {
+        let mut coded = api_429("Too many requests. Please slow down.");
+        coded["details"] = serde_json::json!({ "code": "rate_limited" });
+        let mut waits = coded.clone();
+        waits["details"]["retryAfter"] = serde_json::json!(17);
+        let own = api_429("Too many requests. Please try again later.").to_string();
+        let mut cases = vec![
+            (own, Some(42), Some(42)),
+            (waits.to_string(), Some(42), Some(42)),
+            (waits.to_string(), None, Some(17)),
+            (coded.to_string(), None, None),
+        ];
+        let not_the_apis = [
+            "",
+            "Too many requests",
+            "<html>Too many requests</html>",
+            r#"{"message":"busy"}"#,
+            r#"{"statusCode":"429","message":"busy"}"#,
+            r#"{"statusCode":503,"message":"busy"}"#,
+            r#"{"statusCode":429,"message":["busy"]}"#,
+            r#"{"statusCode":429,"message":"  "}"#,
+            r#"{"statusCode":429}"#,
+        ];
+        cases.extend(not_the_apis.map(|body| (body.to_owned(), None, None)));
+        let too_long = "busy ".repeat(41);
+        let not_whole = [
+            too_long.trim(),
+            "Busy. Read https://birdo.app/status for more.",
+            "Busy. Ask birdo.app about it.",
+            "The server 203.0.113.7 is busy.",
+            "This server is <b>busy</b>.",
+            "This server\nis busy.",
+            "This server\u{1b}[31m is busy.",
+        ];
+        cases.extend(not_whole.map(|sentence| (api_429(sentence).to_string(), None, None)));
+        for (body, header, wait) in cases {
+            assert_eq!(
+                serde_json::to_value(connect_429(&body, header)).unwrap(),
+                serde_json::json!({
+                    "code": "rate_limited",
+                    "message": "Too many attempts. Please wait a moment.",
+                    "retryable": true,
+                    "retry_after_secs": wait,
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    /// A connect's other refusals are read as on every other route.
+    #[test]
+    fn a_connects_other_refusals_are_read_as_before() {
+        use crate::api::BirdoApi;
+        for (status, body, header) in [
+            (401, r#"{"statusCode":401,"message":"Unauthorized"}"#, None),
+            (402, r#"{"statusCode":402,"message":"Pay first"}"#, None),
+            (403, r#"{"statusCode":403,"message":"Upgrade"}"#, None),
+            (403, "", None),
+            (409, r#"{"statusCode":409,"message":"Conflict"}"#, None),
+            (426, "", None),
+            (503, r#"{"statusCode":503,"message":"Busy"}"#, None),
+            (503, r#"{"statusCode":503,"message":"Busy"}"#, Some(20)),
+            // The status decides, not the body's own.
+            (503, r#"{"statusCode":429,"message":"Busy"}"#, None),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let connect = BirdoApi::classify_connect_error_after(status, body, header);
+            let other = BirdoApi::classify_error_response_after(status, body, header);
+            assert_eq!(
+                IpcError::from_api(&connect),
+                IpcError::from_api(&other),
+                "{status} {body}"
+            );
+        }
     }
 
     /// MR-1944: `client_attestation_required` has its own code and plain

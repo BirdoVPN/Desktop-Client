@@ -20,10 +20,11 @@ import { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { parseQuotaWarning, parseSessionExpired, parseVpnStats, parseVpnStatus } from '@/lib/ipc';
-import { giveUpMessage, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
+import { giveUpCopy, heldCopy, quotaGraceMessage, vpnErrorCopy } from '@/lib/errors';
 import { openWebsite, websiteUrl } from '@/lib/links';
 import { useAppStore, type Server } from '@/store/app-store';
-import { selectTunnelActive } from '@/store/selectors';
+import { selectTunnelActive, selectWithoutStealth } from '@/store/selectors';
+import { STEALTH_AFTER_RECONNECT_COPY, STEALTH_NOT_IN_PLAN_COPY } from '@/components/home/HomeBanners';
 import { endSession } from '@/session/session';
 import {
   loadAdminStatus,
@@ -34,21 +35,28 @@ import {
 import {
   connectPreferred,
   findLiveServer,
+  QUICK_CONNECT_REFUSED_EVENT,
   resumeAfterUpdate,
+  showQuickConnectRefusal,
   takeFailedUpdate,
   takeUpdateResume,
   UPDATE_NOT_INSTALLED_COPY,
 } from '@/session/vpn-actions';
 import {
+  ALWAYS_ON_FALLBACK_COPY,
   forgetKillSwitchChoices,
   persistSettings,
   reloadSettings,
+  retryOwed,
   watchKillSwitchAcrossDials,
+  watchOwedReapply,
 } from '@/session/settings-persist';
 import { useCustomDnsGate } from '@/session/custom-dns-gate';
 import { recordConsentInRust, UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
+import { setHiddenToTray, windowVisible } from '@/session/window-visible';
 import {
   connectionNotification,
+  connectionSeen,
   initNotifications,
   notifyConnected,
   notifyConnectionError,
@@ -57,6 +65,7 @@ import {
   notifyKillSwitchActive,
   notifyQuotaGrace,
   notifyReconnected,
+  notifyWithoutStealth,
 } from '@/utils/notifications';
 
 export const RESYNC_INTERVAL_MS = 10_000;
@@ -68,14 +77,6 @@ function unlistenLater(p: Promise<UnlistenFn>): () => void {
     p.then((off) => off()).catch(() => {});
   };
 }
-
-/**
- * Whether anyone can see the window. `document.hidden` alone is not enough:
- * whether WebView2 flips it on hide-to-tray is unverified (W2 §e), and Rust's
- * `app-hidden` / `app-shown` events are the certain signal for that case.
- */
-let hiddenToTray = false;
-const windowVisible = () => !document.hidden && !hiddenToTray;
 
 function useStatusSync(): void {
   useEffect(() => {
@@ -93,13 +94,13 @@ function useStatusSync(): void {
     const offStatus = unlistenLater(listen('vpn-status-changed', (e) => apply(e.payload)));
     const offShown = unlistenLater(
       listen('app-shown', () => {
-        hiddenToTray = false;
+        setHiddenToTray(false);
         resync();
       }),
     );
     const offHidden = unlistenLater(
       listen('app-hidden', () => {
-        hiddenToTray = true;
+        setHiddenToTray(true);
       }),
     );
     const onVisibility = () => {
@@ -193,12 +194,37 @@ function usePreferredServerMirror(): void {
   }, [hydrated, lastServerId, origin, servers]);
 }
 
-/** Contract §3.3: Rust already tore down and cleared tokens; route to Login. */
-function useSessionExpiry(): void {
+/**
+ * The tray's Quick Connect was refused, and Rust has brought the window up
+ * (MR-3620). The next click in the tray ends that error, as the next command of
+ * the window does. Nothing else: Rust runs both itself.
+ */
+function useQuickConnectRefusal(): void {
+  useEffect(() => {
+    const clear = () => useAppStore.getState().setCommandError(null);
+    const off = [
+      unlistenLater(listen(QUICK_CONNECT_REFUSED_EVENT, (e) => showQuickConnectRefusal(e.payload))),
+      unlistenLater(listen('tray-quick-connect', clear)),
+      unlistenLater(listen('tray-disconnect', clear)),
+    ];
+    return () => off.forEach((stop) => stop());
+  }, []);
+}
+
+/**
+ * Contract §3.3: Rust already tore down and cleared tokens; route to Login and
+ * say why. Renderless, and mounted by App for its whole life, signed in or not
+ * (MR-3300): Rust sends this only after the teardown, when the command that met
+ * the 401 has often signed the UI out already, and with it unmounted
+ * `VpnSessionController`. Listened to there, the event was then lost, and the
+ * reason with it. The same at a start whose stored session is refused.
+ */
+export function SessionEndListener(): null {
   useEffect(
     () => unlistenLater(listen('session-expired', (e) => endSession(parseSessionExpired(e.payload)))),
     [],
   );
+  return null;
 }
 
 function useSessionData(): void {
@@ -328,15 +354,32 @@ function useConnectionNotifications(): void {
   useEffect(() => {
     void initNotifications();
     return useAppStore.subscribe((next, prev) => {
+      // Signed out: that clears the state here, whatever the tunnel does. What
+      // became of the VPN is Rust's to say (`vpn-ended.ts`).
+      if (prev.isAuthenticated && !next.isAuthenticated) return;
       if (
         next.connectionState === prev.connectionState &&
-        next.killSwitchBlocking === prev.killSwitchBlocking
+        next.killSwitchBlocking === prev.killSwitchBlocking &&
+        next.killSwitchEnding === prev.killSwitchEnding
       ) {
         return;
       }
+      connectionSeen(next.connectionState);
+      const err = next.vpnError ?? next.commandError;
       const event = connectionNotification(
-        { state: prev.connectionState, blocking: prev.killSwitchBlocking },
-        { state: next.connectionState, blocking: next.killSwitchBlocking },
+        {
+          state: prev.connectionState,
+          blocking: prev.killSwitchBlocking,
+          ending: prev.killSwitchEnding,
+          lifted: prev.killSwitchLifted,
+        },
+        {
+          state: next.connectionState,
+          blocking: next.killSwitchBlocking,
+          ending: next.killSwitchEnding,
+          lifted: next.killSwitchLifted,
+          saysWhatHolds: next.giveUp !== null || heldCopy(err) !== null,
+        },
         next.pendingAction !== null,
       );
       if (!event) return;
@@ -351,6 +394,13 @@ function useConnectionNotifications(): void {
             next.liveServerId === prev.liveServerId &&
             next.connectedAt === prev.connectedAt
           ) {
+            break;
+          }
+          const withoutStealth = selectWithoutStealth(next);
+          if (withoutStealth !== null) {
+            notifyWithoutStealth(
+              withoutStealth === 'plan' ? STEALTH_NOT_IN_PLAN_COPY : STEALTH_AFTER_RECONNECT_COPY,
+            );
             break;
           }
           // The EXIT is where traffic leaves, so it is the server and IP the
@@ -377,21 +427,19 @@ function useConnectionNotifications(): void {
         case 'not_connected':
           notifyDisconnected();
           break;
-        case 'error': {
+        case 'error':
           // A give-up says that reconnecting stopped and whether traffic is
           // still blocked, as the Home banner does (REVIEW-WIN-009).
-          const err = next.vpnError ?? next.commandError;
           notifyConnectionError(
             next.giveUp
-              ? giveUpMessage(next.giveUp.kind, next.giveUp.attempts, next.killSwitchBlocking)
+              ? giveUpCopy(next.giveUp, err, next.killSwitchBlocking).message
               : err
-                ? vpnErrorCopy(err, next.killSwitchBlocking).message
+                ? vpnErrorCopy(err, next.killSwitchBlocking, next.killSwitchLifted).message
                 : 'The VPN connection stopped. Open BirdoVPN to reconnect.',
           );
           break;
-        }
         case 'blocking':
-          notifyKillSwitchActive();
+          notifyKillSwitchActive(next.connectionState === 'error');
           break;
       }
     });
@@ -593,16 +641,21 @@ function useQuotaWarning(): void {
 /**
  * Rust says other devices on a free account kept taking its one connection
  * (`deviceNotice` on a successful connect). The connection is up and stays up:
- * a notice in the window, with a way to the Devices page. Never red.
+ * a notice in the window, with a way to the Devices page. Never red. It ends
+ * with what to do if the device is not the user's, so it stays until it is
+ * closed (MR-3708); a later connect does not put up the same one again.
  */
 export function showDeviceNotice(payload: unknown): void {
   const p = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {};
   const text = typeof p.message === 'string' ? p.message.trim() : '';
   if (!text) return;
+  const { notice, showNotice } = useAppStore.getState();
+  if (notice?.stays && notice.text === text) return;
   const manage = websiteUrl(typeof p.managePath === 'string' ? p.managePath : null);
-  useAppStore.getState().showNotice({
+  showNotice({
     text,
     tone: 'info',
+    stays: true,
     ...(manage ? { actionLabel: 'Manage devices', onAction: () => openWebsite(manage) } : {}),
   });
 }
@@ -619,13 +672,49 @@ function useKillSwitchAcrossDials(): void {
   useEffect(() => watchKillSwitchAcrossDials(), []);
 }
 
+/**
+ * The always-on kill switch is on, but this session could not hold its block
+ * (Rust's `fall_back_to_reactive`): it runs on the standard kill switch
+ * (`standard`), or on none (`none`). The switch still shows the saved choice,
+ * so this says what is in force, and a line stays for as long as that is so
+ * (`useNotInForce`). Retry rebuilds the tunnel, which tries it again.
+ *
+ * Rust tries always-on as it is saved, also while the kill switch is off. Then
+ * the standard kill switch protects nothing, so the notice may not say it does.
+ */
+function useAlwaysOnUnavailableNotice(): void {
+  useEffect(
+    () =>
+      unlistenLater(
+        listen('always-on-unavailable', (e) => {
+          const left = e.payload === 'none' ? 'none' : 'standard';
+          useAppStore.setState({ alwaysOnFallback: left });
+          const { killSwitchEnabled, lockdownMode } = useAppStore.getState().settings;
+          if (!killSwitchEnabled || (left === 'standard' && !lockdownMode)) return;
+          useAppStore.getState().showNotice({
+            text: ALWAYS_ON_FALLBACK_COPY[left],
+            tone: 'danger',
+            actionLabel: 'Retry',
+            onAction: retryOwed,
+          });
+        }),
+      ),
+    [],
+  );
+}
+
+/** A setting changed during a reconnect, applied once it is up (`watchOwedReapply`). */
+function useOwedReapply(): void {
+  useEffect(() => watchOwedReapply(), []);
+}
+
 /** Renderless. Mounted by App for the whole signed-in session. */
 export function VpnSessionController(): null {
   useStatusSync();
   useStatsPoll();
   usePreferredServerMirror();
   useCustomDnsGate();
-  useSessionExpiry();
+  useQuickConnectRefusal();
   useSessionData();
   useFailedUpdateNotice();
   useAutoConnectOnce();
@@ -638,5 +727,7 @@ export function VpnSessionController(): null {
   useQuotaWarning();
   useDeviceNotice();
   useKillSwitchAcrossDials();
+  useOwedReapply();
+  useAlwaysOnUnavailableNotice();
   return null;
 }

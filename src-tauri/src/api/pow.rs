@@ -472,9 +472,21 @@ mod tests {
         assert!(c(POW_ALGORITHM, TOKEN_12, 12).solvable());
         assert!(!c("scrypt", TOKEN_12, 12).solvable());
         assert!(!c(POW_ALGORITHM, "", 12).solvable());
+        assert!(c(POW_ALGORITHM, &"x".repeat(128), 12).solvable());
         assert!(!c(POW_ALGORITHM, &"x".repeat(129), 12).solvable());
         assert!(!c(POW_ALGORITHM, TOKEN_12, 0).solvable());
         assert!(!c(POW_ALGORITHM, TOKEN_12, 33).solvable());
+    }
+
+    /// The window is told how far the work is, once in the time asked for.
+    #[test]
+    fn a_throttle_lets_one_report_through_at_a_time() {
+        let mut seldom = Throttle::new(Duration::from_secs(3_600));
+        assert!(seldom.ready());
+        assert!(!seldom.ready());
+        let mut always = Throttle::new(Duration::ZERO);
+        assert!(always.ready());
+        assert!(always.ready());
     }
 
     // ---- the request flow ------------------------------------------------

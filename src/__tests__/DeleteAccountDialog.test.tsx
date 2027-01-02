@@ -7,8 +7,8 @@
  * - A server refusal is SHOWN (by its error code: a wrong password reads
  *   "Incorrect password. Please try again.", never Rust's raw text — W2-012)
  *   and signs nobody out.
- * - Store subscriptions the server reports as still billing are listed after
- *   a confirmed deletion, and every way out of that notice signs out.
+ * - Store subscriptions the server reports as still billing are handed to
+ *   Login, which lists them (`StillBillingAfterDeletion.test.tsx`).
  *
  * Run: npx vitest run src/__tests__/DeleteAccountDialog.test.tsx
  */
@@ -57,6 +57,7 @@ const logout = vi.fn();
 const setAuthenticated = vi.fn();
 const setConnectionState = vi.fn();
 const setSessionEndedReason = vi.fn();
+const setState = vi.hoisted(() => vi.fn());
 const mockStoreState = {
   isAuthenticated: true,
   setSessionEndedReason,
@@ -86,7 +87,7 @@ vi.mock('@/store/app-store', () => {
   const useAppStore = vi.fn((selector) => selector(mockStoreState));
   (useAppStore as unknown as { getState: () => typeof mockStoreState }).getState = () =>
     mockStoreState;
-  return { useAppStore };
+  return { useAppStore: Object.assign(useAppStore, { setState }) };
 });
 vi.mock('zustand/react/shallow', () => ({ useShallow: (fn: unknown) => fn }));
 
@@ -100,6 +101,7 @@ beforeEach(() => {
   setAuthenticated.mockReset();
   setConnectionState.mockReset();
   setSessionEndedReason.mockReset();
+  setState.mockReset();
   mockStoreState.isAuthenticated = true;
   mockStoreState.connectionState = 'connected';
   deleteResult = () => Promise.resolve({ storeSubscriptionsStillBilling: [] });
@@ -142,7 +144,7 @@ describe('Delete account dialog', () => {
 
   it('shows the tunnel as down only after the server confirmed the deletion', async () => {
     await openAndConfirm();
-    await waitFor(() => expect(calls()).toContain('logout'));
+    await waitFor(() => expect(logout).toHaveBeenCalled());
     // Second-pass #15: the Rust delete_account disconnects between the 2xx and
     // clearing local state; the dialog must not disconnect before asking.
     expect(calls()).not.toContain('disconnect_vpn');
@@ -150,7 +152,6 @@ describe('Delete account dialog', () => {
       request: { password: 'hunter2' },
     });
     expect(setConnectionState).toHaveBeenCalledWith('disconnected');
-    expect(logout).toHaveBeenCalled();
   });
 
   it('a refused deletion leaves the VPN connected', async () => {
@@ -229,8 +230,8 @@ describe('Delete account dialog', () => {
     expect(setConnectionState).toHaveBeenCalledWith('disconnected');
     expect(screen.queryByText(/incorrect password/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/session has expired/i)).not.toBeInTheDocument();
-    // Rust signed out already: Profile's onDeleted (a second `logout`) is not run.
-    expect(mockedInvoke.mock.calls.filter(([cmd]) => cmd === 'logout')).toHaveLength(0);
+    // Rust signed out already.
+    expect(calls()).not.toContain('logout');
   });
 
   it('a retry that meets a 404 not from the API stays a retry, never "deleted" (MR-2483 review L1)', async () => {
@@ -273,26 +274,16 @@ describe('Delete account dialog', () => {
     await openAndConfirm();
     await waitFor(() => expect(logout).toHaveBeenCalled());
     expect(setSessionEndedReason).not.toHaveBeenCalled();
-    expect(mockedInvoke.mock.calls.filter(([cmd]) => cmd === 'logout')).toHaveLength(1);
+    expect(calls()).not.toContain('logout');
+    expect(setState).not.toHaveBeenCalled();
   });
 
-  it('lists store subscriptions still billing, and OK finishes the sign-out', async () => {
-    deleteResult = () =>
-      Promise.resolve({ storeSubscriptionsStillBilling: ['Apple App Store', 'Google Play'] });
+  it('store subscriptions still billing go to Login, and nothing waits before the sign-out', async () => {
+    const stores = ['Apple App Store', 'Google Play'];
+    deleteResult = () => Promise.resolve({ storeSubscriptionsStillBilling: stores });
     await openAndConfirm();
-    expect(await screen.findByText('Apple App Store')).toBeInTheDocument();
-    expect(screen.getByText('Google Play')).toBeInTheDocument();
-    expect(logout).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole('button', { name: /^ok$/i }));
-    await waitFor(() => expect(logout).toHaveBeenCalled());
-  });
-
-  it('Escape on the notice also signs out rather than stranding a deleted account', async () => {
-    deleteResult = () => Promise.resolve({ storeSubscriptionsStillBilling: ['Google Play'] });
-    await openAndConfirm();
-    await screen.findByText('Google Play');
-    await userEvent.keyboard('{Escape}');
-    await waitFor(() => expect(logout).toHaveBeenCalled());
+    await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
+    expect(setState).toHaveBeenCalledWith({ stillBilling: stores });
   });
 
   it('names the stores the preflight reports, before anything is sent', async () => {

@@ -24,7 +24,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { Dashboard } from '@/components/Dashboard';
 import { connectCta, serverSubtitle, serverTitle, statusPill } from '@/lib/vpn-display';
 import { parseVpnStatus, type VpnState } from '@/lib/ipc';
-import { EVICTED_COPY, PQ_FAILED_COPY, REVOKED_COPY, SERVER_UNAVAILABLE_BLOCKED_COPY } from '@/lib/errors';
+import {
+  EVICTED_COPY,
+  PQ_FAILED_COPY,
+  REVOKED_COPY,
+  SERVER_UNAVAILABLE_BLOCKED_COPY,
+  SESSION_LOST_BLOCKED_COPY,
+} from '@/lib/errors';
 import { defaultSettings, useAppStore, type Server } from '@/store/app-store';
 
 vi.mock('@tauri-apps/api/core');
@@ -181,6 +187,21 @@ describe('Dashboard: errors with a way forward', () => {
     expect(screen.getByText(EVICTED_COPY)).toBeInTheDocument();
     expect(screen.queryByText(REVOKED_COPY)).not.toBeInTheDocument();
     expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument();
+  });
+
+  it('a connection the server has no record of, the block held: says so, and Connect dials', async () => {
+    setStatus({
+      state: 'error',
+      kill_switch_blocking: true,
+      error: { code: 'session_lost', message: 'x', retryable: false },
+    });
+    render(<Dashboard />);
+    expect(screen.getByText(SESSION_LOST_BLOCKED_COPY)).toBeInTheDocument();
+    expect(screen.getByText('Kill Switch — all traffic blocked')).toBeInTheDocument();
+    expect(screen.queryByText(REVOKED_COPY)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() => expect(callsTo('connect_vpn')).toHaveLength(1));
+    expect(callsTo('disconnect_vpn')).toHaveLength(0);
   });
 
   it('a reconnect give-up explains what stopped and that the block is still up (P1-parity-020)', () => {
@@ -354,6 +375,42 @@ describe('Dashboard: Multi-Hop and identity', () => {
     await userEvent.click(screen.getByRole('button', { name: /Multi-Hop/ }));
     expect(useAppStore.getState().settings.multiHopEnabled).toBe(true);
     expect(callsTo('save_settings')).toHaveLength(0);
+  });
+
+  describe('Multi-Hop is on, and the session takes one server (a birdo://connect link, MR-3619)', () => {
+    const pair = { multiHopEnabled: true, multiHopEntryNodeId: 'a', multiHopExitNodeId: 'b' };
+    beforeEach(() => {
+      useAppStore.setState({
+        settings: { ...defaultSettings, killSwitchEnabled: false, ...pair },
+        servers: [S('a'), S('b'), S('c')],
+        currentServer: S('c'),
+      });
+    });
+
+    it.each(['connected', 'reconnecting', 'switching'])('%s: the card names that server, not the pair', (state) => {
+      setStatus({ state, server_id: 'c' });
+      render(<Dashboard />);
+      expect(screen.getByTestId('server-selector')).toHaveTextContent('Node c');
+      expect(screen.queryByRole('button', { name: /^Entry server/ })).not.toBeInTheDocument();
+    });
+
+    it('a Multi-Hop session that reconnects keeps its pair, and no card to click', () => {
+      // As Rust sends it: the server id goes with the tunnel, the route stays.
+      const multi_hop = { entry_id: 'b', entry_name: 'Node b', exit_id: 'a', exit_name: 'Node a' };
+      setStatus({ state: 'connected', server_id: 'a', multi_hop });
+      setStatus({ state: 'reconnecting', server_id: null, multi_hop });
+      render(<Dashboard />);
+      expect(screen.getByRole('button', { name: /^Entry server: Node b/ })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /^Exit server: Node a/ })).toBeDisabled();
+      expect(screen.queryByTestId('server-selector')).not.toBeInTheDocument();
+    });
+
+    it.each(['disconnected', 'connecting', 'error'])('%s: the pair, which is what Connect takes', (state) => {
+      setStatus({ state });
+      render(<Dashboard />);
+      expect(screen.getByRole('button', { name: /^Entry server: Node a/ })).toBeInTheDocument();
+      expect(screen.queryByTestId('server-selector')).not.toBeInTheDocument();
+    });
   });
 
   it('an unknown plan shows no lock and routes to no upsell (W2-011)', async () => {

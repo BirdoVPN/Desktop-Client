@@ -20,22 +20,25 @@
  * Run: npx vitest run src/__tests__/SessionController.test.tsx
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, waitFor, act, screen } from '@testing-library/react';
+import { cleanup, render, waitFor, act, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { invoke } from '@tauri-apps/api/core';
-import { VpnSessionController, RESYNC_INTERVAL_MS } from '@/session/controller';
+import { SessionEndListener, showDeviceNotice, VpnSessionController, RESYNC_INTERVAL_MS } from '@/session/controller';
 import { useAppStore, defaultSettings, type Server } from '@/store/app-store';
 import { resetSessionData } from '@/session/session-data';
 import { signOut } from '@/session/session';
 import {
+  ALWAYS_ON_FALLBACK_COPY,
   forgetKillSwitchChoices,
   KILL_SWITCH_OFF_THIS_CONNECTION_COPY,
   persistSettings,
   setKillSwitch,
 } from '@/session/settings-persist';
 import { CONSENT_VERSION } from '@/lib/consent';
-import { SERVER_UNREACHABLE_COPY } from '@/lib/errors';
+import { MULTI_HOP_EXIT_CHANGE_COPY, SERVER_UNREACHABLE_COPY } from '@/lib/errors';
 import { NoticeHost, NOTICE_LONG_MS, NOTICE_MS } from '@/components/NoticeHost';
 import {
+  connectMultiHop,
   connectToServer,
   switchToServer,
   RESUME_AFTER_FAILED_UPDATE_COPY,
@@ -46,6 +49,7 @@ import {
   UPDATE_NOT_INSTALLED_LEAD,
 } from '@/session/vpn-actions';
 import { UNATTENDED_CONNECT_HELD_COPY } from '@/session/consent-sync';
+import { setHiddenToTray } from '@/session/window-visible';
 
 vi.mock('@tauri-apps/api/core');
 
@@ -182,10 +186,46 @@ describe('status sync: Rust events first, resync as the fallback', () => {
       ),
     );
   });
+
+  /** The notifications of one connection that comes up out of `before`. */
+  const told = async (before: string, stealthMode: boolean, stealth_not_in_plan: boolean) => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().settingsHydrated).toBe(true));
+    act(() => useAppStore.setState((s) => ({ settings: { ...s.settings, stealthMode } })));
+    emit('vpn-status-changed', { state: before, seq: 2, server_id: 'b', error: null });
+    emit('vpn-status-changed', { state: 'connected', seq: 3, server_id: 'b', stealth_not_in_plan, error: null });
+    return sendNotification.mock.calls.map(([notification]) => notification);
+  };
+
+  it.each([
+    ['a reconnect', 'reconnecting'],
+    ['a connect nobody is looking at', 'connecting'],
+  ])('%s without the Stealth Mode that is switched on is not called "Protected" (MR-3542)', async (_what, before) => {
+    expect(await told(before, true, true)).toEqual([
+      {
+        title: 'Connected without Stealth Mode',
+        body: "Stealth Mode isn't included in your plan, so this connection isn't disguised.",
+      },
+    ]);
+  });
+
+  it.each([
+    ['the connection has it', true, false],
+    ['the switch is off', false, true],
+  ])('a reconnect is "Protected" as before when %s', async (_when, stealthMode, notInPlan) => {
+    expect((await told('reconnecting', stealthMode, notInPlan)).map((n) => n.title)).toEqual(['Protected']);
+  });
 });
 
 describe('give-up (REVIEW-WIN-009)', () => {
-  it('a give-up that reaches the UI as connected → error still says reconnecting stopped', async () => {
+  it.each([
+    ['its block goes', { killSwitchLifted: true }, 'Traffic is no longer being blocked.'],
+    [
+      'the always-on block stays',
+      { killSwitchBlocking: true },
+      'The kill switch is still blocking traffic; click Disconnect to restore your connection.',
+    ],
+  ])('a give-up that reaches the UI as connected → error still says reconnecting stopped (%s)', async (_, block, said) => {
     render(<VpnSessionController />);
     await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
     emit('vpn-status-changed', { state: 'connected', seq: 2, server_id: 'b', error: null });
@@ -193,6 +233,7 @@ describe('give-up (REVIEW-WIN-009)', () => {
     emit('vpn-status-changed', {
       state: 'error',
       seq: 4,
+      ...block,
       gaveUp: { attempts: 0 },
       error: { code: 'adapter_failed', message: '', retryable: true, retry_after_secs: null },
     });
@@ -200,7 +241,27 @@ describe('give-up (REVIEW-WIN-009)', () => {
       expect(sendNotification).toHaveBeenCalledWith(
         expect.objectContaining({
           title: 'Connection error',
-          body: expect.stringContaining('BirdoVPN stopped reconnecting'),
+          body: expect.stringContaining(`BirdoVPN stopped reconnecting. ${said} `),
+        }),
+      ),
+    );
+  });
+
+  it('the notification names a cause that another location cannot change', async () => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    emit('vpn-status-changed', { state: 'connected', seq: 2, server_id: 'b', error: null });
+    emit('vpn-status-changed', {
+      state: 'error',
+      seq: 3,
+      gaveUp: { attempts: 10 },
+      error: { code: 'address_blocked', message: '', retryable: true, retry_after_secs: null },
+    });
+    await waitFor(() =>
+      expect(sendNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'Connection error',
+          body: expect.stringMatching(/stopped reconnecting after 10 attempts\..*or use a different network\.$/),
         }),
       ),
     );
@@ -209,7 +270,7 @@ describe('give-up (REVIEW-WIN-009)', () => {
 
 describe('session expiry (W2-006, contract §3.3)', () => {
   it('the session-expired event routes to Login and says why', async () => {
-    render(<VpnSessionController />);
+    render(<SessionEndListener />);
     emit('session-expired', { reason: 'revoked' });
     expect(useAppStore.getState().isAuthenticated).toBe(false);
     expect(useAppStore.getState().sessionEndedReason).toBe('revoked');
@@ -233,7 +294,7 @@ describe('session expiry (W2-006, contract §3.3)', () => {
   });
 
   it('the session-expired EVENT does not echo back to Rust (Rust already ended it)', async () => {
-    render(<VpnSessionController />);
+    render(<SessionEndListener />);
     emit('session-expired', { reason: 'expired' });
     expect(useAppStore.getState().isAuthenticated).toBe(false);
     expect(callsTo('end_expired_session')).toHaveLength(0);
@@ -779,8 +840,11 @@ describe('a switch that failed and kept the old connection', () => {
       .filter((n) => n.title === 'Protected')
       .map((n) => n.body);
 
-  /** Protected on Node a; then `connect_vpn` publishes `after` and rejects with `error`, or resolves. */
-  async function connectedThenSwitch(after: Record<string, unknown>, error: unknown) {
+  /**
+   * Protected on Node a; then `connect_vpn` publishes `after` and rejects with
+   * `error`, or resolves. `closed`: the window goes to the tray meanwhile.
+   */
+  async function connectedThenSwitch(after: Record<string, unknown>, error: unknown, closed = false) {
     render(<VpnSessionController />);
     await waitFor(() => expect(useAppStore.getState().servers.map((s) => s.id)).toEqual(['a', 'b', 'c']));
     emit('vpn-status-changed', { state: 'connected', seq: 5, ...onA });
@@ -792,6 +856,7 @@ describe('a switch that failed and kept the old connection', () => {
     mockedInvoke.mockImplementation(async (cmd, args, options) => {
       if (cmd !== 'connect_vpn') return scripted?.(cmd, args, options);
       emit('vpn-status-changed', { state: 'switching', seq: 6, ...onA });
+      if (closed) emit('app-hidden');
       status = { seq: 7, ...onA, ...after };
       emit('vpn-status-changed', status);
       if (error) throw error;
@@ -828,9 +893,44 @@ describe('a switch that failed and kept the old connection', () => {
     expect(currentServer?.id).toBe('a');
   });
 
+  describe('with the window closed to the tray meanwhile (MR-3616)', () => {
+    afterEach(() => setHiddenToTray(false));
+
+    it.each(['server_unreachable', 'network_offline'])(
+      '%s: the same words go out once, as a system notification',
+      async (code) => {
+        await expect(connectedThenSwitch({ state: 'connected' }, { ...unreachable, code }, true)).resolves.toBe(false);
+        const text = useAppStore.getState().notice?.text;
+        expect(text).toMatch(/Node a|wasn't changed/);
+        // All of it: nothing says "Protected" about the server the user wanted to leave.
+        expect(sendNotification.mock.calls).toEqual([[{ title: 'Server not changed', body: text }]]);
+      },
+    );
+
+    it('a switch that works is told once, by the new server', async () => {
+      const after = { state: 'connected', server_id: 'b', connected_at: '2026-12-24T12:05:00+00:00' };
+      await expect(connectedThenSwitch(after, null, true)).resolves.toBe(true);
+      expect(sendNotification.mock.calls).toEqual([[{ title: 'Protected', body: 'via Node b' }]]);
+    });
+  });
+
+  it('a window on the screen says it itself: no system notification', async () => {
+    await connectedThenSwitch({ state: 'connected' }, unreachable);
+    expect(useAppStore.getState().notice).not.toBeNull();
+    expect(sendNotification).not.toHaveBeenCalled();
+  });
+
   it('sends no "Protected via" the server the user wanted to leave', async () => {
     await connectedThenSwitch({ state: 'connected' }, unreachable);
     expect(protectedBodies()).toEqual([]);
+  });
+
+  it('nor does it say a second time that the connection has no Stealth Mode (MR-3542)', async () => {
+    rustSettings = { ...rustSettings, stealth_mode: true };
+    await connectedThenSwitch({ state: 'connected', stealth_not_in_plan: true }, unreachable);
+    expect(useAppStore.getState().settings.stealthMode).toBe(true);
+    expect(useAppStore.getState().stealthNotInPlan).toBe(true);
+    expect(sendNotification).not.toHaveBeenCalled();
   });
 
   it('a switch that works is still news, and has nothing to explain', async () => {
@@ -872,6 +972,49 @@ describe('a switch that failed and kept the old connection', () => {
     act(() => void useAppStore.getState().showNotice({ text: 'Done.', tone: 'info' }));
     act(() => void vi.advanceTimersByTime(NOTICE_MS));
     expect(useAppStore.getState().notice).toBeNull();
+  });
+});
+
+/**
+ * The server takes no other exit behind the entry of a live route. It
+ * leaves the old route up, so this ends like any switch that failed: with what
+ * to do, and without "Protected via" the old route.
+ */
+describe('a change of only the Multi-Hop exit, refused', () => {
+  it('says to disconnect first, and sends no "Protected via" the old route', async () => {
+    const onRoute = {
+      server_id: 'b',
+      multi_hop: { entry_id: 'a', entry_name: 'Node a', exit_id: 'b', exit_name: 'Node b' },
+      connected_at: '2026-12-24T12:00:00+00:00',
+      kill_switch_blocking: false,
+      error: null,
+    };
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().servers).toHaveLength(3));
+    emit('vpn-status-changed', { state: 'connected', seq: 5, ...onRoute });
+    // The first connect is news: notifications work in this test.
+    await waitFor(() =>
+      expect(sendNotification).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Protected', body: expect.stringContaining('Node a → Node b') }),
+      ),
+    );
+    sendNotification.mockClear();
+
+    const scripted = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args, options) => {
+      if (cmd !== 'connect_multi_hop') return scripted?.(cmd, args, options);
+      emit('vpn-status-changed', { state: 'switching', seq: 6, ...onRoute });
+      status = { state: 'connected', seq: 7, ...onRoute };
+      emit('vpn-status-changed', status);
+      throw { code: 'multi_hop_exit_change', message: 'x', retryable: false, retry_after_secs: null };
+    });
+    await expect(connectMultiHop('a', 'c')).resolves.toBe(false);
+    expect(callsTo('connect_multi_hop')).toEqual([['connect_multi_hop', { entryNodeId: 'a', exitNodeId: 'c' }]]);
+    const { notice, pendingAction, connectionState } = useAppStore.getState();
+    expect(notice).toMatchObject({ text: `${MULTI_HOP_EXIT_CHANGE_COPY} You're still connected.`, tone: 'danger' });
+    expect(pendingAction).toBeNull();
+    expect(connectionState).toBe('connected');
+    expect(sendNotification).not.toHaveBeenCalled();
   });
 });
 
@@ -1401,6 +1544,137 @@ describe('the device notice', () => {
     emit('device-notice', null);
     expect(useAppStore.getState().notice?.text).toBe('previous');
   });
+
+  const SENTENCE =
+    'Another device on your account was using the connection. The free plan allows one connection at a time: ' +
+    'use one device at a time, or sign out apps you no longer use on the Devices page. ' +
+    "If this wasn't you, set or change your password in your account settings and sign out the devices you " +
+    "don't recognise on the Devices page, so only you can sign in.";
+  const arrives = () =>
+    act(() => showDeviceNotice({ message: SENTENCE, managePath: '/dashboard/devices' }));
+  const inStore = () => useAppStore.getState().notice?.text ?? null;
+
+  it('stays until it is closed, and gives way to a newer notice, which leaves after its time', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    render(<NoticeHost />);
+    arrives();
+    act(() => void vi.advanceTimersByTime(100 * NOTICE_LONG_MS));
+    expect(inStore()).toBe(SENTENCE);
+    expect(within(screen.getByRole('status')).getByText(SENTENCE)).toBeInTheDocument();
+
+    act(() => void useAppStore.getState().showNotice({ text: 'The block is off.', tone: 'danger' }));
+    expect(inStore()).toBe('The block is off.');
+    expect(screen.getByText('The block is off.')).toBeInTheDocument();
+    act(() => void vi.advanceTimersByTime(NOTICE_LONG_MS));
+    expect(inStore()).toBeNull();
+  });
+
+  it('closes with the keyboard, on a button that says so', async () => {
+    render(<NoticeHost />);
+    arrives();
+    await userEvent.tab();
+    expect(screen.getByRole('button', { name: 'Manage devices' })).toHaveFocus();
+    await userEvent.tab();
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toHaveFocus();
+    await userEvent.keyboard('{Enter}');
+    expect(inStore()).toBeNull();
+  });
+
+  // A notice that is put up again is read out again.
+  it('is not put up a second time by the next connect while it stands, and is after it was closed', () => {
+    arrives();
+    const first = useAppStore.getState().notice!.id;
+    arrives();
+    expect(useAppStore.getState().notice?.id).toBe(first);
+    act(() => useAppStore.getState().dismissNotice(first));
+    arrives();
+    expect(inStore()).toBe(SENTENCE);
+  });
+
+  // Hide App Contents: a locked window tells nothing about the account.
+  it('waits while the biometric cover is up, and comes after the unlock', () => {
+    const { rerender } = render(<NoticeHost held />);
+    arrives();
+    expect(screen.queryByText(SENTENCE)).toBeNull();
+    expect(inStore()).toBe(SENTENCE);
+    rerender(<NoticeHost held={false} />);
+    expect(screen.getByText(SENTENCE)).toBeInTheDocument();
+  });
+
+  it('stands higher than another notice, above the Disconnect button', () => {
+    render(<NoticeHost held />);
+    act(() => void useAppStore.getState().showNotice({ text: 'Failed.', tone: 'danger' }));
+    expect(screen.getByText('Failed.').closest('.birdo-notice')).not.toHaveClass('mb-[70px]');
+    cleanup();
+    render(<NoticeHost />);
+    arrives();
+    expect(screen.getByText(SENTENCE).closest('.birdo-notice')).toHaveClass('mb-[70px]');
+  });
+
+  it('goes with the sign-out', () => {
+    arrives();
+    act(() => useAppStore.getState().logout());
+    expect(inStore()).toBeNull();
+  });
+});
+
+/** Rust's `always-on-unavailable`, with what is left to protect the session. */
+describe('a session that could not hold the always-on block', () => {
+  it.each(['standard', 'none'] as const)('says what is left (%s), once, and Retry tries again at once', async (left) => {
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    const connected = (seq: number) =>
+      emit('vpn-status-changed', {
+        state: 'connected',
+        seq,
+        kill_switch_blocking: false,
+        kill_switch_always_on: false,
+        error: null,
+      });
+    connected(2);
+    expect(useAppStore.getState().notice).toBeNull();
+
+    emit('always-on-unavailable', left);
+    const notice = useAppStore.getState().notice;
+    expect(notice?.text).toBe(ALWAYS_ON_FALLBACK_COPY[left]);
+    expect(notice?.actionLabel).toBe('Retry');
+    expect(useAppStore.getState().alwaysOnFallback).toBe(left);
+    expect(useAppStore.getState().killSwitchAlwaysOn).toBe(false);
+    connected(3);
+    expect(useAppStore.getState().notice?.id).toBe(notice?.id);
+
+    act(() => notice?.onAction?.());
+    expect(callsTo('reapply_vpn_settings')).toHaveLength(1);
+
+    emit('vpn-status-changed', { state: 'disconnected', seq: 4, kill_switch_blocking: false, error: null });
+    expect(useAppStore.getState().alwaysOnFallback).toBeNull();
+  });
+
+  // Always-on stays saved while the kill switch is off, and Rust tries it as it
+  // is saved. The standard kill switch then protects nothing: no word about it.
+  it.each([
+    ['the kill switch is off', 'standard', { killswitch_enabled: false }, null],
+    ['the kill switch is off', 'none', { killswitch_enabled: false }, null],
+    ['always-on is off again', 'standard', { lockdown_mode: false }, null],
+    ['always-on is off again', 'none', { lockdown_mode: false }, ALWAYS_ON_FALLBACK_COPY.none],
+  ] as const)('%s: with "%s" left, the notice says no more than is so', async (_when, left, saved, said) => {
+    rustSettings = { ...rustSettings, ...saved };
+    render(<VpnSessionController />);
+    await waitFor(() => expect(useAppStore.getState().statusSeq).toBe(1));
+    await waitFor(() => expect(useAppStore.getState().settingsHydrated).toBe(true));
+    emit('vpn-status-changed', {
+      state: 'connected',
+      seq: 2,
+      kill_switch_blocking: false,
+      kill_switch_always_on: false,
+      error: null,
+    });
+
+    emit('always-on-unavailable', left);
+    expect(useAppStore.getState().notice?.text ?? null).toBe(said);
+    // Kept all the same: `useNotInForce` needs it once both are on again.
+    expect(useAppStore.getState().alwaysOnFallback).toBe(left);
+  });
 });
 
 /** birdo-web #590: the Free allowance, inside and after its grace window. */
@@ -1434,6 +1708,7 @@ describe('the Free data allowance', () => {
       state: 'error',
       seq: 3,
       kill_switch_blocking: false,
+      kill_switch_lifted: true,
       error: { code: 'quota_exceeded', message: 'x', retryable: false, retry_after_secs: null },
     });
     expect(useAppStore.getState().vpnError?.code).toBe('quota_exceeded');
@@ -1441,7 +1716,9 @@ describe('the Free data allowance', () => {
     await waitFor(() =>
       expect(sendNotification).toHaveBeenCalledWith({
         title: 'Connection error',
-        body: "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
+        body:
+          'The VPN is off, and traffic is no longer being blocked. ' +
+          "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
       }),
     );
   });

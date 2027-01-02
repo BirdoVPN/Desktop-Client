@@ -34,6 +34,11 @@
 //! another server in its country, else nowhere (unavailable). It used to
 //! move nowhere, whoever chose it.
 //!
+//! A server can also leave while nothing can ask about it: after a long
+//! silence the old key's answer no longer names the server. The re-dial is
+//! then refused, and the list says whether the server left
+//! ([`left_the_pool`]). If it did, the same rule applies.
+//!
 //! A Multi-Hop route is the user's own pair of locations, so it never moves.
 //! A route whose server left ends like a user's pick with nowhere to go.
 //!
@@ -154,6 +159,23 @@ pub fn known_location(id: &str) -> Option<Location> {
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
         .cloned()
+}
+
+/// Whether both servers are in one country, by the last lists that named them.
+/// `false` while no list has said where one of them is.
+pub fn same_country(one: &str, other: &str) -> bool {
+    let country = |id: &str| {
+        let known = known_location(id).map(|at| normalized(&at.country_code));
+        known.filter(|code| !code.is_empty())
+    };
+    country(one).is_some_and(|code| country(other) == Some(code))
+}
+
+/// Whether `list` says that `id` left the pool: the list does not
+/// have it (deleted), or has it as not online (drained). An empty list says
+/// nothing about one server.
+pub fn left_the_pool(id: &str, list: &[VpnServer]) -> bool {
+    !list.is_empty() && !list.iter().any(|s| s.id == id && s.is_online)
 }
 
 /// The server to move to after `left` left the pool, or `None`. The first
@@ -370,6 +392,19 @@ mod tests {
         choice.map(|c| (c.server.id, c.reach))
     }
 
+    /// A list that has the server online says it stayed. One that has
+    /// it as not online, or not at all, says it left. A full server is still
+    /// online. An empty list says nothing.
+    #[test]
+    fn the_list_says_whether_a_server_left() {
+        assert!(left_the_pool("drained", &fleet()));
+        assert!(left_the_pool("deleted", &fleet()));
+        assert!(!left_the_pool("nl-ams", &fleet()));
+        let full = [server("full", "DE", "Berlin", 100, true, true)];
+        assert!(!left_the_pool("full", &full));
+        assert!(!left_the_pool("nl-ams", &[]));
+    }
+
     /// An automatic pick moves to the best server anywhere. That is the
     /// least-loaded one that is online and open to the plan: not the
     /// emptier Stockholm (outside the plan) or New York (offline), and never
@@ -540,6 +575,30 @@ mod tests {
                 city: "Frankfurt".into(),
             })
         );
+    }
+
+    /// Only what the lists say: a server without a country, or in no list, is
+    /// in one country with nothing.
+    #[test]
+    fn two_servers_are_in_one_country_only_if_the_lists_say_so() {
+        remember(&[
+            server("mr3525-fra", "DE", "Frankfurt", 5, true, true),
+            server("mr3525-ber", " de", "Berlin", 5, true, true),
+            server("mr3525-zrh", "CH", "Zurich", 5, true, true),
+            server("mr3525-x", "", "", 5, true, true),
+            server("mr3525-y", " ", "", 5, true, true),
+        ]);
+        for (one, other, same) in [
+            ("mr3525-fra", "mr3525-ber", true),
+            ("mr3525-ber", "mr3525-fra", true),
+            ("mr3525-fra", "mr3525-zrh", false),
+            ("mr3525-x", "mr3525-y", false),
+            ("mr3525-fra", "mr3525-x", false),
+            ("mr3525-fra", "mr3525-nowhere", false),
+            ("mr3525-nowhere", "mr3525-nowhere", false),
+        ] {
+            assert_eq!(same_country(one, other), same, "{one}, {other}");
+        }
     }
 
     /// Ties follow the best-server rule (name, then id), so the answer does
